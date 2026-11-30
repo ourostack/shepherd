@@ -140,7 +140,17 @@ function definitionLines(cli: Cli, cmd: CommandDef, width: number = DEFAULT_WIDT
   return ["Definition", ...wrap(`${cli.name} ${usageOf(cli, cmd)}`, 4, 2, width), ...argLines(cli, cmd, width), ...flagLines(cli, cmd, width)];
 }
 
-/** One command's whole help, from its definition alone. */
+/** The tool's own global flags (`--agent`, `--quiet`), a line apiece: the help of a command lists the ones it takes. */
+function sharedFlagLines(cli: Cli, width: number = DEFAULT_WIDTH): string[] {
+  const shared = Object.entries(cli.globalFlags).filter(([name]) => !(name in BUILTIN_FLAGS));
+  return shared.length ? ["", "Also takes", ...shared.flatMap(([name, spec]) => columns(flagUsage(name, spec), spec.description, width))] : [];
+}
+
+/**
+ * One command's whole help, from its definition alone, and under it the flags the tool gives every command.
+ *
+ * @claim "the flags the tool gives every command" registry/ouro/ax/help.test.mts verify:testExists(registry/ouro/ax/help.test.mts::every command's help lists the tool's global flags, so a shared flag is not learned from another command)
+ */
 function renderCommand(cli: Cli, cmd: CommandDef, width: number = DEFAULT_WIDTH): string {
   const lines = [
     ...(cmd.effect === "others" ? [...wrap(`${cli.headings.others}: run it only when a human asked you to, with --${WHY_FLAG}.`, 0, 0, width), ""] : []),
@@ -148,6 +158,7 @@ function renderCommand(cli: Cli, cmd: CommandDef, width: number = DEFAULT_WIDTH)
     ...wrap(`${invocation(cli, cmd)}: ${cmd.summary}`, 2, 0, width),
     "",
     ...definitionLines(cli, cmd, width),
+    ...sharedFlagLines(cli, width),
   ];
   if (cmd.output) lines.push("", "--json", ...wrap(cmd.output, 4, 2, width));
   if (cmd.examples?.length) lines.push("", "Examples", ...cmd.examples.map((x) => `  ${x}`));
