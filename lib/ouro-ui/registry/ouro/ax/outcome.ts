@@ -275,8 +275,8 @@ function outcomeExit(o: Outcome, exits: ExitTable, names: OutcomeExits = DEFAULT
 }
 
 /**
- * The outcome as text for a person: the summary, what was checked (or why it is not checked yet), what only the person
- * can do, then the next steps.
+ * The outcome as text for a person: the summary, what was checked (or why it is not checked yet), the receipt (with who
+ * else sees an effect other people see), what only the person can do, then the next steps.
  * A refusal or failure with an error is the one error line, as every Ouro AX error is.
  *
  * @claim "as every Ouro AX error is" registry/ouro/ax/outcome.test.mts verify:testExists(registry/ouro/ax/outcome.test.mts::outcomeText: the summary, the check, the receipt, the person's step and the next steps; a refusal is its error line)
@@ -287,7 +287,10 @@ function outcomeText(o: Outcome, tool: string): string {
   const how = o.postcondition.how.replace(/[.\s]+$/, "");
   if (o.postcondition.checked && o.postcondition.holds !== null) lines.push(`Checked: ${how}${o.postcondition.holds === false ? " (it does not hold)" : ""}.`);
   else if (how !== "not checked") lines.push(`Not checked yet: ${how}.`);
-  if (o.receipt) lines.push(`Receipt: ${o.receipt.id}${o.receipt.kind ? ` (${o.receipt.by} ${agentKindWords(o.receipt.kind)})` : ""}`);
+  if (o.receipt) {
+    const notes = [o.receipt.kind ? `${o.receipt.by} ${agentKindWords(o.receipt.kind)}` : "", o.effect === "others" && !o.audience.only ? `seen by ${o.audience.who.replace(/[.\s]+$/, "")}` : ""].filter(Boolean);
+    lines.push(`Receipt: ${o.receipt.id}${notes.length ? ` (${notes.join("; ")})` : ""}`);
+  }
   if (o.human) lines.push(`Needs the person: ${o.human.reason.replace(/[.\s]+$/, "")}. Then: ${o.human.resume.command}`);
   for (const n of o.next) lines.push(`Next: ${n.command}  (${n.why})`);
   return lines.join("\n");
