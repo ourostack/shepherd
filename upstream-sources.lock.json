@@ -4,7 +4,7 @@
     {
       "id": "ourostack-ouro-ui-ax",
       "repository": "ourostack/ouro-ui",
-      "commit": "7a377ceb4ce2d17961043a84576c5e6f2d7b4c4e",
+      "commit": "ce57d73c3c3d29296959eb5b26cb5c56ce7cc1bb",
       "license": "MIT",
       "files": [
         {
@@ -30,7 +30,7 @@
         {
           "sourcePath": "registry/ouro/ax/ax-command.ts",
           "generatedPath": "lib/ouro-ui/registry/ouro/ax/ax-command.ts",
-          "sha256": "1b55ce39c440b78f21c86b68e3d4bcc57c99d146b0e51ff09527aab24cb9ca8c"
+          "sha256": "67b4f33ed49ccf0dea283ccca9cfad921d85f8b6200fe09d9cca5cd46c192a49"
         },
         {
           "sourcePath": "registry/ouro/ax/component.ts",
@@ -50,7 +50,7 @@
         {
           "sourcePath": "registry/ouro/ax/effects.ts",
           "generatedPath": "lib/ouro-ui/registry/ouro/ax/effects.ts",
-          "sha256": "08c5e6ebd2485ec34a6e0d915200bdd09447548754d5b430cfb4941a7c7dc5ca"
+          "sha256": "145238ba3310fdbcc2d1825fbba1797b09142408c5ac0096e1165b55b036fdb9"
         },
         {
           "sourcePath": "registry/ouro/ax/example-cli.ts",
@@ -75,7 +75,7 @@
         {
           "sourcePath": "registry/ouro/ax/help.ts",
           "generatedPath": "lib/ouro-ui/registry/ouro/ax/help.ts",
-          "sha256": "a17f1ef3703de8c1affdf5e2341cfdacee5ffd71ab65c03d1ccef480ed20e511"
+          "sha256": "55d48fd6a145b0549c0e13396b8b29ce01bb32bc0aa2f5f4f24e0999b984b592"
         },
         {
           "sourcePath": "registry/ouro/ax/lint.ts",
@@ -90,7 +90,7 @@
         {
           "sourcePath": "registry/ouro/ax/outcome.ts",
           "generatedPath": "lib/ouro-ui/registry/ouro/ax/outcome.ts",
-          "sha256": "4c19b9ac7bf0268a1743e8eb7275d3ead434f50aca7e905a4bc7782c03a98bd1"
+          "sha256": "30b8f37cb1c28660322aba39b25a601f62c83daf43fde6c6c9b34f221955d172"
         },
         {
           "sourcePath": "registry/ouro/ax/output.ts",
