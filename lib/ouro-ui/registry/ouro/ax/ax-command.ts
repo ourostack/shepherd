@@ -6,7 +6,7 @@ export type { ArgSpec, Cli, CliDef, CommandDef, FlagSpec, FlagType, HelpAsked, I
 
 import { AxError, commandLine, didYouMean, shellWord } from "./problem.ts";
 import { BASE_EXIT_CODES, defineExitCodes, type ExitTable } from "./exit-codes.ts";
-import { DEFAULT_HEADINGS, DRY_RUN_FLAG, WHY_FLAG, WHY_PLACEHOLDER, type Effect, type EffectHeadings } from "./effects.ts";
+import { AGENT_KINDS, DEFAULT_HEADINGS, DRY_RUN_FLAG, WHY_FLAG, WHY_PLACEHOLDER, type AgentKind, type Effect, type EffectHeadings } from "./effects.ts";
 import { DEFAULT_OUTCOME_EXITS, type Outcome, type OutcomeExits } from "./outcome.ts";
 import { DEFAULT_WAIT_EXITS, type WaitExits } from "./wait.ts";
 import { checkVoice, type VoiceDef } from "./voice.ts";
@@ -242,6 +242,14 @@ interface CliDefBase {
    * @claim "could mean two effects" registry/ouro/ax/ax-command.test.mts verify:testExists(registry/ouro/ax/ax-command.test.mts::every refusal names the exact command to run instead)
    */
   ambiguous?: Readonly<Record<string, readonly Meaning[]>>;
+  /**
+   * The agents that act through the tool and how it acts, by the name the person knows it by: `{ Copilot: "as-person",
+   * Autopilot: "own-identity" }`. `help` lists them, `help --json` carries them under `agents`, and a receipt's `kind`
+   * says which one acted.
+   *
+   * @claim "`help` lists them" registry/ouro/ax/help.test.mts verify:testExists(registry/ouro/ax/help.test.mts::agent kinds are listed in the overview and in help --json)
+   */
+  agents?: Readonly<Record<string, AgentKind>>;
   /** Words only the person acts on, by the words an agent might try (`unmute`). */
   personOnly?: Readonly<Record<string, PersonOnly>>;
   /**
@@ -295,6 +303,7 @@ interface Cli<C extends RunContext = RunContext> {
   readonly headings: EffectHeadings;
   readonly globalFlags: Readonly<Record<string, FlagSpec>>;
   readonly ambiguous: Readonly<Record<string, readonly Meaning[]>>;
+  readonly agents: Readonly<Record<string, AgentKind>>;
   readonly personOnly: Readonly<Record<string, PersonOnly>>;
   readonly groups: Readonly<Record<string, string>>;
   readonly outcomeExits: OutcomeExits;
@@ -401,6 +410,7 @@ function defineCli<C extends RunContext = RunContext>(def: CliDef<C>): Cli<C> {
     headings: def.headings ?? DEFAULT_HEADINGS,
     globalFlags: def.voice && !def.globalFlags?.["quiet"] ? { ...def.globalFlags, quiet: QUIET_FLAG } : (def.globalFlags ?? {}),
     ambiguous: def.ambiguous ?? {},
+    agents: def.agents ?? {},
     personOnly: def.personOnly ?? {},
     groups: def.groups ?? {},
     outcomeExits: def.outcomeExits ?? DEFAULT_OUTCOME_EXITS,
@@ -438,6 +448,9 @@ function defineCli<C extends RunContext = RunContext>(def: CliDef<C>): Cli<C> {
   for (const [word, p] of Object.entries(cli.personOnly)) {
     if (seen.has(word) || Object.hasOwn(cli.ambiguous, word)) throw new Error(`${def.name}: "${word}" is person-only and also a command or an ambiguous word. Fix: remove one.`);
     for (const key of ["reason", "how"] as const) if (typeof p[key] !== "string" || !p[key].trim() || /[\r\n]/.test(p[key])) throw new Error(`${def.name}: person-only "${word}" needs ${key}, one line. Fix: personOnly: { "${word}": { reason: "You can't <do it> for the person; only they can.", how: "<where the person does it>" } }.`);
+  }
+  for (const [name, kind] of Object.entries(cli.agents)) {
+    if (!name.trim() || /[\r\n]/.test(name) || !(AGENT_KINDS as readonly unknown[]).includes(kind)) throw new Error(`${def.name}: agent "${name}" has kind "${String(kind)}". Fix: agents: { "${name.trim() || "<name>"}": ${AGENT_KINDS.map((k) => `"${k}"`).join(" or ")} }.`);
   }
   for (const cmd of cli.commands) {
     for (const example of cmd.examples ?? []) {

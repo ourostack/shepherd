@@ -5,7 +5,7 @@ export type { CommandManifest, OverviewOptions };
 // first statement, which would take the JSDoc below with it.
 
 import { argUsage, BUILTIN_FLAGS, flagsOf, flagUsage, inputSchema, invocation, usageOf, type Cli, type CommandDef, type JsonSchema } from "./ax-command.ts";
-import { DRY_RUN_FLAG, WHY_FLAG } from "./effects.ts";
+import { agentKindWords, DRY_RUN_FLAG, WHY_FLAG } from "./effects.ts";
 import { shellWord } from "./problem.ts";
 import { voiceLines } from "./voice.ts";
 
@@ -96,7 +96,9 @@ function renderOverview(cli: Cli, options: OverviewOptions = {}): string {
   const person = theirsOnly.length ? [...wrap(`Only the person does these, never you: ${theirsOnly.join(", ")}. Why and where: ${cli.name} help --json.`, 0, 0, width), ""] : [];
   const def = cli.defaultCommand;
   const defaultUnder = (effect: "private" | "others") => (def && !def.hidden && def.effect === effect ? defaultLines(cli, def, width) : []);
-  return [...cli.about, "", cli.headings.private, ...defaultUnder("private"), ...mine.flatMap(line), "", `${cli.headings.others}${options.othersNote ?? ""}`, ...defaultUnder("others"), ...theirs.flatMap(line), "", ...person, ...footer, ""].join("\n");
+  const kinds = Object.entries(cli.agents);
+  const agents = kinds.length ? [...wrap(`Agents: ${kinds.map(([name, kind]) => `${name} ${agentKindWords(kind)}`).join("; ")}.`, 0, 0, width), ""] : [];
+  return [...cli.about, "", cli.headings.private, ...defaultUnder("private"), ...mine.flatMap(line), "", `${cli.headings.others}${options.othersNote ?? ""}`, ...defaultUnder("others"), ...theirs.flatMap(line), "", ...agents, ...person, ...footer, ""].join("\n");
 }
 
 /** The default command's part of the overview: its usage and summary, then its arguments and flags with what they do. */
@@ -212,6 +214,7 @@ function helpJson(cli: Cli) {
     about: cli.about,
     effects: { private: cli.headings.private, others: cli.headings.others },
     commands: cli.commands.map((c) => commandManifest(cli, c)),
+    agents: Object.entries(cli.agents).map(([name, kind]) => ({ name, kind })),
     personOnly: Object.entries(cli.personOnly).map(([name, p]) => ({ name, reason: p.reason, how: p.how })),
     exitCodes: cli.exits.codes,
     voice: voiceLines(cli.voice),
