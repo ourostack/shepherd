@@ -247,14 +247,24 @@ export async function send(d, args) {
   return { ...result, ...followed(found) };
 }
 
-// The project a create request names: its id, or its name, as the app lists it.
-async function projectId(d, value) {
-  const listed = await ask(d, { type: 'list_projects' }, (reply) => (reply.type === 'project_list' ? 'ok' : 'ignore'), REQUEST_WAIT_MS);
+// The repository/project a create request names: its id, or its name, as the app lists it.
+// Current Copilot app lists repositories via list_repositories -> repository_list and takes repository_id on workspace create;
+// older builds used list_projects -> project_list and project_id (list_projects now lists persistent Projects instead).
+async function projectTarget(d, value) {
+  let listed = await ask(d, { type: 'list_repositories' }, (reply, requestId) => (
+    reply.type === 'repository_list' && (!reply.request_id || reply.request_id === requestId) ? 'ok' : 'ignore'
+  ), REQUEST_WAIT_MS);
+  let key = 'repository_id';
+  if (!listed.ok && /unknown variant/i.test(listed.error ?? '')) {
+    listed = await ask(d, { type: 'list_projects' }, (reply) => (reply.type === 'project_list' ? 'ok' : 'ignore'), REQUEST_WAIT_MS);
+    key = 'project_id';
+  }
   if (!listed.ok) throw new ShepherdError({ code: 'projects-unlisted', problem: `the app did not list its projects (${listed.error})`, fix: 'open the GitHub Copilot app, let it finish starting, and try again' });
-  const projects = Array.isArray(listed.frame?.projects) ? listed.frame.projects.filter(isRecord) : [];
+  const raw = Array.isArray(listed.frame?.repositories) ? listed.frame.repositories : listed.frame?.projects;
+  const projects = Array.isArray(raw) ? raw.filter(isRecord) : [];
   const found = projects.find((p) => p.id === value) ?? projects.find((p) => p.name === value);
   if (!found) throw new ShepherdError({ code: 'no-project', problem: `no project '${value}' in the Copilot app${projects.length ? ` (it has: ${projects.map((p) => str(p.name) ?? '?').join(', ')})` : ''}`, fix: 'pass a project id or name from shepherd sessions' });
-  return found.id;
+  return { id: found.id, key };
 }
 
 // Starts a session: a project session in its own worktree (or on the project's checkout), or a standalone chat. Records it as
@@ -267,15 +277,25 @@ export async function create(d, args) {
   const chat = args.session_kind === 'chat';
   if (!chat && !project) throw new ShepherdError({ code: 'no-project', problem: 'a session needs a project (its id or name; shepherd sessions shows project_id on its sessions)', fix: 'pass --project <id or name>, or --session-kind chat for a standalone chat' });
   const settleCreate = (reply, requestId) => (reply.request_id === requestId ? (reply.type === 'session_created' ? 'ok' : 'fail') : 'ignore');
+  const sessionOpts = {
+    ...(str(kickoff.model) ? { model: str(kickoff.model) } : {}),
+    ...(str(kickoff.agent) ? { agent: str(kickoff.agent) } : {}),
+    ...(str(kickoff.reasoning_effort) ? { reasoning_effort: str(kickoff.reasoning_effort) } : {}),
+  };
   let created;
   if (chat) {
-    created = await ask(d, { type: 'create_session', cwd: os.homedir(), session_type: 'general_chat', ...(str(kickoff.model) ? { model: str(kickoff.model) } : {}), ...(str(kickoff.agent) ? { agent: str(kickoff.agent) } : {}) }, settleCreate, REQUEST_WAIT_MS);
+    created = await ask(d, {
+      type: 'create_session', cwd: os.homedir(), session_type: 'general_chat', ...sessionOpts,
+      ...(str(kickoff.permission_mode) ? { permission_mode: str(kickoff.permission_mode) } : {}),
+    }, settleCreate, REQUEST_WAIT_MS);
   } else {
     const worktree = args.workspace_type !== 'branch';
+    const target = await projectTarget(d, project);
+    const permissionMode = str(kickoff.permission_mode) ?? 'allow-all';
     created = await ask(d, {
-      type: worktree ? 'create_worktree_workspace' : 'create_branch_workspace', project_id: await projectId(d, project),
-      ...(worktree ? { branch_name: str(args.branch_name) ?? `shepherd-${randomUUID().slice(0, 8)}`, checkout_existing_branch: false } : {}),
-      ...(name ? { name } : {}), kickoff_permission_mode: str(kickoff.permission_mode) ?? 'allow-all',
+      type: worktree ? 'create_worktree_workspace' : 'create_branch_workspace', [target.key]: target.id,
+      ...(worktree ? { branch_name: str(args.branch_name) ?? `shepherd-${randomUUID().slice(0, 8)}`, checkout_existing_branch: false } : (str(args.branch_name) ? { branch: str(args.branch_name) } : {})),
+      ...(name ? { name } : {}), kickoff_permission_mode: permissionMode,
       ...(str(kickoff.model) ? { kickoff_model: str(kickoff.model) } : {}), ...(str(kickoff.agent) ? { kickoff_agent: str(kickoff.agent) } : {}),
       ...(str(kickoff.reasoning_effort) ? { kickoff_reasoning_effort: str(kickoff.reasoning_effort) } : {}),
     }, (reply, requestId) => (reply.request_id === requestId ? (reply.type === 'workspace_created' ? 'ok' : reply.type === 'workspace_changed' ? 'wait' : 'fail') : reply.type === 'session_creation_failed' ? 'fail' : 'ignore'), CREATE_WAIT_MS);
@@ -284,7 +304,7 @@ export async function create(d, args) {
       const workspace = isRecord(created.frame.workspace) ? created.frame.workspace : {};
       const workspaceId = str(workspace.id);
       const cwd = str(workspace.displayPath);
-      if (workspaceId && cwd) created = await ask(d, { type: 'create_session', workspace_id: workspaceId, cwd }, settleCreate, REQUEST_WAIT_MS);
+      if (workspaceId && cwd) created = await ask(d, { type: 'create_session', workspace_id: workspaceId, cwd, ...sessionOpts, permission_mode: permissionMode }, settleCreate, CREATE_WAIT_MS);
     }
   }
   const id = str(created.frame?.session_id);
@@ -292,7 +312,7 @@ export async function create(d, args) {
   if (!SESSION_ID.test(id)) throw new ShepherdError({ code: 'bad-session-id', problem: `the app named '${id}', which is not a session id`, fix: 'open the session in the app and check it' });
   addProbe(d, id, name, d.now());
   // The app runs no kickoff for a client that is not its window, so the name, mode and first message are set here.
-  if (chat && name) await ask(d, { type: 'rename_session', session_id: id, title: name }, (reply) => (reply.type === 'session_title_updated' && reply.session_id === id ? 'ok' : 'ignore'), REQUEST_WAIT_MS);
+  if (name) await ask(d, { type: 'rename_session', session_id: id, title: name }, (reply) => (reply.type === 'session_title_updated' && reply.session_id === id ? 'ok' : 'ignore'), REQUEST_WAIT_MS);
   // A session that is sent a first message and no mode would otherwise wait in whatever mode the app opened it in; lanes run unattended.
   const mode = str(kickoff.mode) ?? (prompt ? 'autopilot' : null);
   if (mode && mode !== 'interactive') await ask(d, { type: 'set_session_mode', session_id: id, mode }, (reply) => (reply.type === 'session_mode_result' && reply.session_id === id ? 'ok' : 'ignore'), REQUEST_WAIT_MS);

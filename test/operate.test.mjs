@@ -198,20 +198,54 @@ test('create with a first message and no mode runs the session in autopilot; an 
   });
 });
 
-test('create makes a project session in a worktree, finding the project by name, and opens its session', async () => {
+test('create makes a project session in a worktree, finding the repository by name, and forwards kickoff options to create_session', async () => {
   const projects = [{ id: 'proj-1', name: 'Shepherd' }];
   await withCopilot({ workspaces: sidebar(), projects }, async ({ d, app }) => {
-    const r = await create(d, { project_id: 'Shepherd', name: 'Lane', workspace_type: 'worktree', as_user: true, kickoff: { prompt: 'Go', permission_mode: 'allow-all' } });
+    const r = await create(d, { project_id: 'Shepherd', name: 'Lane', workspace_type: 'worktree', as_user: true, kickoff: { prompt: 'Go', permission_mode: 'allow-all', model: 'claude-opus-5.5', agent: 'worker', reasoning_effort: 'high' } });
     assert.equal(r.ok, true, r.error);
     assert.equal(r.session_id, WORKSPACE_SESSION);
     assert.equal(r.kind, 'session');
     assert.equal(r.workspace_id, 'w-new');
     const make = app.received.find((m) => m.type === 'create_worktree_workspace');
-    assert.equal(make.project_id, 'proj-1');
+    assert.equal(make.repository_id, 'proj-1');
+    assert.equal(make.project_id, undefined);
     assert.equal(make.name, 'Lane');
     assert.match(make.branch_name, /^shepherd-[0-9a-f]{8}$/);
-    assert.equal(app.received.find((m) => m.type === 'create_session' && m.workspace_id).cwd, '/work/new-lane');
+    const open = app.received.find((m) => m.type === 'create_session' && m.workspace_id);
+    assert.equal(open.cwd, '/work/new-lane');
+    assert.equal(open.model, 'claude-opus-5.5');
+    assert.equal(open.agent, 'worker');
+    assert.equal(open.reasoning_effort, 'high');
+    assert.equal(open.permission_mode, 'allow-all');
+    assert.equal(app.received.find((m) => m.type === 'rename_session')?.title, 'Lane');
     assert.equal(app.received.find((m) => m.type === 'send_message').delivery_mode, 'immediate');
+  });
+});
+
+test('create makes a branch session with repository_id and falls back to legacy list_projects on older apps', async () => {
+  const projects = [{ id: 'proj-1', name: 'Shepherd' }];
+  await withCopilot({ workspaces: sidebar(), projects }, async ({ d, app }) => {
+    const r = await create(d, { project_id: 'proj-1', name: 'Branch lane', workspace_type: 'branch', branch_name: 'main', as_user: true, kickoff: { prompt: 'Go' } });
+    assert.equal(r.ok, true, r.error);
+    const make = app.received.find((m) => m.type === 'create_branch_workspace');
+    assert.equal(make.repository_id, 'proj-1');
+    assert.equal(make.branch, 'main');
+  });
+  await withCopilot({
+    workspaces: sidebar(),
+    projects,
+    reply: (m) => {
+      if (m.type === 'list_repositories') return [{ type: 'error', request_id: m.request_id, message: 'unknown variant `list_repositories`' }];
+      if (m.type === 'list_projects') return [{ type: 'project_list', request_id: m.request_id, projects }];
+      if (m.type === 'create_worktree_workspace') return [{ type: 'workspace_created', request_id: m.request_id, workspace: { id: 'w-old', displayPath: '/work/old-lane' } }];
+      return null;
+    },
+  }, async ({ d, app }) => {
+    const r = await create(d, { project_id: 'Shepherd', name: 'Legacy lane', workspace_type: 'worktree', as_user: true, kickoff: { prompt: 'Go' } });
+    assert.equal(r.ok, true, r.error);
+    const make = app.received.find((m) => m.type === 'create_worktree_workspace');
+    assert.equal(make.project_id, 'proj-1');
+    assert.equal(make.repository_id, undefined);
   });
 });
 
