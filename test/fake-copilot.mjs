@@ -10,10 +10,14 @@ export function copilotReplies({ workspaces = [], chats = [], projects = [], ref
     switch (m.type) {
       case 'list_workspaces': return [{ type: 'workspace_list', workspaces }];
       case 'list_general_chat_sessions': return [{ type: 'general_chat_sessions_list', sessions: chats }];
-      case 'list_projects': return [{ type: 'project_list', request_id: r, projects }];
+      case 'list_repositories': return [{ type: 'repository_list', request_id: r, repositories: projects }];
+      case 'list_projects': return [{ type: 'projects_list', projects: [] }];
       case 'create_session': return [{ type: 'session_created', request_id: r, session_id: m.workspace_id ? WORKSPACE_SESSION : CHAT_SESSION, workspace_id: m.workspace_id ?? null }];
-      case 'create_worktree_workspace': return [{ type: 'workspace_created', request_id: r, workspace: { id: 'w-new', displayPath: '/work/new-lane' } }];
-      case 'rename_session': return [{ type: 'session_title_updated', session_id: m.session_id }];
+      case 'create_worktree_workspace':
+      case 'create_branch_workspace':
+        if (!m.repository_id) return [{ type: 'error', request_id: r, message: 'Invalid message format: missing field `repository_id`' }];
+        return [{ type: 'workspace_created', request_id: r, workspace: { id: 'w-new', displayPath: '/work/new-lane' } }];
+      case 'rename_session': return [{ type: 'session_title_updated', session_id: m.session_id, title: m.title }];
       case 'set_session_mode': return [{ type: 'session_mode_result', session_id: m.session_id }];
       case 'send_message':
         if (refuse.includes(m.session_id)) return [{ type: 'error', request_id: r, message: `${m.session_id} is archived` }];
