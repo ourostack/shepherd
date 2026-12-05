@@ -4,7 +4,7 @@
     {
       "id": "ourostack-ouro-ui-ax",
       "repository": "ourostack/ouro-ui",
-      "commit": "2a1f08c62b4782b55ffce97532c22a498f7d1e68",
+      "commit": "def9010d490084d22299e941a45c90f959d2de41",
       "license": "MIT",
       "files": [
         {
@@ -20,7 +20,7 @@
         {
           "sourcePath": "registry/ouro/ax/ax-claims.ts",
           "generatedPath": "lib/ouro-ui/registry/ouro/ax/ax-claims.ts",
-          "sha256": "d2e3fab946d0f3e638fed802a61d2f751c3032de65bb84ea5bbccf040fea2e2e"
+          "sha256": "18b34b6820ea581216337e7214be98adac995394cf5ee548f49acf77c798d1c5"
         },
         {
           "sourcePath": "registry/ouro/ax/cli.ts",
@@ -145,7 +145,7 @@
         {
           "sourcePath": "registry/ouro/ax/xray.ts",
           "generatedPath": "lib/ouro-ui/registry/ouro/ax/xray.ts",
-          "sha256": "a7a0ff8940f28e37fb6cc9942db6a6916667444d83185a58dc839ac861db7131"
+          "sha256": "50463754fd8e38dd039876c61dd14791048c94af973fbcf2acca5c9dbfcbd97d"
         }
       ]
     }

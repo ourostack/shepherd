@@ -703,6 +703,15 @@ async function checkCli(ctx: Context) {
   }
   const overview = await call(["--help"]);
   const overviewLines = lines(overview.stdout);
+  // An overview that names `<cli> help all` by that exact command points at a page of rows in the overview's own form; the commands those rows head count as listed. Prose on that page does not.
+  const allListed = new Set<string>();
+  if (overviewLines.some((l) => l.includes(`${name} help all`))) {
+    const all = await call(["help", "all"]);
+    for (const l of lines(all.stdout)) {
+      const m = /^ {2,4}([a-z][\w-]*(?:, [a-z][\w-]*)*):? {2,}\S/.exec(l);
+      for (const w of m?.[1]?.split(", ") ?? []) allListed.add(w);
+    }
+  }
   // The overview into a pipe that is already closed: the tool should end quietly, not with a stack trace.
   await call(["--help"], null, opts.timeoutMs, true);
   /** The fixed voice lines the CLI declares (`help --json` `voice`), which a pipe or `--json` must not get. */
@@ -1324,7 +1333,7 @@ async function checkCli(ctx: Context) {
         if (word !== own && heads.has(word) && !namedBy.has(word)) namedBy.set(word, c.shown);
       }
     }
-    const unlisted = [...namedBy].filter(([word]) => !listedHeads.has(word));
+    const unlisted = [...namedBy].filter(([word]) => !listedHeads.has(word) && !allListed.has(word));
     for (const [word, where] of unlisted) rec.add("cli.named-is-listed", word, "fail", `\`${clip(where, 120)}\` names \`${name} ${word}\`, which ${name} --help does not list`);
     if (!unlisted.length) rec.add("cli.named-is-listed", `${namedBy.size} commands named`, "pass", namedBy.size ? `each is in --help: ${[...namedBy.keys()].join(", ")}` : "no output names a command");
   }
