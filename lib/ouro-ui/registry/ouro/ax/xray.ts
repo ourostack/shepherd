@@ -176,9 +176,11 @@ function run(argv: readonly string[], env: Record<string, string>, timeoutMs: nu
     child.stdout.on("data", (d: Buffer) => (stdout += String(d)));
     child.stderr.on("data", (d: Buffer) => (stderr += String(d)));
     child.on("error", (e) => (stderr += e.message));
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
       clearTimeout(timer);
-      done({ code: timedOut ? null : code, stdout, stderr, timedOut });
+      // A native tool writing to a reader that has gone is ended by SIGPIPE, which is its quiet exit.
+      const quiet = closed && signal === "SIGPIPE";
+      done({ code: timedOut ? null : quiet ? 0 : code, stdout, stderr, timedOut });
     });
     // The program may exit before it reads its input; that is its answer, not the X-ray's error.
     /* node:coverage ignore next */
