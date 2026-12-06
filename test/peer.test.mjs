@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { deps } from '../src/index.mjs';
 import { send, RELAYED_LABEL } from '../src/operate.mjs';
-import { relayOutcome } from '../src/peer.mjs';
+import { relayOutcome, relayArgs } from '../src/peer.mjs';
 import { archive } from '../src/socket.mjs';
 import { watchRetire } from '../src/retire.mjs';
 import { formatForApp } from '../src/format.mjs';
@@ -115,7 +115,8 @@ test('formatForApp wraps paths and commands in code and escapes a stray tilde', 
 });
 
 test('a retry after a bad call counts as sent, and extra arguments count as altered', async () => {
-  const args = { session_id: TARGET, delivery_mode: 'immediate', message: 'hi' };
+  const args = relayArgs(TARGET, 'hi');
+  assert.deepEqual(Object.keys(args), ['session_id', 'message'], 'the relayed tool takes no delivery_mode');
   const at = new Date().toISOString();
   const start = (id, a) => JSON.stringify({ type: 'tool.execution_start', timestamp: at, data: { toolCallId: id, toolName: 'send_session_message', arguments: a } });
   const end = (id, success) => JSON.stringify({ type: 'tool.execution_complete', timestamp: at, data: { toolCallId: id, success } });
