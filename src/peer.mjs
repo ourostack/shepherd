@@ -18,10 +18,10 @@ const same = (got, want) => isRecord(got) && Object.keys(got).length === Object.
 const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 
 // The relay request the identity session's agent is given: its one tool call, as JSON, and the rule to change nothing.
-export const relayRequest = (args) => `Relay request. Call the ${TOOL} tool exactly once with these arguments, then reply "sent". Pass exactly these three arguments and no others (never source_user_message), with every value exactly as written here (JSON-decode the message text), and change, add or drop nothing.\n${JSON.stringify(args)}`;
+export const relayRequest = (args) => `Relay request. Call the ${TOOL} tool exactly once with these arguments, then reply "sent". Pass exactly these two arguments and no others (never source_user_message), with every value exactly as written here (JSON-decode the message text), and change, add or drop nothing.\n${JSON.stringify(args)}`;
 
-// The relay's tool arguments for a send: the target, how to deliver, and the message formatted for the app's markdown.
-export const relayArgs = (id, message, mode) => ({ session_id: id, delivery_mode: mode, message: formatForApp(message) });
+// The relay's tool arguments for a send: the target and the message formatted for the app's markdown. The tool takes no delivery mode.
+export const relayArgs = (id, message) => ({ session_id: id, message: formatForApp(message) });
 
 // The identity session: the stored one while the app still lists it, else a new session named Ouroboros (which is stored).
 export async function identity(d, { rows, create }) {
@@ -50,7 +50,7 @@ export function relayOutcome(lines, args, since) {
 // Sends `message` to session `id` as a peer message from Ouroboros. Resolves { ok, from, from_session_id, message, error }.
 export async function sendAsPeer(d, id, message, mode, { rows, create, deliver }) {
   const from = await identity(d, { rows, create });
-  const args = relayArgs(id, message, mode);
+  const args = relayArgs(id, message);
   const since = d.now() - 2000;
   const asked = await deliver(d, from.id, relayRequest(args), 'immediate');
   const base = { from: from.name, from_session_id: from.id, message: args.message };
