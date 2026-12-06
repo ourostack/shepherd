@@ -22,6 +22,10 @@
 // Nothing runs unless ~/.config/shepherd/wakes.json (or SHEPHERD_WAKES_CONFIG) says "enabled": true. Each runner's command
 // runs at most every everySeconds (300 by default), and the watch's 60-second pass checks which ones are due. Its state is
 // <state>/wake-runners.json. A command gets WAKE_TIMEOUT_MS to print its wakes.
+//
+// Each runner's state also keeps when, in the last UNANSWERED_KEEP_MS, a wake failed because the app did not answer in time
+// (`unanswered`). unansweredWakes() counts them across runners: an app whose socket still opens but takes no messages shows
+// there first, and Housesitter's restart reads it.
 import { execFileGroup as execFile } from './group-exec.mjs';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -43,6 +47,8 @@ const MAX_OUTPUT = 10 * 1024 * 1024;
 const PROBE_CHARS = 160;
 const CLOCK_SLACK_MS = 60000;
 const MINUTE = 60000;
+export const UNANSWERED = 'the app did not answer in time';
+export const UNANSWERED_KEEP_MS = 60 * MINUTE;
 
 const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const squash = (text) => text.replace(/\s+/g, ' ').trim();
@@ -184,7 +190,7 @@ export const wakeSender = (d) => async (session, message, delivery, replaces) =>
   if (replaces) await withdrawQueued(d, target, replaces).catch(() => 0);
   const sent = await sendTo(d, target, message, WAKE_SEND_MS, delivery);
   if (sent.ok) return { ok: true, error: null, ...(found?.from ? { note: found.note } : {}) };
-  return { ok: false, error: sent.error ?? (sent.reply === 'no reply' ? 'the app did not answer in time' : `the app answered ${sent.reply}, not that it took the message`) };
+  return { ok: false, error: sent.error ?? (sent.reply === 'no reply' ? UNANSWERED : `the app answered ${sent.reply}, not that it took the message`) };
 };
 
 // The deps a runner uses, over the app: the command runner, the sender, the delivery check, and the clock.
@@ -218,6 +224,8 @@ function fail(state, reason) {
 // Runs one runner's command, delivers its wakes and reports each one back. Returns the runner's new state.
 export async function runWakeRunner(runner, deps, previous = {}) {
   const state = { lastRunAt: new Date(deps.now).toISOString() };
+  const unanswered = (Array.isArray(previous.unanswered) ? previous.unanswered : []).filter((at) => deps.now - Date.parse(at) < UNANSWERED_KEEP_MS);
+  if (unanswered.length) state.unanswered = unanswered;
   const open = openWakes(previous, deps);
   if (Object.keys(open).length) state.open = open;
   const ran = await deps.run(runner.command, WAKE_TIMEOUT_MS);
@@ -244,7 +252,8 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     if (session && sent.ok) (state.open ??= {})[session] = { at: new Date(deps.now).toISOString(), message: wake.message };
     const reason = sent.ok ? null : sent.error ?? 'the app refused the message';
     if (!reason) state.lastDelivered += 1;
-    else problems.push(`could not deliver a wake: ${reason}`);
+    if (reason === UNANSWERED) (state.unanswered ??= []).push(new Date(deps.now).toISOString());
+    if (reason) problems.push(`could not deliver a wake: ${reason}`);
     if (wake.done) {
       const reported = await deps.run(reason === null ? wake.done : [...wake.done, '--error', reason], WAKE_TIMEOUT_MS);
       if (!reported.ok) problems.push(`could not report a wake's delivery: ${reported.error ?? 'the command failed'}`);
@@ -330,3 +339,10 @@ export function wakeStatusLines(runners, states, now) {
 }
 
 export const readWakeStates = (stateDir) => readJson(wakeStateFile(stateDir), {});
+
+// How many wakes, across every runner, failed in the last windowMs because the app did not answer in time.
+export function unansweredWakes(states, now, windowMs = 30 * MINUTE) {
+  return Object.values(isRecord(states) ? states : {}).reduce((n, state) => n + (Array.isArray(state?.unanswered)
+    ? state.unanswered.filter((at) => { const ms = now - Date.parse(at); return ms >= 0 && ms < windowMs; }).length
+    : 0), 0);
+}

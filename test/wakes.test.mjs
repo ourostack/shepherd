@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { WAKE_HOLD_MS, parseWakeOutput, planWakes, readWakeStates, runCommand, runDueWakes, runWakeRunner, runWakeRunners, wakeDelivered, wakeSender, wakeStatusLines, wakesConfig, withdrawQueued } from '../src/wakes.mjs';
+import { UNANSWERED, UNANSWERED_KEEP_MS, WAKE_HOLD_MS, parseWakeOutput, planWakes, readWakeStates, runCommand, runDueWakes, runWakeRunner, runWakeRunners, unansweredWakes, wakeDelivered, wakeSender, wakeStatusLines, wakesConfig, withdrawQueued } from '../src/wakes.mjs';
 import { fakeApp, NOW, testDeps, writeHistory } from './fake-sidebar.mjs';
 
 const SESSION = 'aaaaaaaa-0000-4000-8000-0000000000a1';
@@ -383,4 +383,22 @@ g.unref(); console.log(g.pid);`;
   const pid = Number(r.stdout.trim());
   await until(() => !alive(pid));
   assert.equal(alive(pid), false);
+});
+
+test('a wake the app did not answer in time is remembered for an hour, and unansweredWakes counts them across runners in a window', async () => {
+  const w = world({ wakes: [{ message: 'a', session: SESSION }, { message: 'b', session: OTHER }] }, async (session) => (session === SESSION ? { ok: false, error: UNANSWERED } : { ok: false, error: 'refused' }));
+  const first = await w.go();
+  const at = new Date(NOW).toISOString();
+  assert.deepEqual(first.unanswered, [at]);
+  const later = NOW + 10 * 60000;
+  const second = await w.go(first, later);
+  assert.deepEqual(second.unanswered, [at, new Date(later).toISOString()]);
+  const ok = world({ wakes: [] });
+  assert.deepEqual((await ok.go(second, NOW + UNANSWERED_KEEP_MS + 1)).unanswered, [new Date(later).toISOString()]);
+  assert.equal((await ok.go(second, later + UNANSWERED_KEEP_MS)).unanswered, undefined);
+  const states = { issues: second, schedules: { unanswered: [new Date(later - 40 * 60000).toISOString(), new Date(later - 60000).toISOString()] }, quiet: {} };
+  assert.equal(unansweredWakes(states, later, 30 * 60000), 3);
+  assert.equal(unansweredWakes(states, later + 25 * 60000, 30 * 60000), 2);
+  assert.equal(unansweredWakes(states, later - 1, 30 * 60000), 2, 'a time after now is not counted');
+  assert.equal(unansweredWakes(null, later), 0);
 });
