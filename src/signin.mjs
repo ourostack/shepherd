@@ -34,23 +34,115 @@ function personalConfig(p) {
   return { card: str(p.card), name: str(p.name) ?? 'the personal agent', owner: str(p.owner) ?? 'the owner', ouro: str(p.ouro), identityFile: str(p.identityFile) };
 }
 
-const read = (d) => { const q = readJson(queueFile(d), {}); return { items: Array.isArray(q.items) ? q.items : [], lastSent: q.lastSent ?? null, lastSentPersonal: q.lastSentPersonal ?? null, personalRetryAt: q.personalRetryAt ?? null }; };
+const read = (d) => { const q = readJson(queueFile(d), {}); return { items: Array.isArray(q.items) ? q.items : [], dropped: Array.isArray(q.dropped) ? q.dropped : [], sentSig: q.sentSig && typeof q.sentSig === 'object' ? q.sentSig : {}, lastSent: q.lastSent ?? null, lastSentPersonal: q.lastSentPersonal ?? null, personalRetryAt: q.personalRetryAt ?? null }; };
 const write = (d, q) => writeJson(queueFile(d), q);
+
+// An ask reaches the owner only when it is current and verified. Queuing needs proof that the step fails without the sign-in (the
+// failing command and its output, from the last EVIDENCE_WINDOW_MS); an item that is withdrawn, incomplete (no resume step, no request
+// body, text cut off) or past its expiry (its own `expires`, a URL's expiry, or evidence older than MAX_AGE_MS) is dropped by sweep and
+// is never sent. The drop is kept in `dropped` with its reason.
+export const EVIDENCE_WINDOW_MS = 24 * 3600000;
+export const MAX_AGE_MS = 48 * 3600000;
+const WHAT_MAX = 160;
+const WHY_MAX = 240;
+const droppedKept = 50;
+
+const ts = (v) => { const t = typeof v === 'number' ? v : Date.parse(String(v ?? '')); return Number.isFinite(t) ? t : null; };
+const BODY_FLAG = /(^|\s)(-d|-f|-F|--data(-[a-z]+)?|--body|--input|--field|--raw-field|--json)(=|\s|$)/;
+const BODY_FLAG_DANGLING = /(^|\s)(-d|-f|-F|--data(-[a-z]+)?|--body|--input|--field|--raw-field|--json)\s*$/;
+const WRITE_CALL = /(\bgh\s+api\b|\bcurl\b)[^\n]*(-X|--request)[ =]*(PUT|POST|PATCH)\b/i;
+
+// Why an item cannot be sent as written, or null when it is whole: the resume step is missing, ends where a request body should
+// start, or is a write call with no body; or any text was cut off.
+export function incomplete(item) {
+  const resume = String(item.resume ?? '').trim();
+  if (!resume) return 'it has no resume step';
+  if ([item.what, item.why, resume].some((t) => /(…|\.\.\.)\s*$/.test(String(t ?? '').trim()))) return 'its text was cut off';
+  if (BODY_FLAG_DANGLING.test(resume) || /<<-?\s*['"]?\w+['"]?\s*$/.test(resume)) return 'its resume step ends where the request body should be';
+  if (WRITE_CALL.test(resume) && !BODY_FLAG.test(resume)) return 'its resume step is a write request with no body';
+  return null;
+}
+
+const URL_EXPIRY = /[?&](?:expires?|expires_at|exp|se)=([0-9]{10}|[0-9]{4}-[0-9]{2}-[0-9]{2}[0-9T:.Z+-]*)/gi;
+// When the item stops being worth asking, or null: its own `expires`, the earliest expiry a URL in it carries, or MAX_AGE_MS after
+// the evidence that it was needed (an item with no evidence is judged by sweep, not here).
+export function expiryOf(item) {
+  const found = [];
+  if (item.expires != null) found.push(ts(item.expires));
+  for (const m of [item.what, item.why, item.resume].join('\n').matchAll(URL_EXPIRY)) found.push(/^\d{10}$/.test(m[1]) ? Number(m[1]) * 1000 : ts(m[1]));
+  const at = ts(item.evidence?.at);
+  if (at != null) found.push(at + MAX_AGE_MS);
+  const real = found.filter((t) => t != null);
+  return real.length ? Math.min(...real) : null;
+}
+
+// Why an open item must not go out now, or null. Legacy items with no evidence are unverified and drop the same way.
+export function staleReason(item, now) {
+  if (item.withdrawnAt) return 'withdrawn';
+  const bad = incomplete(item);
+  if (bad) return `incomplete: ${bad}`;
+  if (!item.evidence?.command || !item.evidence?.output) return 'unverified: no evidence that the step fails without the sign-in';
+  const end = expiryOf(item);
+  if (end != null && end <= now) return `expired at ${new Date(end).toISOString()}`;
+  return null;
+}
+
+// Drops every open item that is withdrawn, incomplete, unverified or expired and records why. Returns what it dropped.
+export function sweep(d) {
+  const q = read(d);
+  const now = d.now();
+  const gone = [];
+  const keep = q.items.filter((i) => {
+    if (i.doneAt) return true;
+    const reason = staleReason(i, now);
+    if (!reason) return true;
+    gone.push({ id: i.id, what: i.what, reason, at: new Date(now).toISOString() });
+    return false;
+  });
+  if (gone.length) write(d, { ...q, items: keep, dropped: [...q.dropped, ...gone].slice(-droppedKept) });
+  return gone;
+}
+
+const refuse = (problem, fix) => new ShepherdError({ code: 'signin-item', problem, fix });
+const EVIDENCE_FIX = 'shepherd signin queue ... --evidence-command "<the command you ran>" --evidence-output "<what it printed when it failed>" (run it now, within the last day, and give the real output)';
 
 // Queues one item and returns it. A repeat of an open item (the same key, else the same tool asking for the same thing) is merged into
 // it: the open item comes back with merged: true and nothing new is recorded. The resume command is stored exactly as given; only the
 // owner-facing what and why are flattened. `forWhom` names someone other than the owner; that item is recorded but never goes in the owner's batch.
-export function queue(d, { what, why, resume, tool, key, forWhom, scope }) {
-  const clean = { what: plain(what ?? '', 160), why: plain(why ?? '', 240), resume: typeof resume === 'string' ? resume.trim().slice(0, 2000) : '', tool: plain(tool ?? 'agent', 60) };
-  if (!clean.what || !clean.why || !clean.resume) throw new ShepherdError({ code: 'signin-item', problem: 'an item needs what, why and the command that resumes it', fix: 'shepherd signin queue --what "<what to sign in to>" --why "<what is waiting>" --resume "<the one command>"' });
-  if (scope != null && !SCOPES.includes(scope)) throw new ShepherdError({ code: 'signin-item', problem: `scope is work or personal, not ${scope}`, fix: 'shepherd signin queue ... --scope work' });
-  const extra = { ...(key ? { key: plain(key, 80) } : {}), ...(forWhom && !isOwner(forWhom) ? { for: plain(forWhom, 60) } : {}), ...(scope ? { scope } : {}) };
+// `evidence` is { command, output, at }: the failing command, what it printed and when it ran (now when omitted); without it the ask is refused.
+export function queue(d, { what, why, resume, tool, key, forWhom, scope, evidence, expires }) {
+  const clean = { what: plain(what ?? '', WHAT_MAX), why: plain(why ?? '', WHY_MAX), resume: typeof resume === 'string' ? resume.trim().slice(0, 2000) : '', tool: plain(tool ?? 'agent', 60) };
+  if (!clean.what || !clean.why || !clean.resume) throw refuse('an item needs what, why and the command that resumes it', 'shepherd signin queue --what "<what to sign in to>" --why "<what is waiting>" --resume "<the one command>" ' + EVIDENCE_FIX.replace('shepherd signin queue ... ', ''));
+  if (scope != null && !SCOPES.includes(scope)) throw refuse(`scope is work or personal, not ${scope}`, 'shepherd signin queue ... --scope work');
+  if (clean.what.endsWith('…') || clean.why.endsWith('…')) throw refuse(`what is at most ${WHAT_MAX} characters and why at most ${WHY_MAX}; this was cut off, and a cut-off ask is not sent`, 'shorten --what and --why so they fit whole');
+  const bad = incomplete(clean);
+  if (bad) throw refuse(`the ask is incomplete: ${bad}`, 'give the whole resume command, including any request body');
+  const now = d.now();
+  const proof = { command: plain(evidence?.command ?? '', 300), output: plain(evidence?.output ?? '', 1000), at: evidence?.at == null || evidence.at === '' ? now : ts(evidence.at) };
+  if (!proof.command || proof.output.length < 8) throw refuse('no evidence that the step fails without this sign-in, so it is not queued', EVIDENCE_FIX);
+  if (proof.at == null || proof.at > now + 300000) throw refuse('the evidence time is not a time in the past', 'give --evidence-at as an ISO time, or leave it out for now');
+  if (now - proof.at > EVIDENCE_WINDOW_MS) throw refuse('the evidence is more than a day old, so it may no longer be true', `run the command again and ${EVIDENCE_FIX}`);
+  if (expires != null && expires !== '' && ts(expires) == null) throw refuse('expires is not a time', 'give --expires as an ISO time');
+  const extra = { ...(key ? { key: plain(key, 80) } : {}), ...(forWhom && !isOwner(forWhom) ? { for: plain(forWhom, 60) } : {}), ...(scope ? { scope } : {}), ...(expires ? { expires: new Date(ts(expires)).toISOString() } : {}) };
+  const item = { id: crypto.createHash('sha256').update(`${clean.tool}|${clean.what}|${clean.resume}|${now}`).digest('hex').slice(0, 8), ...clean, ...extra, evidence: { ...proof, at: new Date(proof.at).toISOString() }, at: new Date(now).toISOString(), doneAt: null };
+  const expired = staleReason(item, now);
+  if (expired) throw refuse(`the ask is already stale: ${expired}`, 'queue it only while it is current');
+  sweep(d);
   const q = read(d);
   const open = q.items.find((i) => !i.doneAt && (extra.key ? i.key === extra.key : !i.key && i.tool === clean.tool && i.what === clean.what));
   if (open) return { ...open, merged: true };
-  const item = { id: crypto.createHash('sha256').update(`${clean.tool}|${clean.what}|${clean.resume}|${d.now()}`).digest('hex').slice(0, 8), ...clean, ...extra, at: new Date(d.now()).toISOString(), doneAt: null };
   write(d, { ...q, items: [...q.items, item] });
   return item;
+}
+
+// The agent that queued an ask takes it back (it was resolved, or turned out not to be needed). It is dropped and never sent.
+export function withdraw(d, id, note) {
+  const q = read(d);
+  const hit = q.items.find((i) => i.id === id && !i.doneAt);
+  if (!hit) return null;
+  const entry = { id: hit.id, what: hit.what, reason: `withdrawn${note ? `: ${plain(note, 160)}` : ''}`, at: new Date(d.now()).toISOString() };
+  write(d, { ...q, items: q.items.filter((i) => i !== hit), dropped: [...q.dropped, entry].slice(-droppedKept) });
+  return entry;
 }
 
 const SCOPES = ['work', 'personal'];
@@ -70,8 +162,9 @@ const isOwner = (who) => /^(owner|the owner|operator|the operator)?$/i.test(Stri
 // Open items that go in the owner's morning batch; items for someone else wait for them.
 export const mine = (items) => items.filter((i) => !i.for);
 
-export const list = (d) => read(d).items.filter((i) => !i.doneAt);
-export const status = (d, id) => read(d).items.find((i) => i.id === id) ?? null;
+export const list = (d) => { sweep(d); return read(d).items.filter((i) => !i.doneAt); };
+export const dropped = (d) => read(d).dropped;
+export const status = (d, id) => { sweep(d); const q = read(d); return q.items.find((i) => i.id === id) ?? (q.dropped.find((x) => x.id === id) ? { ...q.dropped.find((x) => x.id === id), dropped: true } : null); };
 
 // Marks one item (or every open one) done. Returns the items it marked.
 export function done(d, id) {
@@ -93,9 +186,10 @@ export function batchMessage(items) {
   if (!items.length) return null;
   return [
     `Morning sign-ins: ${items.length} thing${items.length === 1 ? '' : 's'} waiting on the owner. Tell the owner on Teams as one message; they do them in one sitting, then run each resume command and \`shepherd signin done <id>\`.`,
-    ...items.map((i, n) => `${n + 1}. [${i.id}] ${i.what}: ${i.why}. Resume: ${/\n/.test(i.resume) ? `\n\`\`\`\n${i.resume}\n\`\`\`` : i.resume}`),
+    ...items.map((i, n) => `${n + 1}. [${i.id}] ${i.what}: ${i.why}. Resume: ${/\n/.test(i.resume) ? `\n\`\`\`\n${i.resume}\n\`\`\`` : i.resume}${proofLine(i)}`),
   ].join('\n');
 }
+const proofLine = (i) => (i.evidence ? ` Proof (${i.evidence.at}): \`${plain(i.evidence.command, 100)}\` printed: ${plain(i.evidence.output, 120)}` : '');
 
 const dayKey = (ms) => { const t = new Date(ms); return `${t.getFullYear()}-${t.getMonth() + 1}-${t.getDate()}`; };
 const isoDay = (ms) => { const t = new Date(ms); return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`; };
@@ -112,7 +206,7 @@ export function personalMessage(items, { owner = 'the owner', now = Date.now(), 
     `ask: ${n} waiting on ${owner}; do them in one sitting.`,
     `why only ${owner}: each needs ${owner}'s own sign-in, passkey or approval, which no agent can give.`,
     'steps:',
-    ...items.map((i, k) => `${k + 1}. [${i.id}] ${i.what}: ${i.why}. Then run: ${/\n/.test(i.resume) ? `\n\`\`\`\n${i.resume}\n\`\`\`` : i.resume}`),
+    ...items.map((i, k) => `${k + 1}. [${i.id}] ${i.what}: ${i.why}. Then run: ${/\n/.test(i.resume) ? `\n\`\`\`\n${i.resume}\n\`\`\`` : i.resume}${proofLine(i)}`),
     `${items.length + 1}. Then \`shepherd signin done <id>\` for each one done.`,
     `deadline: end of today (${isoDay(now)}); each flow stays paused until it is done.`,
     `dedupe key: ${dedupeKey(now)}`,
@@ -130,11 +224,15 @@ export function split(items, cfg) {
   return { work, personal };
 }
 
+// What a route last sent, as the ids it held: the same set is never sent again, on any later day.
+const sig = (items) => crypto.createHash('sha256').update(items.map((i) => i.id).sort().join(',')).digest('hex').slice(0, 16);
 const pending = (d, cfg) => {
+  sweep(d);
   const q = read(d);
   const today = dayKey(d.now());
   const { work, personal } = split(q.items.filter((i) => !i.doneAt && !i.for), cfg);
-  return { work: q.lastSent !== today ? work : [], personal: q.lastSentPersonal !== today ? personal : [], retryAt: q.personalRetryAt };
+  const fresh = (items, route, sentDay) => (sentDay !== today && items.length && q.sentSig[route] !== sig(items) ? items : []);
+  return { work: fresh(work, 'work', q.lastSent), personal: fresh(personal, 'personal', q.lastSentPersonal), retryAt: q.personalRetryAt, all: { work, personal } };
 };
 
 // The batch is due once the local hour has come, on a day it has not already gone out, and something is open for a route that exists.
@@ -174,11 +272,12 @@ export function ouroSender(personal, run = execFile, ouro = () => personal.ouro 
 // so. Each route records its own day, so a failed route is retried alone; a route with nothing to send that morning counts as sent, so
 // an item queued later waits for tomorrow, as before. Resolves { sent, count, error, personal: 'sent' | 'fallback' | null, personalError }.
 export async function morning(d, cfg = signinConfig(), send = wakeSender(d), sendPersonal = cfg.personal ? ouroSender(cfg.personal) : null) {
+  sweep(d);
   if (!due(d, cfg)) return { sent: false, count: 0, error: null, personal: null, personalError: null };
   const today = dayKey(d.now());
   const p = pending(d, cfg);
   const session = cfg.session ?? identityId(d);
-  const mark = (m) => write(d, { ...read(d), ...m });
+  const mark = ({ sentSig, ...m }) => { const q = read(d); write(d, { ...q, ...m, ...(sentSig ? { sentSig: { ...q.sentSig, ...sentSig } } : {}) }); };
   let route = null;
   let personalError = null;
   let count = 0;
@@ -189,7 +288,7 @@ export async function morning(d, cfg = signinConfig(), send = wakeSender(d), sen
       route = 'sent';
       if (r.unconfirmed) personalError = 'sent, but the agent did not answer in time';
       count += p.personal.length;
-      mark({ lastSentPersonal: today, personalRetryAt: null });
+      mark({ lastSentPersonal: today, personalRetryAt: null, sentSig: { personal: sig(p.personal) } });
     } else {
       personalError = r.error ?? 'no reply';
       if (session) { route = 'fallback'; toSession = [...toSession, ...p.personal]; }
@@ -203,6 +302,6 @@ export async function morning(d, cfg = signinConfig(), send = wakeSender(d), sen
   }
   const r = await send(session, [route === 'fallback' && fallbackNote(cfg.personal.name), batchMessage(toSession)].filter(Boolean).join('\n'), 'enqueue');
   if (!r.ok) return { sent: count > 0, count, error: r.error, personal: route, personalError };
-  mark({ ...quiet, lastSent: today, ...(route === 'fallback' ? { lastSentPersonal: today, personalRetryAt: null } : {}) });
+  mark({ ...quiet, lastSent: today, sentSig: { ...(p.work.length ? { work: sig(p.work) } : {}), ...(route === 'fallback' ? { personal: sig(p.personal) } : {}) }, ...(route === 'fallback' ? { lastSentPersonal: today, personalRetryAt: null } : {}) });
   return { sent: true, count: count + toSession.length, error: null, personal: route, personalError };
 }
