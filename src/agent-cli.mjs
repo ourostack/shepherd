@@ -179,6 +179,10 @@ export function agentCommands({ guard, copilotHome }) {
           const source = spec.positional === 'session_id' ? 'sessions' : 'workflows';
           throw new AxError({ code: 'missing-arg', exit: 2, thing: verb, problem: `needs <id> (or --input with ${spec.positional})`, fix: `shepherd ${source}, then shepherd ${verb} <id>` });
         }
+        // A create naming nothing (no project, name or prompt) would make an empty chat nobody asked for, so it is refused first.
+        if (verb === 'create' && !args.project_id && !args.name && !args.kickoff?.prompt && args.session_kind === undefined) {
+          throw new AxError({ code: 'missing-arg', exit: 2, thing: verb, problem: 'needs --project, --name or --prompt (an empty chat is never made by default)', fix: 'shepherd sessions shows project_id; or pass --session-kind chat --name <name> for a standalone chat' });
+        }
         try {
           const home = copilotHome(input);
           // A resident watch answers the reads over its one held app connection; without one, the read opens its own.
