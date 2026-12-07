@@ -173,6 +173,16 @@ test('a message the app began to deliver but did not confirm is not called lost'
   });
 });
 
+test('create with no project and no session kind makes a standalone chat', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, app }) => {
+    const r = await create(d, { name: 'Notes', kickoff: {} });
+    assert.equal(r.ok, true);
+    assert.equal(r.kind, 'chat');
+    assert.equal(app.received.find((m) => m.type === 'create_session').session_type, 'general_chat');
+    assert.equal(app.received.some((m) => /workspace/.test(m.type) && m.type !== 'list_workspaces'), false);
+  });
+});
+
 test('create makes a chat, names it, sets its mode and sends the first message, and records it as this agent\'s', async () => {
   await withCopilot({ workspaces: sidebar() }, async ({ d, app, state }) => {
     const r = await create(d, { name: 'Notes', session_kind: 'chat', as_user: true, kickoff: { prompt: 'Start here', mode: 'plan' } });

@@ -7,6 +7,7 @@ export { RESUME_T, pickTargets, resume, resumeText } from './resume.mjs';
 export { config as quotaConfig, listen as listenQuota, readAll as quotaRead, status as quotaStatus, tick as quotaTick } from './quota.mjs';
 export { renderSidebar, sidebarConfig, sidebarFile, sidebarPlan, tidy as sidebarTidy } from './sidebar.mjs';
 export { rows } from './rows.mjs';
+export { SERVED_VERBS, heldExchange, readViaWatch, servePath, startReadServer } from './serve.mjs';
 export { applyFrame, listenPrompts } from './prompts.mjs';
 export { SESSION_STATES, answer, archiveSession, automation, automationOf, create, deliver, findSession, messages, plan, readMessages, runOperation, runWorkflow, send, session, sessions, show, workflows } from './operate.mjs';
 export { retireConfig, retireDeps, retireFile, retireSessions, watchRetire } from './retire.mjs';

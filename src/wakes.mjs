@@ -194,8 +194,8 @@ export const wakeSender = (d) => async (session, message, delivery, replaces) =>
 };
 
 // The deps a runner uses, over the app: the command runner, the sender, the delivery check, and the clock.
-export const runnerDeps = (d, now) => ({
-  run: runCommand,
+export const runnerDeps = (d, now, run = runCommand) => ({
+  run,
   send: wakeSender(d),
   delivered: (session, message, sinceMs) => wakeDelivered(d, session, message, sinceMs),
   now,
@@ -288,13 +288,13 @@ const inflight = new WeakMap();
 // that finished within WAKE_PASS_WAIT_MS. A runner still going then carries on in the background and is not started again until it ends,
 // so a runner that takes minutes (a wake to a session that loads slowly) never delays the others' next poll.
 // `due` remembers each runner's next run between passes.
-export async function runDueWakes(d, runners, due, now = d.now(), waitMs = WAKE_PASS_WAIT_MS) {
+export async function runDueWakes(d, runners, due, now = d.now(), waitMs = WAKE_PASS_WAIT_MS, run = runCommand) {
   const busy = inflight.get(due) ?? inflight.set(due, new Set()).get(due);
   const ready = new Set(runners.filter((runner) => (due.get(runner.name) ?? 0) <= now && !busy.has(runner.name)).map((runner) => runner.name));
   const ran = {};
   const runs = [...ready].map((name) => {
     busy.add(name);
-    return runWakeRunners(d.state, runners, runnerDeps(d, now), new Set([name]))
+    return runWakeRunners(d.state, runners, runnerDeps(d, now, run), new Set([name]))
       .then((states) => { ran[name] = states[name]; })
       .catch(() => {})
       .finally(() => busy.delete(name));

@@ -8,6 +8,7 @@ import { AxError, errorLine } from '../lib/ouro-ui/registry/ouro/ax/problem.ts';
 import { outcome } from '../lib/ouro-ui/registry/ouro/ax/outcome.ts';
 import { deps } from './sessions.mjs';
 import { SESSION_STATES, runOperation } from './operate.mjs';
+import { readViaWatch } from './serve.mjs';
 
 const ENUM = (values) => ({ kind: 'enum', values });
 const TYPES = {
@@ -179,7 +180,9 @@ export function agentCommands({ guard, copilotHome }) {
           throw new AxError({ code: 'missing-arg', exit: 2, thing: verb, problem: `needs <id> (or --input with ${spec.positional})`, fix: `shepherd ${source}, then shepherd ${verb} <id>` });
         }
         try {
-          return await guard(verb, () => runOperation(verb, args, deps({ copilotHome: copilotHome(input) })));
+          const home = copilotHome(input);
+          // A resident watch answers the reads over its one held app connection; without one, the read opens its own.
+          return await guard(verb, async () => (await readViaWatch(home, verb, args)) ?? runOperation(verb, args, deps({ copilotHome: home })));
         } catch (e) {
           // A caller reads `{ ok: false, code, error }` from the last line of stdout; the error line still goes to stderr.
           if (ctx?.json && e instanceof AxError && e.exit === 1) {
