@@ -291,8 +291,8 @@ export async function create(d, args) {
   const prompt = str(kickoff.prompt);
   const name = str(args.name);
   const project = str(args.project_id);
-  // No project names a standalone chat, as the command's usage says; `session_kind: 'project'` without one is still refused.
-  const chat = args.session_kind === 'chat' || (!project && args.session_kind === undefined);
+  // No project but a prompt or name is a standalone chat, as the command's usage says; a bare create, or `session_kind: 'project'` without a project, is still refused.
+  const chat = args.session_kind === 'chat' || (!project && args.session_kind === undefined && Boolean(prompt || name));
   if (!chat && !project) throw new ShepherdError({ code: 'no-project', problem: 'a session needs a project (its id or name; shepherd sessions shows project_id on its sessions)', fix: 'pass --project <id or name>, or --session-kind chat for a standalone chat' });
   const settleCreate = (reply, requestId) => (reply.request_id === requestId ? (reply.type === 'session_created' ? 'ok' : 'fail') : 'ignore');
   const sessionOpts = {

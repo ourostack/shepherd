@@ -264,6 +264,7 @@ test('create makes a branch session with repository_id and falls back to legacy 
 
 test('create refuses a project session with no project, and an unknown project, saying which projects exist', async () => {
   await withCopilot({ workspaces: sidebar(), projects: [{ id: 'proj-1', name: 'Shepherd' }] }, async ({ d }) => {
+    await assert.rejects(create(d, {}), (e) => e.code === 'no-project');
     await assert.rejects(create(d, { session_kind: 'project' }), (e) => e.code === 'no-project' && /needs a project/.test(e.problem));
     await assert.rejects(create(d, { project_id: 'Nope' }), (e) => e.code === 'no-project' && /\(it has: Shepherd\)/.test(e.problem));
   });
