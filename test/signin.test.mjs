@@ -6,12 +6,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { RETRY_MS, batchMessage, done, due, list, morning, ouroSender, personalMessage, queue, scopeOf, signinConfig, split, status } from '../src/signin.mjs';
+import { dropped, withdraw, RETRY_MS, batchMessage, done, due, list, morning, ouroSender, personalMessage, queue, scopeOf, signinConfig, split, status } from '../src/signin.mjs';
 
 const MORNING = new Date(2026, 10, 17, 8, 5).getTime();
 const EARLY = new Date(2026, 10, 17, 6, 0).getTime();
 const world = (now) => { const state = fs.mkdtempSync(path.join(os.tmpdir(), 'signin-')); const d = { state, now: () => w.now }; const w = { state, d, now }; return w; };
-const ITEM = { what: 'GitHub passkey', why: 'a release is waiting', resume: 'node release.mjs --resume', tool: 'github-browser' };
+const EV = { command: 'gh api user', output: 'HTTP 403: Resource protected by organization SAML enforcement' };
+const EVF = ['--evidence-command', EV.command, '--evidence-output', EV.output];
+const ITEM = { evidence: EV, what: 'GitHub passkey', why: 'a release is waiting', resume: 'node release.mjs --resume', tool: 'github-browser' };
 const cfg = { session: 'aaaaaaaa-0000-4000-8000-0000000000a1', hour: 8 };
 
 test('an item queues once, with what, why and the resume command; a repeat returns the open item', () => {
@@ -37,6 +39,8 @@ test('the morning goes out as one message, once a day, only from the hour, and o
   assert.match(sent[0][1], /2 things waiting[\s\S]*GitHub passkey[\s\S]*device code/);
   assert.equal((await morning(w.d, cfg, send)).sent, false);
   w.now = MORNING + 86400000;
+  assert.equal((await morning(w.d, cfg, send)).sent, false, 'the same batch is not sent again the next day');
+  queue(w.d, { ...ITEM, what: 'a new ask', tool: 'other' });
   assert.equal((await morning(w.d, cfg, send)).sent, true);
 });
 
@@ -66,7 +70,7 @@ test('the CLI queues, previews the batch and marks done', () => {
   const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'shepherd.mjs');
   const run = (args) => spawnSync(process.execPath, [bin, ...args, '--json', '--copilot-home', home], { encoding: 'utf8', env: { ...process.env, HOME: home, SHEPHERD_SIGNIN_CONFIG: path.join(home, 'none.json') } });
   try {
-    const q = run(['signin', 'queue', '--what', 'a demo', '--why', 'just checking', '--resume', 'echo go']);
+    const q = run(['signin', 'queue', ...EVF, '--what', 'a demo', '--why', 'just checking', '--resume', 'echo go']);
     assert.equal(q.status, 0, q.stderr);
     const { id } = JSON.parse(q.stdout);
     assert.match(JSON.parse(run(['signin', 'preview']).stdout).message, /1 thing waiting[\s\S]*a demo/);
@@ -83,7 +87,7 @@ test('a resume command is stored and shown byte for byte, through the CLI too', 
   const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'shepherd.mjs');
   const run = (args) => spawnSync(process.execPath, [bin, ...args, '--json', '--copilot-home', home], { encoding: 'utf8', env: { ...process.env, HOME: home, SHEPHERD_SIGNIN_CONFIG: path.join(home, 'none.json') } });
   try {
-    const { id } = JSON.parse(run(['signin', 'queue', '--what', 'w', '--why', 'y', '--resume', NASTY]).stdout);
+    const { id } = JSON.parse(run(['signin', 'queue', ...EVF, '--what', 'w', '--why', 'y', '--resume', NASTY]).stdout);
     const s = JSON.parse(run(['signin', 'status', id]).stdout);
     assert.equal(s.resume, NASTY);
     assert.equal(s.what, 'w');
@@ -123,7 +127,7 @@ test('with SHEPHERD_HOME set, a queue call lands under it and leaves the real ho
   const env = { ...process.env, HOME: real, SHEPHERD_HOME: scratch };
   for (const k of ['SHEPHERD_SIGNIN_CONFIG']) delete env[k];
   try {
-    const r = spawnSync(process.execPath, [bin, 'signin', 'queue', '--what', 'w', '--why', 'y', '--resume', 'x', '--json'], { encoding: 'utf8', env });
+    const r = spawnSync(process.execPath, [bin, 'signin', 'queue', ...EVF, '--what', 'w', '--why', 'y', '--resume', 'x', '--json'], { encoding: 'utf8', env });
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(fs.readdirSync(real), []);
     assert.ok(fs.existsSync(path.join(scratch, 'Library', 'Caches', 'shepherd', 'signin-queue.json')));
@@ -132,7 +136,7 @@ test('with SHEPHERD_HOME set, a queue call lands under it and leaves the real ho
 
 const PERSONAL = { card: 'http://127.0.0.1:1/.well-known/agent-card.json', name: 'the personal agent', owner: 'Sam', ouro: 'ouro', identityFile: null };
 const pcfg = { ...cfg, personal: PERSONAL, work: ['example-corp/'] };
-const WORK = { what: 'Microsoft sign-in (MFA)', why: 'the work mail sync is waiting', resume: 'node mail.mjs --resume', tool: 'mail' };
+const WORK = { evidence: EV, what: 'Microsoft sign-in (MFA)', why: 'the work mail sync is waiting', resume: 'node mail.mjs --resume', tool: 'mail' };
 
 test('work is Microsoft, Teams and the configured work patterns; everything else is personal; an explicit scope wins', () => {
   assert.equal(scopeOf(WORK), 'work');
@@ -275,13 +279,96 @@ test('the CLI preview shows the split when signin.json names a personal agent', 
   const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'shepherd.mjs');
   const run = (args) => spawnSync(process.execPath, [bin, ...args, '--json', '--copilot-home', home], { encoding: 'utf8', env: { ...process.env, HOME: home, SHEPHERD_SIGNIN_CONFIG: conf } });
   try {
-    assert.equal(run(['signin', 'queue', '--what', 'a demo', '--why', 'just checking', '--resume', 'echo go']).status, 0);
-    assert.equal(run(['signin', 'queue', '--what', 'Teams device code', '--why', 'the bot', '--resume', 'echo work']).status, 0);
-    assert.equal(run(['signin', 'queue', '--what', 'odd one', '--why', 'y', '--resume', 'echo x', '--scope', 'work']).status, 0);
+    assert.equal(run(['signin', 'queue', ...EVF, '--what', 'a demo', '--why', 'just checking', '--resume', 'echo go']).status, 0);
+    assert.equal(run(['signin', 'queue', ...EVF, '--what', 'Teams device code', '--why', 'the bot', '--resume', 'echo work']).status, 0);
+    assert.equal(run(['signin', 'queue', ...EVF, '--what', 'odd one', '--why', 'y', '--resume', 'echo x', '--scope', 'work']).status, 0);
     const p = JSON.parse(run(['signin', 'preview']).stdout);
     assert.equal(p.personal.to, 'http://127.0.0.1:1/card');
     assert.deepEqual(p.personal.items.map((i) => i.what), ['a demo']);
     assert.match(p.personal.message, /dedupe key: shepherd-signin-\d{4}-\d{2}-\d{2}/);
     assert.deepEqual(p.items.map((i) => i.what), ['Teams device code', 'odd one']);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+const bare = (o = {}) => ({ what: 'GitHub passkey', why: 'a release is waiting', resume: 'node release.mjs --resume', tool: 'gh', ...o });
+const collect = () => { const sent = []; return { sent, send: async (s, m) => { sent.push(m); return { ok: true }; } }; };
+
+test('an ask without evidence that the step fails is refused, and says what to provide', () => {
+  const w = world(MORNING);
+  assert.throws(() => queue(w.d, bare()), (e) => /no evidence/.test(e.problem) && /--evidence-command/.test(e.fix));
+  assert.throws(() => queue(w.d, bare({ evidence: { command: 'gh api user', output: '' } })), /no evidence/);
+  assert.equal(list(w.d).length, 0);
+  assert.equal(queue(w.d, bare({ evidence: EV })).evidence.command, 'gh api user');
+});
+
+test('evidence older than a day is refused; evidence from the window is kept', () => {
+  const w = world(MORNING);
+  const at = (h) => new Date(MORNING - h * 3600000).toISOString();
+  assert.throws(() => queue(w.d, bare({ evidence: { ...EV, at: at(30) } })), /more than a day old/);
+  assert.ok(queue(w.d, bare({ evidence: { ...EV, at: at(3) } })).id);
+});
+
+test('a withdrawn ask is never sent', async () => {
+  const w = world(MORNING);
+  const a = queue(w.d, bare({ evidence: EV }));
+  assert.equal(withdraw(w.d, a.id, 'resolved').reason, 'withdrawn: resolved');
+  const c = collect();
+  assert.equal((await morning(w.d, cfg, c.send)).sent, false);
+  assert.deepEqual(c.sent, []);
+  assert.equal(status(w.d, a.id).dropped, true);
+});
+
+test('incomplete asks are refused at queue and dropped from the queue: no resume body, cut-off text', async () => {
+  const w = world(MORNING);
+  assert.throws(() => queue(w.d, bare({ evidence: EV, resume: 'gh api -X PUT orgs/o/rulesets/1' })), /write request with no body/);
+  assert.throws(() => queue(w.d, bare({ evidence: EV, resume: 'curl -X POST https://x --data' })), /request body/);
+  assert.throws(() => queue(w.d, bare({ evidence: EV, why: 'x'.repeat(300) })), /cut off/);
+  assert.ok(queue(w.d, bare({ evidence: EV, resume: "gh api -X PUT orgs/o/rulesets/1 --input body.json" })).id);
+  const file = path.join(w.state, 'signin-queue.json');
+  const q = JSON.parse(fs.readFileSync(file, 'utf8'));
+  q.items.push({ id: 'legacy01', what: 'Create a token with Contents and Pull requests: read and write, and s…', why: 'y', resume: 'gh x', tool: 't', evidence: { ...EV, at: new Date(MORNING).toISOString() }, at: new Date(MORNING).toISOString(), doneAt: null });
+  fs.writeFileSync(file, JSON.stringify(q));
+  const c = collect();
+  const r = await morning(w.d, cfg, c.send);
+  assert.equal(r.count, 1);
+  assert.ok(!c.sent[0].includes('legacy01'));
+  assert.match(dropped(w.d).find((x) => x.id === 'legacy01').reason, /cut off/);
+});
+
+test('an ask past its expiry, a URL expiry or its evidence window is dropped and never sent', async () => {
+  const w = world(MORNING);
+  assert.throws(() => queue(w.d, bare({ evidence: EV, expires: new Date(MORNING - 1000).toISOString() })), /already stale/);
+  assert.throws(() => queue(w.d, bare({ evidence: EV, resume: `open https://x.test/sso?expires=${Math.floor(MORNING / 1000) - 60}` })), /expired/);
+  const keep = queue(w.d, bare({ evidence: EV, what: 'soon', expires: new Date(MORNING + 3600000).toISOString() }));
+  const old = queue(w.d, bare({ evidence: EV, what: 'old evidence' }));
+  w.now = MORNING + 3 * 3600000;
+  const c = collect();
+  assert.equal((await morning(w.d, cfg, c.send)).count, 1);
+  assert.ok(!c.sent[0].includes(keep.id));
+  assert.deepEqual(list(w.d).map((i) => i.id), [old.id]);
+  assert.match(status(w.d, keep.id).reason, /expired/);
+  w.now = MORNING + 50 * 3600000;
+  assert.match(status(w.d, old.id).reason, /expired/);
+});
+
+test('legacy items with no evidence are dropped and never sent', async () => {
+  const w = world(MORNING);
+  fs.writeFileSync(path.join(w.state, 'signin-queue.json'), JSON.stringify({ items: [{ id: 'old00001', what: 'Tandem sign-in', why: 'waiting', resume: 'tandem x', tool: 't', at: new Date(MORNING).toISOString(), doneAt: null }] }));
+  const c = collect();
+  assert.equal((await morning(w.d, cfg, c.send)).sent, false);
+  assert.deepEqual(c.sent, []);
+  assert.match(dropped(w.d)[0].reason, /unverified/);
+});
+
+test('an unchanged batch is not sent again, a changed one is, and a genuine proven ask still goes out with its proof', async () => {
+  const w = world(MORNING);
+  queue(w.d, bare({ evidence: EV }));
+  const c = collect();
+  assert.equal((await morning(w.d, cfg, c.send)).sent, true);
+  assert.match(c.sent[0], /GitHub passkey[\s\S]*Proof[\s\S]*gh api user[\s\S]*SAML/);
+  w.now = MORNING + 86400000;
+  assert.equal((await morning(w.d, cfg, c.send)).sent, false);
+  queue(w.d, bare({ evidence: EV, what: 'another' }));
+  assert.equal((await morning(w.d, cfg, c.send)).sent, true);
+  assert.equal(c.sent.length, 2);
 });

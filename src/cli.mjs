@@ -306,8 +306,8 @@ export const COMMANDS = [
     },
   }),
   command({
-    name: 'signin', summary: 'the morning sign-in queue: an agent flow that needs the owner to sign in or approve queues one item (queue) and keeps working; preview shows the one morning message; done marks items done; status reads one', effect: 'private',
-    args: [sub('signin', ['queue', 'list', 'preview', 'done', 'status'], 'list'), { name: 'id', description: 'done and status: the item id (done also takes "all")', required: false }],
+    name: 'signin', summary: 'the morning sign-in queue: an agent flow that needs the owner to sign in or approve queues one item (queue) and keeps working; preview shows the one morning message; done marks items done; withdraw takes an ask back; status reads one. An ask needs proof that the step fails without the sign-in (--evidence-command and --evidence-output, from the last day); one that is unproven, withdrawn, incomplete or expired is dropped and never sent', effect: 'private',
+    args: [sub('signin', ['queue', 'list', 'preview', 'done', 'status', 'withdraw'], 'list'), { name: 'id', description: 'done and status: the item id (done also takes "all")', required: false }],
     flags: {
       what: { type: 'string', placeholder: '<what>', description: 'queue: what the owner signs in to or approves' },
       why: { type: 'string', placeholder: '<why>', description: 'queue: what is waiting on it' },
@@ -315,18 +315,23 @@ export const COMMANDS = [
       tool: { type: 'string', placeholder: '<tool>', description: 'queue: the tool that asked (agent by default)' },
       key: { type: 'string', placeholder: '<key>', description: 'queue: a stable key; a repeat with the same key merges into the open item' },
       for: { type: 'string', placeholder: '<person>', description: 'queue: whose it is, when not the owner; that item is never in the owner\'s morning batch' },
+      'evidence-command': { type: 'string', placeholder: '<command>', description: 'queue: the command you ran that fails without the sign-in (required)' },
+      'evidence-output': { type: 'string', placeholder: '<output>', description: 'queue: what that command printed when it failed (required)' },
+      'evidence-at': { type: 'string', placeholder: '<iso time>', description: 'queue: when you ran it, at most a day ago (now when left out)' },
+      expires: { type: 'string', placeholder: '<iso time>', description: 'queue: when the ask stops being worth making; after it the item is dropped' },
+      note: { type: 'string', placeholder: '<note>', description: 'withdraw: why the ask is no longer needed' },
       scope: { type: 'string', placeholder: '<work|personal>', description: 'queue: work or personal, when the words alone would be read wrong; with a personal agent in signin.json, personal items go to it and work items to the session' },
     },
-    output: 'queue: { id, what, why, resume, tool, scope?, at, doneAt }; list: { items }; preview: { due, session, hour, items, message, personal: { to, items, message } | null }; done: { done }; status: { ...item, state: "open" | "done" }',
+    output: 'queue: { id, what, why, resume, tool, evidence, scope?, expires?, at, doneAt }; list: { items, dropped }; withdraw: { withdrawn }; preview: { due, session, hour, items, message, personal: { to, items, message } | null }; done: { done }; status: { ...item, state: "open" | "done" }',
     exit: () => 'ok',
     text: (r) => textOf(r),
     async run(input) {
-      takes('signin', ['queue', 'list', 'preview', 'done', 'status'], input.action, 'shepherd signin list');
+      takes('signin', ['queue', 'list', 'preview', 'done', 'status', 'withdraw'], input.action, 'shepherd signin list');
       const d = deps({ copilotHome: copilotHome(input) });
       const id = input.action ?? 'list';
       const show = (i) => `${i.id}  ${i.what}: ${i.why}  (resume: ${i.resume})${i.for ? `  [for ${i.for}]` : ''}`;
       if (id === 'queue') {
-        const item = signin.queue(d, { ...input, forWhom: input.for });
+        const item = signin.queue(d, { ...input, forWhom: input.for, evidence: { command: input['evidence-command'], output: input['evidence-output'], at: input['evidence-at'] } });
         if (item.merged) return withText(item, `merged into open item ${item.id} (same ${item.key ? 'key' : 'tool and what'}); nothing new queued. It resumes with: ${item.resume}`);
         if (item.for) return withText(item, `queued ${item.id} for ${item.for}, not the owner: it stays out of the owner's morning batch. It resumes with: ${item.resume}`);
         return withText(item, `queued ${item.id} for the morning: ${item.what}. Keep working; it resumes with: ${item.resume}`);
@@ -339,18 +344,25 @@ export const COMMANDS = [
         const text = [personal?.message && `To ${cfg.personal.name} (${personal.to}):\n${personal.message}`, message && (personal ? `To the session:\n${message}` : message)].filter(Boolean).join('\n\n');
         return withText({ due: signin.due(d, cfg), session: cfg.session, hour: cfg.hour, items: parts.work, message, personal }, text || 'nothing is queued for the morning');
       }
-      if (id === 'done' || id === 'status') {
+      if (id === 'done' || id === 'status' || id === 'withdraw') {
         if (!input.id) throw usage('signin', `${id} needs an item id`, `shepherd signin ${id} <id>`);
         if (id === 'status') {
           const item = signin.status(d, input.id);
           if (!item) throw usage('signin', `no item ${input.id}`, 'shepherd signin list');
+          if (item.dropped) return withText({ ...item, state: 'dropped' }, `dropped, never sent: ${item.reason}`);
           return withText({ ...item, state: item.doneAt ? 'done' : 'open' }, item.doneAt ? 'done' : 'open');
+        }
+        if (id === 'withdraw') {
+          const w = signin.withdraw(d, input.id, input.note);
+          return withText({ withdrawn: w ? [w] : [] }, w ? `withdrawn ${w.id}: it will not be sent` : 'nothing open matched');
         }
         const marked = signin.done(d, input.id);
         return withText({ done: marked }, marked.length ? marked.map((i) => `done ${show(i)}`).join('\n') : 'nothing open matched');
       }
       const items = signin.list(d);
-      return withText({ items }, items.length ? items.map(show).join('\n') : 'nothing is queued for the morning');
+      const gone = signin.dropped(d);
+      const goneText = gone.length ? `\nDropped, never sent: ${gone.map((g) => `${g.id} (${g.reason})`).join('; ')}` : '';
+      return withText({ items, dropped: gone }, (items.length ? items.map(show).join('\n') : 'nothing is queued for the morning') + goneText);
     },
   }),
   command({
