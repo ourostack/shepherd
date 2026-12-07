@@ -221,7 +221,7 @@ function appendLog(d, row) {
 }
 
 // All unread notifications, or only those updated since `after` (an ISO time), following pages; or { notModified: true } when
-// the first page's ETag is still `etag`. `cut` is true when the pages ran past MAX_PAGES. `at` is the listing's own time on
+// the first page's ETag is still `etag`. `cut` is true when the pages ran past MAX_PAGES or one failed. `at` is the listing's own time on
 // GitHub (its Date), else ours.
 async function listNotifications(api, etag, after, now) {
   const first = await api.request(`/notifications?per_page=50${after ? `&since=${encodeURIComponent(after)}` : ''}`, etag ? { headers: { 'if-none-match': etag } } : {});
@@ -311,12 +311,11 @@ export async function pollInbox(d, cfg, { apply = true, api, force = false } = {
   }
   if (apply) {
     nextAt = afterFloor(api, nextAt);
-    // A pass that stopped short (the quota floor, or past MAX_PAGES) left threads unread that a since listing wouldn't show: the
-    // next lists in full. One cut by MAX_PAGES keeps its ETag, so an inbox that big and unchanged is still a 304. `since` moves only
-    // with a full listing, so the since listing's URL, and its ETag, hold until then.
-    const etag = paused ? {} : { etag: listed.etag, etagFor: url };
-    const since = paused || listed.cut ? {} : { sinceAt: full ? new Date(listed.at - SINCE_OVERLAP_MS).toISOString() : state.sinceAt, fullAt: full ? now : state.fullAt };
-    writeJson(stateFile(d), { ...login, nextAt, pollSeconds: listed.pollSeconds, kept: nextCache, ...etag, ...since });
+    // A pass that stopped short (the quota floor, a page that failed, or past MAX_PAGES) left threads unread that neither a since
+    // listing nor a 304 would show: the next lists in full, unconditionally. `since` moves only with a full listing, so the since
+    // listing's URL, and its ETag, hold until then.
+    const next = paused || listed.cut ? {} : { etag: listed.etag, etagFor: url, sinceAt: full ? new Date(listed.at - SINCE_OVERLAP_MS).toISOString() : state.sinceAt, fullAt: full ? now : state.fullAt };
+    writeJson(stateFile(d), { ...login, nextAt, pollSeconds: listed.pollSeconds, kept: nextCache, ...next });
     recordCounts(d, now, done, full ? kept : null);
   }
   return { account: cfg.account, listed: listed.items.length, full, done, kept };

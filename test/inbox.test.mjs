@@ -321,20 +321,25 @@ test('a since listing\'s first poll of a new day keeps the last full listing\'s 
   assert.equal(counts.days['2026-11-19'].markedDone, 1);
 });
 
-test('an inbox past MAX_PAGES is listed in full each time, cleared in no repository in one call, and still a 304 while unchanged', async () => {
+test('an inbox past MAX_PAGES is listed in full each time, unconditionally, and clears no repository in one call', async () => {
   const d = deps0(Date.parse('2026-11-18T08:30:00Z'));
-  const ts = Array.from({ length: 501 }, () => thread({ reason: 'mention', author: user('someone') }));
-  ts.push(...[1, 2, 3].map(() => thread({ reason: 'ci_activity', type: 'CheckSuite', repo: 'o/clean' })));
+  // The runs on the first page; a person's thread in the same repository past the tenth.
+  const ts = [1, 2, 3].map(() => thread({ reason: 'ci_activity', type: 'CheckSuite', repo: 'o/clean' }));
+  ts.push(...Array.from({ length: 500 }, () => thread({ reason: 'mention', author: user('someone') })));
+  const person = thread({ reason: 'mention', author: user('someone'), repo: 'o/clean' });
+  ts.push(person);
   const api = fakeGithub(ts);
   const reads = [];
   api.readRepo = async (repo) => { reads.push(repo); return true; };
   const first = await pollInbox(d, cfg, { api });
   assert.equal(first.listed, 500, 'ten pages');
   assert.deepEqual(reads, [], 'a cut listing doesn\'t show every thread of a repository');
+  assert.equal(api.calls.done.length, 3, 'its runs are marked done one by one');
   d.now = () => Date.parse('2026-11-18T08:31:30Z');
-  const again = await pollInbox(d, cfg, { api });
-  assert.equal(again.notModified, true, 'its first page unchanged: a 304, not ten pages');
+  await pollInbox(d, cfg, { api });
   assert.equal(api.calls.list.at(-1).since, undefined);
+  assert.equal(api.calls.list.filter((c) => c.page === 1).at(-1).etag, undefined, 'unconditionally: a 304 on page 1 says nothing of page 11');
+  assert.ok(ts.includes(person));
 });
 
 test('state from before since listings (a Last-Modified, verdicts with no repository) starts with a full listing', async () => {
@@ -354,7 +359,7 @@ test('only a whole full listing clears a repository in one call, and only up to 
   const ts = [person];
   const api = fakeGithub(ts);
   const reads = [];
-  api.readRepo = async (repo, at) => { reads.push([repo, at]); for (const t of [...ts]) if (t.n.repository.full_name === repo && t.n.updated_at <= at) ts.splice(ts.indexOf(t), 1); return true; };
+  api.readRepo = async (repo, at) => { reads.push([repo, at]); for (const t of [...ts]) if (t.n.repository.full_name === repo && Date.parse(t.n.updated_at) <= Date.parse(at)) ts.splice(ts.indexOf(t), 1); return true; };
   await pollInbox(d, cfg, { api });
   const runs = (repo, at) => [1, 2, 3].map(() => { const t = thread({ reason: 'ci_activity', type: 'CheckSuite', repo, title: 'ci workflow run failed for main branch' }); t.n.updated_at = at; return t; });
   ts.push(...runs('o/mixed', '2026-11-18T08:31:00Z'), ...runs('o/clean', '2026-11-18T08:31:00Z'));
