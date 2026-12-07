@@ -20,18 +20,23 @@ function thread({ reason, type = 'PullRequest', author = user(ME), closedBy, com
   return { n, objects };
 }
 
-function fakeGithub(threads, { login = ME, modified } = {}) {
-  const objects = Object.assign({ '/user': { login } }, ...threads.map((t) => t.objects));
+// GitHub's notifications: `since` lists the threads updated after it, the ETag names the page's threads, and a matching
+// If-None-Match answers 304. Its Last-Modified is the request's own time, as GitHub's was on a busy account.
+function fakeGithub(threads, { login = ME, date = 'Wed, 18 Nov 2026 08:30:00 GMT' } = {}) {
   const calls = { done: [], list: [] };
   const api = {
     calls,
-    async json(url) { return objects[url] ?? null; },
+    date,
+    async json(url) { return Object.assign({ '/user': { login } }, ...threads.map((t) => t.objects))[url] ?? null; },
     async request(url, init = {}) {
-      calls.list.push({ url, since: init.headers?.['if-modified-since'] });
-      const headers = new Map([['x-poll-interval', '60'], ['last-modified', 'Wed, 18 Nov 2026 08:00:00 GMT']]);
+      const since = new URL(url, 'https://api.github.com').searchParams.get('since') ?? undefined;
+      calls.list.push({ url, since, etag: init.headers?.['if-none-match'] });
+      const items = threads.map((t) => t.n).filter((n) => !since || n.updated_at > since);
+      const etag = `"${items.map((n) => `${n.id}@${n.updated_at}`).join(',')}"`;
+      const headers = new Map([['x-poll-interval', '60'], ['last-modified', api.date], ['date', api.date], ['etag', etag]]);
       const res = { headers: { get: (k) => headers.get(k) ?? null } };
-      if (modified === false && init.headers?.['if-modified-since']) return { ...res, status: 304, ok: false };
-      return { ...res, status: 200, ok: true, json: async () => threads.map((t) => t.n) };
+      if (init.headers?.['if-none-match'] === etag) return { ...res, status: 304, ok: false };
+      return { ...res, status: 200, ok: true, json: async () => items };
     },
     async done(id) { calls.done.push(id); return true; },
   };
@@ -218,17 +223,65 @@ test('a token that is not the account\'s is refused', async () => {
   await assert.rejects(pollInbox(d, cfg, { api: fakeGithub([], { login: 'someone-else' }) }), /someone-else/);
 });
 
-test('polls are conditional and wait for X-Poll-Interval', async () => {
+test('polls are conditional on the listing\'s ETag and wait for X-Poll-Interval', async () => {
   const d = deps0(Date.parse('2026-11-18T08:30:00Z'));
-  const t = thread({ reason: 'subscribed' });
-  const api = fakeGithub([t], { modified: false });
-  assert.equal((await pollInbox(d, cfg, { api })).done.length, 1);
+  const t = thread({ reason: 'mention', author: user('someone') });
+  const api = fakeGithub([t]);
+  assert.equal((await pollInbox(d, cfg, { api })).kept.length, 1);
   const again = await pollInbox(d, cfg, { api });
   assert.equal(again.skipped, true, 'not due for 60 s');
   d.now = () => Date.parse('2026-11-18T08:31:30Z');
+  api.date = 'Wed, 18 Nov 2026 08:31:30 GMT';
+  const since = await pollInbox(d, cfg, { api });
+  assert.equal(since.full, false, 'after the full listing, the since listing: a new URL, so its first answer is read');
+  d.now = () => Date.parse('2026-11-18T08:33:00Z');
   const third = await pollInbox(d, cfg, { api });
-  assert.equal(third.notModified, true);
-  assert.equal(api.calls.list.at(-1).since, 'Wed, 18 Nov 2026 08:00:00 GMT');
+  assert.equal(third.notModified, true, 'an unchanged inbox is then a free 304, whatever its Last-Modified says');
+  assert.equal(api.calls.list.at(-1).etag, '""', 'If-None-Match carries the since listing\'s ETag');
+});
+
+test('between full listings a changed inbox is listed since the last full one; what was kept stays kept, and every 30 minutes it is listed in full again', async () => {
+  const d = deps0(Date.parse('2026-11-18T08:30:00Z'));
+  const person = thread({ reason: 'mention', author: user('someone'), repo: 'o/a' });
+  const ts = [person];
+  const api = fakeGithub(ts);
+  const first = await pollInbox(d, cfg, { api });
+  assert.equal(first.full, true);
+  assert.equal(api.calls.list.at(-1).since, undefined, 'the first poll lists everything');
+  // A new thread, updated after the full listing: the next poll lists only what changed since it (less the overlap).
+  const fresh = thread({ reason: 'subscribed', repo: 'o/b' });
+  fresh.n.updated_at = '2026-11-18T08:31:00Z';
+  ts.push(fresh);
+  d.now = () => Date.parse('2026-11-18T08:31:30Z');
+  const second = await pollInbox(d, cfg, { api });
+  assert.equal(second.full, false);
+  assert.equal(api.calls.list.at(-1).since, '2026-11-18T08:28:00.000Z', 'since the full listing\'s own time on GitHub, less two minutes');
+  assert.deepEqual(second.done.map((x) => x.id), [fresh.n.id]);
+  assert.equal(second.kept.length, 0, 'the person\'s thread wasn\'t listed again');
+  const state = JSON.parse(fs.readFileSync(path.join(d.state, 'inbox.json'), 'utf8'));
+  assert.deepEqual(Object.values(state.kept).map((v) => v.repo), ['o/a'], 'and stays kept, with its repository');
+  assert.equal(state.sinceAt, '2026-11-18T08:28:00.000Z', 'since moves only with a full listing');
+  d.now = () => Date.parse('2026-11-18T09:00:00Z');
+  ts.pop();
+  assert.equal((await pollInbox(d, cfg, { api })).full, true, 'listed in full 30 minutes after the last full listing');
+  assert.equal(api.calls.list.at(-1).since, undefined);
+});
+
+test('a since listing never clears a repository in one call while a thread kept for a person there may be unlisted', async () => {
+  const d = deps0(Date.parse('2026-11-18T08:30:00Z'));
+  const person = thread({ reason: 'mention', author: user('someone'), repo: 'o/mixed' });
+  const ts = [person];
+  const api = fakeGithub(ts);
+  const reads = [];
+  api.readRepo = async (repo) => { reads.push(repo); return true; };
+  await pollInbox(d, cfg, { api });
+  const runs = (repo) => [1, 2, 3].map(() => { const t = thread({ reason: 'ci_activity', type: 'CheckSuite', repo, title: 'ci workflow run failed for main branch' }); t.n.updated_at = '2026-11-18T08:31:00Z'; return t; });
+  ts.push(...runs('o/mixed'), ...runs('o/clean'));
+  d.now = () => Date.parse('2026-11-18T08:31:30Z');
+  const r = await pollInbox(d, cfg, { api });
+  assert.equal(r.full, false);
+  assert.deepEqual(reads, ['o/clean'], 'o/mixed holds the person\'s thread, which the since listing doesn\'t show');
+  assert.equal(api.calls.done.length, 3, 'its runs are marked done one by one');
 });
 
 test('classify and config', () => {

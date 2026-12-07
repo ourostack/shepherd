@@ -2,8 +2,11 @@
 // caused (their pull requests merged, a bot's update opened, a CI run finished). This duty marks those done, with zero tokens,
 // so only what a person wrote, or what is marked ready or done for the owner, is left to read.
 //
-// Cost: one conditional request (If-Modified-Since) per poll, a 304 while nothing changed, at the interval GitHub names in
-// X-Poll-Interval. Only the threads a rule could mark are looked at (their pull request or issue and its latest comment).
+// Cost: one conditional request (If-None-Match, the listing's ETag) per poll, a free 304 while nothing changed, at the interval
+// GitHub names in X-Poll-Interval. (If-Modified-Since never answered 304 on a busy account: its Last-Modified is the time
+// of the request.) The inbox is listed in full every FULL_EVERY_MS, and in between only for the threads updated since that
+// listing (`since`): a page or so, not every page of the threads kept for a person. Only the threads a rule could mark are
+// looked at (their pull request or issue and its latest comment).
 //
 // A thread is marked done only when its reason is one of AUTO_REASONS or COMMENT_REASONS, it is a pull request or issue, and nobody who is not the
 // owner's account, a bot or an updater acted last (see judge). Anything unknown is kept: a failed lookup never marks done.
@@ -47,6 +50,10 @@ export const QUOTA_FLOOR = 500;
 const BULK_MIN = 3;
 const LOGIN_TRUST_MS = 6 * 3600 * 1000;
 const MAX_PAGES = 10;
+/** How often a changed inbox is listed in full rather than since the last listing: it re-reads what a failed lookup kept, and recounts what's kept. */
+export const FULL_EVERY_MS = 30 * 60 * 1000;
+/** A since listing starts this long before the full listing's own time on GitHub, so a thread updated as it was listed isn't missed. */
+const SINCE_OVERLAP_MS = 2 * 60 * 1000;
 const API = 'https://api.github.com';
 
 export const inboxFile = (env = process.env, home = os.homedir()) => env.SHEPHERD_INBOX_CONFIG || path.join(home, '.config', 'shepherd', 'inbox.json');
@@ -213,11 +220,13 @@ function appendLog(d, row) {
   } catch { /* the log is best effort */ }
 }
 
-// All unread notifications, following pages; or { notModified: true }.
-async function listNotifications(api, since) {
-  const first = await api.request('/notifications?per_page=50', since ? { headers: { 'if-modified-since': since } } : {});
+// All unread notifications, or only those updated since `after` (an ISO time), following pages; or { notModified: true } when
+// the first page's ETag is still `etag`. `cut` is true when the pages ran past MAX_PAGES. `at` is the listing's own time on
+// GitHub (its Date), else ours.
+async function listNotifications(api, etag, after, now) {
+  const first = await api.request(`/notifications?per_page=50${after ? `&since=${encodeURIComponent(after)}` : ''}`, etag ? { headers: { 'if-none-match': etag } } : {});
   const pollSeconds = Number(first.headers.get('x-poll-interval')) || MIN_POLL_SECONDS;
-  if (first.status === 304) return { notModified: true, pollSeconds, lastModified: since };
+  if (first.status === 304) return { notModified: true, pollSeconds };
   if (!first.ok) throw new ShepherdError({ code: 'inbox-read', problem: `GitHub answered ${first.status} reading notifications`, fix: first.status === 401 || first.status === 403 ? 'give the token the notifications scope' : 'run shepherd inbox again shortly' });
   let items = await first.json();
   let next = /<([^>]+)>;\s*rel="next"/.exec(first.headers.get('link') ?? '')?.[1];
@@ -227,7 +236,8 @@ async function listNotifications(api, since) {
     items = items.concat(await r.json());
     next = /<([^>]+)>;\s*rel="next"/.exec(r.headers.get('link') ?? '')?.[1];
   }
-  return { notModified: false, items, pollSeconds, lastModified: first.headers.get('last-modified') ?? undefined };
+  const at = Date.parse(first.headers.get('date') ?? '') || now;
+  return { notModified: false, items, pollSeconds, etag: first.headers.get('etag') ?? undefined, cut: !!next, at };
 }
 
 // One poll. apply: false judges and changes nothing (no state, no log). Resolves to { skipped } (not due), { notModified },
@@ -242,7 +252,9 @@ export async function pollInbox(d, cfg, { apply = true, api, force = false } = {
   const me = trusted ? { login: state.login } : await api.json('/user');
   if (!me?.login) throw new ShepherdError({ code: 'inbox-token', problem: `the token for ${cfg.account} could not read its own account`, fix: 'give the token the notifications scope' });
   if (lower(me.login) !== lower(cfg.account)) throw new ShepherdError({ code: 'inbox-account', problem: `the token is ${me.login}'s, not ${cfg.account}'s`, fix: `use ${cfg.account}'s token: only that inbox is read` });
-  const listed = await listNotifications(api, apply && !force ? state.lastModified : undefined);
+  // In full on the first poll, every FULL_EVERY_MS, in a plan or a forced poll, and after a pass that stopped short; else since the last.
+  const full = !apply || force || !state.sinceAt || !state.fullAt || now - state.fullAt >= FULL_EVERY_MS;
+  const listed = await listNotifications(api, apply && !force ? state.etag : undefined, full ? undefined : state.sinceAt, now);
   const login = { login: me.login, loginAt: trusted ? state.loginAt : now };
   let nextAt = now + Math.max(MIN_POLL_SECONDS, listed.pollSeconds) * 1000;
   nextAt = afterFloor(api, nextAt);
@@ -252,11 +264,16 @@ export async function pollInbox(d, cfg, { apply = true, api, force = false } = {
   }
   const keep = readKeep(d, cfg);
   const cache = state.kept ?? {};
-  const nextCache = {};
+  // A since listing holds only what changed: the threads kept before stay kept, and their verdicts with them, unless listed again.
+  const listedIds = new Set(listed.items.map((n) => String(n.id)));
+  const nextCache = full ? {} : Object.fromEntries(Object.entries(cache).filter(([k]) => !listedIds.has(k.split(':')[0])));
+  // The repositories of the threads kept for a person that this listing may not show ('*' for a verdict that predates its repository).
+  const keptRepos = full ? new Set() : new Set(Object.values(nextCache).map((v) => v.repo ?? '*'));
   const done = [];
   const kept = [];
   let paused = false;
   // A repository whose unread threads are all workflow-run results (a person wrote none of them) is cleared with one call, not one per thread.
+  // A since listing shows only its changed threads, so a repository with a thread kept for a person is never cleared from one.
   const bulk = new Set();
   if (apply && api.readRepo) {
     const byRepo = new Map();
@@ -264,6 +281,7 @@ export async function pollInbox(d, cfg, { apply = true, api, force = false } = {
     const newest = Math.max(...listed.items.map((n) => Date.parse(n.updated_at) || 0), 0);
     for (const [repo, items] of byRepo) {
       if (items.length < BULK_MIN || !items.every((n) => n.reason === 'ci_activity' && RUN_SUBJECTS.includes(n.subject?.type))) continue;
+      if (keptRepos.has(repo) || keptRepos.has('*')) continue;
       if (await api.readRepo(repo, new Date(Math.max(newest, ...items.map((n) => Date.parse(n.updated_at) || 0))).toISOString()).catch(() => false)) for (const n of items) bulk.add(n.id);
     }
   }
@@ -288,19 +306,23 @@ export async function pollInbox(d, cfg, { apply = true, api, force = false } = {
       if (apply) appendLog(d, { at: new Date(now).toISOString(), ...row, rule: verdict.rule, why: verdict.why });
     } else {
       kept.push({ ...row, rule: verdict.rule, why: verdict.why });
-      nextCache[key] = verdict;
+      nextCache[key] = { ...verdict, repo: row.repo };
     }
   }
   if (apply) {
     nextAt = afterFloor(api, nextAt);
-    writeJson(stateFile(d), { ...login, lastModified: paused ? undefined : listed.lastModified, nextAt, pollSeconds: listed.pollSeconds, kept: nextCache });
-    recordCounts(d, now, done, kept);
+    // A pass that stopped short (the quota floor, or past MAX_PAGES) left threads unread that a since listing wouldn't show: the
+    // next lists in full. `since` moves only with a full listing, so the since listing's URL, and its ETag, hold until then.
+    const short = paused || listed.cut;
+    const since = short ? {} : { etag: listed.etag, sinceAt: full ? new Date(listed.at - SINCE_OVERLAP_MS).toISOString() : state.sinceAt, fullAt: full ? now : state.fullAt };
+    writeJson(stateFile(d), { ...login, nextAt, pollSeconds: listed.pollSeconds, kept: nextCache, ...since });
+    recordCounts(d, now, done, full ? kept : null);
   }
-  return { account: cfg.account, listed: listed.items.length, done, kept };
+  return { account: cfg.account, listed: listed.items.length, full, done, kept };
 }
 
 // Per-day counts, in the state folder and (when configured) the attention ledger's file: threads marked done by reason, and what
-// the last poll left in the inbox for a person.
+// the last full listing left in the inbox for a person (`kept` null: a since listing, which sees only what changed).
 function recordCounts(d, now, done, kept) {
   const day = new Date(now).toISOString().slice(0, 10);
   const all = readCounts(d);
@@ -310,7 +332,7 @@ function recordCounts(d, now, done, kept) {
     today.byReason[x.reason] = (today.byReason[x.reason] ?? 0) + 1;
     today.byRule[x.rule] = (today.byRule[x.rule] ?? 0) + 1;
   }
-  today.keptNow = kept.length;
+  if (kept) today.keptNow = kept.length;
   today.updatedAt = new Date(now).toISOString();
   const days = Object.fromEntries(Object.entries({ ...all.days, [day]: today }).sort().slice(-14));
   writeJson(countsFile(d), { days });
