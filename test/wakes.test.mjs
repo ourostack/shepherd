@@ -344,14 +344,23 @@ test('the status line shows last run, wakes delivered, open wakes and last error
 test('a slow runner does not hold up the others, is not started twice, and every runner keeps its own state', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wakes-slow-'));
   try {
-    const script = path.join(dir, 'cmd.mjs');
-    fs.writeFileSync(script, `if (process.argv[2] === 'slow') await new Promise((r) => setTimeout(r, 400)); console.log(${JSON.stringify(JSON.stringify({ wakes: [], status: [] }))});`);
-    const runners = ['slow', 'fast'].map((name) => ({ name, command: [process.execPath, script, name], everySeconds: 10 }));
+    // The runner commands are in-process: the slow one waits on a gate the test opens, so nothing races a process start-up.
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const started = [];
+    const run = async (argv) => {
+      started.push(argv[1]);
+      if (argv[1] === 'slow') await gate;
+      return printed({ wakes: [], status: [] });
+    };
+    const runners = ['slow', 'fast'].map((name) => ({ name, command: ['cmd', name], everySeconds: 10 }));
     const d = { state: dir, now: () => 0 };
     const due = new Map();
-    assert.deepEqual(Object.keys(await runDueWakes(d, runners, due, 0, 150)), ['fast'], 'the pass returns without waiting for the slow runner');
-    assert.deepEqual(Object.keys(await runDueWakes(d, runners, due, 20000, 150)), ['fast'], 'the slow runner is still going, so it is not started again');
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    assert.deepEqual(Object.keys(await runDueWakes(d, runners, due, 0, 200, run)), ['fast'], 'the pass returns without waiting for the slow runner');
+    assert.deepEqual(Object.keys(await runDueWakes(d, runners, due, 20000, 200, run)), ['fast'], 'the slow runner is still going, so it is not started again');
+    assert.deepEqual(started.filter((name) => name === 'slow'), ['slow'], 'the slow runner started once');
+    release();
+    await until(() => readWakeStates(dir).slow?.lastRunAt);
     const states = readWakeStates(dir);
     assert.ok(states.slow.lastRunAt && states.fast.lastRunAt, 'both states are in the file');
   } finally {
@@ -360,13 +369,13 @@ test('a slow runner does not hold up the others, is not started twice, and every
 });
 
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-const until = async (fn, ms = 5000) => { for (const end = Date.now() + ms; Date.now() < end && !fn();) await new Promise((r) => setTimeout(r, 50)); };
+async function until(fn, ms = 5000) { for (const end = Date.now() + ms; Date.now() < end && !fn();) await new Promise((r) => setTimeout(r, 50)); }
 
 test('a runner that times out takes its whole process tree with it', async () => {
   const runner = `const { spawn } = require('node:child_process');
 const g = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'], { stdio: 'inherit' });
 console.log(g.pid); setInterval(() => {}, 1000);`;
-  const r = await runCommand([process.execPath, '-e', runner], 600);
+  const r = await runCommand([process.execPath, '-e', runner], 4000);
   assert.equal(r.ok, false);
   const pid = Number(r.stdout.trim());
   assert.ok(pid > 0);

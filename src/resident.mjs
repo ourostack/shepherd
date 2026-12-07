@@ -16,6 +16,7 @@ import { morning as signinMorning } from './signin.mjs';
 import { listenPrompts } from './prompts.mjs';
 import { approveStalePlans } from './plan-backstop.mjs';
 import { sample as sampleResponsiveness } from './responsiveness.mjs';
+import { startReadServer } from './serve.mjs';
 
 // Runs the duties every everyMs until stop() is true. The clock and the sleep are injected, so a test can run it on a fake one.
 // A duty that runs past its limit (`maxMs` on the duty, else DUTY_MAX_MS) is logged and left running in the background, and the pass moves
@@ -47,7 +48,17 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
   let prompts = null;
   let lastTidy = -Infinity;
   const wakeDue = new Map();
+  let reads = null;
   return [
+    {
+      // Holds one app connection and answers sessions, session and messages for the CLI over a local socket.
+      name: 'read server',
+      run: async () => {
+        if (reads) return;
+        reads = true;
+        try { reads = await startReadServer(deps({ copilotHome })); } catch (e) { reads = null; log(`shepherd: read server: ${e.message}`); }
+      },
+    },
     { name: 'health watch', run: () => pass({}, health, (line) => { if (!quiet) say(line); }) },
     // Holds one observer connection open, so the questions and plans the app announces are heard for answer and plan.
     { name: 'responsiveness', run: () => sampleResponsiveness(deps({ copilotHome })) },

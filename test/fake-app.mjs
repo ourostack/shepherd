@@ -37,10 +37,12 @@ export async function startFakeApp(home, { token = 'tok', refuse = [], silent = 
   const received = [];
   const server = http.createServer();
   const open = new Set();
+  let connections = 0;
   server.on('upgrade', (req, socket) => {
     if (new URL(req.url, 'http://x').searchParams.get('token') !== token) { socket.destroy(); return; }
     const key = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
     open.add(socket);
+    connections += 1;
     socket.on('close', () => open.delete(socket));
     socket.on('error', () => {});
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${key}\r\n\r\n`);
@@ -69,7 +71,7 @@ export async function startFakeApp(home, { token = 'tok', refuse = [], silent = 
   fs.writeFileSync(path.join(home, 'run', 'ws.port'), String(server.address().port));
   fs.writeFileSync(path.join(home, 'run', 'ws.token'), token);
   const push = (o) => { for (const s of open) s.write(frame(JSON.stringify(o))); };
-  return { received, push, close: () => new Promise((r) => { for (const s of open) s.destroy(); server.close(r); }) };
+  return { received, push, get connections() { return connections; }, close: () => new Promise((r) => { for (const s of open) s.destroy(); server.close(r); }) };
 }
 
 function takeTurn(home, id, prompt, turnFollows) {

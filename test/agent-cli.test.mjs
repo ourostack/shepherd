@@ -239,9 +239,12 @@ test('an action refuses without --why before it looks for the id, and a missing 
     const noId = await cli(['send', '--json', '--copilot-home', appHome], { home });
     assert.equal(noId.status, 2);
     assert.match(noId.stderr, /needs <id>.*Fix: shepherd sessions, then shepherd send <id>/);
-    const noTarget = await cli(['create', '--json', '--copilot-home', appHome], { home });
-    assert.equal(noTarget.status, 1);
-    assert.match(noTarget.stderr, /needs a project.*--session-kind chat/);
+    const noTarget = await cli(['create', '--name', 'Notes', '--json', '--copilot-home', appHome], { home });
+    assert.equal(noTarget.status, 0, noTarget.stderr);
+    assert.equal(json(noTarget).kind, 'chat', 'no project is a standalone chat, as the usage says');
+    const projectless = await cli(['create', '--session-kind', 'project', '--json', '--copilot-home', appHome], { home });
+    assert.equal(projectless.status, 1);
+    assert.match(projectless.stderr, /needs a project.*--session-kind chat/);
   });
 });
 

@@ -99,6 +99,8 @@ A duty that runs over 3 minutes (12 for the wake runners) is logged and left beh
 
 The resident watch also keeps one observer connection open to hear the questions and plans sessions ask, which `answer` and `plan` need.
 
+The resident watch also serves the reads `sessions`, `session` and `messages` over a local Unix socket, through one held app connection. Every new app connection makes the app call GitHub's REST API for its account bootstrap, so a caller that polls these every few seconds costs real quota when each run opens its own; with the watch running, the CLI uses the socket instead and falls back to a direct read when nothing is serving (`SHEPHERD_NO_SERVE=1` forces a direct read).
+
 The health watch follows each session that a resume sent a message to, for six hours. It asks a silent, erroring or stuck session once more, and tells the agent by name only about a session that stays broken.
 
 The same pass then runs the retire duties, once `~/.config/shepherd/retire.json` says `"enabled": true` (see Retirement). With no file it does nothing. The wake runners and the stuck resume follow the same rule: each does nothing until its own config enables it (see Wakes and Stuck resume).
