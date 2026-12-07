@@ -80,6 +80,18 @@ test('exchange with no port file: the app is not serving, and the fix is to open
   }
 });
 
+test('exchange reports a closed connection instead of waiting silently for a send receipt', async () => {
+  let disconnect;
+  await withApp({ reply: () => { queueMicrotask(disconnect); return []; } }, async ({ app, d }) => {
+    disconnect = () => { void app.close(); };
+    const got = await d.exchange([{ type: 'send_message', session_id: SESS, prompt: 'hello' }], {
+      keep: (f) => f.type === 'socket_error', waitMs: 1000,
+    });
+    assert.equal(got.at(-1)?.type, 'socket_error');
+    assert.match(got.at(-1).message, /closed.*before.*confirm/);
+  });
+});
+
 test('sendTo: a compressed history is put back before the prompt goes, so a resumed session has it', { skip }, async () => {
   await withApp({}, async ({ home, d }) => {
     const file = historyFile(home, SESS);

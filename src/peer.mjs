@@ -3,7 +3,11 @@
 // peer message (its send_session_message is a tool a session's agent calls), so that chat's agent makes the call: Shepherd
 // asks it to, then reads its history to see that the call went out with exactly the text it was given.
 import { ShepherdError } from './error.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
 import { formatForApp } from './format.mjs';
+import { readFrom } from './history.mjs';
+import { MAX_HISTORY_BYTES } from './sessions.mjs';
 import { readJson, statePath, writeJson } from './store.mjs';
 
 export const IDENTITY_NAME = 'Ouroboros';
@@ -27,7 +31,8 @@ export const relayArgs = (id, message) => ({ session_id: id, message: formatForA
 export async function identity(d, { rows, create }) {
   const stored = readJson(identityFile(d), {}).session_id;
   const listed = await rows(d);
-  if (typeof stored === 'string' && listed.some((r) => r.id === stored)) return { id: stored, name: IDENTITY_NAME };
+  const row = listed.find((r) => r.id === stored);
+  if (typeof stored === 'string' && row) return { id: stored, name: IDENTITY_NAME, row };
   // A chat shows to its peers as "General Chat" whatever its title; a project session shows under its name.
   const made = await create(d, { name: IDENTITY_NAME, project_id: identityProject(), workspace_type: 'branch', kickoff: { model: IDENTITY_MODEL } });
   if (!made.ok || !made.session_id) throw new ShepherdError({ code: 'no-identity', problem: `the app would not make Ouroboros' own session (${made.error ?? 'no reason given'})`, fix: 'open the GitHub Copilot app, let it finish starting, and try again' });
@@ -36,31 +41,93 @@ export async function identity(d, { rows, create }) {
 }
 
 // What the identity session did with the request: the tool call it made after `since` with these arguments, and how it ended.
-export function relayOutcome(lines, args, since) {
-  const parsed = lines.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(isRecord);
-  const calls = parsed.filter((e) => e.type === 'tool.execution_start' && e.data?.toolName === TOOL && Date.parse(e.timestamp) >= since);
-  const exact = calls.filter((e) => same(e.data.arguments, args));
-  if (!exact.length) return calls.length ? { state: 'altered', error: `the relay called ${TOOL} with text or arguments other than it was given; nothing is known to have reached the session` } : { state: 'pending' };
-  const ends = exact.map((c) => parsed.find((e) => e.type === 'tool.execution_complete' && e.data?.toolCallId === c.data.toolCallId));
-  if (ends.some((e) => e && e.data.success !== false)) return { state: 'sent' };
-  if (ends.every(Boolean)) { const e = ends.at(-1).data; return { state: 'failed', error: String(e.error?.message ?? e.result?.content ?? 'the app refused the message').slice(0, 200) }; }
+export function relayOutcome(lines, args, since, calls = new Map()) {
+  for (const line of lines) {
+    let e;
+    try { e = JSON.parse(line); } catch { continue; }
+    if (!isRecord(e) || e.agentId !== undefined) continue;
+    const data = e.data;
+    if (e.type === 'tool.execution_start' && data?.toolName === TOOL && typeof data.toolCallId === 'string'
+      && Date.parse(e.timestamp) >= since && same(data.arguments, args)) calls.set(data.toolCallId, null);
+    if (e.type === 'tool.execution_complete' && calls.has(data?.toolCallId)) calls.set(data.toolCallId, data);
+  }
+  const ends = [...calls.values()];
+  if (ends.some((e) => e?.success === true && !toolFailure(e.result))) return { state: 'sent' };
+  if (ends.length && ends.every(Boolean)) {
+    const e = ends.at(-1);
+    return { state: 'failed', error: String(e.error?.message ?? toolFailure(e.result) ?? 'the app did not confirm the message').slice(0, 200) };
+  }
   return { state: 'pending' };
+}
+
+function toolFailure(result) {
+  if (typeof result === 'string') {
+    try { return toolFailure(JSON.parse(result)); } catch { return null; }
+  }
+  if (!isRecord(result)) return null;
+  if (result.isError === true || result.ok === false) return result.error?.message || result.error || (typeof result.content === 'string' && result.content) || 'the relay tool reported an error';
+  if (result.structuredContent) return toolFailure(result.structuredContent);
+  if (typeof result.content === 'string') return toolFailure(result.content);
+  if (Array.isArray(result.content)) {
+    for (const block of result.content) {
+      const error = block?.type === 'text' ? toolFailure(block.text) : null;
+      if (error) return error;
+    }
+  }
+  return null;
 }
 
 // Sends `message` to session `id` as a peer message from Ouroboros. Resolves { ok, from, from_session_id, message, error }.
 export async function sendAsPeer(d, id, message, mode, { rows, create, deliver }) {
   const from = await identity(d, { rows, create });
   const args = relayArgs(id, message);
-  const since = d.now() - 2000;
-  const asked = await deliver(d, from.id, relayRequest(args), 'immediate');
   const base = { from: from.name, from_session_id: from.id, message: args.message };
-  if (!asked.ok) return { ok: false, ...base, error: `Ouroboros' own chat did not confirm the relay request: ${asked.error}` };
-  const deadline = d.now() + (d.relayWaitMs ?? RELAY_WAIT_MS);
-  for (;;) {
-    const outcome = relayOutcome(d.history(from.id).lines, args, since);
-    if (outcome.state === 'sent') return { ok: true, ...base, error: null };
-    if (outcome.state === 'failed' || outcome.state === 'altered') return { ok: false, ...base, error: outcome.error };
-    if (d.now() >= deadline) return { ok: false, ...base, error: `the relay had not sent the message within ${Math.round((d.relayWaitMs ?? RELAY_WAIT_MS) / 1000)} s; read Ouroboros' chat (${from.id}) before sending it again` };
-    await d.sleep(d.pollMs ?? POLL_MS);
+  const notSent = (error) => ({ ok: false, ...base, delivery_state: 'not_sent', error: `not sent: ${error}` });
+  if (from.row?.awaiting || from.row?.state === 'waiting') return notSent(`the relay session ${from.id} is waiting for ${from.row.awaiting ?? 'input'}; run shepherd open ${from.id} and resolve it before retrying`);
+  const bytes = d.historySize(from.id);
+  if (bytes > MAX_HISTORY_BYTES) return notSent(`the relay session ${from.id} has ${bytes} history bytes, over the ${MAX_HISTORY_BYTES}-byte resume limit; run shepherd messages ${from.id} to read its tail and arrange a relay handoff without resuming or deleting that history`);
+  const pending = path.join(d.state, `relay-${from.id}.json`);
+  const inspect = `Run shepherd messages ${from.id} and shepherd messages ${id}, then shepherd open ${from.id} to check whether the request ran before retrying`;
+  // An unconfirmed request can still run later. Keep its guard across CLI exits, so another send cannot claim its receipt.
+  let fd;
+  try {
+    fs.mkdirSync(path.dirname(pending), { recursive: true });
+    fd = fs.openSync(pending, 'wx', 0o600);
+  } catch (error) {
+    if (error.code === 'EEXIST') {
+      const previous = readJson(pending, {});
+      return notSent(`the relay has an unresolved request${previous.target ? ` for ${previous.target}` : ''}. Run shepherd messages ${from.id} and inspect ${pending}; only after confirming the old request completed or was cancelled, remove that record and retry`);
+    }
+    return notSent(`could not record the relay request (${error.code ?? error.message}); check write access to ${path.dirname(pending)} before retrying`);
+  }
+  let dispatched = false, confirmed = false;
+  try {
+    const since = d.now();
+    let offset = d.historySize(from.id);
+    fs.writeFileSync(fd, JSON.stringify({ target: id, since: new Date(since).toISOString(), offset }));
+    fs.closeSync(fd);
+    fd = undefined;
+    const calls = new Map();
+    const deadline = since + (d.relayWaitMs ?? RELAY_WAIT_MS);
+    dispatched = true;
+    const asked = await deliver({ ...d, sendWaitMs: Math.min(d.sendWaitMs ?? RELAY_WAIT_MS, d.relayWaitMs ?? RELAY_WAIT_MS) }, from.id, relayRequest(args), 'immediate');
+    let error = asked.ok ? null : `the relay request was not confirmed: ${asked.error}`;
+    while (!error) {
+      const before = offset;
+      const next = readFrom(d.historyPath(from.id), offset, 1024 * 1024);
+      if (next.offset < offset) { error = 'the relay history was truncated while waiting for its receipt'; break; }
+      offset = next.offset;
+      const outcome = relayOutcome(next.lines, args, 0, calls);
+      if (outcome.state === 'sent') { confirmed = true; return { ok: true, ...base, delivery_state: 'accepted', error: null }; }
+      if (outcome.state === 'failed') { error = outcome.error; break; }
+      if (d.now() >= deadline) { error = `no delivery receipt within ${Math.round((d.relayWaitMs ?? RELAY_WAIT_MS) / 1000)} s`; break; }
+      if (offset === before || offset >= d.historySize(from.id)) await d.sleep(d.pollMs ?? POLL_MS);
+    }
+    return { ok: false, ...base, delivery_state: 'unknown', error: `delivery is unknown: ${error}; the request may still run. ${inspect}. No automatic retry was made. Unresolved request: ${pending}` };
+  } catch (error) {
+    return { ok: false, ...base, delivery_state: dispatched ? 'unknown' : 'not_sent', error: `${dispatched ? 'delivery is unknown' : 'not sent'}: ${error.message}. ${dispatched ? `${inspect}. Unresolved request: ${pending}` : `Check write access to ${pending} before retrying`}` };
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+    if (confirmed || !dispatched) fs.unlinkSync(pending);
   }
 }

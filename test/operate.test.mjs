@@ -148,7 +148,7 @@ test('send delivers immediately by default, queues when asked, and reports a ref
   await withCopilot({ workspaces: sidebar(), refuse: [IDLE] }, async ({ d, app, home }) => {
     histories(d, home);
     const ok = await send(d, { session_id: WORKING, message: 'carry on', as_user: true });
-    assert.deepEqual(ok, { ok: true, status: 'accepted', session_id: WORKING, name: 'Lane w-work', message_id: 'msg-1' });
+    assert.deepEqual(ok, { ok: true, status: 'accepted', delivery_state: 'accepted', session_id: WORKING, name: 'Lane w-work', message_id: 'msg-1' });
     assert.equal(app.received.at(-1).delivery_mode, 'immediate');
     const queued = await send(d, { session_id: WORKING, message: 'after', delivery_mode: 'enqueue', as_user: true });
     assert.equal(queued.ok, true);
@@ -156,7 +156,8 @@ test('send delivers immediately by default, queues when asked, and reports a ref
     const refused = await send(d, { session_id: IDLE, message: 'hi', as_user: true });
     assert.equal(refused.ok, false);
     assert.equal(refused.status, 'failed');
-    assert.equal(refused.error, `${IDLE} is archived`);
+    assert.match(refused.error, new RegExp(`${IDLE} is archived`));
+    assert.equal(refused.delivery_state, 'unknown');
     await assert.rejects(send(d, { session_id: WORKING, message: '  ' }), (e) => e.code === 'no-message');
   });
 });
@@ -166,7 +167,9 @@ test('a message the app began to deliver but did not confirm is not called lost'
     histories(d, home);
     const r = await send(d, { session_id: WORKING, message: 'carry on', as_user: true });
     assert.equal(r.ok, false);
-    assert.match(r.error, /began delivering the message but had not confirmed it in time; read the session before sending it again/);
+    assert.equal(r.delivery_state, 'unknown');
+    assert.match(r.error, /began delivering the message but had not confirmed it in time/);
+    assert.ok(r.error.includes(`shepherd messages ${WORKING}`));
   });
 });
 

@@ -341,12 +341,18 @@ export function stuckPlan(listed: AppSessionRow[], deps: Deps, now?: number): { 
 export function resumeStuck(listed: AppSessionRow[], deps: Deps, now?: number, opts?: { send?: (id: string, text: string) => Promise<{ ok: boolean; error: string | null }> }): Promise<number>;
 
 // Agent operations over the app's socket (src/operate.mjs). Each resolves to a plain result object, or rejects with ShepherdError.
-export interface AgentOperation { ok?: boolean; error?: string | null; [key: string]: unknown }
+export interface AgentOperation {
+  ok?: boolean;
+  error?: string | null;
+  /** accepted confirms admission to the target, not execution; unknown must not be retried blindly. */
+  delivery_state?: 'accepted' | 'not_sent' | 'unknown';
+  [key: string]: unknown;
+}
 export function sessions(deps: Deps, opts?: { state?: 'busy' | 'idle' | 'waiting' | 'stuck' }): Promise<{ summary: Record<string, number>; sessions: Record<string, unknown>[] }>;
 export function session(deps: Deps, id: string): Promise<Record<string, unknown>>;
 export function messages(deps: Deps, id: string, count?: number): Promise<Record<string, unknown>>;
-export function send(deps: Deps, args: { session_id: string; message: string; delivery_mode?: 'immediate' | 'enqueue' }): Promise<AgentOperation>;
-export function create(deps: Deps, args: { name?: string; project_id?: string; session_kind?: 'chat' | 'project'; workspace_type?: 'worktree' | 'branch'; branch_name?: string; kickoff?: { prompt?: string; mode?: 'interactive' | 'plan' | 'autopilot'; model?: string; agent?: string; reasoning_effort?: string; permission_mode?: 'allow-all' | 'manual' }; }): Promise<AgentOperation>;
+export function send(deps: Deps, args: { session_id: string; message: string; delivery_mode?: 'immediate' | 'enqueue'; as_user?: boolean }): Promise<AgentOperation>;
+export function create(deps: Deps, args: { name?: string; project_id?: string; session_kind?: 'chat' | 'project'; workspace_type?: 'worktree' | 'branch'; branch_name?: string; as_user?: boolean; kickoff?: { prompt?: string; mode?: 'interactive' | 'plan' | 'autopilot'; model?: string; agent?: string; reasoning_effort?: string; permission_mode?: 'allow-all' | 'manual' }; }): Promise<AgentOperation>;
 export function answer(deps: Deps, args: { session_id: string; answer: string }): Promise<AgentOperation>;
 export function plan(deps: Deps, args: { session_id: string; approved: boolean; selected_action?: string; feedback?: string }): Promise<AgentOperation>;
 export function archiveSession(deps: Deps, args: { session_id: string; owner_asked?: boolean }): Promise<AgentOperation>;

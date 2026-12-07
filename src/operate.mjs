@@ -38,7 +38,11 @@ const reasonOf = (f) => str(f.error) ?? str(f.message) ?? str(f.reason) ?? str(f
 // settle returns 'ok', 'fail', 'wait' (keep waiting) or 'ignore' (not this request's answer).
 export async function ask(d, frame, settle, waitMs) {
   const requestId = str(frame.request_id) ?? randomUUID();
-  const verdict = (reply) => (reply.type === 'socket_error' || reply.type === 'error' ? 'fail' : settle(reply, requestId));
+  const verdict = (reply) => {
+    if (reply.type === 'socket_error') return 'fail';
+    if (reply.type === 'error') return reply.request_id && reply.request_id !== requestId ? 'ignore' : 'fail';
+    return settle(reply, requestId);
+  };
   const got = await d.exchange([{ ...frame, request_id: requestId }], { keep: (r) => verdict(r) !== 'ignore', done: (r) => /^(ok|fail)$/.test(verdict(r)), waitMs });
   const last = got.at(-1);
   if (last && verdict(last) === 'ok') return { ok: true, frame: last, error: null };
@@ -89,7 +93,10 @@ export function followSession(d, listed, value) {
 }
 
 const resolve = async (d, value) => (await resolved(d, value)).row;
-const resolved = async (d, value) => followSession(d, await rows(d), value);
+const resolved = async (d, value) => {
+  const listed = await rows(d);
+  return { ...followSession(d, listed, value), listed };
+};
 const followed = (found) => (found.from ? { followed_from: found.from, note: found.note } : {});
 
 // Who coordinates a session now, beside the app's own field (see coordinator.mjs).
@@ -210,39 +217,49 @@ export async function deliver(d, id, message, mode) {
       interim ||= reply.dispatch_may_have_started === true;
       return 'wait';
     }
-    return reply.request_id === requestId || (reply.session_id === id && /^session_(message_delivery_unknown|resume_failed)$/.test(String(reply.type))) ? 'fail' : 'ignore';
+    return reply.request_id === requestId || (!reply.request_id && reply.session_id === id && /^session_(message_delivery_unknown|resume_failed)$/.test(String(reply.type))) ? 'fail' : 'ignore';
   }, d.sendWaitMs ?? SEND_WAIT_MS);
   if (!sent.ok && [sent.error, sent.frame?.code, sent.frame?.reason, sent.frame?.error?.code].includes('history_preserved')) {
     const detail = sent.error === 'history_preserved' ? '' : `: ${sent.error}`;
-    return { ...sent, error: `the app reported history_preserved for session ${id}${detail}; delivery is unknown. Run shepherd messages ${id}, then shepherd open ${id} to inspect the conversation and the app's resume error before retrying. Confirm whether the request ran before sending it again; no automatic retry was made` };
+    return { ...sent, delivery_state: 'unknown', error: `the app reported history_preserved for session ${id}${detail}; delivery is unknown. Run shepherd messages ${id}, then shepherd open ${id} to inspect the conversation and the app's resume error before retrying. Confirm whether the request ran before sending it again; no automatic retry was made` };
   }
   const unconfirmed = !sent.ok && interim && sent.frame?.type === 'session_dispatch_state';
-  return unconfirmed ? { ...sent, error: 'the app began delivering the message but had not confirmed it in time; read the session before sending it again' } : sent;
+  return { ...sent, delivery_state: sent.ok ? 'accepted' : 'unknown', ...(!sent.ok ? { error: `${unconfirmed ? 'the app began delivering the message but had not confirmed it in time' : sent.error}; delivery is unknown. Run shepherd messages ${id} before sending it again` } : {}) };
 }
 
 const deliveryResult = (row, sent) => compact({
   ok: sent.ok, status: sent.ok ? (sent.frame?.type === 'session_message_queued' ? 'queued' : 'accepted') : 'failed', session_id: row.id, name: row.name,
-  message_id: str(sent.frame?.message_id), error: sent.error,
+  delivery_state: sent.delivery_state, message_id: str(sent.frame?.message_id), error: sent.error,
 });
 
 export const RELAYED_LABEL = '[Relayed by Ouroboros at the owner\'s request]';
 
 // A message to a session, from Ouroboros as a peer (the session sees Ouroboros' own chat as the sender). With asUser it goes in
 // as the owner's own prompt instead, which only a message the owner asked Ouroboros to relay may do, and it says so.
-async function tell(d, id, message, mode, asUser) {
+async function tell(d, id, message, mode, asUser, listed) {
   if (asUser) return deliver(d, id, `${RELAYED_LABEL}\n${message}`, mode);
-  const sent = await sendAsPeer(d, id, message, mode, { rows, create, deliver });
-  return { ok: sent.ok, frame: { type: 'peer_message_sent' }, error: sent.error, peer: sent };
+  try {
+    const sent = await sendAsPeer(d, id, message, mode, { rows: listed ? async () => listed : rows, create, deliver });
+    return { ok: sent.ok, frame: { type: 'peer_message_sent' }, delivery_state: sent.delivery_state, error: sent.error, peer: sent };
+  } catch (error) {
+    if (!(error instanceof ShepherdError) || !['sidebar-unlisted', 'no-identity'].includes(error.code)) throw error;
+    return { ok: false, delivery_state: 'not_sent', error: `not sent: ${error.code}: ${error.message}` };
+  }
 }
 
 export async function send(d, args) {
   const message = typeof args.message === 'string' ? args.message : '';
   if (!message.trim()) throw new ShepherdError({ code: 'no-message', problem: 'the message is empty', fix: 'pass --message <text>' });
-  const found = await resolved(d, args.session_id);
+  let found;
+  try { found = await resolved(d, args.session_id); }
+  catch (error) {
+    if (!(error instanceof ShepherdError) || error.code !== 'sidebar-unlisted') throw error;
+    return { ok: false, status: 'failed', delivery_state: 'not_sent', session_id: args.session_id, error: `not sent: ${error.code}: ${error.message}` };
+  }
   const row = found.row;
-  const sent = await tell(d, row.id, message, args.delivery_mode === 'enqueue' ? 'enqueue' : 'immediate', args.as_user === true);
+  const sent = await tell(d, row.id, message, args.delivery_mode === 'enqueue' ? 'enqueue' : 'immediate', args.as_user === true, found.listed);
   const result = sent.peer
-    ? compact({ ok: sent.ok, status: sent.ok ? 'sent' : 'failed', session_id: row.id, name: row.name, from: sent.peer.from, from_session_id: sent.peer.from_session_id, message: sent.peer.message, error: sent.error })
+    ? compact({ ok: sent.ok, status: sent.ok ? 'sent' : 'failed', delivery_state: sent.delivery_state, session_id: row.id, name: row.name, from: sent.peer.from, from_session_id: sent.peer.from_session_id, message: sent.peer.message, error: sent.error })
     : deliveryResult(row, sent);
   return { ...result, ...followed(found) };
 }
@@ -317,8 +334,8 @@ export async function create(d, args) {
   const mode = str(kickoff.mode) ?? (prompt ? 'autopilot' : null);
   if (mode && mode !== 'interactive') await ask(d, { type: 'set_session_mode', session_id: id, mode }, (reply) => (reply.type === 'session_mode_result' && reply.session_id === id ? 'ok' : 'ignore'), REQUEST_WAIT_MS);
   const sent = prompt ? await tell(d, id, prompt, 'immediate', args.as_user === true) : null;
-  const error = sent && !sent.ok ? `created, but the first message was not accepted: ${sent.error}` : null;
-  return compact({ ok: error === null, created: true, session_id: id, app_url: appUrl(id), kind: chat ? 'chat' : 'session', workspace_id: str(created.frame?.workspace_id), coordination: COORDINATION_NOTE, error });
+  const error = sent && !sent.ok ? `created, but the first message has delivery state ${sent.delivery_state}: ${sent.error}` : null;
+  return compact({ ok: error === null, created: true, session_id: id, app_url: appUrl(id), kind: chat ? 'chat' : 'session', workspace_id: str(created.frame?.workspace_id), coordination: COORDINATION_NOTE, delivery_state: sent?.delivery_state, error });
 }
 
 // Answers the question a session asked with ask_user. Only a question this agent heard asked can be answered: the app
