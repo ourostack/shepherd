@@ -253,8 +253,11 @@ export async function pollInbox(d, cfg, { apply = true, api, force = false } = {
   if (!me?.login) throw new ShepherdError({ code: 'inbox-token', problem: `the token for ${cfg.account} could not read its own account`, fix: 'give the token the notifications scope' });
   if (lower(me.login) !== lower(cfg.account)) throw new ShepherdError({ code: 'inbox-account', problem: `the token is ${me.login}'s, not ${cfg.account}'s`, fix: `use ${cfg.account}'s token: only that inbox is read` });
   // In full on the first poll, every FULL_EVERY_MS, in a plan or a forced poll, and after a pass that stopped short; else since the last.
-  const full = !apply || force || !state.sinceAt || !state.fullAt || now - state.fullAt >= FULL_EVERY_MS;
-  const listed = await listNotifications(api, apply && !force ? state.etag : undefined, full ? undefined : state.sinceAt, now);
+  // An ETag is sent only to the URL it came from (`etagFor`: 'full', or the since time), and never to the 30-minute refresh, which reads.
+  const refresh = !!state.sinceAt && !!state.fullAt && now - state.fullAt >= FULL_EVERY_MS;
+  const full = !apply || force || !state.sinceAt || !state.fullAt || refresh;
+  const url = full ? 'full' : state.sinceAt;
+  const listed = await listNotifications(api, apply && !force && !refresh && state.etagFor === url ? state.etag : undefined, full ? undefined : state.sinceAt, now);
   const login = { login: me.login, loginAt: trusted ? state.loginAt : now };
   let nextAt = now + Math.max(MIN_POLL_SECONDS, listed.pollSeconds) * 1000;
   nextAt = afterFloor(api, nextAt);
@@ -267,22 +270,19 @@ export async function pollInbox(d, cfg, { apply = true, api, force = false } = {
   // A since listing holds only what changed: the threads kept before stay kept, and their verdicts with them, unless listed again.
   const listedIds = new Set(listed.items.map((n) => String(n.id)));
   const nextCache = full ? {} : Object.fromEntries(Object.entries(cache).filter(([k]) => !listedIds.has(k.split(':')[0])));
-  // The repositories of the threads kept for a person that this listing may not show ('*' for a verdict that predates its repository).
-  const keptRepos = full ? new Set() : new Set(Object.values(nextCache).map((v) => v.repo ?? '*'));
   const done = [];
   const kept = [];
   let paused = false;
   // A repository whose unread threads are all workflow-run results (a person wrote none of them) is cleared with one call, not one per thread.
-  // A since listing shows only its changed threads, so a repository with a thread kept for a person is never cleared from one.
+  // Only from a whole full listing, which shows every unread thread (a since or cut one doesn't), and only up to that repository's own
+  // newest thread: the call marks read everything in it up to then.
   const bulk = new Set();
-  if (apply && api.readRepo) {
+  if (apply && api.readRepo && full && !listed.cut) {
     const byRepo = new Map();
     for (const n of listed.items) { const k = n.repository?.full_name; if (k) byRepo.set(k, [...(byRepo.get(k) ?? []), n]); }
-    const newest = Math.max(...listed.items.map((n) => Date.parse(n.updated_at) || 0), 0);
     for (const [repo, items] of byRepo) {
       if (items.length < BULK_MIN || !items.every((n) => n.reason === 'ci_activity' && RUN_SUBJECTS.includes(n.subject?.type))) continue;
-      if (keptRepos.has(repo) || keptRepos.has('*')) continue;
-      if (await api.readRepo(repo, new Date(Math.max(newest, ...items.map((n) => Date.parse(n.updated_at) || 0))).toISOString()).catch(() => false)) for (const n of items) bulk.add(n.id);
+      if (await api.readRepo(repo, new Date(Math.max(...items.map((n) => Date.parse(n.updated_at) || 0))).toISOString()).catch(() => false)) for (const n of items) bulk.add(n.id);
     }
   }
   for (const n of listed.items) {
@@ -306,16 +306,17 @@ export async function pollInbox(d, cfg, { apply = true, api, force = false } = {
       if (apply) appendLog(d, { at: new Date(now).toISOString(), ...row, rule: verdict.rule, why: verdict.why });
     } else {
       kept.push({ ...row, rule: verdict.rule, why: verdict.why });
-      nextCache[key] = { ...verdict, repo: row.repo };
+      nextCache[key] = verdict;
     }
   }
   if (apply) {
     nextAt = afterFloor(api, nextAt);
     // A pass that stopped short (the quota floor, or past MAX_PAGES) left threads unread that a since listing wouldn't show: the
-    // next lists in full. `since` moves only with a full listing, so the since listing's URL, and its ETag, hold until then.
-    const short = paused || listed.cut;
-    const since = short ? {} : { etag: listed.etag, sinceAt: full ? new Date(listed.at - SINCE_OVERLAP_MS).toISOString() : state.sinceAt, fullAt: full ? now : state.fullAt };
-    writeJson(stateFile(d), { ...login, nextAt, pollSeconds: listed.pollSeconds, kept: nextCache, ...since });
+    // next lists in full. One cut by MAX_PAGES keeps its ETag, so an inbox that big and unchanged is still a 304. `since` moves only
+    // with a full listing, so the since listing's URL, and its ETag, hold until then.
+    const etag = paused ? {} : { etag: listed.etag, etagFor: url };
+    const since = paused || listed.cut ? {} : { sinceAt: full ? new Date(listed.at - SINCE_OVERLAP_MS).toISOString() : state.sinceAt, fullAt: full ? now : state.fullAt };
+    writeJson(stateFile(d), { ...login, nextAt, pollSeconds: listed.pollSeconds, kept: nextCache, ...etag, ...since });
     recordCounts(d, now, done, full ? kept : null);
   }
   return { account: cfg.account, listed: listed.items.length, full, done, kept };
@@ -332,7 +333,9 @@ function recordCounts(d, now, done, kept) {
     today.byReason[x.reason] = (today.byReason[x.reason] ?? 0) + 1;
     today.byRule[x.rule] = (today.byRule[x.rule] ?? 0) + 1;
   }
+  // A since listing sees only what changed: the count stays the last full listing's, carried into a new day.
   if (kept) today.keptNow = kept.length;
+  else if (today.keptNow === undefined) today.keptNow = Object.entries(all.days).sort().reverse().find(([, v]) => v.keptNow !== undefined)?.[1].keptNow ?? 0;
   today.updatedAt = new Date(now).toISOString();
   const days = Object.fromEntries(Object.entries({ ...all.days, [day]: today }).sort().slice(-14));
   writeJson(countsFile(d), { days });
