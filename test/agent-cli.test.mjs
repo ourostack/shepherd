@@ -66,8 +66,8 @@ const json = (r) => JSON.parse(r.stdout);
 test('toolArgs reads flags into the tool argument names, and kickoff flags into kickoff', () => {
   const p = toolArgs('send', { id: IDLE, message: 'hi', delivery: 'enqueue' });
   assert.deepEqual(p, { session_id: IDLE, message: 'hi', delivery_mode: 'enqueue' });
-  const c = toolArgs('create', { project: 'Shepherd', prompt: 'go', mode: 'plan', branch: 'feature-x' });
-  assert.deepEqual(c, { project_id: 'Shepherd', branch_name: 'feature-x', kickoff: { prompt: 'go', mode: 'plan' } });
+  const c = toolArgs('create', { project: 'Shepherd', prompt: 'go', mode: 'plan', branch: 'feature-x', 'context-tier': 'long_context' });
+  assert.deepEqual(c, { project_id: 'Shepherd', branch_name: 'feature-x', kickoff: { prompt: 'go', mode: 'plan', context_tier: 'long_context' } });
   assert.equal(toolArgs('plan', { id: IDLE, approved: 'false' }).approved, false);
 });
 

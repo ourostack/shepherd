@@ -33,7 +33,7 @@ async function withCopilot({ workspaces = [], chats = [], projects = [], refuse 
   const state = path.join(root, 'state');
   const base = copilotReplies({ workspaces, chats, projects, refuse });
   const app = await startFakeApp(home, { reply: (m) => (reply?.(m) ?? base(m)) });
-  const d = { ...deps({ copilotHome: home, state }), sendWaitMs: 1500 };
+  const d = { ...deps({ copilotHome: home, state }), createConfigFile: path.join(root, 'create.json'), sendWaitMs: 1500 };
   try { return await fn({ d, app, home, state, root }); } finally {
     await app.close();
     fs.rmSync(root, { recursive: true, force: true });
@@ -214,7 +214,7 @@ test('create with a first message and no mode runs the session in autopilot; an 
 test('create makes a project session in a worktree, finding the repository by name, and forwards kickoff options to create_session', async () => {
   const projects = [{ id: 'proj-1', name: 'Shepherd' }];
   await withCopilot({ workspaces: sidebar(), projects }, async ({ d, app }) => {
-    const r = await create(d, { project_id: 'Shepherd', name: 'Lane', workspace_type: 'worktree', as_user: true, kickoff: { prompt: 'Go', permission_mode: 'allow-all', model: 'claude-opus-5.5', agent: 'worker', reasoning_effort: 'high' } });
+    const r = await create(d, { project_id: 'Shepherd', name: 'Lane', workspace_type: 'worktree', as_user: true, kickoff: { prompt: 'Go', permission_mode: 'allow-all', model: 'claude-opus-5.5', agent: 'worker', reasoning_effort: 'high', context_tier: 'long_context' } });
     assert.equal(r.ok, true, r.error);
     assert.equal(r.session_id, WORKSPACE_SESSION);
     assert.equal(r.kind, 'session');
@@ -223,15 +223,56 @@ test('create makes a project session in a worktree, finding the repository by na
     assert.equal(make.repository_id, 'proj-1');
     assert.equal(make.project_id, undefined);
     assert.equal(make.name, 'Lane');
+    assert.equal(make.kickoff_context_tier, 'long_context');
     assert.match(make.branch_name, /^shepherd-[0-9a-f]{8}$/);
     const open = app.received.find((m) => m.type === 'create_session' && m.workspace_id);
     assert.equal(open.cwd, '/work/new-lane');
     assert.equal(open.model, 'claude-opus-5.5');
     assert.equal(open.agent, 'worker');
     assert.equal(open.reasoning_effort, 'high');
+    assert.equal(open.context_tier, 'long_context');
     assert.equal(open.permission_mode, 'allow-all');
     assert.equal(app.received.find((m) => m.type === 'rename_session')?.title, 'Lane');
     assert.equal(app.received.find((m) => m.type === 'send_message').delivery_mode, 'immediate');
+  });
+});
+
+test('create applies defaults from create.json (falling back to settings.json) without leaking effort or context tier onto another explicit model', async () => {
+  const projects = [{ id: 'proj-1', name: 'Shepherd' }];
+  await withCopilot({ workspaces: sidebar(), projects }, async ({ d, app, root }) => {
+    fs.writeFileSync(path.join(root, 'create.json'), JSON.stringify({ model: 'gemini-4-neon', reasoning_effort: 'xhigh', context_tier: 'long_context' }));
+    await create(d, { project_id: 'Shepherd', name: 'Default lane', as_user: true, kickoff: { prompt: 'Go' } });
+    const make = app.received.find((m) => m.type === 'create_worktree_workspace');
+    assert.equal(make.kickoff_model, 'gemini-4-neon');
+    assert.equal(make.kickoff_reasoning_effort, 'xhigh');
+    assert.equal(make.kickoff_context_tier, 'long_context');
+    const open = app.received.find((m) => m.type === 'create_session' && m.workspace_id);
+    assert.equal(open.model, 'gemini-4-neon');
+    assert.equal(open.reasoning_effort, 'xhigh');
+    assert.equal(open.context_tier, 'long_context');
+
+    app.received.length = 0;
+    await create(d, { project_id: 'Shepherd', name: 'Other model', as_user: true, kickoff: { prompt: 'Go', model: 'claude-opus-5.5' } });
+    const otherOpen = app.received.find((m) => m.type === 'create_session' && m.workspace_id);
+    assert.equal(otherOpen.model, 'claude-opus-5.5');
+    assert.equal(otherOpen.reasoning_effort, undefined);
+    assert.equal(otherOpen.context_tier, undefined);
+
+    app.received.length = 0;
+    await create(d, { project_id: 'Shepherd', name: 'Same model', as_user: true, kickoff: { prompt: 'Go', model: 'gemini-4-neon', reasoning_effort: 'medium' } });
+    const sameOpen = app.received.find((m) => m.type === 'create_session' && m.workspace_id);
+    assert.equal(sameOpen.model, 'gemini-4-neon');
+    assert.equal(sameOpen.reasoning_effort, 'medium');
+    assert.equal(sameOpen.context_tier, 'long_context');
+  });
+
+  await withCopilot({ workspaces: sidebar(), projects }, async ({ d, app, home }) => {
+    fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ model: 'gemini-4-neon', effortLevel: 'xhigh', contextTier: 'long_context' }));
+    await create(d, { name: 'Chat', session_kind: 'chat', as_user: true, kickoff: { prompt: 'Go' } });
+    const open = app.received.find((m) => m.type === 'create_session');
+    assert.equal(open.model, 'gemini-4-neon');
+    assert.equal(open.reasoning_effort, 'xhigh');
+    assert.equal(open.context_tier, 'long_context');
   });
 });
 

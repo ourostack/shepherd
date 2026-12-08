@@ -5,13 +5,14 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { ShepherdError } from './error.mjs';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
 import { claimants, readLineage, readSuccessions, refreshSuccessions, successorOf } from './handoff.mjs';
 import { messagesIn, readTail, TAIL_BYTES } from './history.mjs';
 import { restoreHistory } from './compress.mjs';
 import { readOversize } from './size-watch.mjs';
-import { addProbe, drainTargets, logArchive, readPending, readProbes, removeProbe } from './store.mjs';
+import { addProbe, drainTargets, logArchive, readJson, readPending, readProbes, removeProbe } from './store.mjs';
 import { archive } from './socket.mjs';
 import { sendAsPeer } from './peer.mjs';
 import { rows } from './rows.mjs';
@@ -284,6 +285,25 @@ async function projectTarget(d, value) {
   return { id: found.id, key };
 }
 
+// Default model settings for `shepherd create`: ~/.config/shepherd/create.json (or SHEPHERD_CREATE_CONFIG), falling back to
+// <copilotHome>/settings.json when create.json sets no model.
+export const createFile = (env = process.env, home = os.homedir()) => env.SHEPHERD_CREATE_CONFIG || path.join(home, '.config', 'shepherd', 'create.json');
+
+export function createConfig(d = {}, { env = process.env, home = d.home ?? os.homedir() } = {}) {
+  const file = d.createConfigFile ?? createFile(env, home);
+  const raw = readJson(file, null);
+  if (isRecord(raw) && str(raw.model)) {
+    return { model: str(raw.model), reasoning_effort: str(raw.reasoning_effort), context_tier: str(raw.context_tier) };
+  }
+  if (d.copilotHome) {
+    const settings = readJson(path.join(d.copilotHome, 'settings.json'), null);
+    if (isRecord(settings) && str(settings.model)) {
+      return { model: str(settings.model), reasoning_effort: str(settings.effortLevel), context_tier: str(settings.contextTier) };
+    }
+  }
+  return { model: null, reasoning_effort: null, context_tier: null };
+}
+
 // Starts a session: a project session in its own worktree (or on the project's checkout), or a standalone chat. Records it as
 // created here, so this agent may archive it.
 export async function create(d, args) {
@@ -295,10 +315,18 @@ export async function create(d, args) {
   const chat = args.session_kind === 'chat' || (!project && args.session_kind === undefined);
   if (!chat && !project) throw new ShepherdError({ code: 'no-project', problem: 'a session needs a project (its id or name; shepherd sessions shows project_id on its sessions)', fix: 'pass --project <id or name>, or --session-kind chat for a standalone chat' });
   const settleCreate = (reply, requestId) => (reply.request_id === requestId ? (reply.type === 'session_created' ? 'ok' : 'fail') : 'ignore');
+  const defaults = createConfig(d);
+  const explicitModel = str(kickoff.model);
+  const model = explicitModel ?? defaults.model;
+  // Effort and context tier belong to the model they were chosen for, so never attach them to a different caller-specified model.
+  const useDefaultExtras = defaults.model !== null && (!explicitModel || explicitModel === defaults.model);
+  const reasoningEffort = str(kickoff.reasoning_effort) ?? (useDefaultExtras ? defaults.reasoning_effort : null);
+  const contextTier = str(kickoff.context_tier) ?? (useDefaultExtras ? defaults.context_tier : null);
   const sessionOpts = {
-    ...(str(kickoff.model) ? { model: str(kickoff.model) } : {}),
+    ...(model ? { model } : {}),
     ...(str(kickoff.agent) ? { agent: str(kickoff.agent) } : {}),
-    ...(str(kickoff.reasoning_effort) ? { reasoning_effort: str(kickoff.reasoning_effort) } : {}),
+    ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+    ...(contextTier ? { context_tier: contextTier } : {}),
   };
   let created;
   if (chat) {
@@ -314,8 +342,9 @@ export async function create(d, args) {
       type: worktree ? 'create_worktree_workspace' : 'create_branch_workspace', [target.key]: target.id,
       ...(worktree ? { branch_name: str(args.branch_name) ?? `shepherd-${randomUUID().slice(0, 8)}`, checkout_existing_branch: false } : (str(args.branch_name) ? { branch: str(args.branch_name) } : {})),
       ...(name ? { name } : {}), kickoff_permission_mode: permissionMode,
-      ...(str(kickoff.model) ? { kickoff_model: str(kickoff.model) } : {}), ...(str(kickoff.agent) ? { kickoff_agent: str(kickoff.agent) } : {}),
-      ...(str(kickoff.reasoning_effort) ? { kickoff_reasoning_effort: str(kickoff.reasoning_effort) } : {}),
+      ...(model ? { kickoff_model: model } : {}), ...(str(kickoff.agent) ? { kickoff_agent: str(kickoff.agent) } : {}),
+      ...(reasoningEffort ? { kickoff_reasoning_effort: reasoningEffort } : {}),
+      ...(contextTier ? { kickoff_context_tier: contextTier } : {}),
     }, (reply, requestId) => (reply.request_id === requestId ? (reply.type === 'workspace_created' ? 'ok' : reply.type === 'workspace_changed' ? 'wait' : 'fail') : reply.type === 'session_creation_failed' ? 'fail' : 'ignore'), CREATE_WAIT_MS);
     // The app opens a workspace's session only for its own window, so this client opens it.
     if (created.ok) {
