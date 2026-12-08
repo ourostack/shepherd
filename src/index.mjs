@@ -9,7 +9,7 @@ export { renderSidebar, sidebarConfig, sidebarFile, sidebarPlan, tidy as sidebar
 export { rows } from './rows.mjs';
 export { SERVED_VERBS, heldExchange, readViaWatch, servePath, startReadServer } from './serve.mjs';
 export { applyFrame, listenPrompts } from './prompts.mjs';
-export { SESSION_STATES, answer, archiveSession, automation, automationOf, create, deliver, findSession, messages, plan, readMessages, runOperation, runWorkflow, send, session, sessions, show, workflows } from './operate.mjs';
+export { SESSION_STATES, answer, archiveSession, automation, automationOf, create, createConfig, createFile, deliver, findSession, messages, plan, readMessages, runOperation, runWorkflow, send, session, sessions, show, workflows } from './operate.mjs';
 export { retireConfig, retireDeps, retireFile, retireSessions, watchRetire } from './retire.mjs';
 export { noticeOversizedSessions, whereItLeftOff } from './size-watch.mjs';
 export { UNANSWERED, planWakes, readWakeStates, runDueWakes, runWakeRunners, runnerDeps, unansweredWakes, wakeStatusLines, wakesConfig, wakesFile } from './wakes.mjs';

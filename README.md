@@ -72,7 +72,7 @@ Each verb below takes its arguments as flags, or as one JSON object on stdin wit
 | `session <id>` | | one session, as in `sessions` |
 | `messages <id>` | `[--count n]` (default 6) | `{ session_id, name, state, messages: [{ at, role, text }], coverage, … }`, oldest first |
 | `send <id>` | `--message <text> [--delivery immediate\|enqueue] [--as-user]` | `{ ok, status: sent\|accepted\|queued\|failed, delivery_state: accepted\|not_sent\|unknown, session_id, name?, message_id?, error? }` |
-| `create` | `[--project <id\|name> \| --session-kind chat] [--name] [--workspace-type worktree\|branch] [--branch] [--prompt] [--mode] [--model] [--agent] [--reasoning-effort] [--permission-mode] [--as-user]` | `{ ok, created, session_id, app_url, kind, workspace_id?, delivery_state?, error? }` |
+| `create` | `[--project <id\|name> \| --session-kind chat] [--name] [--workspace-type worktree\|branch] [--branch] [--prompt] [--mode] [--model] [--agent] [--reasoning-effort] [--context-tier] [--permission-mode] [--as-user]` | `{ ok, created, session_id, app_url, kind, workspace_id?, delivery_state?, error? }` |
 | `answer <id>` | `--answer <text>` | `{ ok, session_id, error? }`; only a question the watch heard |
 | `plan <id>` | `--approved true\|false [--action] [--feedback]` | `{ ok, approved, session_id, feedback_sent?, error? }`; only a plan the watch heard |
 | `archive <id>` | `[--owner-asked]` | `{ ok, session_id, error? }`; only a session this agent created, or with `--owner-asked`, one the owner asked for, or a handed-off oversize one |
@@ -81,7 +81,7 @@ Each verb below takes its arguments as flags, or as one JSON object on stdin wit
 | `run-workflow <id>` | | `{ ok, run?, error? }` |
 | `open <id>` | | `{ ok, session_id, app_url, error? }` |
 
-`create` records the sessions it makes, which is what lets `archive` take them without `--owner-asked`. The questions and plans that `answer` and `plan` act on are heard by the resident `watch --every`, which keeps one observer connection open; without it, `answer` and `plan` refuse. Replies to a session come back through `messages` and `session`, not pushed to the caller. The CLI archive keeps the history uncompressed.
+`create` records the sessions it makes, which is what lets `archive` take them without `--owner-asked`. When `--model` is omitted, `create` reads defaults (`model`, `reasoning_effort`, `context_tier`) from `~/.config/shepherd/create.json` (`SHEPHERD_CREATE_CONFIG` overrides the path), falling back to `<copilotHome>/settings.json` (`model`, `effortLevel`, `contextTier`). Default effort and context tier apply only when the default model is used, never onto a different caller-specified `--model`. The questions and plans that `answer` and `plan` act on are heard by the resident `watch --every`, which keeps one observer connection open; without it, `answer` and `plan` refuse. Replies to a session come back through `messages` and `session`, not pushed to the caller. The CLI archive keeps the history uncompressed.
 
 If a send reports `history_preserved`, delivery is unknown: Shepherd does not retry or replace the relay session. The error names the affected session (Ouroboros' own session for a peer relay), with `shepherd messages <id>` and `shepherd open <id>` to inspect its conversation and the app's resume error. Check whether the request ran before sending it again. This app error is separate from Shepherd's `restore-history`, which only uncompresses a local history file.
 

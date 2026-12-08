@@ -19,9 +19,9 @@ const TYPES = {
   interval: ENUM(['once', 'minutes', 'daily', 'weekly', 'cron']), run_at: { kind: 'string' }, every_minutes: { kind: 'number' }, schedule_hour: { kind: 'number' },
   schedule_minute: { kind: 'number' }, schedule_day: { kind: 'number' }, cron_expression: { kind: 'string' },
   'kickoff.prompt': { kind: 'string' }, 'kickoff.mode': ENUM(['interactive', 'plan', 'autopilot']), 'kickoff.model': { kind: 'string' }, 'kickoff.agent': { kind: 'string' },
-  'kickoff.reasoning_effort': { kind: 'string' }, 'kickoff.permission_mode': ENUM(['allow-all', 'manual']),
+  'kickoff.reasoning_effort': { kind: 'string' }, 'kickoff.context_tier': { kind: 'string' }, 'kickoff.permission_mode': ENUM(['allow-all', 'manual']),
 };
-const KICKOFF_KEYS = ['prompt', 'mode', 'model', 'agent', 'reasoning_effort', 'permission_mode'];
+const KICKOFF_KEYS = ['prompt', 'mode', 'model', 'agent', 'reasoning_effort', 'context_tier', 'permission_mode'];
 const AS_USER = ['as-user', 'as_user', "Send the owner's own relayed words, labelled, as a user prompt instead of a peer message."];
 const AUDIENCE = 'the session it names and whoever reads it in the app';
 const NAME = ['name', 'name', 'The title.'];
@@ -38,7 +38,7 @@ export const AGENT_VERBS = {
   },
   create: {
     summary: 'Make a session on a project (or a chat), optionally with a kickoff prompt.',
-    options: [['project', 'project_id', 'The project, by id or name.'], ['session-kind', 'session_kind', 'chat, for a session with no project.'], NAME, ['workspace-type', 'workspace_type', 'worktree or branch.'], ['branch', 'branch_name', 'The branch to work on.'], ['prompt', 'kickoff.prompt', 'The first prompt.'], ['mode', 'kickoff.mode', 'How the session runs its first prompt (default autopilot when there is a prompt).'], ['model', 'kickoff.model', 'The model.'], ['agent', 'kickoff.agent', 'The agent.'], ['reasoning-effort', 'kickoff.reasoning_effort', 'The reasoning effort.'], ['permission-mode', 'kickoff.permission_mode', 'allow-all or manual.']],
+    options: [['project', 'project_id', 'The project, by id or name.'], ['session-kind', 'session_kind', 'chat, for a session with no project.'], NAME, ['workspace-type', 'workspace_type', 'worktree or branch.'], ['branch', 'branch_name', 'The branch to work on.'], ['prompt', 'kickoff.prompt', 'The first prompt.'], ['mode', 'kickoff.mode', 'How the session runs its first prompt (default autopilot when there is a prompt).'], ['model', 'kickoff.model', 'The model.'], ['agent', 'kickoff.agent', 'The agent.'], ['reasoning-effort', 'kickoff.reasoning_effort', 'The reasoning effort.'], ['context-tier', 'kickoff.context_tier', 'The context window tier (for example, default or long_context).'], ['permission-mode', 'kickoff.permission_mode', 'allow-all or manual.']],
     switches: [AS_USER],
   },
   answer: { summary: 'Answer a question this watch heard the session ask.', positional: 'session_id', options: [['answer', 'answer', 'The answer.']] },
