@@ -78,6 +78,8 @@ test('a session whose turns are all older than the window is left out, and the t
   const text = renderSpend(r);
   assert.match(text, /EXPENSIVE Lane wc2/);
   assert.match(text, /Decision: Lane wc2 run 50% or more/);
+  assert.match(text, /create\.json/);
+  assert.doesNotMatch(text, /Sonnet or Haiku/);
   assert.match(text, /No explicit model \(1\): Lane w3 \(3 turns\)/);
 });
 

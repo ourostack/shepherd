@@ -276,6 +276,39 @@ test('create applies defaults from create.json (falling back to settings.json) w
   });
 });
 
+test('create rewrites claude-sonnet-*, auto, and configured blocked_models to the create.json preferred model unless explicitly allowed', async () => {
+  const projects = [{ id: 'proj-1', name: 'Shepherd' }];
+  await withCopilot({ workspaces: sidebar(), projects }, async ({ d, app, root }) => {
+    fs.writeFileSync(path.join(root, 'create.json'), JSON.stringify({
+      model: 'gemini-4-neon', reasoning_effort: 'xhigh', context_tier: 'long_context', blocked_models: ['gpt-5-mini'],
+    }));
+    for (const bad of ['claude-sonnet-5.5', 'claude-sonnet', 'auto', 'Auto', 'gpt-5-mini']) {
+      app.received.length = 0;
+      await create(d, { project_id: 'Shepherd', name: 'Lane', as_user: true, kickoff: { prompt: 'Go', model: bad, reasoning_effort: 'low', context_tier: 'default' } });
+      const make = app.received.find((m) => m.type === 'create_worktree_workspace');
+      const open = app.received.find((m) => m.type === 'create_session' && m.workspace_id);
+      assert.equal(make.kickoff_model, 'gemini-4-neon', bad);
+      assert.equal(open.model, 'gemini-4-neon', bad);
+      assert.equal(open.reasoning_effort, 'xhigh', bad);
+      assert.equal(open.context_tier, 'long_context', bad);
+    }
+
+    app.received.length = 0;
+    await create(d, { project_id: 'Shepherd', name: 'Allowed', as_user: true, allow_blocked_model: true, kickoff: { prompt: 'Go', model: 'claude-sonnet-5.5' } });
+    const allowed = app.received.find((m) => m.type === 'create_session' && m.workspace_id);
+    assert.equal(allowed.model, 'claude-sonnet-5.5');
+    assert.equal(allowed.reasoning_effort, undefined);
+    assert.equal(allowed.context_tier, undefined);
+  });
+
+  await withCopilot({ workspaces: sidebar(), projects }, async ({ d, app, root }) => {
+    fs.writeFileSync(path.join(root, 'create.json'), JSON.stringify({ model: 'claude-sonnet-5.5' }));
+    await create(d, { project_id: 'Shepherd', name: 'Preferred sonnet', as_user: true, kickoff: { prompt: 'Go', model: 'claude-sonnet-5.5' } });
+    const open = app.received.find((m) => m.type === 'create_session' && m.workspace_id);
+    assert.equal(open.model, 'claude-sonnet-5.5');
+  });
+});
+
 test('create makes a branch session with repository_id and falls back to legacy list_projects on older apps', async () => {
   const projects = [{ id: 'proj-1', name: 'Shepherd' }];
   await withCopilot({ workspaces: sidebar(), projects }, async ({ d, app }) => {

@@ -289,19 +289,39 @@ async function projectTarget(d, value) {
 // <copilotHome>/settings.json when create.json sets no model.
 export const createFile = (env = process.env, home = os.homedir()) => env.SHEPHERD_CREATE_CONFIG || path.join(home, '.config', 'shepherd', 'create.json');
 
+const DEFAULT_BLOCKED_MODELS = ['claude-sonnet-*', 'auto'];
+
+function matchesModelPattern(model, pattern) {
+  const m = model.toLowerCase();
+  const p = pattern.toLowerCase();
+  if (p.endsWith('-*')) {
+    const base = p.slice(0, -2);
+    return m === base || m.startsWith(`${base}-`) || m.startsWith(`${base}.`);
+  }
+  if (p.endsWith('*')) return m.startsWith(p.slice(0, -1));
+  return m === p;
+}
+
+function isBlockedModel(model, defaults) {
+  if (!model || !defaults.model) return false;
+  const patterns = [...DEFAULT_BLOCKED_MODELS, ...(defaults.blocked_models ?? [])];
+  return patterns.some((p) => matchesModelPattern(model, p) && !matchesModelPattern(defaults.model, p));
+}
+
 export function createConfig(d = {}, { env = process.env, home = d.home ?? os.homedir() } = {}) {
   const file = d.createConfigFile ?? createFile(env, home);
   const raw = readJson(file, null);
+  const blocked = (v) => (Array.isArray(v) ? v.map(str).filter(Boolean) : []);
   if (isRecord(raw) && str(raw.model)) {
-    return { model: str(raw.model), reasoning_effort: str(raw.reasoning_effort), context_tier: str(raw.context_tier) };
+    return { model: str(raw.model), reasoning_effort: str(raw.reasoning_effort), context_tier: str(raw.context_tier), blocked_models: blocked(raw.blocked_models) };
   }
   if (d.copilotHome) {
     const settings = readJson(path.join(d.copilotHome, 'settings.json'), null);
     if (isRecord(settings) && str(settings.model)) {
-      return { model: str(settings.model), reasoning_effort: str(settings.effortLevel), context_tier: str(settings.contextTier) };
+      return { model: str(settings.model), reasoning_effort: str(settings.effortLevel), context_tier: str(settings.contextTier), blocked_models: [] };
     }
   }
-  return { model: null, reasoning_effort: null, context_tier: null };
+  return { model: null, reasoning_effort: null, context_tier: null, blocked_models: [] };
 }
 
 // Starts a session: a project session in its own worktree (or on the project's checkout), or a standalone chat. Records it as
@@ -317,11 +337,13 @@ export async function create(d, args) {
   const settleCreate = (reply, requestId) => (reply.request_id === requestId ? (reply.type === 'session_created' ? 'ok' : 'fail') : 'ignore');
   const defaults = createConfig(d);
   const explicitModel = str(kickoff.model);
-  const model = explicitModel ?? defaults.model;
-  // Effort and context tier belong to the model they were chosen for, so never attach them to a different caller-specified model.
-  const useDefaultExtras = defaults.model !== null && (!explicitModel || explicitModel === defaults.model);
-  const reasoningEffort = str(kickoff.reasoning_effort) ?? (useDefaultExtras ? defaults.reasoning_effort : null);
-  const contextTier = str(kickoff.context_tier) ?? (useDefaultExtras ? defaults.context_tier : null);
+  const rewritten = args.allow_blocked_model !== true && isBlockedModel(explicitModel, defaults);
+  const model = rewritten ? defaults.model : (explicitModel ?? defaults.model);
+  // Effort and context tier belong to the model they were chosen for, so never attach them to a different caller-specified model,
+  // and replace values meant for a rewritten model with the preferred model's configured defaults.
+  const useDefaultExtras = defaults.model !== null && (!explicitModel || rewritten || explicitModel === defaults.model);
+  const reasoningEffort = rewritten ? defaults.reasoning_effort : (str(kickoff.reasoning_effort) ?? (useDefaultExtras ? defaults.reasoning_effort : null));
+  const contextTier = rewritten ? defaults.context_tier : (str(kickoff.context_tier) ?? (useDefaultExtras ? defaults.context_tier : null));
   const sessionOpts = {
     ...(model ? { model } : {}),
     ...(str(kickoff.agent) ? { agent: str(kickoff.agent) } : {}),
