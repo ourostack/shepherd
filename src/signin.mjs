@@ -107,7 +107,8 @@ const refuse = (problem, fix) => new ShepherdError({ code: 'signin-item', proble
 const EVIDENCE_FIX = 'shepherd signin queue ... --evidence-command "<the command you ran>" --evidence-output "<what it printed when it failed>" (run it now, within the last day, and give the real output)';
 
 // Queues one item and returns it. A repeat of an open item (the same key, else the same tool asking for the same thing) is merged into
-// it: the open item comes back with merged: true and nothing new is recorded. The resume command is stored exactly as given; only the
+// it: the open item comes back with merged: true. A keyed repeat replaces the open item's words, resume command and evidence, so an
+// asker can correct its ask without a duplicate; an unkeyed repeat records nothing new. The resume command is stored exactly as given; only the
 // owner-facing what and why are flattened. `forWhom` names someone other than the owner; that item is recorded but never goes in the owner's batch.
 // `evidence` is { command, output, at }: the failing command, what it printed and when it ran (now when omitted); without it the ask is refused.
 export function queue(d, { what, why, resume, tool, key, forWhom, scope, evidence, expires }) {
@@ -130,6 +131,12 @@ export function queue(d, { what, why, resume, tool, key, forWhom, scope, evidenc
   sweep(d);
   const q = read(d);
   const open = q.items.find((i) => !i.doneAt && (extra.key ? i.key === extra.key : !i.key && i.tool === clean.tool && i.what === clean.what));
+  if (open && extra.key) {
+    // A keyed repeat is the asker's current word on that ask: it corrects the open item in place, keeping its id and first time.
+    const corrected = { ...item, id: open.id, at: open.at };
+    write(d, { ...q, items: q.items.map((i) => (i === open ? corrected : i)) });
+    return { ...corrected, merged: true };
+  }
   if (open) return { ...open, merged: true };
   write(d, { ...q, items: [...q.items, item] });
   return item;
