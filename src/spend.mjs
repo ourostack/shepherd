@@ -131,7 +131,7 @@ export function renderSpend(r) {
       out.push(`  ${s.explicit ? '' : '(no explicit model) '}${s.name}${s.archived ? ' [archived]' : ''}: ${mix(s.week)}; ${s.week.weight} weight; today ${s.today.turns} turns`);
     }
   }
-  if (r.flagged.length) out.push('', `Decision: ${r.flagged.join(', ')} run ${Math.round(EXPENSIVE_SHARE * 100)}% or more of their lane turns on Opus-class models; move the lanes to Sonnet or Haiku, or name the model in the lane's kickoff.`);
+  if (r.flagged.length) out.push('', `Decision: ${r.flagged.join(', ')} run ${Math.round(EXPENSIVE_SHARE * 100)}% or more of their lane turns on Opus-class models; configure the preferred model in ~/.config/shepherd/create.json, or name a cheaper model in the lane's kickoff.`);
   if (r.noModel.length) out.push('', `No explicit model (${r.noModel.length}): ${r.noModel.map((s) => `${s.name} (${s.turns} turns)`).join('; ')}`);
   return out.join('\n');
 }
