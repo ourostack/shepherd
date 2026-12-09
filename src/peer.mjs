@@ -77,6 +77,26 @@ function toolFailure(result) {
   return null;
 }
 
+const SETTLE_SCAN_BYTES = 8 * 1024 * 1024;
+
+// Whether an earlier unconfirmed request can no longer run: its call has since ended (sent or refused), or the relay session shut
+// down before the request ever reached it, which drops the app's pending queue. Anything less certain stays unresolved.
+export function settledRequest(d, relayId, previous) {
+  const since = Date.parse(previous?.since);
+  if (!Number.isFinite(since) || !Number.isInteger(previous.offset)) return false;
+  const read = readFrom(d.historyPath(relayId), previous.offset, SETTLE_SCAN_BYTES);
+  if (read.offset < previous.offset) return false;
+  if (isRecord(previous.args) && relayOutcome(read.lines, previous.args, since).state !== 'pending') return true;
+  for (const line of read.lines) {
+    let e;
+    try { e = JSON.parse(line); } catch { continue; }
+    if (!isRecord(e) || e.agentId !== undefined) continue;
+    if (e.type === 'user.message' && String(e.data?.content ?? '').startsWith('Relay request.')) return false;
+    if (e.type === 'session.shutdown' && Date.parse(e.timestamp) >= since) return true;
+  }
+  return false;
+}
+
 // Sends `message` to session `id` as a peer message from Ouroboros. Resolves { ok, from, from_session_id, message, error }.
 export async function sendAsPeer(d, id, message, mode, { rows, create, deliver }) {
   const from = await identity(d, { rows, create });
@@ -90,9 +110,24 @@ export async function sendAsPeer(d, id, message, mode, { rows, create, deliver }
   const inspect = `Run shepherd messages ${from.id} and shepherd messages ${id}, then shepherd open ${from.id} to check whether the request ran before retrying`;
   // An unconfirmed request can still run later. Keep its guard across CLI exits, so another send cannot claim its receipt.
   let fd;
-  try {
+  const claim = () => {
     fs.mkdirSync(path.dirname(pending), { recursive: true });
-    fd = fs.openSync(pending, 'wx', 0o600);
+    return fs.openSync(pending, 'wx', 0o600);
+  };
+  try {
+    try {
+      fd = claim();
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      const seen = fs.readFileSync(pending, 'utf8');
+      let previous;
+      try { previous = JSON.parse(seen); } catch { throw error; }
+      if (!settledRequest(d, from.id, previous)) throw error;
+      // Another sender may have settled it and claimed the relay since: remove only the record that was judged.
+      if (fs.readFileSync(pending, 'utf8') !== seen) throw error;
+      fs.unlinkSync(pending);
+      fd = claim();
+    }
   } catch (error) {
     if (error.code === 'EEXIST') {
       const previous = readJson(pending, {});
@@ -104,7 +139,7 @@ export async function sendAsPeer(d, id, message, mode, { rows, create, deliver }
   try {
     const since = d.now();
     let offset = d.historySize(from.id);
-    fs.writeFileSync(fd, JSON.stringify({ target: id, since: new Date(since).toISOString(), offset }));
+    fs.writeFileSync(fd, JSON.stringify({ target: id, args, since: new Date(since).toISOString(), offset }));
     fs.closeSync(fd);
     fd = undefined;
     const calls = new Map();

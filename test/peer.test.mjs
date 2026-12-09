@@ -344,3 +344,40 @@ test('the identity chat is never archived, and the retire watch leaves it out', 
     assert.deepEqual(out.retire.filter((e) => e.id === CHAT_SESSION), []);
   });
 });
+
+test('an unresolved request settles itself once its call ends or the relay shut down before it arrived', async () => {
+  for (const how of ['sent', 'refused', 'shutdown']) {
+    await withPeer(async ({ d, start, end, append, operations, sends }) => {
+      const first = await sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
+      assert.equal(first.delivery_state, 'unknown');
+      if (how === 'shutdown') append('session.shutdown', {});
+      else {
+        start('late');
+        if (how === 'sent') end('late');
+        else append('tool.execution_complete', { toolCallId: 'late', success: false, error: { message: 'session is archived' } });
+      }
+      let n = 0;
+      operations.deliver = async () => { n += 1; start(`next-${n}`); end(`next-${n}`); return { ok: true }; };
+      const next = await sendAsPeer({ ...d }, TARGET, 'hello', 'immediate', operations);
+      assert.equal(next.ok, true, `${how}: ${next.error}`);
+      assert.equal(sends(), 1);
+      assert.equal(n, 1);
+    });
+  }
+});
+
+test('a request that reached the relay before it shut down, or is still running, stays unresolved', async () => {
+  for (const how of ['arrived', 'running']) {
+    await withPeer(async ({ d, start, append, operations, sends }) => {
+      await sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
+      if (how === 'arrived') {
+        append('user.message', { content: 'Relay request. Call the send_session_message tool exactly once' });
+        append('session.shutdown', {});
+      } else start('late');
+      const next = await sendAsPeer({ ...d }, TARGET, 'hello', 'immediate', operations);
+      assert.equal(next.delivery_state, 'not_sent', how);
+      assert.match(next.error, /unresolved/);
+      assert.equal(sends(), 1);
+    });
+  }
+});
