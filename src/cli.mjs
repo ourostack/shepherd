@@ -313,7 +313,7 @@ export const COMMANDS = [
       why: { type: 'string', placeholder: '<why>', description: 'queue: what is waiting on it' },
       resume: { type: 'string', placeholder: '<command>', description: 'queue: the one command that resumes the flow once it is done' },
       tool: { type: 'string', placeholder: '<tool>', description: 'queue: the tool that asked (agent by default)' },
-      key: { type: 'string', placeholder: '<key>', description: 'queue: a stable key; a repeat with the same key merges into the open item' },
+      key: { type: 'string', placeholder: '<key>', description: 'queue: a stable key; a repeat with the same key corrects the open item in place (same id)' },
       for: { type: 'string', placeholder: '<person>', description: 'queue: whose it is, when not the owner; that item is never in the owner\'s morning batch' },
       'evidence-command': { type: 'string', placeholder: '<command>', description: 'queue: the command you ran that fails without the sign-in (required)' },
       'evidence-output': { type: 'string', placeholder: '<output>', description: 'queue: what that command printed when it failed (required)' },

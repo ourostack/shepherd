@@ -108,6 +108,16 @@ test('the same tool asking again for the same thing merges, even with different 
   assert.equal(list(w.d).length, 2);
 });
 
+test('a keyed repeat corrects the open ask in place: new words, resume and evidence, same id', () => {
+  const w = world(EARLY);
+  const a = queue(w.d, { ...ITEM, key: 'npm', what: 'make a token', resume: 'rerun everything' });
+  const b = queue(w.d, { ...ITEM, key: 'npm', what: 'sign in to read the settings', resume: 'read the settings', evidence: { command: 'open settings', output: 'redirected to the sign-in page' } });
+  assert.deepEqual([b.id, b.merged, b.at], [a.id, true, a.at]);
+  const [only] = list(w.d).filter((i) => i.key === 'npm');
+  assert.equal(list(w.d).length, 1);
+  assert.deepEqual([only.what, only.resume, only.evidence.output], ['sign in to read the settings', 'read the settings', 'redirected to the sign-in page']);
+});
+
 test('an item for someone else is recorded but never goes in the owner batch', async () => {
   const w = world(MORNING);
   const o = queue(w.d, { ...ITEM, forWhom: 'the operator' });
