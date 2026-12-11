@@ -62,7 +62,12 @@ export function childrenNote(predecessor, children) {
   return `I archived "${plain(predecessor.name, 60)}" (${predecessor.id}), the session you succeed, now that you have taken over and it is idle. It coordinated ${list}. They are idle and can no longer report to it; message them by id if their work continues. The archive is reversible from the app.`;
 }
 
-// The retire duties' config from retire.json: { enabled } for the duties, { idleLanded } for the idle-and-landed archive. No file: off. A file that is not JSON is an error.
+// The retire duties' config from retire.json:
+// - `enabled`: hand-off/finished retirement and idle-giant archiving
+// - `idleLanded`: idle-and-landed archive
+// - `sizeWatch`: proactive soft rotation + over-cap size watch (defaults to `enabled` when omitted)
+// - `autoHandoff`: automatically cold-hand-off stopped over-cap sessions with no reachable coordinator
+// No file: all off. A file that is not JSON is an error.
 export const retireFile = (env = process.env, home = os.homedir()) => env.SHEPHERD_RETIRE_CONFIG || path.join(home, '.config', 'shepherd', 'retire.json');
 
 export function retireConfig(file = retireFile()) {
@@ -70,7 +75,7 @@ export function retireConfig(file = retireFile()) {
   try {
     text = fs.readFileSync(file, 'utf8');
   } catch (e) {
-    if (e.code === 'ENOENT') return { enabled: false, idleLanded: false };
+    if (e.code === 'ENOENT') return { enabled: false, idleLanded: false, sizeWatch: false, autoHandoff: false };
     throw new ShepherdError({ code: 'retire-config', problem: `${file} could not be read (${e.message})`, fix: 'check the file, or delete it to turn retire off' });
   }
   let obj;
@@ -79,7 +84,13 @@ export function retireConfig(file = retireFile()) {
   } catch (e) {
     throw new ShepherdError({ code: 'retire-config', problem: `${file} is not valid JSON (${e.message})`, fix: 'fix the file, or delete it to turn retire off' });
   }
-  return { enabled: obj?.enabled === true, idleLanded: obj?.idleLanded === true };
+  const enabled = obj?.enabled === true;
+  return {
+    enabled,
+    idleLanded: obj?.idleLanded === true,
+    sizeWatch: obj?.sizeWatch === undefined ? enabled : obj.sizeWatch === true,
+    autoHandoff: obj?.autoHandoff === true,
+  };
 }
 
 // The retire duties' deps: Shepherd's app deps, and the agent's notices (the health watch's tell).
@@ -198,9 +209,10 @@ export function census(listed, now) {
   return { total: listed.length, ...by, coordinated, orphans: listed.length - coordinated, remote, idleMemoryMb: idle * SESSION_MB };
 }
 
-// One pass of both duties over the sidebar: retire, then the size watch, as Ouroboros orders them. A failure in one does not stop
-// the other; a failure to list the sidebar stops both.
-export async function watchRetire(d, { apply = false, idleLanded = false } = {}) {
+// One pass of the retire and size-watch duties over the sidebar. Each duty can be toggled independently so size rotation and
+// automatic cold hand-offs can run even when general retire/idle-landed archiving is off. A failure in one does not stop the
+// other; a failure to list the sidebar stops both.
+export async function watchRetire(d, { apply = false, idleLanded = false, retire = true, sizeWatch = true, autoHandoff = false } = {}) {
   const out = { retire: [], size: [], unload: null, census: null, errors: [] };
   if (idleLanded === 'plan') { idleLanded = true; out.idleLandedOff = true; }
   let listed;
@@ -214,13 +226,19 @@ export async function watchRetire(d, { apply = false, idleLanded = false } = {})
   out.census = census(listed, d.now());
   let stress = null;
   try { stress = await (d.stress ? d.stress() : readStress(realProbes(d))); } catch { /* unknown pressure: no pressure duties */ }
-  try { out.retire = await retireSessions(listed, d, { apply, idleLanded, stress }); } catch (e) { out.errors.push(`retire: ${e.message}`); }
-  try { out.size = (await noticeOversizedSessions(listed, d, { apply })).actions; } catch (e) { out.errors.push(`size watch: ${e.message}`); }
-  try {
-    const archived = new Set(await archivedIds(d).catch(() => []));
-    for (const e of [...out.retire, ...out.size]) if (e.what === 'archive' && (e.done || !apply)) archived.add(e.id);
-    out.unload = await unloadIdle({ runtimes: await (d.runtimes ? d.runtimes() : realRuntimes()), listed: listed.filter((row) => !archived.has(row.id)), d, stress, apply, archived }, d.kill ?? realKill);
-  } catch (e) { out.errors.push(`idle runtimes: ${e.message}`); }
+  if (retire) {
+    try { out.retire = await retireSessions(listed, d, { apply, idleLanded, stress }); } catch (e) { out.errors.push(`retire: ${e.message}`); }
+  }
+  if (sizeWatch) {
+    try { out.size = (await noticeOversizedSessions(listed, d, { apply, archive: retire, autoHandoff })).actions; } catch (e) { out.errors.push(`size watch: ${e.message}`); }
+  }
+  if (retire) {
+    try {
+      const archived = new Set(await archivedIds(d).catch(() => []));
+      for (const e of [...out.retire, ...out.size]) if (e.what === 'archive' && (e.done || !apply)) archived.add(e.id);
+      out.unload = await unloadIdle({ runtimes: await (d.runtimes ? d.runtimes() : realRuntimes()), listed: listed.filter((row) => !archived.has(row.id)), d, stress, apply, archived }, d.kill ?? realKill);
+    } catch (e) { out.errors.push(`idle runtimes: ${e.message}`); }
+  }
   return out;
 }
 

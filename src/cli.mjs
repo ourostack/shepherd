@@ -189,9 +189,15 @@ export const COMMANDS = [
       takes('retire', ['plan', 'apply'], input.action, 'shepherd retire plan');
       const apply = input.action === 'apply';
       const file = retireFile();
-      if (apply && !retireConfig(file).enabled) throw usage('retire', `apply is off, because ${file} does not say "enabled": true`, `set "enabled": true in ${file}, or run shepherd retire plan`);
-      const idleLanded = retireConfig(file).idleLanded;
-      return watchRetire(retireDeps({ copilotHome: copilotHome(input) }), { apply, idleLanded: apply ? idleLanded : idleLanded || 'plan' });
+      const cfg = retireConfig(file);
+      if (apply && !cfg.enabled && !cfg.sizeWatch) throw usage('retire', `apply is off, because ${file} does not say "enabled": true`, `set "enabled": true (or "sizeWatch": true) in ${file}, or run shepherd retire plan`);
+      return watchRetire(retireDeps({ copilotHome: copilotHome(input) }), {
+        apply,
+        idleLanded: apply ? cfg.idleLanded : cfg.idleLanded || 'plan',
+        retire: apply ? cfg.enabled : true,
+        sizeWatch: apply ? cfg.sizeWatch : true,
+        autoHandoff: cfg.autoHandoff,
+      });
     },
   }),
   command({

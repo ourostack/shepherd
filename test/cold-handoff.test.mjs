@@ -1,0 +1,273 @@
+// Cold hand-off, proactive soft rotation, decoupled sizeWatch config, and automatic oversize hand-off during resume().
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { MAX_HISTORY_BYTES, SOFT_ROTATE_BYTES, coldHandoff, coldHandoffPrompt, latestCheckpoint, nextSessionName, noticeOversizedSessions, pickTargets, resume, retireConfig, tailSummary, watchRetire } from '../src/index.mjs';
+import { readLineage, readSuccessions } from '../src/handoff.mjs';
+import { readOversize } from '../src/size-watch.mjs';
+import { fakeApp, NOW, row, sessionHistory, sparseHistory, testDeps, working } from './fake-sidebar.mjs';
+import { startFakeApp } from './fake-app.mjs';
+
+const MB = 1024 ** 2;
+const GB = 1024 ** 3;
+const CALM = { swapUsedBytes: 0, freeBytes: 16 * GB };
+const OLD = '55555555-0000-4000-8000-000000000001';
+const NEXT = '66666666-0000-4000-8000-000000000002';
+const SOFT = '77777777-0000-4000-8000-000000000003';
+const tmp = (name) => fs.mkdtempSync(path.join(os.tmpdir(), name));
+
+test('nextSessionName increments trailing numbers and appends (2) otherwise', () => {
+  assert.equal(nextSessionName('Coordinator (4)'), 'Coordinator (5)');
+  assert.equal(nextSessionName('Coordinator (12)'), 'Coordinator (13)');
+  assert.equal(nextSessionName('Coordinator'), 'Coordinator (2)');
+});
+
+test('latestCheckpoint picks newest markdown checkpoint ignoring index.md, and tailSummary reads recent turns', () => {
+  const home = tmp('cold-cp-');
+  const cpDir = path.join(home, 'session-state', OLD, 'checkpoints');
+  fs.mkdirSync(cpDir, { recursive: true });
+  const a = path.join(cpDir, '001-early.md');
+  const b = path.join(cpDir, '002-latest.md');
+  const idx = path.join(cpDir, 'index.md');
+  fs.writeFileSync(a, '# early');
+  fs.writeFileSync(b, '# latest');
+  fs.writeFileSync(idx, '# index');
+  fs.utimesSync(a, new Date(NOW - 60_000), new Date(NOW - 60_000));
+  fs.utimesSync(b, new Date(NOW - 10_000), new Date(NOW - 10_000));
+  fs.utimesSync(idx, new Date(NOW), new Date(NOW));
+  assert.equal(latestCheckpoint(home, OLD), b);
+
+  const hist = path.join(home, 'session-state', OLD, 'events.jsonl');
+  fs.writeFileSync(hist, [
+    JSON.stringify({ type: 'user.message', timestamp: '2026-12-10T01:00:00Z', data: { content: 'Check the build.' } }),
+    JSON.stringify({ type: 'assistant.message', timestamp: '2026-12-10T01:00:10Z', data: { content: 'Build is green.' } }),
+    JSON.stringify({ type: 'assistant.message', agentId: 'sub-1', timestamp: '2026-12-10T01:00:12Z', data: { content: 'Ignored subagent.' } }),
+  ].join('\n') + '\n');
+  const tail = tailSummary(hist, 4);
+  assert.equal(tail.length, 2);
+  assert.equal(tail[0].role, 'user');
+  assert.equal(tail[1].text, 'Build is green.');
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('coldHandoff creates a Succeeds successor with checkpoint + automations, records lineage, and archives predecessor', async () => {
+  const home = tmp('cold-run-');
+  const cpDir = path.join(home, 'session-state', OLD, 'checkpoints');
+  fs.mkdirSync(cpDir, { recursive: true });
+  const cp = path.join(cpDir, '010-current.md');
+  fs.writeFileSync(cp, '# current state');
+  sparseHistory(home, OLD, 520 * MB, `${JSON.stringify({ type: 'assistant.message', timestamp: '2026-12-10T01:00:00Z', data: { content: 'Finished sweeping PRs.' } })}\n`);
+
+  const createdCalls = [];
+  const archivedCalls = [];
+  const d = {
+    ...testDeps(home, { app: fakeApp() }),
+    sql: async (q) => {
+      if (q.includes('FROM sessions s')) {
+        return [{
+          id: OLD, title: 'Ops coordinator (4)', session_type: 'project', mode: 'autopilot',
+          model: 'test-model', reasoning_effort: 'high', context_tier: 'long_context', agent: 'ops:ops',
+          permission_mode: 'allow-all', auto_approve: 1,
+          workspace_id: 'w-old', project_id: 'proj-1', workspace_type: 'branch', branch: 'main', workspace_name: 'Ops coordinator (4)',
+        }];
+      }
+      if (q.includes('FROM session_automations')) {
+        return [{ id: 'auto-1', name: '15m loop', prompt: 'Run the 15-minute loop.', interval: 'minutes', every_minutes: 15, cron_expression: null }];
+      }
+      return [];
+    },
+  };
+
+  const res = await coldHandoff(d, OLD, {
+    why: 'app freeze recovery',
+    listed: [row(OLD, { name: 'Ops coordinator (4)', state: 'idle', isRunning: false, branch: 'main' })],
+    createSession: async (_d, args) => { createdCalls.push(args); return { ok: true, created: true, session_id: NEXT }; },
+    archivePredecessor: async (_d, r, reason, note) => { archivedCalls.push({ id: r.id, reason, note }); return true; },
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.successor_id, NEXT);
+  assert.equal(res.name, 'Ops coordinator (5)');
+  assert.equal(res.archived, true);
+  assert.equal(createdCalls.length, 1);
+  assert.equal(createdCalls[0].project_id, 'proj-1');
+  assert.equal(createdCalls[0].workspace_type, 'branch');
+  assert.equal(createdCalls[0].branch_name, 'main');
+  assert.equal(createdCalls[0].as_user, true);
+  assert.equal(createdCalls[0].kickoff.model, 'test-model');
+  assert.equal(createdCalls[0].kickoff.agent, 'ops:ops');
+  assert.match(createdCalls[0].kickoff.prompt, new RegExp(`^Succeeds: ${OLD}`));
+  assert.match(createdCalls[0].kickoff.prompt, /010-current\.md/);
+  assert.match(createdCalls[0].kickoff.prompt, /Run the 15-minute loop\./);
+  assert.equal(archivedCalls.length, 1);
+  assert.equal(archivedCalls[0].reason, 'oversize-handoff');
+  assert.equal(readLineage(d)[NEXT]?.predecessor, OLD);
+  assert.equal(readSuccessions(d)[NEXT]?.predecessor, OLD);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('coldHandoff is idempotent when a live successor already exists, and does not archive if creation fails', async () => {
+  const home = tmp('cold-idem-');
+  sessionHistory(home, NEXT, `Succeeds: ${OLD}\n\nCarry on.`, { turned: true });
+  const d = testDeps(home, { app: fakeApp() });
+  let createCalled = false;
+  const skip = await coldHandoff(d, OLD, {
+    listed: [row(OLD, { state: 'idle' }), row(NEXT, { name: 'Ops coordinator (5)', ...working })],
+    createSession: async () => { createCalled = true; return { ok: true, session_id: 'other' }; },
+  });
+  assert.equal(skip.ok, true);
+  assert.equal(skip.alreadyHandedOff, true);
+  assert.equal(skip.successor_id, NEXT);
+  assert.equal(createCalled, false);
+
+  let archived = false;
+  const fail = await coldHandoff(d, '88888888-0000-4000-8000-000000000008', {
+    listed: [row('88888888-0000-4000-8000-000000000008', { state: 'idle' })],
+    createSession: async () => ({ ok: false, error: 'socket closed' }),
+    archivePredecessor: async () => { archived = true; return true; },
+  });
+  assert.equal(fail.ok, false);
+  assert.equal(archived, false);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('size-watch proactively nudges running sessions past 300 MB once, and autoHandoff hands off stopped giants without idle-archiving when archive=false', async () => {
+  const home = tmp('size-soft-');
+  sparseHistory(home, SOFT, SOFT_ROTATE_BYTES + 20 * MB);
+  sparseHistory(home, OLD, 520 * MB);
+  const sent = [];
+  const archived = [];
+  const handed = [];
+  const d = {
+    ...testDeps(home, { app: fakeApp() }),
+    memory: () => CALM,
+    tell: async () => ({ ok: true, error: null }),
+    send: async (id, text) => { sent.push({ id, text }); return { ok: true, error: null }; },
+    archive: async (r, reason) => { archived.push({ id: r.id, reason }); return true; },
+  };
+  const rows = [
+    row(SOFT, { name: 'Growing runner', ...working }),
+    row(OLD, { name: 'Stopped giant', state: 'idle', isRunning: false }),
+  ];
+
+  const first = await noticeOversizedSessions(rows, d, {
+    apply: true,
+    archive: false,
+    autoHandoff: true,
+    handoff: async (r, bytes) => { handed.push({ id: r.id, bytes }); return { ok: true, successor_id: NEXT, name: 'Stopped giant (2)', archived: true }; },
+  });
+  assert.equal(first.nudged, 1);
+  assert.equal(first.handedOff, 1);
+  assert.equal(first.archived, 0);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].id, SOFT);
+  assert.match(sent[0].text, /approaching the 500 MB resume cap/);
+  assert.deepEqual(handed, [{ id: OLD, bytes: 520 * MB }]);
+  assert.deepEqual(archived, []);
+  assert.equal(readOversize(d)[OLD].successorId, NEXT);
+
+  // Second pass: neither the soft-nudged session nor the already-handed-off giant is triggered again.
+  const second = await noticeOversizedSessions(rows, d, {
+    apply: true,
+    archive: false,
+    autoHandoff: true,
+    handoff: async (r) => { handed.push({ id: r.id }); return { ok: true, successor_id: 'dup' }; },
+  });
+  assert.equal(second.nudged, 0);
+  assert.equal(second.handedOff, 0);
+  assert.equal(sent.length, 1);
+  assert.equal(handed.length, 1);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('retireConfig decouples sizeWatch and autoHandoff from enabled, and watchRetire respects retire=false', async () => {
+  const home = tmp('retire-cfg-');
+  const cfgFile = path.join(home, 'retire.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({ enabled: false, idleLanded: false, sizeWatch: true, autoHandoff: true }));
+  assert.deepEqual(retireConfig(cfgFile), { enabled: false, idleLanded: false, sizeWatch: true, autoHandoff: true });
+
+  fs.writeFileSync(cfgFile, JSON.stringify({ enabled: true, idleLanded: false }));
+  assert.deepEqual(retireConfig(cfgFile), { enabled: true, idleLanded: false, sizeWatch: true, autoHandoff: false });
+
+  sparseHistory(home, SOFT, SOFT_ROTATE_BYTES + 10 * MB);
+  const sent = [];
+  const d = {
+    ...testDeps(home, { app: fakeApp({ workspaces: [{ id: 'w-soft', name: 'Soft', session: { sessionId: SOFT, isRunning: true } }] }) }),
+    send: async (id, text) => { sent.push({ id, text }); return { ok: true }; },
+  };
+  const r = await watchRetire(d, { apply: true, retire: false, sizeWatch: true, autoHandoff: true });
+  assert.deepEqual(r.retire, []);
+  assert.equal(r.unload, null);
+  assert.ok(r.size.some((a) => a.what === 'soft-ask' && a.id === SOFT && a.done === true));
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('resume() hands off over-cap targets when handoff callback is supplied, and records failure when it fails', async () => {
+  const home = tmp('resume-ho-');
+  const state = path.join(home, 'state');
+  const app = await startFakeApp(home, { turns: true });
+  try {
+    const held = [];
+    const d = {
+      ...testDeps(home),
+      state,
+      sleep: async () => {},
+      heldBack: (list) => held.push(...list),
+    };
+    const targets = pickTargets({
+      before: [{ id: OLD, state: 'busy', why: 'mid-turn' }],
+      after: [{ id: OLD, title: 'Giant (4)', state: 'idle', oversize: MAX_HISTORY_BYTES + 4 * MB, why: 'its history is 504 MB, over the 500 MB resume cap' }],
+    });
+    const log = [];
+    const okRes = await resume(d, {
+      targets,
+      startedAt: NOW - 1000,
+      restartedAt: NOW,
+      why: 'freeze',
+      log: (l) => log.push(l),
+      handoff: async (tg) => ({ ok: true, successor_id: NEXT, name: 'Giant (5)' }),
+    });
+    assert.equal(okRes.length, 1);
+    assert.equal(okRes[0].outcome, 'handed off');
+    assert.equal(okRes[0].successor_id, NEXT);
+    assert.deepEqual(held, []);
+    assert.ok(log.some((l) => /handed off to 66666666 "Giant \(5\)"/.test(l)));
+
+    const failLog = [];
+    const failRes = await resume(d, {
+      targets,
+      startedAt: NOW - 1000,
+      restartedAt: NOW,
+      why: 'freeze',
+      log: (l) => failLog.push(l),
+      handoff: async () => ({ ok: false, error: 'create failed' }),
+    });
+    assert.equal(failRes.length, 1);
+    assert.match(failRes[0].outcome, /^NOT RESUMED \(over cap; hand-off failed: create failed\)$/);
+    assert.equal(held.length, 1);
+    assert.equal(held[0].id, OLD);
+  } finally {
+    await app.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('coldHandoffPrompt formats Succeeds line, checkpoint, tail, and automations', () => {
+  const text = coldHandoffPrompt({
+    id: OLD,
+    name: 'Worker (1)',
+    nextName: 'Worker (2)',
+    bytes: 512 * MB,
+    where: 'branch main',
+    checkpointPath: '/tmp/cp.md',
+    recent: [{ at: '2026-12-10T00:00:00Z', role: 'assistant', text: 'Done.' }],
+    automations: [{ name: 'Loop', prompt: 'Sweep open tasks.', interval: 'minutes', everyMinutes: 15, cronExpression: null }],
+    why: 'freeze',
+  });
+  assert.match(text, new RegExp(`^Succeeds: ${OLD}\n`));
+  assert.match(text, /\/tmp\/cp\.md/);
+  assert.match(text, /every 15 minutes/);
+  assert.match(text, /Sweep open tasks\./);
+});

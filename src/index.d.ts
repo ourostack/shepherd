@@ -42,6 +42,7 @@ export interface ResumeResult {
   outcome: string;
   tries?: number;
   last?: string;
+  successor_id?: string;
 }
 
 export interface ResumeRecord {
@@ -218,9 +219,29 @@ export function pickTargets(o: { before: Snapshot[]; after: Snapshot[]; also?: s
 export function resumeText(o: { at: number; why?: string | null; lanes?: { lanes?: number; minutes?: number | null } | null }): string;
 /** Sends one resume message to each target and waits for a turn. Writes <state>/resume-last.json when anything resumed. */
 export function resume(
-  deps: Deps & { heldBack?: (held: { id: string; title: string | null; bytes: number }[]) => void },
-  o: { targets: ResumeTarget[]; startedAt: number; restartedAt: number; why?: string | null; lanes?: Map<string, { lanes?: number; minutes?: number | null }>; t?: Partial<ResumeTiming>; log?: (line: string) => void },
+  deps: Deps & {
+    heldBack?: (held: { id: string; title: string | null; bytes: number }[]) => void;
+    handoff?: (target: ResumeTarget) => Promise<{ ok: boolean; successor_id?: string | null; name?: string | null; error?: string }>;
+  },
+  o: {
+    targets: ResumeTarget[];
+    startedAt: number;
+    restartedAt: number;
+    why?: string | null;
+    lanes?: Map<string, { lanes?: number; minutes?: number | null }>;
+    t?: Partial<ResumeTiming>;
+    log?: (line: string) => void;
+    handoff?: (target: ResumeTarget) => Promise<{ ok: boolean; successor_id?: string | null; name?: string | null; error?: string }>;
+  },
 ): Promise<ResumeResult[]>;
+
+export const SOFT_ROTATE_BYTES: number;
+export function nextSessionName(name: string): string;
+export function coldHandoff(
+  deps: Deps,
+  id: string,
+  opts?: { row?: AppSessionRow | null; why?: string | null; name?: string | null; bytes?: number | null; archive?: boolean; listed?: AppSessionRow[] | null },
+): Promise<{ ok: boolean; alreadyHandedOff?: boolean; predecessor_id?: string; successor_id?: string | null; name?: string | null; archived?: boolean; error?: string }>;
 
 /** The sidebar tidy's settings, from sidebar.json (off unless "enabled": true). */
 export interface SidebarConfig {

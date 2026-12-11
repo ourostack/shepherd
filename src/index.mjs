@@ -11,7 +11,8 @@ export { SERVED_VERBS, heldExchange, readViaWatch, servePath, startReadServer } 
 export { applyFrame, listenPrompts } from './prompts.mjs';
 export { SESSION_STATES, answer, archiveSession, automation, automationOf, create, createConfig, createFile, deliver, findSession, messages, plan, readMessages, runOperation, runWorkflow, send, session, sessions, show, workflows } from './operate.mjs';
 export { retireConfig, retireDeps, retireFile, retireSessions, watchRetire } from './retire.mjs';
-export { noticeOversizedSessions, whereItLeftOff } from './size-watch.mjs';
+export { SOFT_ROTATE_BYTES, noticeOversizedSessions, softRotateNudge, whereItLeftOff } from './size-watch.mjs';
+export { coldHandoff, coldHandoffPrompt, latestCheckpoint, nextSessionName, predecessorMeta, tailSummary } from './cold-handoff.mjs';
 export { UNANSWERED, planWakes, readWakeStates, runDueWakes, runWakeRunners, runnerDeps, unansweredWakes, wakeStatusLines, wakesConfig, wakesFile } from './wakes.mjs';
 export { resumeStuck, stuckPlan, stuckResumeConfig, stuckResumeFile } from './stuck-resume.mjs';
 export { trustAll, trustConfig, trustFile, untrusted } from './trust.mjs';
