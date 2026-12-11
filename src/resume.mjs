@@ -52,15 +52,39 @@ async function pooled(items, limit, fn) {
 }
 
 // Sends the resume message to each target (not the held ones), then waits for a turn. Returns one result per target:
-// { id, title, why, outcome, tries?, last? } where outcome is 'resumed', 'already continued', 'gone: ...' or 'NOT RESUMED ...'.
-// A target over the cap is logged and handed to deps.heldBack, never sent. When anything resumed, the record goes to
-// <state>/resume-last.json, which the health watch follows.
-export async function resume(deps, { targets, startedAt, restartedAt, why = null, lanes = new Map(), t = {}, log = () => {} }) {
+// { id, title, why, outcome, tries?, last?, successor_id? } where outcome is 'resumed', 'already continued', 'handed off',
+// 'gone: ...' or 'NOT RESUMED ...'.
+// A target over the cap is handed off when `handoff` (or `deps.handoff`) is provided; otherwise it is logged and handed to
+// deps.heldBack, never sent. When anything resumed, the record goes to <state>/resume-last.json, which the health watch follows.
+export async function resume(deps, { targets, startedAt, restartedAt, why = null, lanes = new Map(), t = {}, log = () => {}, handoff = null }) {
   const tt = { ...RESUME_T, ...t };
   const held = targets.filter((tg) => tg.oversize);
-  for (const tg of held) log(`${short(tg.id)}${tg.title ? ` "${tg.title}"` : ''}: NOT resumed: ${tg.sizeWhy}; it needs a hand-off to a fresh session`);
-  if (held.length) deps.heldBack?.(held.map((tg) => ({ id: tg.id, title: tg.title, bytes: tg.oversize })));
-  const results = await pooled(targets.filter((tg) => !tg.oversize), Math.max(1, tt.concurrency || 1), async (tg) => {
+  const runHandoff = handoff ?? deps.handoff ?? null;
+  const handoffResults = [];
+  if (held.length && runHandoff) {
+    for (const tg of held) {
+      const rec = { id: tg.id, title: tg.title, why: tg.why };
+      let r;
+      try {
+        r = await runHandoff(tg);
+      } catch (e) {
+        r = { ok: false, error: e?.message || String(e) };
+      }
+      if (r?.ok && r.successor_id) {
+        log(`${short(tg.id)}${tg.title ? ` "${tg.title}"` : ''}: over cap (${tg.sizeWhy}); handed off to ${short(r.successor_id)}${r.name ? ` "${r.name}"` : ''}`);
+        handoffResults.push({ ...rec, outcome: 'handed off', successor_id: r.successor_id });
+      } else {
+        const err = r?.error || 'no successor created';
+        log(`${short(tg.id)}${tg.title ? ` "${tg.title}"` : ''}: NOT resumed: ${tg.sizeWhy}; automatic hand-off failed (${err})`);
+        deps.heldBack?.([{ id: tg.id, title: tg.title, bytes: tg.oversize }]);
+        handoffResults.push({ ...rec, outcome: `NOT RESUMED (over cap; hand-off failed: ${err})` });
+      }
+    }
+  } else {
+    for (const tg of held) log(`${short(tg.id)}${tg.title ? ` "${tg.title}"` : ''}: NOT resumed: ${tg.sizeWhy}; it needs a hand-off to a fresh session`);
+    if (held.length) deps.heldBack?.(held.map((tg) => ({ id: tg.id, title: tg.title, bytes: tg.oversize })));
+  }
+  const normalResults = await pooled(targets.filter((tg) => !tg.oversize), Math.max(1, tt.concurrency || 1), async (tg) => {
     const text = resumeText({ at: restartedAt, why, lanes: lanes.get(tg.id) || null, dead: deadWork(deps.history(tg.id).lines) });
     const rec = { id: tg.id, title: tg.title, why: tg.why };
     if (!tg.known) return { ...rec, outcome: 'gone: the app has no such live session (archived or deleted)' };
@@ -90,9 +114,10 @@ export async function resume(deps, { targets, startedAt, restartedAt, why = null
     }
     return { ...rec, outcome: `NOT RESUMED after ${tt.tries} tries (${rec.last || 'no reply'})` };
   });
-  const failed = results.filter((r) => !/^(resumed|already continued|gone)/.test(r.outcome));
+  const results = [...handoffResults, ...normalResults];
+  const failed = results.filter((r) => !/^(resumed|already continued|handed off|gone)/.test(r.outcome));
   if (failed.length) log(`NOT RESUMED: ${failed.length} of ${results.length} session(s): ${failed.map((r) => `${short(r.id)}${r.title ? ` "${r.title}"` : ''}: ${r.outcome}`).join('; ')}`);
-  const resumed = results.filter((r) => r.outcome === 'resumed' || r.outcome === 'already continued').map((r) => r.id);
+  const resumed = results.filter((r) => r.outcome === 'resumed' || r.outcome === 'already continued' || r.outcome === 'handed off').map((r) => r.successor_id ?? r.id);
   if (resumed.length) recordResume(deps.state ?? stateDir(), { at: new Date(deps.now()).toISOString(), why, since: new Date(restartedAt).toISOString(), resumed, results });
   return results;
 }

@@ -132,13 +132,15 @@ test('a lane whose recorded coordinator is archived is kept while a listed sessi
 test('the config is off with no file, on only for "enabled": true, and an unreadable file is an error', () => {
   const home = tmp('retire-config-');
   const file = path.join(home, 'retire.json');
-  assert.deepEqual(retireConfig(file), { enabled: false, idleLanded: false });
+  assert.deepEqual(retireConfig(file), { enabled: false, idleLanded: false, sizeWatch: false, autoHandoff: false });
   fs.writeFileSync(file, '{"enabled": "yes"}');
-  assert.deepEqual(retireConfig(file), { enabled: false, idleLanded: false });
+  assert.deepEqual(retireConfig(file), { enabled: false, idleLanded: false, sizeWatch: false, autoHandoff: false });
   fs.writeFileSync(file, '{"enabled": true}');
-  assert.deepEqual(retireConfig(file), { enabled: true, idleLanded: false });
+  assert.deepEqual(retireConfig(file), { enabled: true, idleLanded: false, sizeWatch: true, autoHandoff: false });
   fs.writeFileSync(file, '{"enabled": true, "idleLanded": true}');
-  assert.deepEqual(retireConfig(file), { enabled: true, idleLanded: true });
+  assert.deepEqual(retireConfig(file), { enabled: true, idleLanded: true, sizeWatch: true, autoHandoff: false });
+  fs.writeFileSync(file, '{"enabled": false, "sizeWatch": true, "autoHandoff": true}');
+  assert.deepEqual(retireConfig(file), { enabled: false, idleLanded: false, sizeWatch: true, autoHandoff: true });
   fs.writeFileSync(file, '{ not json');
   assert.throws(() => retireConfig(file), (e) => e.code === 'retire-config');
   fs.rmSync(home, { recursive: true, force: true });

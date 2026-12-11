@@ -13,10 +13,13 @@ import { readTail } from './history.mjs';
 import { MAX_HISTORY_BYTES } from './sessions.mjs';
 import { mb, plain } from './notice.mjs';
 import { landedGate } from './landed.mjs';
+import { coldHandoff } from './cold-handoff.mjs';
 import { DELIVER_MS, archiveRow, readJson, sessionsRoot, statePath, writeJson } from './store.mjs';
 import { sendTo } from './socket.mjs';
 
 export const OVERSIZE_BYTES = MAX_HISTORY_BYTES;
+/** Proactive rotation threshold: nudge running sessions to hand off cleanly before reaching the 500 MB resume cap. */
+export const SOFT_ROTATE_BYTES = 300 * 1024 * 1024;
 /** A flagged session that keeps running is asked again each time its history reaches this multiple of its size at the last ask. */
 export const RENUDGE_GROWTH = 1.5;
 /** A flagged session idle this long after its last ask is archived. */
@@ -32,6 +35,10 @@ export const readOversize = (d) => readJson(statePath(d, 'oversize'), { sessions
 export function handoffNudge(name, bytes, asked = 0, askedAtBytes, id = '<its session id>') {
   const again = asked ? ` This is ask ${asked + 1}${askedAtBytes ? `: it was ${mb(askedAtBytes)} at the last one and is still growing` : ''}.` : '';
   return `The session "${plain(name, 60)}" has a ${mb(bytes)} history, over the ${mb(OVERSIZE_BYTES)} limit: the app loads all of it into memory every time that session resumes, and a few like it froze this Mac.${again} Please hand it off now: write a checkpoint of its purpose and open work, then start a fresh successor session whose first message begins with the line \`Succeeds: ${id}\` and has it read that checkpoint plus the tail of the old log. That line is how the old session is retired: it is archived for you (reversibly) once the successor has taken its first turn and the old one is idle, or in any case once it has been idle ${IDLE_ARCHIVE_MS / 60_000} minutes after this ask. This goes to the session and to its coordinator; the coordinator starts the successor when there is one. Keep images out of chat (save screenshots and art as files and link the path): inline images are nearly all of the size.`;
+}
+
+export function softRotateNudge(name, bytes, id = '<its session id>') {
+  return `The session "${plain(name, 60)}" has reached a ${mb(bytes)} history (approaching the ${mb(OVERSIZE_BYTES)} resume cap). While it is still healthy, please plan a clean hand-off at your next safe point: write a concise checkpoint of open work, then start a fresh successor session whose first message begins with the line \`Succeeds: ${id}\` and points to that checkpoint. That lets Shepherd retire this session smoothly before it hits the ${mb(OVERSIZE_BYTES)} limit. Keep images out of chat (save screenshots and art as files and link the path).`;
 }
 
 export function archivedNote(name, id, bytes, where) {
@@ -99,9 +106,10 @@ const doArchive = async (d, row, reason, note) => {
 };
 const failed = (error) => ({ ok: false, error: error.message });
 
-// Flags every over-limit session, asks for a hand-off as one grows, and archives the idle ones. apply: false computes the
-// same actions and changes nothing. Each action is { what, id, name, done, why, ... }.
-export async function noticeOversizedSessions(listed, d, { apply = true } = {}) {
+// Flags every over-limit session, asks for a hand-off as one grows, proactively nudges running sessions past SOFT_ROTATE_BYTES,
+// optionally hands off stopped giants with no smaller coordinator (`autoHandoff`), and archives idle giants when `archive` is true.
+// apply: false computes the same actions and changes nothing. Each action is { what, id, name, done, why, ... }.
+export async function noticeOversizedSessions(listed, d, { apply = true, archive = true, autoHandoff = false, handoff = null } = {}) {
   const at = new Date(d.now()).toISOString();
   const before = readOversize(d);
   const sizes = localLogSizes(d);
@@ -129,9 +137,33 @@ export async function noticeOversizedSessions(listed, d, { apply = true } = {}) 
   }
 
   let nudged = 0;
+  let handedOff = 0;
+  // Proactive soft rotation for running sessions between SOFT_ROTATE_BYTES and OVERSIZE_BYTES (nudged once while healthy).
+  for (const row of listedById.values()) {
+    const bytes = sizes.get(row.id) ?? 0;
+    if (!row.isRunning || bytes <= SOFT_ROTATE_BYTES || bytes > OVERSIZE_BYTES) continue;
+    if (successors(row.id)) continue;
+    const prev = before[row.id];
+    if (prev?.softNudgedAt) { next[row.id] = { ...prev, bytes, name: row.name, softOnly: true }; continue; }
+    const boss = reachable(row);
+    const to = [...(boss && boss.id !== row.id ? [boss.id] : []), row.id];
+    const text = softRotateNudge(row.name, bytes, row.id);
+    if (!apply) {
+      actions.push({ what: 'soft-ask', id: row.id, name: row.name, done: false, to, why: `history is ${mb(bytes)}, approaching the ${mb(OVERSIZE_BYTES)} cap: asks ${to.map((id) => id.slice(0, 8)).join(', ')} to rotate` });
+      continue;
+    }
+    const reached = [];
+    for (const id of to) if ((await send(d, id, text).catch(failed)).ok) reached.push(id);
+    if (!reached.length) continue;
+    next[row.id] = { ...(prev ?? {}), bytes, name: row.name, softOnly: true, softNudgedAt: at, softNudgedBytes: bytes, to: reached.join(',') };
+    nudged += 1;
+    actions.push({ what: 'soft-ask', id: row.id, name: row.name, done: true, to: reached, why: `history is ${mb(bytes)}, approaching the ${mb(OVERSIZE_BYTES)} cap: asked ${reached.map((id) => id.slice(0, 8)).join(', ')} to rotate` });
+  }
+
   const ownerRows = [];
   for (const row of big) {
     const entry = next[row.id];
+    if (entry.handedOffAt || successors(row.id)) continue;
     const due = row.isRunning ? entry.nudgedBytes === undefined || entry.bytes >= entry.nudgedBytes * RENUDGE_GROWTH : !entry.nudgedAt;
     if (!due) continue;
     const boss = reachable(row);
@@ -149,12 +181,34 @@ export async function noticeOversizedSessions(listed, d, { apply = true } = {}) 
     actions.push({ what: 'ask', id: row.id, name: row.name, done: true, to: reached, why: `asked ${reached.map((id) => id.slice(0, 8)).join(', ')} to hand off` });
   }
 
-  if (ownerRows.length) {
-    const lines = ownerRows.map((row) => `- "${plain(row.name, 60)}" (${mb(next[row.id].bytes)})`);
+  const fallbackOwnerRows = [];
+  if (ownerRows.length && autoHandoff) {
+    const runHandoff = handoff ?? d.handoff ?? ((r, bytes) => coldHandoff(d, r.id, { row: r, name: r.name, bytes, why: 'the size watch', listed, archive: true }));
+    for (const row of ownerRows) {
+      const entry = next[row.id];
+      if (!apply) {
+        actions.push({ what: 'handoff', id: row.id, name: row.name, done: false, why: `history is ${mb(entry.bytes)} with no running coordinator: would cold-hand-off to a fresh successor` });
+        continue;
+      }
+      const res = await Promise.resolve().then(() => runHandoff(row, entry.bytes)).catch((e) => ({ ok: false, error: e?.message || String(e) }));
+      if (res?.ok && res.successor_id) {
+        handedOff += 1;
+        Object.assign(entry, { handedOffAt: at, successorId: res.successor_id, to: 'handoff', ...(res.archived ? { archivedAt: at } : {}) });
+        actions.push({ what: 'handoff', id: row.id, name: row.name, successorId: res.successor_id, done: true, why: `handed off to ${res.name ? `"${plain(res.name, 60)}" ` : ''}(${res.successor_id.slice(0, 8)})${res.archived ? '; predecessor archived' : ''}` });
+      } else {
+        fallbackOwnerRows.push(row);
+      }
+    }
+  } else {
+    fallbackOwnerRows.push(...ownerRows);
+  }
+
+  if (fallbackOwnerRows.length) {
+    const lines = fallbackOwnerRows.map((row) => `- "${plain(row.name, 60)}" (${mb(next[row.id].bytes)})`);
     const text = `These sessions have histories over ${mb(OVERSIZE_BYTES)} and cannot be nudged without reloading them. They need a hand-off to a fresh successor session (checkpoint, tail, archive); keep images out of chat:\n${lines.join('\n')}`;
     let told = false;
     if (apply) told = (await Promise.resolve().then(() => d.tell(text)).catch(() => ({ ok: false }))).ok === true;
-    for (const row of ownerRows) {
+    for (const row of fallbackOwnerRows) {
       actions.push({ what: 'owner', id: row.id, name: row.name, done: told, why: 'no coordinator can take it: the owner is told' });
       next[row.id].to = 'owner';
       if (told) {
@@ -165,32 +219,34 @@ export async function noticeOversizedSessions(listed, d, { apply = true } = {}) 
   }
 
   // Archive: a flagged session that is not running (nor waiting on a person) and sat idle since its last ask, or all of
-  // them at once under memory pressure, largest first.
-  const quiet = big.filter((row) => !row.isRunning && row.state !== 'waiting');
-  const pressed = quiet.length > 0 && shortOfMemory((d.memory ?? readMemory)());
-  const idle = quiet.filter((row) => {
-    const entry = next[row.id];
-    if (pressed) return true;
-    if (!entry.nudgedAt) return false;
-    return d.now() - Math.max(Date.parse(entry.nudgedAt), Date.parse(row.lastActivity ?? '') || 0) >= IDLE_ARCHIVE_MS;
-  }).sort((a, b) => next[b.id].bytes - next[a.id].bytes);
+  // them at once under memory pressure, largest first. Skipped when `archive` is false (e.g. sizeWatch without retire).
   let archived = 0;
-  for (const row of idle) {
-    const entry = next[row.id];
-    const where = whereItLeftOff(row, d);
-    const reason = pressed ? 'memory-pressure' : 'oversize-idle';
-    const why = `${mb(entry.bytes)}; ${where}`;
-    const gate = await landedGate(row, d, apply, reason);
-    if (gate) { actions.push(gate); continue; }
-    if (!apply) { actions.push({ what: 'archive', id: row.id, name: row.name, reason, done: false, why }); continue; }
-    if (!(await doArchive(d, row, reason, why))) continue;
-    entry.archivedAt = at;
-    archived += 1;
-    actions.push({ what: 'archive', id: row.id, name: row.name, reason, done: true, why });
-    const boss = reachable(row);
-    if (boss && boss.id !== row.id) await send(d, boss.id, archivedNote(row.name, row.id, entry.bytes, where)).catch(failed);
+  if (archive) {
+    const quiet = big.filter((row) => !row.isRunning && row.state !== 'waiting' && !next[row.id]?.archivedAt);
+    const pressed = quiet.length > 0 && shortOfMemory((d.memory ?? readMemory)());
+    const idle = quiet.filter((row) => {
+      const entry = next[row.id];
+      if (pressed) return true;
+      if (!entry.nudgedAt) return false;
+      return d.now() - Math.max(Date.parse(entry.nudgedAt), Date.parse(row.lastActivity ?? '') || 0) >= IDLE_ARCHIVE_MS;
+    }).sort((a, b) => next[b.id].bytes - next[a.id].bytes);
+    for (const row of idle) {
+      const entry = next[row.id];
+      const where = whereItLeftOff(row, d);
+      const reason = pressed ? 'memory-pressure' : 'oversize-idle';
+      const why = `${mb(entry.bytes)}; ${where}`;
+      const gate = await landedGate(row, d, apply, reason);
+      if (gate) { actions.push(gate); continue; }
+      if (!apply) { actions.push({ what: 'archive', id: row.id, name: row.name, reason, done: false, why }); continue; }
+      if (!(await doArchive(d, row, reason, why))) continue;
+      entry.archivedAt = at;
+      archived += 1;
+      actions.push({ what: 'archive', id: row.id, name: row.name, reason, done: true, why });
+      const boss = reachable(row);
+      if (boss && boss.id !== row.id) await send(d, boss.id, archivedNote(row.name, row.id, entry.bytes, where)).catch(failed);
+    }
   }
 
   if (apply) writeJson(statePath(d, 'oversize'), { sessions: next });
-  return { nudged, archived, actions };
+  return { nudged, archived, handedOff, actions };
 }
