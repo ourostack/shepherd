@@ -383,14 +383,15 @@ test('a request that reached the relay before it shut down, or is still running,
 });
 
 test('a request that never reached a relay whose process stopped is settled after ten minutes, not before, and never while it runs', async () => {
-  for (const [how, row, wait, settles] of [['stopped', 'idle', 11, true], ['too soon', 'idle', 5, false], ['running', 'busy', 11, false]]) {
+  for (const [how, row, wait, settles] of [['stopped', 'idle', 11, true], ['too soon', 'idle', 5, false], ['running', 'working', 11, false]]) {
     await withPeer(async ({ d, start, end, append, operations, sends }) => {
       const first = await sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
       assert.equal(first.delivery_state, 'unknown');
       append('session.resume', {});
       const base = d.now();
       d.now = () => base + wait * 60_000;
-      operations.rows = async () => [target, { id: CHAT_SESSION, name: 'Ouroboros', state: row, running: row === 'busy' }];
+      // The shape rows() really gives (src/rows.mjs): isRunning, and state 'working' during a turn.
+      operations.rows = async () => [target, { id: CHAT_SESSION, name: 'Ouroboros', kind: 'workspace', state: row, isRunning: row === 'working' }];
       let n = 0;
       operations.deliver = async () => { n += 1; start(`next-${n}`); end(`next-${n}`); return { ok: true }; };
       const next = await sendAsPeer({ ...d }, TARGET, 'hello', 'immediate', operations);
