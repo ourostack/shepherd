@@ -99,7 +99,8 @@ export function settledRequest(d, relayId, previous, row = null) {
     if (e.type === 'user.message' && String(e.data?.content ?? '').startsWith('Relay request.')) return false;
     if (e.type === 'session.shutdown' && Date.parse(e.timestamp) >= since) return true;
   }
-  return row?.running === false && row.state !== 'busy' && d.now() - since >= LOST_REQUEST_MS;
+  // `row` is the relay session's row from rows(): isRunning, and state 'working' while a turn runs.
+  return row?.isRunning === false && row.state !== 'working' && d.now() - since >= LOST_REQUEST_MS;
 }
 
 // Sends `message` to session `id` as a peer message from Ouroboros. Resolves { ok, from, from_session_id, message, error }.
