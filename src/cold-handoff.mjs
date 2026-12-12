@@ -3,7 +3,7 @@
 // records lineage, and reversibly archives the predecessor so its old schedules stop reloading the giant log.
 import fs from 'node:fs';
 import path from 'node:path';
-import { readLineage, readSuccessions, refreshSuccessions, successorOf } from './handoff.mjs';
+import { allSuccessions, liveSuccessorOf, readLineage, readSuccessions } from './handoff.mjs';
 import { readTail } from './history.mjs';
 import { mb, plain } from './notice.mjs';
 import { create } from './operate.mjs';
@@ -201,9 +201,9 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
   }
   if (liveRows) {
     const liveIds = liveRows.map((r) => r.id);
-    const successions = { ...readLineage(d), ...refreshSuccessions(d, liveIds, { write: false }) };
-    const existing = successorOf(id, successions);
-    if (existing && liveIds.includes(existing)) {
+    const successions = allSuccessions(d, liveIds, { write: false });
+    const existing = liveSuccessorOf(id, liveIds, successions);
+    if (existing) {
       const heir = liveRows.find((r) => r.id === existing);
       return { ok: true, alreadyHandedOff: true, predecessor_id: id, successor_id: existing, name: heir?.name ?? null, archived: false };
     }

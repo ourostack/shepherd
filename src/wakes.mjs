@@ -32,6 +32,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ShepherdError } from './error.mjs';
+import { allSuccessions, successorOf } from './handoff.mjs';
 import { sendTo } from './socket.mjs';
 import { followSession } from './operate.mjs';
 import { rows } from './rows.mjs';
@@ -165,10 +166,7 @@ export async function withdrawQueued(d, id, prefix) {
   return removed;
 }
 
-// Whether a message sent at sinceMs has reached the session: its log holds a user message that starts with the same text. A
-// message the app still holds in its own queue is not in the log yet.
-export function wakeDelivered(d, id, text, sinceMs) {
-  const probe = squash(text).slice(0, PROBE_CHARS);
+function logHasMessage(d, id, probe, sinceMs) {
   return d.history(id).lines.some((line) => {
     let event;
     try {
@@ -180,6 +178,15 @@ export function wakeDelivered(d, id, text, sinceMs) {
     const content = isRecord(event.data) && typeof event.data.content === 'string' ? event.data.content : '';
     return event.type === 'user.message' && Date.parse(event.timestamp) >= sinceMs - CLOCK_SLACK_MS && squash(content).includes(probe);
   });
+}
+
+// Whether a message sent at sinceMs has reached the session (or its hand-off successor): the log holds a user message that
+// starts with the same text. A message the app still holds in its own queue is not in the log yet.
+export function wakeDelivered(d, id, text, sinceMs) {
+  const probe = squash(text).slice(0, PROBE_CHARS);
+  const end = d?.state ? successorOf(id, allSuccessions(d)) : null;
+  if (end && end !== id && logHasMessage(d, end, probe, sinceMs)) return true;
+  return logHasMessage(d, id, probe, sinceMs);
 }
 
 // Sends one wake. A wake that names what it replaces takes the older queued ones back first, and still goes out when that fails.

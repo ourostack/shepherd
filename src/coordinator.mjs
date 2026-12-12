@@ -8,7 +8,7 @@
 //
 // `gone` means none of these finds one: only then may anyone say the lane has no coordinator.
 import { readTail } from './history.mjs';
-import { readSuccessions, successorOf } from './handoff.mjs';
+import { allSuccessions, successorOf } from './handoff.mjs';
 
 export const REPORT_SCAN_BYTES = 16 * 1024 * 1024;
 const SEND_TOOL = /(?:^|-)send_session_message$/;
@@ -16,7 +16,7 @@ const SEND_TOOL = /(?:^|-)send_session_message$/;
 // successorOf over the hand-offs on record, read once, when first needed.
 export function handoffSuccessors(d) {
   let successions = null;
-  return (id) => successorOf(id, (successions ??= readSuccessions(d)));
+  return (id) => successorOf(id, (successions ??= allSuccessions(d)));
 }
 
 const listedAs = (rows, id) => (id ? rows.find((row) => row.id === id || row.workspaceId === id) : undefined);

@@ -18,6 +18,27 @@ export const FIRST_MESSAGE_SCAN_BYTES = 1024 * 1024;
 export const readLineage = (d) => readJson(statePath(d, 'lineage'), { sessions: {} }).sessions || {};
 export const readSuccessions = (d) => readJson(statePath(d, 'successions'), { sessions: {} }).sessions || {};
 
+// Combines durable lineage with current successions without letting a pending or null entry clobber a recorded predecessor.
+export function mergeSuccessions(lineage, current) {
+  const merged = { ...(lineage || {}) };
+  for (const [id, entry] of Object.entries(current || {})) {
+    if (entry?.predecessor || !merged[id]?.predecessor) merged[id] = entry;
+  }
+  return merged;
+}
+
+// All recorded successions for `d`, optionally refreshed from `liveIds`.
+export function allSuccessions(d, liveIds = null, { write = false } = {}) {
+  const lineage = d?.state ? readLineage(d) : {};
+  let current;
+  if (liveIds && typeof d?.historyPath === 'function') {
+    try { current = refreshSuccessions(d, liveIds, { write }); } catch { current = d?.state ? readSuccessions(d) : {}; }
+  } else {
+    current = d?.state ? readSuccessions(d) : {};
+  }
+  return mergeSuccessions(lineage, current);
+}
+
 // The session a first message says it succeeds: the Succeeds line, else the older wording. `known` resolves a short id.
 export function namedPredecessor(message, self, known) {
   const head = message.slice(0, MESSAGE_HEAD_CHARS);
@@ -116,4 +137,23 @@ export function successorOf(id, successions) {
     current = later;
   }
   return current === id ? null : current;
+}
+
+// The live (unarchived) end of `id`'s hand-off chain among `liveIds`, or null when none is live.
+export function liveSuccessorOf(id, liveIds, successions) {
+  const live = liveIds instanceof Set ? liveIds : new Set(liveIds);
+  const end = successorOf(id, successions);
+  return end && end !== id && live.has(end) ? end : null;
+}
+
+// Whether `id` is in `targets` or succeeds one (directly or across hops) in `successions`.
+export function succeedsAny(id, targets, successions) {
+  if (!targets?.size) return false;
+  if (targets.has(id)) return true;
+  const seen = new Set([id]);
+  for (let cur = successions[id]?.predecessor; cur && !seen.has(cur); cur = successions[cur]?.predecessor) {
+    if (targets.has(cur)) return true;
+    seen.add(cur);
+  }
+  return false;
 }

@@ -8,11 +8,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { ShepherdError } from './error.mjs';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
-import { claimants, readLineage, readSuccessions, refreshSuccessions, successorOf } from './handoff.mjs';
+import { allSuccessions, claimants, liveSuccessorOf, mergeSuccessions, refreshSuccessions, succeedsAny } from './handoff.mjs';
 import { messagesIn, readTail, TAIL_BYTES } from './history.mjs';
 import { restoreHistory } from './compress.mjs';
-import { readOversize } from './size-watch.mjs';
-import { addProbe, drainTargets, logArchive, readJson, readPending, readProbes, removeProbe } from './store.mjs';
+import { addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, readProbes, removeProbe } from './store.mjs';
 import { archive } from './socket.mjs';
 import { sendAsPeer } from './peer.mjs';
 import { rows } from './rows.mjs';
@@ -63,33 +62,60 @@ export function findSession(listed, value) {
   throw new ShepherdError({ code: 'no-session', problem: `no session '${wanted}' in the Copilot app`, fix: 'list the sessions with shepherd sessions' });
 }
 
-// A session by id like findSession, and when that id names no listed session (archived or gone) but a hand-off chain leads from it
-// to a listed one, that successor: { row, from, note }. A prefix of 8 or more characters names the predecessor too. Anything
-// else, including two different predecessors for one prefix, fails as findSession does.
+function followChain(from, listed, successions) {
+  const end = liveSuccessorOf(from, listed.map((r) => r.id), successions);
+  const row = end ? listed.find((r) => r.id === end) : undefined;
+  if (!row) return null;
+  let rivals = 0;
+  for (let at = from, seen = new Set(); at && !seen.has(at); at = claimants(at, successions)[0]?.id) {
+    seen.add(at);
+    rivals = Math.max(rivals, claimants(at, successions).length);
+  }
+  const short = (id) => id.slice(0, 8);
+  const note = `${short(from)} has been handed off: delivered to its successor ${row.name} (${short(row.id)})${rivals > 1 ? `, the newest of ${rivals} sessions that claim to succeed it` : ''}`;
+  return { row, from, note };
+}
+
+// A session by id like findSession, and when a hand-off chain leads from it to a listed successor:
+// - when the named id is no longer listed (archived or gone), follows the chain to the live successor;
+// - when the named id is still listed but is an oversize session or an issue-drain target with a verified live successor,
+//   follows the live successor immediately so wakes and messages do not reload the oversize predecessor while it is being retired.
+// A prefix of 8 or more characters names the predecessor too. Anything else, including two different predecessors for one prefix,
+// fails as findSession does.
 export function followSession(d, listed, value) {
+  const liveIds = listed.map((r) => r.id);
   try {
-    return { row: findSession(listed, value) };
+    const direct = findSession(listed, value);
+    const targets = d?.drainTargets ? d.drainTargets() : drainTargets();
+    let shouldFollow = isOversizeSession(d, direct.id);
+    if (!shouldFollow && targets.size) {
+      let known = allSuccessions(d);
+      shouldFollow = succeedsAny(direct.id, targets, known);
+      if (!shouldFollow && typeof d?.historyPath === 'function') {
+        try {
+          known = mergeSuccessions(known, refreshSuccessions(d, [direct.id], { write: false }));
+          shouldFollow = succeedsAny(direct.id, targets, known);
+        } catch { /* ignore unreadable history */ }
+      }
+    }
+    if (shouldFollow) {
+      const redirected = followChain(direct.id, listed, allSuccessions(d, liveIds, { write: true }));
+      if (redirected) return redirected;
+    }
+    return { row: direct };
   } catch (error) {
     if (error?.code !== 'no-session') throw error;
     const wanted = str(value)?.trim().toLowerCase() ?? '';
     let successions;
     try {
-      successions = { ...readLineage(d), ...refreshSuccessions(d, listed.map((r) => r.id)) };
+      successions = allSuccessions(d, liveIds, { write: true });
     } catch { throw error; }
     const named = new Set(Object.values(successions).map((e) => e.predecessor).filter((p) => typeof p === 'string' && wanted.length >= PREFIX_MIN && p.startsWith(wanted)));
     if (named.size !== 1) throw error;
     const [from] = named;
-    const end = successorOf(from, successions);
-    const row = listed.find((r) => r.id === end);
-    if (!row) throw error;
-    let rivals = 0;
-    for (let at = from, seen = new Set(); at && !seen.has(at); at = claimants(at, successions)[0]?.id) {
-      seen.add(at);
-      rivals = Math.max(rivals, claimants(at, successions).length);
-    }
-    const short = (id) => id.slice(0, 8);
-    const note = `${short(from)} has been handed off: delivered to its successor ${row.name} (${short(row.id)})${rivals > 1 ? `, the newest of ${rivals} sessions that claim to succeed it` : ''}`;
-    return { row, from, note };
+    const redirected = followChain(from, listed, successions);
+    if (!redirected) throw error;
+    return redirected;
   }
 }
 
@@ -417,20 +443,22 @@ export async function plan(d, args) {
 }
 
 // A session whose successor (a later session's first message says `Succeeds:` it) is listed, and which is flagged oversize.
-function handedOff(d, row) {
-  if (!readOversize(d)[row.id]) return false;
-  return successorOf(row.id, readSuccessions(d)) !== null;
+function handedOff(d, row, listed) {
+  if (!isOversizeSession(d, row.id)) return false;
+  const liveIds = listed.map((r) => r.id);
+  return liveSuccessorOf(row.id, liveIds, allSuccessions(d, liveIds, { write: false })) !== null;
 }
 
 // Archives a session. A session this agent did not create is archived only when the owner asked for it (owner_asked) or it is
 // oversize and a newer session names it as handed off. Archiving a workspace deletes its worktree.
 export async function archiveSession(d, args) {
-  const row = findSession(await rows(d), args.session_id);
+  const listed = await rows(d);
+  const row = findSession(listed, args.session_id);
   const made = readProbes(d);
-  if (args.owner_asked !== true && (d.drainTargets ? d.drainTargets() : drainTargets()).has(row.id)) throw new ShepherdError({ code: 'drain-target', problem: `session ${row.id} is where an issue drain sends its wakes, so it will not archive it`, fix: 'pass --owner-asked only when the owner asked for this session in this conversation' });
+  if (args.owner_asked !== true && await isDrainProtected(d, row.id, { listed })) throw new ShepherdError({ code: 'drain-target', problem: `session ${row.id} is where an issue drain sends its wakes, so it will not archive it`, fix: 'pass --owner-asked only when the owner asked for this session in this conversation' });
   let reason = null;
   if (!made[row.id]) {
-    reason = args.owner_asked === true ? 'owner-asked' : handedOff(d, row) ? 'handed-off' : null;
+    reason = args.owner_asked === true ? 'owner-asked' : handedOff(d, row, listed) ? 'handed-off' : null;
     if (!reason) throw new ShepherdError({ code: 'not-created-here', problem: `session ${row.id} was not created by this agent, so it will not archive it unless the owner asked for it or it is oversize and a newer session names it as handed off (yours: ${Object.keys(made).join(', ') || 'none'})`, fix: 'pass --owner-asked only when the owner asked for this session in this conversation' });
   }
   // Compressed in the same pass, like every Shepherd archive: a finished history loses nothing, and sendTo or restore-history

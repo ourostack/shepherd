@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { archiveRow, statePath } from '../src/store.mjs';
 import { COORDINATOR_RECENT_MS, FINISHED_IDLE_MS, PRESSURE_MAIN_MS, HANDOFF_QUIET_MS, IDLE_LANDED_MS, IDLE_LANDED_PER_PASS, census, childrenNote, drainTargets, retireConfig, retireSessions, watchRetire } from '../src/retire.mjs';
-import { fakeApp, iso, NOW, row, sessionHistory, testDeps, working } from './fake-sidebar.mjs';
+import { fakeApp, iso, NOW, row, sessionHistory, sparseHistory, testDeps, working } from './fake-sidebar.mjs';
 
 const P = 'aaaaaaaa-0000-4000-8000-000000000001';
 const S = 'bbbbbbbb-0000-4000-8000-000000000002';
@@ -442,4 +442,21 @@ test('the shared archive door refuses a drain target, so a duty that skips retir
   d.drainTargets = () => drainTargets(dir);
   assert.equal(await archiveRow(d, row(P, quiet), 'oversize-idle', 'big'), false);
   assert.equal(fs.existsSync(statePath(d, 'retireLog')), false);
+});
+
+test('retire retires an oversize handed-off drain target while protecting its live successor from idle-landed', async () => {
+  const home = tmp('retire-drain-ho-');
+  const dir = tmp('drains-');
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ drains: [{ repo: 'o/r', session: P }] }));
+  sparseHistory(home, P, 520 * 1024 * 1024);
+  sessionHistory(home, S, `Succeeds: ${P}\n\nCarry on.`, { turned: true });
+  const ws = (id, name) => ({ id: `w-${id.slice(0, 4)}`, name, branch: 'work', workspaceType: 'worktree', checkoutBindings: [{ repoFullName: 'example/project' }], session: { sessionId: id, isRunning: false, updatedAt: iso(NOW - IDLE_LANDED_MS - 1), executionLocation: 'local' } });
+  const app = fakeApp({ workspaces: [ws(P, 'Drain (1)'), ws(S, 'Drain (2)')] });
+  const d = { ...testDeps(home, { app }), drainTargets: () => drainTargets(dir) };
+  const out = await retireSessions([row(P, { ...quiet, name: 'Drain (1)' }), row(S, { ...idle(IDLE_LANDED_MS + 1), name: 'Drain (2)' })], d, { apply: true, idleLanded: true });
+  assert.deepEqual(out.filter((e) => e.what === 'archive').map((e) => [e.id, e.reason]), [[P, 'handed-off']]);
+  assert.equal(out.find((e) => e.id === S).reason, 'drain-target', 'live successor is protected as active drain target');
+  assert.deepEqual(app.archived, ['w-aaaa']);
+  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true });
 });

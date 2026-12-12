@@ -7,6 +7,7 @@ import path from 'node:path';
 import { MAX_HISTORY_BYTES, SOFT_ROTATE_BYTES, coldHandoff, coldHandoffPrompt, latestCheckpoint, nextSessionName, noticeOversizedSessions, pickTargets, resume, retireConfig, tailSummary, watchRetire } from '../src/index.mjs';
 import { readLineage, readSuccessions } from '../src/handoff.mjs';
 import { readOversize } from '../src/size-watch.mjs';
+import { archiveRow, drainTargets, statePath, writeJson } from '../src/store.mjs';
 import { fakeApp, NOW, row, sessionHistory, sparseHistory, testDeps, working } from './fake-sidebar.mjs';
 import { startFakeApp } from './fake-app.mjs';
 
@@ -270,4 +271,117 @@ test('coldHandoffPrompt formats Succeeds line, checkpoint, tail, and automations
   assert.match(text, /\/tmp\/cp\.md/);
   assert.match(text, /every 15 minutes/);
   assert.match(text, /Sweep open tasks\./);
+});
+
+const THIRD = '99999999-0000-4000-8000-000000000009';
+const sidebarLane = (sessionId, name) => ({
+  id: `w-${sessionId.slice(0, 4)}`, name, branch: 'main', workspaceType: 'worktree', checkoutBindings: [{ repoFullName: 'example/project' }],
+  session: { sessionId, isRunning: false, updatedAt: new Date(NOW - 60_000).toISOString(), executionLocation: 'local' },
+});
+
+test('archiveRow still refuses an oversize drain target when no verified live successor exists', async () => {
+  const home = tmp('drain-nosucc-');
+  const drainsDir = tmp('drains-cfg-');
+  fs.writeFileSync(path.join(drainsDir, 'config.json'), JSON.stringify({ drains: [{ repo: 'example/project', session: OLD }] }));
+  sparseHistory(home, OLD, 540 * MB);
+  const workspaces = [sidebarLane(OLD, 'Drain (1)')];
+  const app = fakeApp({ workspaces });
+  const d = { ...testDeps(home, { app }), drainTargets: () => drainTargets(drainsDir) };
+
+  // No successor at all: refused for both oversize-idle and oversize-handoff.
+  assert.equal(await archiveRow(d, row(OLD, { name: 'Drain (1)' }), 'oversize-idle', 'big'), false);
+  assert.equal(await archiveRow(d, row(OLD, { name: 'Drain (1)' }), 'oversize-handoff', 'big'), false);
+  assert.deepEqual(app.archived, []);
+
+  // Recorded successor in lineage/successions, but NOT listed in the sidebar (archived/gone): still refused.
+  writeJson(statePath(d, 'lineage'), { sessions: { [NEXT]: { predecessor: OLD, at: new Date(NOW).toISOString() } } });
+  writeJson(statePath(d, 'successions'), { sessions: { [NEXT]: { predecessor: OLD, marker: 'structured', offset: 0, at: new Date(NOW).toISOString() } } });
+  assert.equal(await archiveRow(d, row(OLD, { name: 'Drain (1)' }), 'oversize-handoff', 'big'), false);
+  assert.deepEqual(app.archived, []);
+  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(drainsDir, { recursive: true, force: true });
+});
+
+test('coldHandoff with real archiveRow archives an oversize drain target once its live successor exists, while protecting the successor', async () => {
+  const home = tmp('drain-cold-');
+  const drainsDir = tmp('drains-cfg-');
+  fs.writeFileSync(path.join(drainsDir, 'config.json'), JSON.stringify({ drains: [{ repo: 'example/project', session: OLD }] }));
+  sparseHistory(home, OLD, 540 * MB);
+  const workspaces = [sidebarLane(OLD, 'Drain (1)')];
+  const app = fakeApp({ workspaces });
+  const d = { ...testDeps(home, { app }), drainTargets: () => drainTargets(drainsDir) };
+
+  const res = await coldHandoff(d, OLD, {
+    row: row(OLD, { name: 'Drain (1)' }),
+    why: 'the size watch',
+    listed: [row(OLD, { name: 'Drain (1)' })],
+    createSession: async () => {
+      workspaces.push(sidebarLane(NEXT, 'Drain (2)'));
+      return { ok: true, created: true, session_id: NEXT };
+    },
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.successor_id, NEXT);
+  assert.equal(res.archived, true, 'predecessor drain target is archived once successor is live');
+  assert.deepEqual(app.archived, ['w-5555']);
+
+  // The new live successor is now the active end of the drain chain and must be protected from archiving.
+  workspaces.splice(0, 1);
+  sparseHistory(home, NEXT, 540 * MB);
+  assert.equal(await archiveRow(d, row(NEXT, { name: 'Drain (2)' }), 'oversize-idle', 'big'), false);
+  assert.deepEqual(app.archived, ['w-5555']);
+  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(drainsDir, { recursive: true, force: true });
+});
+
+test('noticeOversizedSessions with autoHandoff finishes retiring an already-handed-off oversize drain target when its successor is live', async () => {
+  const home = tmp('drain-heal-');
+  const drainsDir = tmp('drains-cfg-');
+  fs.writeFileSync(path.join(drainsDir, 'config.json'), JSON.stringify({ drains: [{ repo: 'example/project', session: OLD }] }));
+  sparseHistory(home, OLD, 600 * MB);
+  const workspaces = [sidebarLane(OLD, 'Drain (1)'), sidebarLane(NEXT, 'Drain (2)')];
+  const app = fakeApp({ workspaces });
+  const d = { ...testDeps(home, { app }), memory: () => CALM, drainTargets: () => drainTargets(drainsDir) };
+  writeJson(statePath(d, 'oversize'), { sessions: { [OLD]: { bytes: 600 * MB, name: 'Drain (1)', handedOffAt: new Date(NOW - 3600_000).toISOString(), successorId: NEXT, to: 'handoff' } } });
+  writeJson(statePath(d, 'lineage'), { sessions: { [NEXT]: { predecessor: OLD, at: new Date(NOW - 3600_000).toISOString() } } });
+  writeJson(statePath(d, 'successions'), { sessions: { [NEXT]: { predecessor: OLD, marker: 'structured', offset: 0, at: new Date(NOW - 3600_000).toISOString() } } });
+
+  const out = await noticeOversizedSessions([row(OLD, { name: 'Drain (1)' }), row(NEXT, { name: 'Drain (2)' })], d, { apply: true, archive: false, autoHandoff: true });
+  assert.equal(out.archived, 1);
+  assert.deepEqual(app.archived, ['w-5555']);
+  assert.ok(readOversize(d)[OLD].archivedAt);
+  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(drainsDir, { recursive: true, force: true });
+});
+
+test('multi-hop drain chain (A -> B -> C): archiveRow retires oversize A and B while protecting active end C', async () => {
+  const home = tmp('drain-chain-');
+  const drainsDir = tmp('drains-cfg-');
+  fs.writeFileSync(path.join(drainsDir, 'config.json'), JSON.stringify({ drains: [{ repo: 'example/project', session: OLD }] }));
+  sparseHistory(home, OLD, 520 * MB);
+  sparseHistory(home, NEXT, 530 * MB);
+  sparseHistory(home, THIRD, 540 * MB);
+  const workspaces = [sidebarLane(OLD, 'Drain (1)'), sidebarLane(NEXT, 'Drain (2)'), sidebarLane(THIRD, 'Drain (3)')];
+  const app = fakeApp({ workspaces });
+  const d = { ...testDeps(home, { app }), drainTargets: () => drainTargets(drainsDir) };
+  writeJson(statePath(d, 'lineage'), {
+    sessions: {
+      [NEXT]: { predecessor: OLD, at: new Date(NOW - 7200_000).toISOString() },
+      [THIRD]: { predecessor: NEXT, at: new Date(NOW - 3600_000).toISOString() },
+    },
+  });
+  writeJson(statePath(d, 'successions'), {
+    sessions: {
+      [NEXT]: { predecessor: OLD, marker: 'structured', offset: 0, at: new Date(NOW - 7200_000).toISOString() },
+      [THIRD]: { predecessor: NEXT, marker: 'structured', offset: 0, at: new Date(NOW - 3600_000).toISOString() },
+    },
+  });
+
+  assert.equal(await archiveRow(d, row(OLD, { name: 'Drain (1)' }), 'oversize-handoff', 'to C'), true);
+  assert.equal(await archiveRow(d, row(NEXT, { name: 'Drain (2)' }), 'oversize-handoff', 'to C'), true);
+  assert.equal(await archiveRow(d, row(THIRD, { name: 'Drain (3)' }), 'oversize-idle', 'active end'), false);
+  assert.deepEqual(app.archived, ['w-5555', 'w-6666']);
+  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(drainsDir, { recursive: true, force: true });
 });
