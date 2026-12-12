@@ -22,10 +22,10 @@ import path from 'node:path';
 import { ShepherdError } from './error.mjs';
 import { tellAgent } from './health-watch.mjs';
 import { coordinatorOf } from './coordinator.mjs';
-import { refreshSuccessions, successorOf } from './handoff.mjs';
+import { liveSuccessorOf, mergeSuccessions, readLineage, refreshSuccessions, succeedsAny, successorOf } from './handoff.mjs';
 import { plain } from './notice.mjs';
 import { archivedIds, rows } from './rows.mjs';
-import { DELIVER_MS, archiveRow, drainTargets, drainsDir, identityId } from './store.mjs';
+import { DELIVER_MS, archiveRow, drainTargets, drainsDir, identityId, isOversizeSession } from './store.mjs';
 import { deps } from './sessions.mjs';
 import { sendTo } from './socket.mjs';
 import { landedGate } from './landed.mjs';
@@ -116,8 +116,11 @@ export async function retireSessions(listed, d, { apply = false, idleLanded = fa
   const gone = new Set();
   const gated = new Set();
   const targets = d.drainTargets ? d.drainTargets() : drainTargets();
+  const fullSuccessions = mergeSuccessions(d?.state ? readLineage(d) : {}, successions);
+  const liveIds = new Set(listed.map((row) => row.id));
   for (const row of listed) {
-    if (!targets.has(row.id) || !settled(row)) continue;
+    if (!settled(row) || !succeedsAny(row.id, targets, fullSuccessions)) continue;
+    if (isOversizeSession(d, row.id) && liveSuccessorOf(row.id, liveIds, fullSuccessions)) continue;
     gated.add(row.id);
     entries.push({ what: 'hold', id: row.id, name: row.name, reason: 'drain-target', done: false, why: 'held: an issue drain sends its wakes to this session' });
   }

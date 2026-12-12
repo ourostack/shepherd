@@ -5,8 +5,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { refreshSuccessions } from '../src/handoff.mjs';
-import { send, session } from '../src/operate.mjs';
-import { fakeApp, sessionHistory, testDeps, NOW } from './fake-sidebar.mjs';
+import { followSession, send, session } from '../src/operate.mjs';
+import { drainTargets, statePath, writeJson } from '../src/store.mjs';
+import { wakeDelivered, wakeSender } from '../src/wakes.mjs';
+import { fakeApp, sessionHistory, sparseHistory, testDeps, writeHistory, NOW } from './fake-sidebar.mjs';
 
 const A = 'aaaaaaaa-0000-4000-8000-000000000001';
 const B = 'bbbbbbbb-0000-4000-8000-000000000002';
@@ -73,4 +75,62 @@ test('two sessions claiming the same predecessor: the newest gets the message, a
   const out = await sendTo(ctx, A);
   assert.equal(out.session_id, C);
   assert.match(out.note, /the newest of 2 sessions that claim to succeed it/);
+});
+
+test('an unarchived oversize drain target with a verified live successor routes wakes and sends to the successor immediately', async () => {
+  const ctx = setup([[A, 'Drain (1)'], [B, 'Drain (2)']]);
+  const drainsDir = tmp();
+  fs.writeFileSync(path.join(drainsDir, 'config.json'), JSON.stringify({ drains: [{ repo: 'example/project', session: A }] }));
+  ctx.d.drainTargets = () => drainTargets(drainsDir);
+  sparseHistory(ctx.home, A, 520 * 1024 * 1024);
+  writeJson(statePath(ctx.d, 'lineage'), { sessions: { [B]: { predecessor: A, at: new Date(NOW).toISOString() } } });
+  writeJson(statePath(ctx.d, 'successions'), { sessions: { [B]: { predecessor: A, marker: 'structured', offset: 0, at: new Date(NOW).toISOString() } } });
+
+  const sent = await wakeSender(ctx.d)(A, 'Drain wake: new issue', 'immediate');
+  assert.equal(sent.ok, true);
+  assert.match(sent.note, /delivered to its successor Drain \(2\) \(bbbbbbbb\)/);
+  assert.equal(ctx.app.sent.at(-1).id, B, 'wake lands on successor while predecessor is still unarchived');
+
+  writeHistory(ctx.home, B, [{ type: 'user.message', data: { content: 'Drain wake: new issue' }, at: NOW + 1000 }]);
+  assert.equal(wakeDelivered(ctx.d, A, 'Drain wake: new issue', NOW), true, 'delivery check sees wake in successor log');
+
+  // If the recorded successor is archived (not live), do not redirect to it.
+  ctx.workspaces.splice(1, 1);
+  const direct = followSession(ctx.d, [{ id: A, name: 'Drain (1)' }], A);
+  assert.equal(direct.row.id, A);
+  assert.equal(direct.from, undefined);
+  fs.rmSync(ctx.home, { recursive: true, force: true });
+  fs.rmSync(drainsDir, { recursive: true, force: true });
+});
+
+test('a multi-hop drain chain (A -> B -> C) follows cleanly to C whether predecessors are still live or archived', async () => {
+  const ctx = setup([[A, 'Drain (1)'], [B, 'Drain (2)'], [C, 'Drain (3)']]);
+  const drainsDir = tmp();
+  fs.writeFileSync(path.join(drainsDir, 'config.json'), JSON.stringify({ drains: [{ repo: 'example/project', session: A }] }));
+  ctx.d.drainTargets = () => drainTargets(drainsDir);
+  sessionHistory(ctx.home, A, 'Original.');
+  sessionHistory(ctx.home, B, `Succeeds: ${A}`, { at: NOW - 3600_000 });
+  sessionHistory(ctx.home, C, `Succeeds: ${B}`, { at: NOW - 1800_000 });
+
+  // All three live: wakes to A or B both follow to C.
+  const toA = await wakeSender(ctx.d)(A, 'wake 1', 'immediate');
+  assert.equal(toA.ok, true);
+  assert.equal(ctx.app.sent.at(-1).id, C);
+  const toB = await sendTo(ctx, B);
+  assert.equal(toB.session_id, C);
+  assert.equal(toB.followed_from, B);
+
+  // Middle hop B archived while A and C are still live: A still reaches C via durable lineage.
+  ctx.workspaces.splice(1, 1);
+  const skipMiddle = await wakeSender(ctx.d)(A, 'wake 2', 'immediate');
+  assert.equal(skipMiddle.ok, true);
+  assert.equal(ctx.app.sent.at(-1).id, C);
+
+  // Both A and B archived: A still reaches C.
+  ctx.workspaces.splice(0, 1);
+  const archivedBoth = await sendTo(ctx, A);
+  assert.equal(archivedBoth.session_id, C);
+  assert.equal(archivedBoth.followed_from, A);
+  fs.rmSync(ctx.home, { recursive: true, force: true });
+  fs.rmSync(drainsDir, { recursive: true, force: true });
 });

@@ -4,6 +4,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { allSuccessions, liveSuccessorOf, mergeSuccessions, refreshSuccessions, succeedsAny } from './handoff.mjs';
+import { rows } from './rows.mjs';
+import { MAX_HISTORY_BYTES } from './sessions.mjs';
 import { ALREADY_ARCHIVED, archive, deleteWorkspace } from './socket.mjs';
 
 export const FILES = { successions: 'successions.json', oversize: 'oversize.json', retireLog: 'retire-log.jsonl', probes: 'probes.json', pending: 'pending.json', identity: 'identity.json', lineage: 'lineage.json' };
@@ -49,10 +52,51 @@ export function drainTargets(dir = drainsDir()) {
   return targets;
 }
 
+// Whether `id` is flagged oversize in state or its local history exceeds the resume cap.
+export function isOversizeSession(d, id) {
+  if (d?.state && readJson(statePath(d, 'oversize'), { sessions: {} }).sessions?.[id]) return true;
+  if (typeof d?.historySize === 'function') {
+    try { return d.historySize(id) > MAX_HISTORY_BYTES; } catch { return false; }
+  }
+  return false;
+}
+
+// Whether `id` is protected from archiving as an active issue-drain target (configured, or a live successor of one).
+// An oversize drain session that already has a verified live (unarchived) successor may be retired; every other drain
+// session — including any drain target with no live successor — stays protected.
+export async function isDrainProtected(d, id, { reason = null, listed = null } = {}) {
+  const targets = d.drainTargets ? d.drainTargets() : drainTargets();
+  if (!targets.size) return false;
+  let successions = allSuccessions(d);
+  let knownDrain = succeedsAny(id, targets, successions);
+  if (!knownDrain) {
+    if (listed) {
+      successions = allSuccessions(d, listed.map((r) => r.id), { write: false });
+      knownDrain = succeedsAny(id, targets, successions);
+    } else if (typeof d?.historyPath === 'function') {
+      try {
+        successions = mergeSuccessions(successions, refreshSuccessions(d, [id], { write: false }));
+        knownDrain = succeedsAny(id, targets, successions);
+      } catch { /* unreadable history: rely on recorded successions */ }
+    }
+  }
+  if (!knownDrain) return false;
+  const oversize = reason === 'oversize-handoff' || isOversizeSession(d, id);
+  if (!oversize) return true;
+  let liveRows = listed;
+  if (!liveRows) {
+    if (typeof d?.exchange !== 'function') return true;
+    try { liveRows = await rows(d); } catch { return true; }
+  }
+  const liveIds = liveRows.map((r) => r.id);
+  successions = allSuccessions(d, liveIds, { write: false });
+  return liveSuccessorOf(id, liveIds, successions) === null;
+}
+
 // Archive through the app, keeping the worktree and compressing the history. Logged when the app confirms. Resolves to ok.
 export async function archiveRow(d, row, reason, note) {
-  // The one door every duty archives through: an issue drain's session stays, whatever asked.
-  if ((d.drainTargets ? d.drainTargets() : drainTargets()).has(row.id)) return false;
+  // The one door every duty archives through: an active issue drain's session stays unless oversize with a verified live successor.
+  if (await isDrainProtected(d, row.id, { reason })) return false;
   const r = await archive(d, row, { keepWorktree: true });
   if (r.ok) appendLog(statePath(d, 'retireLog'), { at: new Date(d.now()).toISOString(), id: row.id, name: row.name, reason, note });
   // The app refuses to archive a cloud session whose GitHub task is already archived and keeps it listed: drop the entry instead.

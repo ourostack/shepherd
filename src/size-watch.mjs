@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
+import { allSuccessions, liveSuccessorOf } from './handoff.mjs';
 import { readTail } from './history.mjs';
 import { MAX_HISTORY_BYTES } from './sessions.mjs';
 import { mb, plain } from './notice.mjs';
@@ -182,6 +183,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, archive
   }
 
   const fallbackOwnerRows = [];
+  const handedOffThisPass = new Set();
   if (ownerRows.length && autoHandoff) {
     const runHandoff = handoff ?? d.handoff ?? ((r, bytes) => coldHandoff(d, r.id, { row: r, name: r.name, bytes, why: 'the size watch', listed, archive: true }));
     for (const row of ownerRows) {
@@ -193,6 +195,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, archive
       const res = await Promise.resolve().then(() => runHandoff(row, entry.bytes)).catch((e) => ({ ok: false, error: e?.message || String(e) }));
       if (res?.ok && res.successor_id) {
         handedOff += 1;
+        handedOffThisPass.add(row.id);
         Object.assign(entry, { handedOffAt: at, successorId: res.successor_id, to: 'handoff', ...(res.archived ? { archivedAt: at } : {}) });
         actions.push({ what: 'handoff', id: row.id, name: row.name, successorId: res.successor_id, done: true, why: `handed off to ${res.name ? `"${plain(res.name, 60)}" ` : ''}(${res.successor_id.slice(0, 8)})${res.archived ? '; predecessor archived' : ''}` });
       } else {
@@ -218,9 +221,27 @@ export async function noticeOversizedSessions(listed, d, { apply = true, archive
     }
   }
 
-  // Archive: a flagged session that is not running (nor waiting on a person) and sat idle since its last ask, or all of
-  // them at once under memory pressure, largest first. Skipped when `archive` is false (e.g. sizeWatch without retire).
+  // Archive: finish retiring idle over-cap sessions whose earlier cold hand-off succeeded to a live successor, and
+  // (when `archive` is true) archive flagged idle giants or all of them under memory pressure, largest first.
   let archived = 0;
+  if (autoHandoff) {
+    const liveIds = new Set(listedById.keys());
+    const fullSuccessions = allSuccessions(d, [...liveIds], { write: false });
+    for (const row of big) {
+      const entry = next[row.id];
+      if (!entry?.handedOffAt || entry.archivedAt || handedOffThisPass.has(row.id) || row.isRunning || row.state === 'waiting') continue;
+      const heirId = liveSuccessorOf(row.id, liveIds, fullSuccessions);
+      if (!heirId) continue;
+      const heir = listedById.get(heirId);
+      const where = whereItLeftOff(row, d);
+      const why = `handed off to ${heir?.name ? `"${plain(heir.name, 60)}" ` : ''}(${heirId.slice(0, 8)}); ${mb(entry.bytes)}; ${where}`;
+      if (!apply) { actions.push({ what: 'archive', id: row.id, name: row.name, reason: 'oversize-handoff', done: false, why }); continue; }
+      if (!(await doArchive(d, row, 'oversize-handoff', why))) continue;
+      entry.archivedAt = at;
+      archived += 1;
+      actions.push({ what: 'archive', id: row.id, name: row.name, reason: 'oversize-handoff', done: true, why });
+    }
+  }
   if (archive) {
     const quiet = big.filter((row) => !row.isRunning && row.state !== 'waiting' && !next[row.id]?.archivedAt);
     const pressed = quiet.length > 0 && shortOfMemory((d.memory ?? readMemory)());
