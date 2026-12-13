@@ -133,6 +133,47 @@ test('the morning sign-ins duty routes open asks to Housesitter when signin.json
   }
 });
 
+test('the morning sign-ins duty records failed sends and surfaces overdue failures through watchStatus and its log', async () => {
+  const { watchDuties } = await import('../src/resident.mjs');
+  const { watchStatus } = await import('../src/health-watch.mjs');
+  const { stateDir } = await import('../src/sessions.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-signin-fail-'));
+  const keys = ['HOME', 'SHEPHERD_SIGNIN_CONFIG'];
+  const was = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  try {
+    process.env.HOME = dir;
+    process.env.SHEPHERD_SIGNIN_CONFIG = path.join(dir, 'signin.json');
+    fs.writeFileSync(process.env.SHEPHERD_SIGNIN_CONFIG, JSON.stringify({ session: 'aaaaaaaa-0000-4000-8000-0000000000a1', hour: 0 }));
+    const state = stateDir(dir);
+    fs.mkdirSync(state, { recursive: true });
+    const dueAt = new Date(Date.now() - 3 * 3600000).toISOString();
+    fs.writeFileSync(path.join(state, 'signin-queue.json'), JSON.stringify({
+      items: [{ id: 'fail0001', what: 'publish token', why: 'release blocked', resume: 'echo go', tool: 'release', evidence: { command: 'npm whoami', output: 'ENEEDAUTH: login required', at: dueAt }, at: dueAt, doneAt: null }],
+      dropped: [],
+      sentSig: {},
+      sentIds: {},
+      deliveryFailures: {
+        work: { dueAt, firstAt: dueAt, lastAt: dueAt, attempts: 1, error: 'prior error', ids: ['fail0001'] },
+      },
+      lastSent: null,
+      lastSentPersonal: null,
+      personalRetryAt: null,
+    }));
+    const logged = [];
+    const duty = watchDuties({ copilotHome: dir, log: (m) => logged.push(m) }).find((x) => x.name === 'morning sign-ins');
+    await duty.run();
+    const st = watchStatus(state);
+    assert.equal(st.counts.broken, 1);
+    assert.equal(st.signin.broken, true);
+    assert.deepEqual(st.signin.ids, ['fail0001']);
+    assert.match(st.signin.lastError, /not serving|socket_error/);
+    assert.ok(logged.some((l) => /shepherd: morning sign-ins: .*watch --status reports broken/.test(l)), logged.join('\n'));
+  } finally {
+    for (const k of keys) if (was[k] === undefined) delete process.env[k]; else process.env[k] = was[k];
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('watchDuties retains quota deps across passes so unchanged history is cached, invalidates on file or time change, and isolates homes', async () => {
   const { watchDuties } = await import('../src/resident.mjs');
   const { deps: realDeps } = await import('../src/sessions.mjs');

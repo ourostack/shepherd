@@ -100,6 +100,60 @@ test('shepherd watch with nothing to follow says so and exits 0; watch --status 
   }
 });
 
+test('shepherd watch --status --json surfaces overdue undelivered morning sign-ins in counts.broken and clears when sent', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-watch-signin-'));
+  try {
+    const state = stateDir(home);
+    fs.mkdirSync(state, { recursive: true });
+    const now = Date.now();
+    const dueAt = new Date(now - 3 * 3600000).toISOString();
+    const conf = path.join(home, 'signin.json');
+    fs.writeFileSync(conf, JSON.stringify({ session: 'aaaaaaaa-0000-4000-8000-0000000000a1', hour: 8 }));
+    fs.writeFileSync(path.join(state, 'signin-queue.json'), JSON.stringify({
+      items: [{
+        id: 'deadbeef',
+        what: 'publish token',
+        why: 'release blocked',
+        resume: 'node release.mjs --resume',
+        tool: 'release',
+        evidence: { command: 'npm whoami', output: 'ENEEDAUTH: login required', at: dueAt },
+        at: dueAt,
+        doneAt: null,
+      }],
+      dropped: [],
+      sentSig: {},
+      sentIds: {},
+      deliveryFailures: {
+        work: { dueAt, firstAt: dueAt, lastAt: new Date(now - 60000).toISOString(), attempts: 18, error: 'socket_error', ids: ['deadbeef'] },
+      },
+      lastSent: null,
+      lastSentPersonal: null,
+      personalRetryAt: null,
+    }));
+    const env = { HOME: home, SHEPHERD_SIGNIN_CONFIG: conf };
+    const j = run(['watch', '--status', '--json'], env);
+    assert.equal(j.status, 0, j.stderr);
+    const data = JSON.parse(j.stdout);
+    assert.equal(data.counts.broken, 1);
+    assert.equal(data.signin.broken, true);
+    assert.equal(data.signin.lastError, 'socket_error');
+    assert.ok(data.signin.undeliveredMs >= 3 * 3600000 - 1000);
+    const text = run(['watch', '--status'], env);
+    assert.equal(text.status, 0, text.stderr);
+    assert.match(text.stdout, /broken morning sign-ins: 1 item\(s\) undelivered for 3h.*last error: socket_error/);
+    // After a successful send clears deliveryFailures, watch --status --json returns clean.
+    const qFile = path.join(state, 'signin-queue.json');
+    const q = JSON.parse(fs.readFileSync(qFile, 'utf8'));
+    q.deliveryFailures = {};
+    q.sentIds = { work: ['deadbeef'] };
+    q.items[0].sentAt = new Date(now).toISOString();
+    fs.writeFileSync(qFile, JSON.stringify(q));
+    assert.deepEqual(JSON.parse(run(['watch', '--status', '--json'], env).stdout), { watch: null, last_pass: null, counts: null });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('shepherd sidebar: a bad sub-command is a usage error; apply with the config off says how to turn it on', () => {
   assert.equal(run(['sidebar', 'sweep']).status, 2);
   assert.match(run(['sidebar', 'sweep']).stderr, /shepherd: sidebar: it takes plan or apply, not "sweep"\. Fix: shepherd sidebar plan\./);

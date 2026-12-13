@@ -20,6 +20,10 @@ import { tookTurnSince } from './history.mjs';
 import { MAX_HISTORY_BYTES, deps, snapshot, stateDir } from './sessions.mjs';
 import { sendTo } from './socket.mjs';
 import { hhmm, resumeText, short } from './resume.mjs';
+import { findOuro } from './store.mjs';
+import { signinConfig, undeliveredMorning } from './signin.mjs';
+
+export { findOuro };
 
 export const HW = {
   window: 6 * 3600000, // how long a restart's sessions are followed
@@ -151,9 +155,10 @@ export async function pass(opts, deps, say = () => {}) {
   return { action: 'checked', roster: r, acts, counts: counts(r) };
 }
 
-export function counts(r) {
+export function counts(r, signin = null) {
   const c = { ok: 0, pending: 0, 'asked-again': 0, broken: 0, gone: 0 };
   for (const s of Object.values(r?.sessions || {})) c[s.status] = (c[s.status] || 0) + 1;
+  if (signin?.broken) c.broken += 1;
   return c;
 }
 
@@ -197,12 +202,6 @@ export function healthDeps({ home = os.homedir(), copilotHome, base = deps({ cop
 
 export const WHY = 'Shepherd\'s health watch reports a resumed session that stayed broken';
 
-// The agent's CLI: on PATH, or where its installer puts it (launchd's PATH is short).
-export function findOuro(home = os.homedir(), env = process.env) {
-  const onPath = (env.PATH || '').split(path.delimiter).filter(Boolean).map((d) => path.join(d, 'ouro')).find((p) => fs.existsSync(p));
-  return onPath || [path.join(home, '.ouro-cli', 'bin', 'ouro')].find((p) => fs.existsSync(p)) || null;
-}
-
 const run = (file, argv, env) => new Promise((res) => {
   execFile(file, argv, { timeout: 60000, maxBuffer: 16 << 20, env }, (err, stdout, stderr) => res({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout: String(stdout || ''), stderr: String(stderr || '') }));
 });
@@ -226,17 +225,39 @@ export function tellAgent({ state, home = os.homedir(), agent = process.env.SHEP
 
 // ---------- what --status shows ----------
 
-export function readWatch(state = stateDir()) {
+function formatDuration(ms) {
+  const mins = Math.max(1, Math.round(ms / 60000));
+  if (mins < 60) return `${mins}m`;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m ? `${h}h${m}m` : `${h}h`;
+}
+
+export function readWatch(state = stateDir(), { now = Date.now(), signinCfg } = {}) {
   const w = readJson(path.join(state, 'health-watch.json'), {});
-  return { watch: w.roster || null, last_pass: w.last_pass || null };
+  const signin = undeliveredMorning({ state, now: () => now }, signinCfg ?? signinConfig());
+  return { watch: w.roster || null, last_pass: w.last_pass || null, ...(signin ? { signin } : {}) };
+}
+
+export function watchStatus(state = stateDir(), opts = {}) {
+  const r = readWatch(state, opts);
+  return { ...r, counts: r.watch || r.signin ? counts(r.watch, r.signin) : null };
 }
 
 export function renderWatch(r, now = Date.now()) {
   const w = r.watch;
-  if (!w) return 'health watch: nothing to follow yet';
-  const c = counts(w);
-  const over = now >= Date.parse(w.until);
-  const L = [`health watch: ${Object.keys(w.sessions).length} session(s) resumed after ${w.why} at ${hhmm(w.since)}: ${c.ok} healthy, ${c.pending} waiting, ${c['asked-again']} asked again, ${c.broken} BROKEN${c.gone ? `, ${c.gone} gone` : ''}; ${over ? 'the six hours ended ' : 'following until '}${hhmm(Date.parse(w.until))}`];
-  for (const [id, s] of Object.entries(w.sessions)) if (s.status !== 'ok' && s.status !== 'gone') L.push(`  ${s.status} ${short(id)} ${s.title || ''}${s.problem ? `: ${s.problem}` : ''}`);
+  const L = [];
+  if (!w) {
+    L.push('health watch: nothing to follow yet');
+  } else {
+    const c = counts(w);
+    const over = now >= Date.parse(w.until);
+    L.push(`health watch: ${Object.keys(w.sessions).length} session(s) resumed after ${w.why} at ${hhmm(w.since)}: ${c.ok} healthy, ${c.pending} waiting, ${c['asked-again']} asked again, ${c.broken} BROKEN${c.gone ? `, ${c.gone} gone` : ''}; ${over ? 'the six hours ended ' : 'following until '}${hhmm(Date.parse(w.until))}`);
+    for (const [id, s] of Object.entries(w.sessions)) if (s.status !== 'ok' && s.status !== 'gone') L.push(`  ${s.status} ${short(id)} ${s.title || ''}${s.problem ? `: ${s.problem}` : ''}`);
+  }
+  if (r.signin?.broken) {
+    const s = r.signin;
+    L.push(`broken morning sign-ins: ${s.count} item(s) undelivered for ${formatDuration(s.undeliveredMs)} (since ${s.dueAt}); last error: ${s.lastError} (check: shepherd signin preview)`);
+  }
   return L.join('\n');
 }

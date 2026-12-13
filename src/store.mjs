@@ -21,6 +21,12 @@ export function readJson(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
 }
 
+// The agent's CLI: on PATH, or where its installer puts it (launchd's PATH is short).
+export function findOuro(home = os.homedir(), env = process.env) {
+  const onPath = (env.PATH || '').split(path.delimiter).filter(Boolean).map((d) => path.join(d, 'ouro')).find((p) => fs.existsSync(p));
+  return onPath || [path.join(home, '.ouro-cli', 'bin', 'ouro')].find((p) => fs.existsSync(p)) || null;
+}
+
 export function writeJson(file, value) {
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });

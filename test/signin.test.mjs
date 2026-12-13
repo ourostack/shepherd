@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { HOUSESITTER_MAX_ATTEMPTS, dropped, withdraw, RETRY_MS, batchMessage, done, due, housesitterMessage, housesitterSender, list, morning, ouroSender, personalMessage, queue, routeHousesitter, routedToHousesitter, scopeOf, signinConfig, split, status } from '../src/signin.mjs';
+import { HOUSESITTER_MAX_ATTEMPTS, MAX_AGE_MS, UNDELIVERED_GRACE_MS, dropped, withdraw, RETRY_MS, batchMessage, done, due, housesitterMessage, housesitterSender, list, morning, ouroSender, personalMessage, queue, routeHousesitter, routedToHousesitter, scopeOf, signinConfig, split, status, sweep, undeliveredMorning } from '../src/signin.mjs';
 
 const MORNING = new Date(2026, 10, 17, 8, 5).getTime();
 const EARLY = new Date(2026, 10, 17, 6, 0).getTime();
@@ -645,5 +645,275 @@ test('CLI queues and routes to Housesitter, skips duplicates, shows routing stat
     assert.match(prev2.message, /Fallback SSO/);
     assert.doesNotMatch(prev2.message, /Work SSO/);
     assert.match(run(['signin', 'status', jFail.id]).stdout, /housesitter failed: no signing key; queued for the morning/);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('an ask that was never sent survives past 48 h marked staleEvidence, says so in the batch, and drops only after being sent and aging out', async () => {
+  const queuedAt = new Date(2026, 11, 11, 17, 16).getTime();
+  const w = world(queuedAt);
+  const ask = queue(w.d, bare({ key: 'npm-publish-token', what: 'create npm publish token', why: 'releases are blocked', evidence: EV }));
+  // Morning sends keep failing past 48 h.
+  w.now = new Date(2026, 11, 12, 8, 0).getTime();
+  assert.equal((await morning(w.d, cfg, async () => ({ ok: false, error: 'history_preserved' }))).sent, false);
+  w.now = new Date(2026, 11, 13, 8, 5).getTime();
+  assert.equal((await morning(w.d, cfg, async () => ({ ok: false, error: 'the app did not answer in time' }))).sent, false);
+  // Past MAX_AGE_MS (48 h after evidence): still open, marked staleEvidence, never added to dropped.
+  w.now = queuedAt + MAX_AGE_MS + 60000;
+  assert.deepEqual(sweep(w.d), []);
+  assert.deepEqual(dropped(w.d), []);
+  const open = list(w.d);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].id, ask.id);
+  assert.equal(open[0].staleEvidence, true);
+  assert.equal(status(w.d, ask.id).dropped, undefined);
+  assert.equal(status(w.d, ask.id).staleEvidence, true);
+  assert.match(batchMessage(open), /stale evidence: older than a day/);
+  assert.match(personalMessage(open, { now: w.now }), /stale evidence: older than a day/);
+  // When a send finally succeeds, the batch goes out with the stale-evidence note and records sentIds + sentAt.
+  const c = collect();
+  const res = await morning(w.d, cfg, c.send);
+  assert.deepEqual([res.sent, res.count, res.error], [true, 1, null]);
+  assert.match(c.sent[0], /create npm publish token[\s\S]*stale evidence: older than a day/);
+  const stored = JSON.parse(fs.readFileSync(path.join(w.state, 'signin-queue.json'), 'utf8'));
+  assert.deepEqual(stored.sentIds.work, [ask.id]);
+  assert.ok(stored.items.find((i) => i.id === ask.id).sentAt);
+  // Right after delivery the ask stays open so the owner can act on it and mark it done.
+  w.now += 5 * 60000;
+  assert.equal(list(w.d).length, 1);
+  // Once it has aged out after delivery (past the post-send window), sweep drops it with sent provenance.
+  w.now += 25 * 3600000;
+  const gone = sweep(w.d);
+  assert.equal(gone.length, 1);
+  assert.equal(gone[0].id, ask.id);
+  assert.equal(gone[0].sent, true);
+  assert.ok(gone[0].sentAt);
+  assert.match(gone[0].reason, /expired/);
+  assert.equal(status(w.d, ask.id).dropped, true);
+});
+
+test('an ask that was sent and then aged out past MAX_AGE_MS is dropped; other drop reasons still apply to unsent asks', async () => {
+  const w = world(MORNING);
+  const sentAsk = queue(w.d, bare({ what: 'sent ask', evidence: EV }));
+  assert.equal((await morning(w.d, cfg, async () => ({ ok: true }))).sent, true);
+  // Unsent asks with explicit expires or URL expiry still drop even if never sent.
+  const explicitExp = queue(w.d, bare({ what: 'explicit expiry', tool: 't1', evidence: EV, expires: new Date(MORNING + 3600000).toISOString() }));
+  const urlExp = queue(w.d, bare({ what: 'url expiry', tool: 't2', evidence: EV, resume: `open https://example.test/sso?expires=${Math.floor((MORNING + 7200000) / 1000)}` }));
+  w.now = MORNING + 3 * 3600000;
+  assert.equal(status(w.d, explicitExp.id).dropped, true);
+  assert.equal(status(w.d, explicitExp.id).sent, undefined);
+  assert.equal(status(w.d, urlExp.id).dropped, true);
+  assert.equal(status(w.d, sentAsk.id).dropped, undefined);
+  // Past 48 h, the already-sent ask drops as expired.
+  w.now = MORNING + MAX_AGE_MS + 60000;
+  const s = status(w.d, sentAsk.id);
+  assert.equal(s.dropped, true);
+  assert.equal(s.sent, true);
+  assert.match(s.reason, /expired/);
+});
+
+test('legacy sentSig queues still expire once aged out, keyed content changes clear sent state, and in-flight updates are not marked sent', async () => {
+  // 1. Legacy queue with sentSig matching the open batch (no sentIds / sentAt): still expires at MAX_AGE_MS.
+  const w1 = world(MORNING);
+  const legacy = queue(w1.d, bare({ evidence: EV }));
+  assert.equal((await morning(w1.d, cfg, async () => ({ ok: true }))).sent, true);
+  const file1 = path.join(w1.state, 'signin-queue.json');
+  const q1 = JSON.parse(fs.readFileSync(file1, 'utf8'));
+  delete q1.sentIds;
+  delete q1.items[0].sentAt;
+  fs.writeFileSync(file1, JSON.stringify(q1));
+  w1.now = MORNING + MAX_AGE_MS + 60000;
+  assert.equal(status(w1.d, legacy.id).dropped, true);
+  assert.equal(status(w1.d, legacy.id).sent, true);
+
+  // 1b. Keyed content revision on a legacy sentSig-only queue clears sentSig so the revision goes out and never drops as sent.
+  const w1b = world(MORNING);
+  const legacyRev = queue(w1b.d, bare({ key: 'legacy-key', what: 'old legacy', evidence: EV }));
+  assert.equal((await morning(w1b.d, cfg, async () => ({ ok: true }))).sent, true);
+  const file1b = path.join(w1b.state, 'signin-queue.json');
+  const q1b = JSON.parse(fs.readFileSync(file1b, 'utf8'));
+  delete q1b.sentIds;
+  delete q1b.items[0].sentAt;
+  fs.writeFileSync(file1b, JSON.stringify(q1b));
+  w1b.now = MORNING + 3600000;
+  queue(w1b.d, bare({ key: 'legacy-key', what: 'revised legacy', evidence: { ...EV, at: new Date(w1b.now).toISOString() } }));
+  w1b.now = MORNING + MAX_AGE_MS + 7200000;
+  assert.equal(status(w1b.d, legacyRev.id).dropped, undefined, 'revised legacy ask was never sent and must not expire');
+  const c1b = collect();
+  assert.equal((await morning(w1b.d, cfg, c1b.send)).sent, true);
+  assert.match(c1b.sent[0], /revised legacy/);
+
+  // 2. Unchanged keyed repeat preserves sentAt; changed keyed repeat clears sent state so the revision can go out.
+  const w2 = world(MORNING);
+  const k = queue(w2.d, bare({ key: 'token', what: 'old wording', evidence: EV }));
+  assert.equal((await morning(w2.d, cfg, async () => ({ ok: true }))).sent, true);
+  const firstSentAt = status(w2.d, k.id).sentAt;
+  assert.ok(firstSentAt);
+  w2.now = MORNING + 3600000;
+  queue(w2.d, bare({ key: 'token', what: 'old wording', evidence: { ...EV, at: new Date(w2.now).toISOString() } }));
+  assert.equal(status(w2.d, k.id).sentAt, firstSentAt);
+  queue(w2.d, bare({ key: 'token', what: 'revised wording', evidence: { ...EV, at: new Date(w2.now).toISOString() } }));
+  assert.equal(status(w2.d, k.id).sentAt, undefined);
+  w2.now = MORNING + 86400000;
+  const c2 = collect();
+  assert.equal((await morning(w2.d, cfg, c2.send)).sent, true);
+  assert.match(c2.sent[0], /revised wording/);
+
+  // 3. In-flight keyed update during await send() is not marked sent for the revised content.
+  const w3 = world(MORNING);
+  const k3 = queue(w3.d, bare({ key: 'race', what: 'v1 ask', evidence: EV }));
+  await morning(w3.d, cfg, async () => {
+    queue(w3.d, bare({ key: 'race', what: 'v2 ask', evidence: EV }));
+    return { ok: true };
+  });
+  assert.equal(status(w3.d, k3.id).sentAt, undefined);
+  w3.now = MORNING + 86400000;
+  const c3 = collect();
+  assert.equal((await morning(w3.d, cfg, c3.send)).sent, true);
+  assert.match(c3.sent[0], /v2 ask/);
+});
+
+test('undeliveredMorning turns broken >2 h past cfg.hour with failed sends, stays broken overnight, and clears on send or resolution', async () => {
+  const day1 = new Date(2026, 11, 11, 17, 16).getTime();
+  const w = world(day1);
+  const ask = queue(w.d, bare({ key: 'publish-token', what: 'publish token', evidence: EV }));
+  // Set lastSent to day1 so the ask waits for day2's 08:00 batch.
+  const qFile = path.join(w.state, 'signin-queue.json');
+  const raw = JSON.parse(fs.readFileSync(qFile, 'utf8'));
+  raw.lastSent = '2026-12-11';
+  fs.writeFileSync(qFile, JSON.stringify(raw));
+
+  // Fails at 08:05 on day2: not broken yet (< 2 h past cfg.hour).
+  w.now = new Date(2026, 11, 12, 8, 5).getTime();
+  assert.equal((await morning(w.d, cfg, async () => ({ ok: false, error: 'history_preserved' }))).error, 'history_preserved');
+  assert.equal(undeliveredMorning(w.d, cfg), null);
+
+  // Still under 2 h at 09:59.
+  w.now = new Date(2026, 11, 12, 9, 59).getTime();
+  assert.equal((await morning(w.d, cfg, async () => ({ ok: false, error: 'the app did not answer in time' }))).sent, false);
+  assert.equal(undeliveredMorning(w.d, cfg), null);
+
+  // At 10:01 (> 2 h past cfg.hour=8): turns broken with last error and duration.
+  w.now = new Date(2026, 11, 12, 10, 1).getTime();
+  assert.equal((await morning(w.d, cfg, async () => ({ ok: false, error: 'socket_error' }))).sent, false);
+  const u1 = undeliveredMorning(w.d, cfg);
+  assert.equal(u1.broken, true);
+  assert.equal(u1.count, 1);
+  assert.deepEqual(u1.ids, [ask.id]);
+  assert.deepEqual(u1.routes, ['work']);
+  assert.equal(u1.lastError, 'socket_error');
+  assert.equal(u1.attempts, 3);
+  assert.ok(u1.undeliveredMs > UNDELIVERED_GRACE_MS);
+  assert.equal(u1.undeliveredMinutes, 121);
+
+  // Overnight before day3's cfg.hour (02:00): still broken, no midnight blind spot.
+  w.now = new Date(2026, 11, 13, 2, 0).getTime();
+  const uNight = undeliveredMorning(w.d, cfg);
+  assert.equal(uNight.broken, true);
+  assert.equal(uNight.undeliveredMinutes, 18 * 60);
+
+  // Next successful send clears it.
+  w.now = new Date(2026, 11, 13, 8, 5).getTime();
+  assert.equal((await morning(w.d, cfg, async () => ({ ok: true }))).sent, true);
+  assert.equal(undeliveredMorning(w.d, cfg), null);
+
+  // Afternoon ask alongside an already-sent still-open ask gets its own 2 h window, and withdrawing it clears the failure completely.
+  const w2 = world(new Date(2026, 11, 13, 8, 5).getTime());
+  const alreadySent = queue(w2.d, bare({ what: 'already sent', tool: 'first', evidence: { ...EV, at: new Date(w2.now).toISOString() } }));
+  assert.equal((await morning(w2.d, cfg, async () => ({ ok: true }))).sent, true);
+  w2.now = new Date(2026, 11, 14, 14, 0).getTime();
+  assert.equal(status(w2.d, alreadySent.id).dropped, undefined, 'alreadySent is still open');
+  const afternoon = queue(w2.d, bare({ what: 'afternoon ask', tool: 'late', evidence: { ...EV, at: new Date(w2.now).toISOString() } }));
+  assert.equal((await morning(w2.d, cfg, async () => ({ ok: false, error: 'transient' }))).sent, false);
+  assert.equal(undeliveredMorning(w2.d, cfg), null);
+  w2.now += UNDELIVERED_GRACE_MS + 60000;
+  const uLate = undeliveredMorning(w2.d, cfg);
+  assert.equal(uLate.broken, true);
+  assert.deepEqual(uLate.ids, [afternoon.id]);
+  // Withdrawing the failing ask clears the failure even while alreadySent stays open, so a later ask starts clean with its own 2 h window.
+  withdraw(w2.d, afternoon.id, 'no longer needed');
+  assert.equal(undeliveredMorning(w2.d, cfg), null);
+  const later = queue(w2.d, bare({ what: 'unrelated later ask', tool: 'third', evidence: { ...EV, at: new Date(w2.now).toISOString() } }));
+  assert.equal(undeliveredMorning(w2.d, cfg), null);
+  assert.equal((await morning(w2.d, cfg, async () => ({ ok: false, error: 'new error' }))).sent, false);
+  assert.equal(undeliveredMorning(w2.d, cfg), null);
+  w2.now += UNDELIVERED_GRACE_MS + 60000;
+  const uLater = undeliveredMorning(w2.d, cfg);
+  assert.equal(uLater.broken, true);
+  assert.deepEqual(uLater.ids, [later.id]);
+  assert.equal(uLater.attempts, 1);
+  assert.equal(uLater.lastError, 'new error');
+});
+
+test('personal-only and fallback delivery failures turn broken past 2 h and clear per route on send', async () => {
+  // 1. Personal-only with no session: stays broken even inside the RETRY_MS backoff window, clears on send.
+  const w1 = world(EARLY);
+  queue(w1.d, ITEM);
+  const c1 = { ...pcfg, session: null };
+  w1.now = new Date(2026, 10, 17, 8, 5).getTime();
+  assert.equal((await morning(w1.d, c1, async () => assert.fail('no session'), async () => ({ ok: false, error: 'a2a down' }))).sent, false);
+  w1.now = new Date(2026, 10, 17, 10, 5).getTime();
+  assert.equal((await morning(w1.d, c1, async () => assert.fail('no session'), async () => ({ ok: false, error: 'a2a still down' }))).sent, false);
+  // 5 minutes later (inside RETRY_MS backoff): due() is false, yet undeliveredMorning stays broken continuously.
+  w1.now = new Date(2026, 10, 17, 10, 10).getTime();
+  assert.equal(due(w1.d, c1), false);
+  const u1 = undeliveredMorning(w1.d, c1);
+  assert.equal(u1.broken, true);
+  assert.deepEqual(u1.routes, ['personal']);
+  assert.equal(u1.lastError, 'a2a still down');
+  // Once backoff passes and personal agent succeeds, failure clears.
+  w1.now += RETRY_MS + 1;
+  assert.equal((await morning(w1.d, c1, async () => assert.fail('no session'), async () => ({ ok: true }))).sent, true);
+  assert.equal(undeliveredMorning(w1.d, c1), null);
+
+  // 2. Split queue where fallback session send fails for both routes, then personal recovers while work still fails.
+  const w2 = world(EARLY);
+  queue(w2.d, ITEM);
+  queue(w2.d, WORK);
+  w2.now = new Date(2026, 10, 17, 8, 5).getTime();
+  await morning(w2.d, pcfg, async () => ({ ok: false, error: 'session down' }), async () => ({ ok: false, error: 'agent down' }));
+  w2.now = new Date(2026, 10, 17, 10, 5).getTime();
+  const both = undeliveredMorning(w2.d, pcfg);
+  assert.deepEqual(both.routes, ['work', 'personal']);
+  assert.equal(both.count, 2);
+  assert.equal(both.attempts, 1);
+  // Personal agent recovers while session still fails -> only work remains broken.
+  await morning(w2.d, pcfg, async () => ({ ok: false, error: 'session still down' }), async () => ({ ok: true }));
+  const onlyWork = undeliveredMorning(w2.d, pcfg);
+  assert.deepEqual(onlyWork.routes, ['work']);
+  assert.equal(onlyWork.count, 1);
+  assert.equal(onlyWork.lastError, 'session still down');
+  // Session recovers -> clears completely.
+  await morning(w2.d, pcfg, async () => ({ ok: true }), async () => assert.fail('personal already sent'));
+  assert.equal(undeliveredMorning(w2.d, pcfg), null);
+});
+
+test('CLI list, status and preview show stale evidence on unsent aged asks and sent provenance on aged-out drops', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'signin-stale-cli-'));
+  const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'shepherd.mjs');
+  const run = (args) => spawnSync(process.execPath, [bin, ...args, '--copilot-home', home], {
+    encoding: 'utf8',
+    env: { ...process.env, HOME: home, SHEPHERD_SIGNIN_CONFIG: path.join(home, 'none.json') },
+  });
+  try {
+    const state = path.join(home, 'Library', 'Caches', 'shepherd');
+    fs.mkdirSync(state, { recursive: true });
+    const oldAt = new Date(Date.now() - 50 * 3600000).toISOString();
+    const sentAt = new Date(Date.now() - 30 * 3600000).toISOString();
+    fs.writeFileSync(path.join(state, 'signin-queue.json'), JSON.stringify({
+      items: [
+        { id: 'unsent01', what: 'unsent token', why: 'release waiting', resume: 'echo go', tool: 'release', evidence: { ...EV, at: oldAt }, at: oldAt, doneAt: null },
+        { id: 'sent0002', what: 'sent token', why: 'old ask', resume: 'echo old', tool: 'release', evidence: { ...EV, at: oldAt }, at: oldAt, sentAt, doneAt: null },
+      ],
+      dropped: [],
+      sentSig: {},
+      sentIds: { work: ['sent0002'] },
+    }));
+    const listOut = run(['signin', 'list']);
+    assert.equal(listOut.status, 0, listOut.stderr);
+    assert.match(listOut.stdout, /unsent01.*\[stale evidence: older than a day\]/);
+    assert.match(listOut.stdout, /Dropped: sent0002 \(sent .*expired/);
+    assert.match(run(['signin', 'status', 'unsent01']).stdout, /open \(stale evidence: older than a day\)/);
+    assert.match(run(['signin', 'status', 'sent0002']).stdout, /dropped \(sent .*\): expired/);
+    assert.match(run(['signin', 'preview']).stdout, /unsent01[\s\S]*stale evidence: older than a day/);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });

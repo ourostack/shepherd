@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { deps } from '../src/index.mjs';
-import { WHY, counts, diagnose, erroredSince, healthDeps, importRoster, pass, readWatch, renderWatch, tellAgent } from '../src/health-watch.mjs';
+import { WHY, counts, diagnose, erroredSince, healthDeps, importRoster, pass, readWatch, renderWatch, tellAgent, watchStatus } from '../src/health-watch.mjs';
+import { morning, queue } from '../src/signin.mjs';
 import { startFakeApp, writeHistory } from './fake-app.mjs';
 
 const A = 'aaaaaaaa-0000-4000-8000-000000000001', B = 'bbbbbbbb-0000-4000-8000-000000000002', C = 'cccccccc-0000-4000-8000-000000000003', D = 'dddddddd-0000-4000-8000-000000000004', E = 'eeeeeeee-0000-4000-8000-000000000005';
@@ -166,6 +167,58 @@ test('tellAgent runs ouro msg with the reason and logs each attempt; without our
     assert.match(r.error, /the ouro CLI was not found/);
     const log = fs.readFileSync(path.join(w.state, 'told.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     assert.deepEqual(log.map((x) => [x.text, x.ok]), [['one line', true], ['again', false]]);
+  } finally {
+    w.cleanup();
+  }
+});
+
+test('watchStatus turns broken 2 h past cfg.hour with failed morning sign-ins, adds to counts.broken, and clears after a send', async () => {
+  const w = world();
+  try {
+    const cfg = { session: A, hour: 8, personal: null, work: [], housesitter: null };
+    let clock = new Date(2026, 11, 12, 6, 0).getTime();
+    const d = { state: w.state, now: () => clock };
+    const ask = queue(d, { what: 'publish token', why: 'release blocked', resume: 'node release.mjs --resume', tool: 'release', evidence: { command: 'npm whoami', output: 'ENEEDAUTH: login required' } });
+
+    // 08:05: send fails, still under 2 h -> not broken yet.
+    clock = new Date(2026, 11, 12, 8, 5).getTime();
+    await morning(d, cfg, async () => ({ ok: false, error: 'history_preserved' }));
+    assert.deepEqual(watchStatus(w.state, { now: clock, signinCfg: cfg }), { watch: null, last_pass: null, counts: null });
+
+    // 10:05 (> 2 h past hour=8): turns broken even with no health-watch roster, and stays read-only.
+    clock = new Date(2026, 11, 12, 10, 5).getTime();
+    await morning(d, cfg, async () => ({ ok: false, error: 'the app did not answer in time' }));
+    const qFile = path.join(w.state, 'signin-queue.json');
+    const beforeRead = fs.readFileSync(qFile, 'utf8');
+    const st = watchStatus(w.state, { now: clock, signinCfg: cfg });
+    assert.equal(fs.readFileSync(qFile, 'utf8'), beforeRead, 'watchStatus is read-only');
+    assert.equal(st.counts.broken, 1);
+    assert.equal(st.signin.broken, true);
+    assert.deepEqual(st.signin.ids, [ask.id]);
+    assert.equal(st.signin.lastError, 'the app did not answer in time');
+    assert.equal(st.signin.undeliveredMinutes, 125);
+    const text = renderWatch(st, clock);
+    assert.match(text, /broken morning sign-ins: 1 item\(s\) undelivered for 2h5m/);
+    assert.match(text, /last error: the app did not answer in time/);
+    assert.match(text, /shepherd signin preview/);
+
+    // With an existing health-watch roster that already has 1 broken session, counts.broken sums both.
+    fs.writeFileSync(path.join(w.state, 'health-watch.json'), JSON.stringify({
+      roster: { since: clock - 3600000, until: clock + 3600000, why: 'restart', sessions: { [A]: { title: 'ok one', status: 'ok' }, [B]: { title: 'bad one', status: 'broken', problem: 'silent' } } },
+      last_pass: new Date(clock).toISOString(),
+    }));
+    const combined = watchStatus(w.state, { now: clock, signinCfg: cfg });
+    assert.equal(combined.counts.ok, 1);
+    assert.equal(combined.counts.broken, 2);
+    assert.equal(combined.signin.broken, true);
+
+    // Next successful send clears the broken sign-in state and restores counts.broken to the session count.
+    clock = new Date(2026, 11, 12, 10, 10).getTime();
+    assert.equal((await morning(d, cfg, async () => ({ ok: true }))).sent, true);
+    const cleared = watchStatus(w.state, { now: clock, signinCfg: cfg });
+    assert.equal(cleared.signin, undefined);
+    assert.equal(cleared.counts.broken, 1);
+    assert.doesNotMatch(renderWatch(cleared, clock), /broken morning sign-ins/);
   } finally {
     w.cleanup();
   }
