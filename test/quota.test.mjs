@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const Q = await import('../src/quota.mjs');
 import { tookTurnSince } from '../src/history.mjs';
+import { deps as realDeps } from '../src/sessions.mjs';
 
 // Every file the balancer reads or writes goes to a temp folder: nothing here touches the real config, state or app.
 const SANDBOX = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-quota-test-'));
@@ -572,4 +573,175 @@ test('burn is known for a stale account and an unlimited one, and projects the d
   assert.equal(f.k.per_h, Math.round(166292 / (214.98)));
   const hist = [{ at: '2026-10-01T00:00:00Z', spent: 1 }, { at: '2026-11-01T00:00:00Z', spent: 2 }, { at: '2026-11-01T01:00:00Z', spent: 3 }, { at: '2026-11-19T11:50:00Z', spent: 4 }, { at: '2026-11-19T11:55:00Z', spent: 5 }];
   assert.deepEqual(Q.pruneHistory(hist, { now }).map((x) => x.spent), [2, 4, 5], 'the period, thinned to 6 hours outside the window');
+});
+
+test('quota tick reuses cached history across passes, invalidates on file change or time boundary, and isolates sessions and homes', async () => {
+  const homeA = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-quota-home-a-'));
+  const homeB = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-quota-home-b-'));
+  const S1 = '00000021-0000-4000-8000-000000000021';
+  const S2 = '00000022-0000-4000-8000-000000000022';
+  const stampIso = (ms) => new Date(ms).toISOString();
+  const writeSession = (home, id, lines, mtimeMs, { isWarm = true } = {}) => {
+    const dir = path.join(home, 'session-state', id);
+    fs.mkdirSync(dir, { recursive: true });
+    if (isWarm) fs.writeFileSync(path.join(dir, `inuse.${process.pid}.lock`), '');
+    const f = path.join(dir, 'events.jsonl');
+    fs.writeFileSync(f, `${lines.join('\n')}\n`);
+    const when = new Date(mtimeMs);
+    fs.utimesSync(f, when, when);
+    return f;
+  };
+  const makeHomeDeps = (home, sessions) => {
+    const base = realDeps({ copilotHome: home, state: home });
+    const reads = new Map();
+    const accounts = [
+      { id: 'ca1', login: 'cache-a', host: 'github.com', is_default: 1, settings_json: '{}' },
+      { id: 'ca2', login: 'cache-b', host: 'github.com', is_default: 0, settings_json: '{}' },
+    ];
+    const projects = [
+      { id: 'cp1', name: 'app-one', github_owner: 'me', github_repo: 'app-one', github_account_id: 'ca1', copilot_account_id: 'ca1', copilot_account_source: 'app' },
+      { id: 'cp2', name: 'app-two', github_owner: 'me', github_repo: 'app-two', github_account_id: 'ca1', copilot_account_id: 'ca1', copilot_account_source: 'app' },
+    ];
+    const d = {
+      ...base,
+      sql: async (q) => {
+        if (/FROM accounts/.test(q)) return accounts;
+        if (/app_state/.test(q)) return [{ value: JSON.stringify({ separateCopilotAccountEnabled: true }) }];
+        if (/FROM projects/.test(q)) return projects;
+        if (/FROM sessions/.test(q)) return sessions;
+        return [];
+      },
+      exchange: async () => [],
+      history: (id) => {
+        reads.set(id, (reads.get(id) ?? 0) + 1);
+        return base.history(id);
+      },
+    };
+    return { d, reads };
+  };
+
+  try {
+    const baseNow = NOW;
+    const atStr = stampIso(baseNow);
+    const fetchDirect = async (a) => (a.id === 'ca1'
+      ? Q.normalize({ entitlement: 1000000, remaining: 600000, percent_remaining: 60, has_quota: true }, { source: 'direct', at: atStr })
+      : Q.normalize({ entitlement: 1000000, remaining: 950000, percent_remaining: 95, has_quota: true }, { source: 'direct', at: atStr }));
+    const testCfg = { ...Q.DEFAULTS, enabled: true, me: 'test' };
+
+    // Home A: S1 has a future assistant.turn_end at baseNow + 2m (file mtime <= baseNow); S2 is already idle.
+    writeSession(homeA, S1, [
+      ev('user.message', stampIso(baseNow - 10 * 60000)),
+      ev('assistant.turn_start', stampIso(baseNow - 9 * 60000)),
+      ev('assistant.turn_end', stampIso(baseNow + 2 * 60000)),
+    ], baseNow - 5 * 60000);
+    writeSession(homeA, S2, [
+      ev('user.message', stampIso(baseNow - 10 * 60000)),
+      ev('assistant.turn_start', stampIso(baseNow - 9 * 60000)),
+      ev('assistant.turn_end', stampIso(baseNow - 8 * 60000)),
+    ], baseNow - 5 * 60000);
+
+    // Home B: reuses the exact same session ID S1, but with an idle history.
+    writeSession(homeB, S1, [
+      ev('user.message', stampIso(baseNow - 10 * 60000)),
+      ev('assistant.turn_start', stampIso(baseNow - 9 * 60000)),
+      ev('assistant.turn_end', stampIso(baseNow - 8 * 60000)),
+    ], baseNow - 5 * 60000);
+
+    const a = makeHomeDeps(homeA, [
+      { id: S1, title: 's1', is_running: 0, updated_at: stampIso(baseNow - 60000), project_id: 'cp1', name: 's1' },
+      { id: S2, title: 's2', is_running: 0, updated_at: stampIso(baseNow - 60000), project_id: 'cp2', name: 's2' },
+    ]);
+    const b = makeHomeDeps(homeB, [
+      { id: S1, title: 's1', is_running: 0, updated_at: stampIso(baseNow - 60000), project_id: 'cp1', name: 's1' },
+    ]);
+
+    // Pass 1 & 2 on Home A: S1 is working at baseNow and baseNow + 1m (blocks cp1 tranche move); S2 is idle (cp2 moves).
+    const r1 = await Q.tick(a.d, { apply: false, cfg: testCfg, now: baseNow, fetchDirect });
+    const r2 = await Q.tick(a.d, { apply: false, cfg: testCfg, now: baseNow + 60000, fetchDirect });
+    assert.deepEqual(r1.moves.map((m) => m.project_id), ['cp2'], 'S1 is working so cp1 waits while cp2 moves');
+    assert.deepEqual(r2.moves.map((m) => m.project_id), ['cp2']);
+    assert.equal(a.reads.get(S1), 1, 'unchanged S1 is read once across repeated ticks');
+    assert.equal(a.reads.get(S2), 1, 'unchanged S2 is read once across repeated ticks');
+
+    // Home B with the same session ID S1 sees its own idle history and never mixes with Home A.
+    const rb = await Q.tick(b.d, { apply: false, cfg: testCfg, now: baseNow, fetchDirect });
+    assert.deepEqual(rb.moves.map((m) => m.project_id), ['cp1', 'cp2'], 'Home B S1 is idle, independent of Home A S1');
+    assert.equal(b.reads.get(S1), 1);
+
+    // Time-dependent event: advancing now to baseNow + 2m crosses S1's assistant.turn_end without changing the file.
+    const r3 = await Q.tick(a.d, { apply: false, cfg: testCfg, now: baseNow + 2 * 60000, fetchDirect });
+    assert.deepEqual(r3.moves.map((m) => m.project_id), ['cp1', 'cp2'], 'crossing S1 turn_end flips cp1 from busy to quiet');
+    assert.equal(a.reads.get(S1), 2, 'S1 re-read when now crossed its future event timestamp');
+    assert.equal(a.reads.get(S2), 1, 'unchanged S2 remained cached');
+
+    // Changed history on disk: appending a new turn_start to S2 invalidates only S2.
+    writeSession(homeA, S2, [
+      ev('user.message', stampIso(baseNow - 10 * 60000)),
+      ev('assistant.turn_start', stampIso(baseNow - 9 * 60000)),
+      ev('assistant.turn_end', stampIso(baseNow - 8 * 60000)),
+      ev('user.message', stampIso(baseNow + 2 * 60000)),
+      ev('assistant.turn_start', stampIso(baseNow + 2 * 60000)),
+    ], baseNow + 2 * 60000);
+    const r4 = await Q.tick(a.d, { apply: false, cfg: testCfg, now: baseNow + 3 * 60000, fetchDirect });
+    assert.deepEqual(r4.moves.map((m) => m.project_id), ['cp1'], 'changed S2 is now working so cp2 waits');
+    assert.equal(a.reads.get(S1), 2, 'unchanged S1 stayed cached after turn_end');
+    assert.equal(a.reads.get(S2), 2, 'changed S2 invalidated and re-read');
+
+    // Time-dependent stall window expiration: a 402 stall expires as now advances without re-reading unchanged history.
+    const S3 = '00000023-0000-4000-8000-000000000023';
+    writeSession(homeA, S3, [
+      ev('user.message', stampIso(baseNow - 12 * 3600000)),
+      JSON.stringify({ type: 'session.error', data: { errorType: 'quota', statusCode: 402, errorCode: 'quota_exceeded' }, id: 'e-old', timestamp: stampIso(baseNow - 11 * 3600000) }),
+    ], baseNow - 11 * 3600000, { isWarm: false });
+    const baseC = realDeps({ copilotHome: homeA, state: homeA });
+    const readsC = new Map();
+    const accountsC = [
+      { id: 'cc1', login: 'cache-c', host: 'github.com', is_default: 1, settings_json: '{}' },
+      { id: 'cc2', login: 'cache-d', host: 'github.com', is_default: 0, settings_json: '{}' },
+    ];
+    const projectsC = [
+      { id: 'cp3', name: 'app-three', github_owner: 'me', github_repo: 'app-three', github_account_id: 'cc1', copilot_account_id: 'cc1', copilot_account_source: 'app' },
+    ];
+    const dC = {
+      ...baseC,
+      sql: async (q) => {
+        if (/FROM accounts/.test(q)) return accountsC;
+        if (/app_state/.test(q)) return [{ value: JSON.stringify({ separateCopilotAccountEnabled: true }) }];
+        if (/FROM projects/.test(q)) return projectsC;
+        if (/FROM sessions/.test(q)) return [{ id: S3, title: 's3', is_running: 0, updated_at: stampIso(baseNow - 60000), project_id: 'cp3', name: 's3' }];
+        return [];
+      },
+      exchange: async () => [],
+      history: (id) => {
+        readsC.set(id, (readsC.get(id) ?? 0) + 1);
+        return baseC.history(id);
+      },
+    };
+    const fetchDirectC = async (acct) => (acct.id === 'cc1'
+      ? Q.normalize({ entitlement: 1000000, remaining: 600000, percent_remaining: 60, has_quota: true }, { source: 'direct', at: stampIso(baseNow - 12 * 3600000) })
+      : Q.normalize({ entitlement: 1000000, remaining: 950000, percent_remaining: 95, has_quota: true }, { source: 'direct', at: stampIso(baseNow) }));
+    const stalled = await Q.tick(dC, { apply: false, cfg: testCfg, now: baseNow, fetchDirect: fetchDirectC });
+    assert.equal(stalled.moves[0]?.why, 'out', '11h-old 402 is inside the 12h stall window');
+    assert.deepEqual(stalled.moves[0]?.resume.map((r) => r.id), [S3]);
+    const expired = await Q.tick(dC, { apply: false, cfg: testCfg, now: baseNow + 2 * 3600000, fetchDirect: fetchDirectC });
+    assert.equal(expired.moves[0]?.why, 'tranche', '13h-old 402 aged past stall_window_h');
+    assert.deepEqual(expired.moves[0]?.resume, []);
+    assert.equal(readsC.get(S3), 1, 'stall expiration did not require re-reading unchanged history');
+
+    // A history file newer than now (mtime > now) is never served from cache across repeated ticks.
+    const S4 = '00000024-0000-4000-8000-000000000024';
+    writeSession(homeA, S4, [
+      ev('user.message', stampIso(baseNow - 60000)),
+      ev('assistant.turn_start', stampIso(baseNow - 30000)),
+    ], baseNow + 60000);
+    const f = makeHomeDeps(homeA, [
+      { id: S4, title: 's4', is_running: 0, updated_at: stampIso(baseNow - 60000), project_id: 'cp1', name: 's4' },
+    ]);
+    await Q.tick(f.d, { apply: false, cfg: testCfg, now: baseNow, fetchDirect });
+    await Q.tick(f.d, { apply: false, cfg: testCfg, now: baseNow, fetchDirect });
+    assert.equal(f.reads.get(S4), 2, 'file with mtime newer than now is read again on every tick');
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+  }
 });

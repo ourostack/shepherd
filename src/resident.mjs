@@ -42,8 +42,9 @@ export async function runResident({ everyMs, duties, now = () => Date.now(), sle
 // sidebar tidy runs at most every everyMinutes (sidebar.json), and only when that config is enabled. The retire duty (hand-off
 // retirement, then the size watch) does nothing until its config file says "enabled": true. The wake runners and the stuck
 // resume are off until wakes.json and stuck-resume.json say so; a runner's own cadence is checked on each pass.
-export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = () => {} }) {
+export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = () => {}, makeDeps = deps, listen = listenQuota } = {}) {
   const health = healthDeps({ copilotHome });
+  let quota = null;
   let listener = null;
   let prompts = null;
   let lastTidy = -Infinity;
@@ -75,9 +76,9 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
       run: async () => {
         const cfg = quotaConfig();
         if (!cfg.enabled) return;
-        const d = deps({ copilotHome });
-        listener ??= listenQuota(d, { log });
-        const r = await quotaTick(d, { apply: true, cfg });
+        quota ??= makeDeps({ copilotHome });
+        listener ??= listen(quota, { log });
+        const r = await quotaTick(quota, { apply: true, cfg });
         const moved = r.done?.moved?.length ?? 0;
         const resumed = r.done?.resumed?.length ?? 0;
         if (!quiet && (moved || resumed)) say(`quota balancer: ${moved} project(s) moved, ${resumed} session(s) messaged`);

@@ -132,3 +132,111 @@ test('the morning sign-ins duty routes open asks to Housesitter when signin.json
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('watchDuties retains quota deps across passes so unchanged history is cached, invalidates on file or time change, and isolates homes', async () => {
+  const { watchDuties } = await import('../src/resident.mjs');
+  const { deps: realDeps } = await import('../src/sessions.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-quota-cache-'));
+  const homeA = path.join(dir, 'home-a');
+  const homeB = path.join(dir, 'home-b');
+  fs.mkdirSync(homeA, { recursive: true });
+  fs.mkdirSync(homeB, { recursive: true });
+  const envKeys = ['HOME', 'SHEPHERD_QUOTA_CONFIG', 'SHEPHERD_QUOTA_STATE', 'SHEPHERD_QUOTA_APP', 'SHEPHERD_QUOTA_WAITING', 'SHEPHERD_QUOTA_LOG'];
+  const saved = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  const S1 = '11111111-0000-4000-8000-000000000001';
+  const baseNow = Date.parse('2026-11-16T12:00:00Z');
+  const evLine = (type, ms, data = {}) => JSON.stringify({ type, data, timestamp: new Date(ms).toISOString() });
+  const writeHist = (home, id, lines, mtimeMs) => {
+    const folder = path.join(home, 'session-state', id);
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, `inuse.${process.pid}.lock`), '');
+    const file = path.join(folder, 'events.jsonl');
+    fs.writeFileSync(file, `${lines.join('\n')}\n`);
+    const when = new Date(mtimeMs);
+    fs.utimesSync(file, when, when);
+  };
+
+  try {
+    process.env.HOME = dir;
+    process.env.SHEPHERD_QUOTA_CONFIG = path.join(dir, 'quota.json');
+    process.env.SHEPHERD_QUOTA_STATE = path.join(dir, 'quota-balance.json');
+    process.env.SHEPHERD_QUOTA_APP = path.join(dir, 'quota-app.json');
+    process.env.SHEPHERD_QUOTA_WAITING = path.join(dir, 'waiting.json');
+    process.env.SHEPHERD_QUOTA_LOG = path.join(dir, 'quota.jsonl');
+    fs.writeFileSync(process.env.SHEPHERD_QUOTA_CONFIG, JSON.stringify({ enabled: true, me: 'test' }));
+
+    writeHist(homeA, S1, [
+      evLine('user.message', baseNow - 60000),
+      evLine('assistant.turn_start', baseNow - 30000),
+      evLine('assistant.turn_end', baseNow + 60000),
+    ], baseNow - 10000);
+    writeHist(homeB, S1, [
+      evLine('user.message', baseNow - 60000),
+      evLine('assistant.turn_start', baseNow - 50000),
+      evLine('assistant.turn_end', baseNow - 40000),
+    ], baseNow - 10000);
+
+    let clock = baseNow;
+    const createdByHome = new Map();
+    const readsByHome = new Map();
+    const makeDeps = ({ copilotHome }) => {
+      createdByHome.set(copilotHome, (createdByHome.get(copilotHome) ?? 0) + 1);
+      const base = realDeps({ copilotHome, state: copilotHome });
+      return {
+        ...base,
+        now: () => clock,
+        sql: async (q) => {
+          if (/FROM sessions/.test(q)) return [{ id: S1, title: 's1', is_running: 0, updated_at: new Date(baseNow - 1000).toISOString(), project_id: null, name: 's1' }];
+          return [];
+        },
+        exchange: async () => [],
+        history: (id) => {
+          readsByHome.set(copilotHome, (readsByHome.get(copilotHome) ?? 0) + 1);
+          return base.history(id);
+        },
+      };
+    };
+    const noListen = () => ({ stop() {} });
+
+    const dutiesA = watchDuties({ copilotHome: homeA, makeDeps, listen: noListen });
+    const quotaA = dutiesA.find((d) => d.name === 'quota balancer');
+    const healthA = dutiesA.find((d) => d.name === 'health watch');
+
+    // Pass 1 & 2 on homeA with unchanged history reuse the same deps object and cached history.
+    await quotaA.run();
+    await quotaA.run();
+    assert.equal(createdByHome.get(homeA), 1, 'quota duty retains one deps object across passes');
+    assert.equal(readsByHome.get(homeA), 1, 'unchanged history is read once across two resident quota passes');
+
+    // Pass 3 after advancing the clock past S1's future turn_end invalidates the cached interpretation.
+    clock = baseNow + 60000;
+    await quotaA.run();
+    assert.equal(readsByHome.get(homeA), 2, 'crossing a future event timestamp invalidates the cache');
+
+    // Pass 4 after modifying the file on disk invalidates the cache again.
+    writeHist(homeA, S1, [
+      evLine('user.message', baseNow - 60000),
+      evLine('assistant.turn_start', baseNow - 30000),
+      evLine('assistant.turn_end', baseNow + 60000),
+      evLine('user.message', baseNow + 61000),
+    ], baseNow + 61000);
+    clock = baseNow + 62000;
+    await quotaA.run();
+    assert.equal(readsByHome.get(homeA), 3, 'changing the file on disk invalidates the cache');
+
+    // A second watchDuties for homeB gets its own retained deps and never shares homeA's cache.
+    const quotaB = watchDuties({ copilotHome: homeB, makeDeps, listen: noListen }).find((d) => d.name === 'quota balancer');
+    await quotaB.run();
+    await quotaB.run();
+    assert.equal(createdByHome.get(homeB), 1);
+    assert.equal(readsByHome.get(homeB), 1, 'homeB caches independently of homeA');
+    assert.equal(readsByHome.get(homeA), 3);
+
+    // Health-watch duty retains its own behavior and still runs cleanly alongside quota balancer.
+    assert.equal((await healthA.run()).action, 'none');
+    assert.equal((await healthA.run()).action, 'none');
+  } finally {
+    for (const k of envKeys) if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
