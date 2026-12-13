@@ -12,8 +12,8 @@ import { leaks, redactText, type RedactOptions } from "./redact.ts";
 
 /**
  * The one way a stranger, or their agent, tells the people who make a tool what went wrong: `<tool> feedback "<what
- * happened>"`. The tool adds it to its command list, so its overview and `help --json` name it, and an error the tool
- * did not expect names it as the fix.
+ * happened>"`. The tool adds it to its command list, so its overview and `help --json` name it. An error the tool did
+ * not expect names it as the fix; a wait that answers with less than was asked names it as the next step.
  *
  * The person's words go as they wrote them, and words shaped like a secret refuse the feedback. Before anything goes,
  * ax-redact takes secrets out of the tool's own facts.
@@ -25,7 +25,8 @@ import { leaks, redactText, type RedactOptions } from "./redact.ts";
  *   only while what would go is still what the preview showed.
  *
  * @claim "words shaped like a secret refuse the" registry/ouro/ax/feedback-command.test.mts verify:testExists(registry/ouro/ax/feedback-command.test.mts::words shaped like a secret refuse the feedback, naming the fix, and nothing is sent)
- * @claim "an error the tool did" registry/ouro/ax/cli.test.mts verify:testExists(registry/ouro/ax/cli.test.mts::an error the tool did not expect names its feedback command as the fix, when it has one)
+ * @claim "An error the tool did" registry/ouro/ax/cli.test.mts verify:testExists(registry/ouro/ax/cli.test.mts::an error the tool did not expect names its feedback command as the fix, when it has one)
+ * @claim "a wait that answers with less than was asked names it" registry/ouro/ax/cli.test.mts verify:testExists(registry/ouro/ax/cli.test.mts::an answer with less than was asked names the feedback command as a next step, when the tool has one)
  * @claim "only while what would go is still what the preview showed" registry/ouro/ax/feedback-command.test.mts verify:testExists(registry/ouro/ax/feedback-command.test.mts::an intake gets only what the preview showed: no token, an old token or changed words are refused, and nothing is sent)
  * @example
  * defineCli({ name: "notes", about: ["notes: rooms to talk in."], commands: [...commands, feedbackCommand({ tool: "notes", version: "1.2.0", to: { issues: "https://github.com/acme/notes" } })] });
