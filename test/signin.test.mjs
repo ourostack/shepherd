@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { dropped, withdraw, RETRY_MS, batchMessage, done, due, list, morning, ouroSender, personalMessage, queue, scopeOf, signinConfig, split, status } from '../src/signin.mjs';
+import { HOUSESITTER_MAX_ATTEMPTS, dropped, withdraw, RETRY_MS, batchMessage, done, due, housesitterMessage, housesitterSender, list, morning, ouroSender, personalMessage, queue, routeHousesitter, routedToHousesitter, scopeOf, signinConfig, split, status } from '../src/signin.mjs';
 
 const MORNING = new Date(2026, 10, 17, 8, 5).getTime();
 const EARLY = new Date(2026, 10, 17, 6, 0).getTime();
@@ -168,7 +168,7 @@ test('signin.json names the personal agent by its card; without one the batch is
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'signin-cfg-'));
   const file = path.join(dir, 'signin.json');
   fs.writeFileSync(file, JSON.stringify({ hour: 9, personal: { card: 'http://x/card', name: 'Pip', owner: 'Sam' }, work: ['acme/', 3] }));
-  assert.deepEqual(signinConfig(file), { session: null, hour: 9, personal: { card: 'http://x/card', name: 'Pip', owner: 'Sam', ouro: null, identityFile: null }, work: ['acme/'] });
+  assert.deepEqual(signinConfig(file), { session: null, hour: 9, personal: { card: 'http://x/card', name: 'Pip', owner: 'Sam', ouro: null, identityFile: null }, work: ['acme/'], housesitter: null });
   fs.writeFileSync(file, JSON.stringify({ personal: { name: 'Pip' } }));
   assert.equal(signinConfig(file).personal, null);
 });
@@ -381,4 +381,269 @@ test('an unchanged batch is not sent again, a changed one is, and a genuine prov
   queue(w.d, bare({ evidence: EV, what: 'another' }));
   assert.equal((await morning(w.d, cfg, c.send)).sent, true);
   assert.equal(c.sent.length, 2);
+});
+
+const hsCfg = { ...cfg, housesitter: { enabled: true, bin: '/opt/housesitter', as: 'shepherd' } };
+
+test('signin.json parses housesitter shorthand, object config, and disabled states', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'signin-hs-cfg-'));
+  const file = path.join(dir, 'signin.json');
+  try {
+    fs.writeFileSync(file, JSON.stringify({ housesitter: true }));
+    assert.deepEqual(signinConfig(file).housesitter, { enabled: true, bin: null, as: 'shepherd' });
+    fs.writeFileSync(file, JSON.stringify({ housesitter: { enabled: true, bin: '/opt/hs', as: 'worker' } }));
+    assert.deepEqual(signinConfig(file).housesitter, { enabled: true, bin: '/opt/hs', as: 'worker' });
+    fs.writeFileSync(file, JSON.stringify({ housesitter: { enabled: true } }));
+    assert.deepEqual(signinConfig(file).housesitter, { enabled: true, bin: null, as: 'shepherd' });
+    for (const raw of [{ housesitter: false }, { housesitter: { enabled: false, bin: '/opt/hs' } }, { housesitter: { bin: '/opt/hs' } }, {}]) {
+      fs.writeFileSync(file, JSON.stringify(raw));
+      assert.equal(signinConfig(file).housesitter, null);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('housesitterMessage carries id, host, key, tool, what, why, byte-for-byte resume, evidence, expires and done command', () => {
+  const msg = housesitterMessage({ id: 'deadbeef', ...ITEM, key: 'mail-sync', resume: 'line1\nline2', expires: '2026-11-18T00:00:00.000Z', evidence: { ...EV, at: '2026-11-17T06:00:00.000Z' } }, { host: 'controller-host' });
+  for (const line of [
+    /^id: deadbeef$/m,
+    /^host: controller-host$/m,
+    /^key: mail-sync$/m,
+    /^tool: github-browser$/m,
+    /^what: GitHub passkey$/m,
+    /^why: a release is waiting$/m,
+    /^resume: \n```\nline1\nline2\n```$/m,
+    /^evidence: \(2026-11-17T06:00:00\.000Z\) `gh api user` printed: HTTP 403:/m,
+    /^expires: 2026-11-18T00:00:00\.000Z$/m,
+    /^done: shepherd signin done deadbeef$/m,
+  ]) assert.match(msg, line);
+});
+
+test('housesitterSender invokes housesitter peer send --op signin --as --json --why and parses sent, queued, refusal, flush error and timeout', async () => {
+  const calls = [];
+  const fake = (out) => (cmd, args, opts, cb) => { calls.push([cmd, args, opts]); out(cb); };
+  const send = (out, h = hsCfg.housesitter) => housesitterSender(h, fake(out))('id: abc\nwhat: SSO');
+  assert.deepEqual(
+    await send((cb) => cb(null, '{"ok":true,"id":"f00dbabe","status":"sent","to":"housesitter"}\n', '')),
+    { ok: true, messageId: 'f00dbabe', delivery: 'sent', error: null },
+  );
+  const [cmd, args] = calls[0];
+  assert.equal(cmd, '/opt/housesitter');
+  assert.deepEqual(args.slice(0, 8), ['peer', 'send', 'id: abc\nwhat: SSO', '--op', 'signin', '--as', 'shepherd', '--json']);
+  assert.equal(args[8], '--why');
+  assert.ok(args[9].length > 10);
+  assert.deepEqual(
+    await send((cb) => cb(null, '{"ok":true,"id":"11223344","status":"queued","rate_limited":true}\n', '')),
+    { ok: true, messageId: '11223344', delivery: 'queued', error: null },
+  );
+  assert.deepEqual(
+    await send((cb) => cb(null, '{"ok":true,"id":"55667788","status":"queued","error":"GitHub PATCH: HTTP 401"}\n', '')),
+    { ok: false, messageId: '55667788', delivery: 'queued', error: 'GitHub PATCH: HTTP 401' },
+  );
+  assert.deepEqual(
+    await send((cb) => cb(Object.assign(new Error('exit 2'), { code: 2 }), '', '{"ok":false,"problem":"peer send: --op needs signing key"}\n')),
+    { ok: false, messageId: null, delivery: null, error: 'peer send: --op needs signing key' },
+  );
+  assert.deepEqual(
+    await send((cb) => cb(Object.assign(new Error('timed out'), { killed: true, signal: 'SIGTERM' }), '', '')),
+    { ok: false, messageId: null, delivery: null, error: 'housesitter peer send timed out' },
+  );
+  assert.deepEqual(
+    await send((cb) => cb(new Error('spawn ENOENT'), '', 'not executable')),
+    { ok: false, messageId: null, delivery: null, error: 'not executable' },
+  );
+  assert.deepEqual(
+    await housesitterSender({ enabled: true, bin: null, as: 'shepherd' }, fake(() => assert.fail('ran')), () => null)('x'),
+    { ok: false, messageId: null, delivery: null, error: 'the housesitter CLI was not found' },
+  );
+});
+
+test('routeHousesitter sends eligible owner asks once, keeps them out of the morning batch, and ignores items for others', async () => {
+  const w = world(EARLY);
+  const a = queue(w.d, WORK);
+  const other = queue(w.d, { ...ITEM, what: 'someone else', forWhom: 'Alex' });
+  const sent = [];
+  const fakeSend = async (text) => { sent.push(text); return { ok: true, messageId: 'aa11bb22', delivery: 'sent', error: null }; };
+  const r1 = await routeHousesitter(w.d, hsCfg, fakeSend, { host: 'mac-a' });
+  assert.deepEqual(r1.routed, [{ id: a.id, messageId: 'aa11bb22', delivery: 'sent' }]);
+  assert.deepEqual(r1.failed, []);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], new RegExp(`^id: ${a.id}$`, 'm'));
+  assert.match(sent[0], /what: Microsoft sign-in \(MFA\)/);
+  assert.match(sent[0], /resume: node mail\.mjs --resume/);
+  assert.doesNotMatch(sent[0], /someone else/);
+  const cur = status(w.d, a.id);
+  assert.equal(routedToHousesitter(cur), true);
+  assert.equal(cur.housesitter.status, 'sent');
+  assert.equal(cur.housesitter.messageId, 'aa11bb22');
+  assert.equal(status(w.d, other.id).housesitter, undefined);
+  // Repeating routeHousesitter or re-queuing the same unkeyed item never sends a duplicate.
+  assert.deepEqual((await routeHousesitter(w.d, hsCfg, fakeSend)).skipped, [a.id]);
+  queue(w.d, WORK);
+  assert.deepEqual((await routeHousesitter(w.d, hsCfg, fakeSend)).skipped, [a.id]);
+  assert.equal(sent.length, 1);
+  // Morning batch skips routed items so the owner is not woken up.
+  w.now = MORNING;
+  assert.equal(due(w.d, hsCfg), false);
+  const m = collect();
+  assert.equal((await morning(w.d, hsCfg, m.send)).sent, false);
+  assert.deepEqual(m.sent, []);
+});
+
+test('a keyed repeat with identical ask does not re-send to Housesitter, while a material update routes once', async () => {
+  const w = world(EARLY);
+  const a = queue(w.d, { ...WORK, key: 'mail' });
+  const sent = [];
+  const fakeSend = async (text) => { sent.push(text); return { ok: true, messageId: `msg${sent.length}`, delivery: 'sent', error: null }; };
+  await routeHousesitter(w.d, hsCfg, fakeSend);
+  assert.equal(sent.length, 1);
+  // Same ask, fresher evidence.at timestamp: preserved routing state, no duplicate send.
+  w.now = EARLY + 30 * 60000;
+  queue(w.d, { ...WORK, key: 'mail', evidence: { ...EV, at: new Date(w.now).toISOString() } });
+  const rSame = await routeHousesitter(w.d, hsCfg, fakeSend);
+  assert.deepEqual(rSame.routed, []);
+  assert.deepEqual(rSame.skipped, [a.id]);
+  assert.equal(sent.length, 1);
+  // Changed resume command on the same key: routes the corrected ask once.
+  queue(w.d, { ...WORK, key: 'mail', resume: 'node mail.mjs --resume --v2' });
+  assert.equal(routedToHousesitter(status(w.d, a.id)), false);
+  const rChanged = await routeHousesitter(w.d, hsCfg, fakeSend);
+  assert.equal(rChanged.routed.length, 1);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1], /resume: node mail\.mjs --resume --v2/);
+  assert.equal(routedToHousesitter(status(w.d, a.id)), true);
+  assert.deepEqual((await routeHousesitter(w.d, hsCfg, fakeSend)).skipped, [a.id]);
+  assert.equal(sent.length, 2);
+});
+
+test('failed Housesitter routing records the error, backs off retries, and falls back safely to the morning queue', async () => {
+  const w = world(EARLY);
+  const a = queue(w.d, WORK);
+  const b = queue(w.d, ITEM);
+  let calls = 0;
+  const failing = async () => { calls++; return { ok: false, messageId: null, delivery: null, error: 'signing key missing' }; };
+  const r1 = await routeHousesitter(w.d, hsCfg, failing, { id: a.id });
+  assert.deepEqual(r1.failed, [{ id: a.id, error: 'signing key missing' }]);
+  assert.equal(status(w.d, a.id).housesitter.status, 'failed');
+  assert.equal(status(w.d, a.id).housesitter.attempts, 1);
+  assert.equal(routedToHousesitter(status(w.d, a.id)), false);
+  // Within RETRY_MS, item a is skipped while unattempted item b still routes.
+  const succeedB = async () => ({ ok: true, messageId: 'bb22', delivery: 'sent', error: null });
+  const r2 = await routeHousesitter(w.d, hsCfg, succeedB);
+  assert.deepEqual(r2.skipped, [a.id]);
+  assert.deepEqual(r2.routed, [{ id: b.id, messageId: 'bb22', delivery: 'sent' }]);
+  // After RETRY_MS, item a retries up to HOUSESITTER_MAX_ATTEMPTS, then stops retrying.
+  for (let attempt = 2; attempt <= HOUSESITTER_MAX_ATTEMPTS; attempt++) {
+    w.now += RETRY_MS + 1;
+    const rr = await routeHousesitter(w.d, hsCfg, failing, { id: a.id });
+    assert.equal(rr.failed.length, 1);
+    assert.equal(status(w.d, a.id).housesitter.attempts, attempt);
+  }
+  w.now += RETRY_MS + 1;
+  assert.deepEqual((await routeHousesitter(w.d, hsCfg, failing, { id: a.id })).skipped, [a.id]);
+  assert.equal(calls, HOUSESITTER_MAX_ATTEMPTS);
+  // At morning hour, ONLY failed item a goes into the morning batch; routed item b stays out.
+  w.now = MORNING + 86400000;
+  assert.equal(due(w.d, hsCfg), true);
+  const m = collect();
+  const mr = await morning(w.d, hsCfg, m.send);
+  assert.deepEqual([mr.sent, mr.count], [true, 1]);
+  assert.match(m.sent[0], /Microsoft sign-in/);
+  assert.doesNotMatch(m.sent[0], /GitHub passkey/);
+});
+
+test('a Housesitter flush failure that already wrote a messageId falls back to morning without re-sending peer duplicates', async () => {
+  const w = world(EARLY);
+  const a = queue(w.d, WORK);
+  let calls = 0;
+  const outboxedErr = async () => { calls++; return { ok: false, messageId: 'outbox01', delivery: 'queued', error: 'HTTP 500' }; };
+  const r = await routeHousesitter(w.d, hsCfg, outboxedErr);
+  assert.equal(r.failed.length, 1);
+  assert.equal(status(w.d, a.id).housesitter.messageId, 'outbox01');
+  w.now += RETRY_MS * 2;
+  assert.deepEqual((await routeHousesitter(w.d, hsCfg, outboxedErr)).skipped, [a.id]);
+  assert.equal(calls, 1, 'never appends a second copy to Housesitter outbox');
+  w.now = MORNING;
+  assert.equal(due(w.d, hsCfg), true);
+});
+
+test('disabled or unconfigured housesitter leaves routeHousesitter as a no-op and morning behavior unchanged', async () => {
+  const w = world(MORNING);
+  queue(w.d, ITEM);
+  queue(w.d, WORK);
+  const r = await routeHousesitter(w.d, pcfg, async () => assert.fail('must not run when housesitter is off'));
+  assert.deepEqual(r, { routed: [], failed: [], skipped: [] });
+  const toAgent = [];
+  const toSession = [];
+  const mr = await morning(w.d, pcfg, async (s, m) => { toSession.push(m); return { ok: true }; }, async (c, t) => { toAgent.push(t); return { ok: true }; });
+  assert.deepEqual([mr.sent, mr.count, mr.personal], [true, 2, 'sent']);
+  assert.equal(toAgent.length, 1);
+  assert.equal(toSession.length, 1);
+});
+
+test('CLI queues and routes to Housesitter, skips duplicates, shows routing state in list/status/preview, and falls back safely on failure', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'signin-hs-cli-'));
+  const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'shepherd.mjs');
+  const logFile = path.join(home, 'hs-calls.jsonl');
+  const fakeHs = path.join(home, 'fake-housesitter.mjs');
+  const conf = path.join(home, 'signin.json');
+  fs.writeFileSync(fakeHs, [
+    `#!${process.execPath}`,
+    "import fs from 'node:fs';",
+    `const log = ${JSON.stringify(logFile)};`,
+    'const args = process.argv.slice(2);',
+    "fs.appendFileSync(log, JSON.stringify(args) + '\\n');",
+    "if (process.env.FAKE_HS_FAIL === '1') { console.error(JSON.stringify({ ok: false, problem: 'no signing key' })); process.exit(2); }",
+    "console.log(JSON.stringify({ ok: true, id: 'hs998877', status: 'sent', to: 'housesitter' }));",
+  ].join('\n'), { mode: 0o755 });
+  fs.writeFileSync(conf, JSON.stringify({ housesitter: { enabled: true, bin: fakeHs, as: 'shepherd' } }));
+  const run = (args, extraEnv = {}) => spawnSync(process.execPath, [bin, ...args, '--copilot-home', home], {
+    encoding: 'utf8',
+    env: { ...process.env, HOME: home, SHEPHERD_SIGNIN_CONFIG: conf, ...extraEnv },
+  });
+  try {
+    // 1. Happy path: routes immediately on queue, keeps item out of preview's morning batch.
+    const q1 = run(['signin', 'queue', ...EVF, '--what', 'Work SSO', '--why', 'sync paused', '--resume', 'node sync.mjs --resume', '--key', 'sync', '--json']);
+    assert.equal(q1.status, 0, q1.stderr);
+    const j1 = JSON.parse(q1.stdout);
+    assert.equal(j1.routed, 'housesitter');
+    assert.equal(j1.housesitter.status, 'sent');
+    assert.equal(j1.housesitter.messageId, 'hs998877');
+    const calls1 = fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(calls1.length, 1);
+    assert.equal(calls1[0][0], 'peer');
+    assert.equal(calls1[0][1], 'send');
+    assert.match(calls1[0][2], new RegExp(`id: ${j1.id}[\\s\\S]*what: Work SSO[\\s\\S]*resume: node sync\\.mjs --resume`));
+    assert.equal(calls1[0][3], '--op');
+    assert.equal(calls1[0][4], 'signin');
+    assert.equal(calls1[0][5], '--as');
+    assert.equal(calls1[0][6], 'shepherd');
+    // Re-queue same keyed ask: deduplicated, no second housesitter invocation.
+    const qDup = run(['signin', 'queue', ...EVF, '--what', 'Work SSO', '--why', 'sync paused', '--resume', 'node sync.mjs --resume', '--key', 'sync', '--json']);
+    assert.equal(qDup.status, 0, qDup.stderr);
+    assert.equal(JSON.parse(qDup.stdout).merged, true);
+    assert.equal(fs.readFileSync(logFile, 'utf8').trim().split('\n').length, 1);
+    // list, status and preview show Housesitter routing cleanly.
+    const listOut = run(['signin', 'list']);
+    assert.match(listOut.stdout, /\[routed to housesitter at .* \(hs998877\)\]/);
+    const statusOut = run(['signin', 'status', j1.id]);
+    assert.match(statusOut.stdout, /open \(routed to housesitter at .*, message hs998877\)/);
+    const prev1 = JSON.parse(run(['signin', 'preview', '--json']).stdout);
+    assert.equal(prev1.due, false);
+    assert.deepEqual(prev1.items, []);
+    assert.equal(prev1.message, null);
+    assert.equal(prev1.housesitter.items.length, 1);
+    assert.equal(prev1.housesitter.items[0].id, j1.id);
+    // 2. Failure path: item is still persisted and stays eligible for the morning batch.
+    const qFail = run(['signin', 'queue', ...EVF, '--what', 'Fallback SSO', '--why', 'backup paused', '--resume', 'node backup.mjs --resume', '--json'], { FAKE_HS_FAIL: '1' });
+    assert.equal(qFail.status, 0, qFail.stderr);
+    const jFail = JSON.parse(qFail.stdout);
+    assert.equal(jFail.routed, 'morning');
+    assert.equal(jFail.housesitter.status, 'failed');
+    assert.equal(jFail.housesitter.error, 'no signing key');
+    const prev2 = JSON.parse(run(['signin', 'preview', '--json']).stdout);
+    assert.deepEqual(prev2.items.map((i) => i.id), [jFail.id]);
+    assert.match(prev2.message, /Fallback SSO/);
+    assert.doesNotMatch(prev2.message, /Work SSO/);
+    assert.match(run(['signin', 'status', jFail.id]).stdout, /housesitter failed: no signing key; queued for the morning/);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });

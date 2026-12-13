@@ -5,6 +5,7 @@
 // item that was not recorded would be lost.
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { identityId, readJson, writeJson } from './store.mjs';
@@ -12,19 +13,29 @@ import { plain } from './notice.mjs';
 import { ShepherdError } from './error.mjs';
 import { wakeSender } from './wakes.mjs';
 import { findOuro } from './health-watch.mjs';
+import { execFileGroup } from './group-exec.mjs';
 
 export const signinFile = (env = process.env, home = os.homedir()) => env.SHEPHERD_SIGNIN_CONFIG || path.join(home, '.config', 'shepherd', 'signin.json');
 export const queueFile = (d) => path.join(d.state, 'signin-queue.json');
 export const DEFAULT_HOUR = 8;
+export const DEFAULT_HOUSESITTER_AS = 'shepherd';
 
-// { session, hour, personal, work }: the session that gets the morning message and the local hour it goes out. With no session named,
-// Ouroboros' own chat (the stored identity) gets it: it is the one that tells the owner on Teams. `personal` splits the batch: when it
-// names an A2A card, the owner's personal items go to that agent instead, as one item, and only work items stay with the session.
-// `work` adds patterns (case-insensitive) that mark an item as work, beside the built-in ones (Microsoft, Teams and the like).
+// { session, hour, personal, work, housesitter }: the session that gets the morning message and the local hour it goes out. With no
+// session named, Ouroboros' own chat (the stored identity) gets it: it is the one that tells the owner on Teams. `personal` splits the
+// batch: when it names an A2A card, the owner's personal items go to that agent instead, as one item, and only work items stay with the
+// session. `work` adds patterns (case-insensitive) that mark an item as work, beside the built-in ones (Microsoft, Teams and the like).
+// `housesitter` routes unattended sign-ins to Housesitter first via signed `housesitter peer send --op signin`, keeping sent items out
+// of the morning batch and falling back safely to the morning queue if routing fails or is off.
 export function signinConfig(file = signinFile()) {
   const obj = readJson(file, {});
   const hour = Number.isInteger(obj.hour) && obj.hour >= 0 && obj.hour <= 23 ? obj.hour : DEFAULT_HOUR;
-  return { session: typeof obj.session === 'string' && obj.session ? obj.session : null, hour, personal: personalConfig(obj.personal), work: Array.isArray(obj.work) ? obj.work.filter((w) => typeof w === 'string' && w) : [] };
+  return {
+    session: typeof obj.session === 'string' && obj.session ? obj.session : null,
+    hour,
+    personal: personalConfig(obj.personal),
+    work: Array.isArray(obj.work) ? obj.work.filter((w) => typeof w === 'string' && w) : [],
+    housesitter: housesitterConfig(obj.housesitter),
+  };
 }
 
 const str = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
@@ -33,6 +44,34 @@ function personalConfig(p) {
   if (!p || typeof p !== 'object' || !str(p.card)) return null;
   return { card: str(p.card), name: str(p.name) ?? 'the personal agent', owner: str(p.owner) ?? 'the owner', ouro: str(p.ouro), identityFile: str(p.identityFile) };
 }
+
+// { enabled: true, bin, as }, or null when omitted or not enabled. `housesitter: true` is shorthand for defaults.
+function housesitterConfig(h) {
+  if (h === true) return { enabled: true, bin: null, as: DEFAULT_HOUSESITTER_AS };
+  if (!h || typeof h !== 'object' || h.enabled !== true) return null;
+  return { enabled: true, bin: str(h.bin), as: str(h.as) ?? DEFAULT_HOUSESITTER_AS };
+}
+
+// The housesitter CLI: on PATH, or where its installer/Homebrew puts it (launchd's PATH is short).
+export function findHousesitter(home = os.homedir(), env = process.env) {
+  const onPath = (env.PATH || '').split(path.delimiter).filter(Boolean).map((d) => path.join(d, 'housesitter')).find((p) => fs.existsSync(p));
+  return onPath || [path.join(home, '.local', 'bin', 'housesitter'), '/opt/homebrew/bin/housesitter', '/usr/local/bin/housesitter'].find((p) => fs.existsSync(p)) || null;
+}
+
+// Content fingerprint of the ask Housesitter receives, so an unchanged repeat (even with fresher evidence.at) is never re-sent,
+// while a keyed correction that changes what, why, resume, tool, expires or evidence output routes the updated ask once.
+export const housesitterSig = (item) => crypto.createHash('sha256').update(JSON.stringify([
+  item.what ?? '',
+  item.why ?? '',
+  item.resume ?? '',
+  item.tool ?? '',
+  item.key ?? '',
+  item.expires ?? '',
+  item.evidence?.command ?? '',
+  item.evidence?.output ?? '',
+])).digest('hex').slice(0, 16);
+
+export const routedToHousesitter = (item) => item?.housesitter?.status === 'sent' && item.housesitter.sig === housesitterSig(item);
 
 const read = (d) => { const q = readJson(queueFile(d), {}); return { items: Array.isArray(q.items) ? q.items : [], dropped: Array.isArray(q.dropped) ? q.dropped : [], sentSig: q.sentSig && typeof q.sentSig === 'object' ? q.sentSig : {}, lastSent: q.lastSent ?? null, lastSentPersonal: q.lastSentPersonal ?? null, personalRetryAt: q.personalRetryAt ?? null }; };
 const write = (d, q) => writeJson(queueFile(d), q);
@@ -133,7 +172,9 @@ export function queue(d, { what, why, resume, tool, key, forWhom, scope, evidenc
   const open = q.items.find((i) => !i.doneAt && (extra.key ? i.key === extra.key : !i.key && i.tool === clean.tool && i.what === clean.what));
   if (open && extra.key) {
     // A keyed repeat is the asker's current word on that ask: it corrects the open item in place, keeping its id and first time.
-    const corrected = { ...item, id: open.id, at: open.at };
+    // Preserve Housesitter routing state when the ask itself did not change, so recurring jobs never re-send duplicates.
+    const sameAsk = open.housesitter && open.housesitter.sig === housesitterSig(item);
+    const corrected = { ...item, id: open.id, at: open.at, ...(sameAsk ? { housesitter: open.housesitter } : {}) };
     write(d, { ...q, items: q.items.map((i) => (i === open ? corrected : i)) });
     return { ...corrected, merged: true };
   }
@@ -168,6 +209,8 @@ export function scopeOf(item, work = []) {
 const isOwner = (who) => /^(owner|the owner|operator|the operator)?$/i.test(String(who).trim());
 // Open items that go in the owner's morning batch; items for someone else wait for them.
 export const mine = (items) => items.filter((i) => !i.for);
+// Open owner items that still belong in the morning batch: items already routed to Housesitter stay out so the owner is not woken twice.
+export const forMorning = (items) => items.filter((i) => !i.doneAt && !i.for && !routedToHousesitter(i));
 
 export const list = (d) => { sweep(d); return read(d).items.filter((i) => !i.doneAt); };
 export const dropped = (d) => read(d).dropped;
@@ -237,10 +280,109 @@ const pending = (d, cfg) => {
   sweep(d);
   const q = read(d);
   const today = dayKey(d.now());
-  const { work, personal } = split(q.items.filter((i) => !i.doneAt && !i.for), cfg);
+  const { work, personal } = split(forMorning(q.items), cfg);
   const fresh = (items, route, sentDay) => (sentDay !== today && items.length && q.sentSig[route] !== sig(items) ? items : []);
   return { work: fresh(work, 'work', q.lastSent), personal: fresh(personal, 'personal', q.lastSentPersonal), retryAt: q.personalRetryAt, all: { work, personal } };
 };
+
+// The payload Housesitter's `op: signin` playbook expects: item id, host, optional key, tool, what, why, byte-for-byte resume command,
+// evidence, optional expiry, and the done command that closes the item once the pause is cleared.
+export function housesitterMessage(item, { host = os.hostname() } = {}) {
+  const resume = /\n/.test(item.resume) ? `\n\`\`\`\n${item.resume}\n\`\`\`` : item.resume;
+  return [
+    `id: ${item.id}`,
+    `host: ${host}`,
+    ...(item.key ? [`key: ${item.key}`] : []),
+    `tool: ${item.tool}`,
+    `what: ${item.what}`,
+    `why: ${item.why}`,
+    `resume: ${resume}`,
+    ...(item.evidence ? [`evidence: (${item.evidence.at}) \`${plain(item.evidence.command, 100)}\` printed: ${plain(item.evidence.output, 120)}`] : []),
+    ...(item.expires ? [`expires: ${item.expires}`] : []),
+    `done: shepherd signin done ${item.id}`,
+  ].join('\n');
+}
+
+export const HOUSESITTER_TIMEOUT_MS = 30000;
+export const HOUSESITTER_MAX_ATTEMPTS = 3;
+export const HOUSESITTER_WHY = 'Shepherd sign-in queue: route an unattended Mac sign-in to Housesitter so it can sign in through the KVM and clear the job pause';
+
+// Sends one signed `signin` peer request with `housesitter peer send <text> --op signin [--as <sender>] --json --why <reason>`.
+// Uses execFileGroup (never a shell) so a timed-out child group is cleaned up. Resolves { ok, messageId, delivery, error }; never throws.
+export function housesitterSender(housesitter, run = execFileGroup, find = () => housesitter.bin ?? findHousesitter()) {
+  return (text) => new Promise((resolve) => {
+    const bin = find();
+    if (!bin) return resolve({ ok: false, messageId: null, delivery: null, error: 'the housesitter CLI was not found' });
+    const args = ['peer', 'send', text, '--op', 'signin'];
+    if (housesitter.as) args.push('--as', housesitter.as);
+    args.push('--json', '--why', HOUSESITTER_WHY);
+    run(bin, args, { timeout: HOUSESITTER_TIMEOUT_MS, maxBuffer: 1 << 20 }, (err, stdout, stderr) => {
+      let r = null;
+      for (const stream of [stdout, stderr]) {
+        const last = String(stream ?? '').trim().split('\n').filter(Boolean).pop();
+        if (!last) continue;
+        try { const parsed = JSON.parse(last); if (parsed && typeof parsed === 'object') { r = parsed; break; } } catch {}
+      }
+      if (r?.ok === false) return resolve({ ok: false, messageId: typeof r.id === 'string' && r.id ? r.id : null, delivery: null, error: plain(r.problem ?? r.error ?? r.reason ?? r.message ?? 'refused', 240) });
+      if (err?.killed) return resolve({ ok: false, messageId: null, delivery: null, error: 'housesitter peer send timed out' });
+      if (err) return resolve({ ok: false, messageId: null, delivery: null, error: plain(String(stderr || stdout || err.message), 240) || 'housesitter peer send failed' });
+      const messageId = typeof r?.id === 'string' && r.id ? r.id : null;
+      if (r?.status === 'queued' && r?.error) return resolve({ ok: false, messageId, delivery: 'queued', error: plain(r.error, 240) });
+      resolve({ ok: true, messageId, delivery: r?.status === 'queued' ? 'queued' : 'sent', error: null });
+    });
+  });
+}
+
+// Routes eligible open owner items to Housesitter via signed `signin` peer messages. Deduplicates by `housesitterSig`, backs off
+// failed sends by RETRY_MS up to HOUSESITTER_MAX_ATTEMPTS (without re-sending a message already written to Housesitter's outbox),
+// and records the routing state on each item so sent items stay out of the morning batch while failed items fall back safely.
+export async function routeHousesitter(d, cfg = signinConfig(), send = cfg.housesitter ? housesitterSender(cfg.housesitter) : null, { id = null, host = os.hostname() } = {}) {
+  if (!cfg.housesitter?.enabled || !send) return { routed: [], failed: [], skipped: [] };
+  sweep(d);
+  const now = d.now();
+  const candidates = read(d).items.filter((i) => !i.doneAt && !i.for && (id == null || i.id === id));
+  const routed = [];
+  const failed = [];
+  const skipped = [];
+  for (const item of candidates) {
+    const fp = housesitterSig(item);
+    const hs = item.housesitter;
+    if (hs?.status === 'sent' && hs.sig === fp) {
+      skipped.push(item.id);
+      continue;
+    }
+    if (hs?.status === 'failed' && hs.sig === fp) {
+      const attempts = Number.isInteger(hs.attempts) ? hs.attempts : 1;
+      const prevAt = ts(hs.attemptedAt);
+      if (attempts >= HOUSESITTER_MAX_ATTEMPTS || (prevAt != null && now - prevAt < RETRY_MS)) {
+        skipped.push(item.id);
+        continue;
+      }
+    }
+    let r;
+    try {
+      r = await send(housesitterMessage(item, { host }));
+    } catch (e) {
+      r = { ok: false, messageId: null, delivery: null, error: plain(e?.message ?? String(e), 240) || 'housesitter peer send failed' };
+    }
+    const at = new Date(d.now()).toISOString();
+    const prevAttempts = hs?.status === 'failed' && hs.sig === fp && Number.isInteger(hs.attempts) ? hs.attempts : 0;
+    const record = r?.ok
+      ? { status: 'sent', delivery: r.delivery ?? 'sent', sentAt: at, messageId: r.messageId ?? null, sig: fp }
+      : { status: 'failed', attemptedAt: at, attempts: r?.messageId ? HOUSESITTER_MAX_ATTEMPTS : prevAttempts + 1, error: plain(r?.error ?? 'housesitter peer send failed', 240), ...(r?.messageId ? { messageId: r.messageId } : {}), sig: fp };
+    const latest = read(d);
+    let updated = false;
+    const nextItems = latest.items.map((cur) => {
+      if (cur.id !== item.id || cur.doneAt || housesitterSig(cur) !== fp) return cur;
+      updated = true;
+      return { ...cur, housesitter: record };
+    });
+    if (updated) write(d, { ...latest, items: nextItems });
+    if (r?.ok) routed.push({ id: item.id, messageId: record.messageId, delivery: record.delivery });
+    else failed.push({ id: item.id, error: record.error });
+  }
+  return { routed, failed, skipped };
+}
 
 // The batch is due once the local hour has come, on a day it has not already gone out, and something is open for a route that exists.
 // A personal agent that failed with no session to fall back to is tried again after RETRY_MS, not on every pass.

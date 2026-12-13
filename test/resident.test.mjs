@@ -104,3 +104,31 @@ test('a duty that never settles is logged and skipped, so the duties after it st
   assert.equal(stuckStarts, 1, 'the stuck duty is not started again while it is still running');
   assert.deepEqual(logged, ['shepherd: inbox still running after 0s; the pass moves on']);
 });
+
+test('the morning sign-ins duty routes open asks to Housesitter when signin.json enables it', async () => {
+  const { watchDuties } = await import('../src/resident.mjs');
+  const { queue, status, routedToHousesitter } = await import('../src/signin.mjs');
+  const { deps } = await import('../src/sessions.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-signin-'));
+  const keys = ['HOME', 'SHEPHERD_SIGNIN_CONFIG'];
+  const was = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  try {
+    process.env.HOME = dir;
+    process.env.SHEPHERD_SIGNIN_CONFIG = path.join(dir, 'signin.json');
+    const fakeHs = path.join(dir, 'fake-hs.mjs');
+    fs.writeFileSync(fakeHs, `#!${process.execPath}\nconsole.log(JSON.stringify({ ok: true, id: 'watch01', status: 'sent' }));\n`, { mode: 0o755 });
+    fs.writeFileSync(process.env.SHEPHERD_SIGNIN_CONFIG, JSON.stringify({ hour: 23, housesitter: { enabled: true, bin: fakeHs } }));
+    const d = deps({ copilotHome: dir });
+    const item = queue(d, { what: 'Work SSO', why: 'job paused', resume: 'echo go', tool: 'job', evidence: { command: 'echo fail', output: 'HTTP 401 unauthorized' } });
+    const said = [];
+    const duty = watchDuties({ copilotHome: dir, say: (m) => said.push(m) }).find((x) => x.name === 'morning sign-ins');
+    await duty.run();
+    const cur = status(d, item.id);
+    assert.equal(routedToHousesitter(cur), true);
+    assert.equal(cur.housesitter.messageId, 'watch01');
+    assert.ok(said.some((m) => /1 item\(s\) routed to housesitter/.test(m)));
+  } finally {
+    for (const k of keys) if (was[k] === undefined) delete process.env[k]; else process.env[k] = was[k];
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
