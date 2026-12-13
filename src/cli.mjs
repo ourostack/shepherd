@@ -330,27 +330,54 @@ export const COMMANDS = [
       note: { type: 'string', placeholder: '<note>', description: 'withdraw: why the ask is no longer needed' },
       scope: { type: 'string', placeholder: '<work|personal>', description: 'queue: work or personal, when the words alone would be read wrong; with a personal agent in signin.json, personal items go to it and work items to the session' },
     },
-    output: 'queue: { id, what, why, resume, tool, evidence, scope?, expires?, at, doneAt }; list: { items, dropped }; withdraw: { withdrawn }; preview: { due, session, hour, items, message, personal: { to, items, message } | null }; done: { done }; status: { ...item, state: "open" | "done" }',
+    output: 'queue: { id, what, why, resume, tool, evidence, scope?, expires?, housesitter?, routed?, at, doneAt }; list: { items, dropped }; withdraw: { withdrawn }; preview: { due, session, hour, items, message, personal: { to, items, message } | null, housesitter: { as, items } | null }; done: { done }; status: { ...item, state: "open" | "done" | "dropped" }',
     exit: () => 'ok',
     text: (r) => textOf(r),
     async run(input) {
       takes('signin', ['queue', 'list', 'preview', 'done', 'status', 'withdraw'], input.action, 'shepherd signin list');
       const d = deps({ copilotHome: copilotHome(input) });
       const id = input.action ?? 'list';
-      const show = (i) => `${i.id}  ${i.what}: ${i.why}  (resume: ${i.resume})${i.for ? `  [for ${i.for}]` : ''}`;
+      const hsTag = (i) => (signin.routedToHousesitter(i)
+        ? `  [routed to housesitter at ${i.housesitter.sentAt}${i.housesitter.messageId ? ` (${i.housesitter.messageId})` : ''}]`
+        : i.housesitter?.status === 'failed'
+          ? `  [housesitter failed: ${i.housesitter.error}; queued for morning]`
+          : '');
+      const show = (i) => `${i.id}  ${i.what}: ${i.why}  (resume: ${i.resume})${i.for ? `  [for ${i.for}]` : ''}${hsTag(i)}`;
       if (id === 'queue') {
-        const item = signin.queue(d, { ...input, forWhom: input.for, evidence: { command: input['evidence-command'], output: input['evidence-output'], at: input['evidence-at'] } });
-        if (item.merged) return withText(item, `merged into open item ${item.id} (same ${item.key ? 'key' : 'tool and what'}); nothing new queued. It resumes with: ${item.resume}`);
-        if (item.for) return withText(item, `queued ${item.id} for ${item.for}, not the owner: it stays out of the owner's morning batch. It resumes with: ${item.resume}`);
-        return withText(item, `queued ${item.id} for the morning: ${item.what}. Keep working; it resumes with: ${item.resume}`);
+        const queued = signin.queue(d, { ...input, forWhom: input.for, evidence: { command: input['evidence-command'], output: input['evidence-output'], at: input['evidence-at'] } });
+        const cfg = signin.signinConfig();
+        if (cfg.housesitter?.enabled && !queued.for) {
+          const hs = await signin.routeHousesitter(d, cfg, undefined, { id: queued.id });
+          const current = signin.status(d, queued.id);
+          const item = { ...(current && !current.dropped ? current : queued), ...(queued.merged ? { merged: true } : {}), routed: current && !current.dropped && signin.routedToHousesitter(current) ? 'housesitter' : 'morning' };
+          const mid = item.housesitter?.messageId ? ` (${item.housesitter.messageId})` : '';
+          if (hs.routed.length) return withText(item, queued.merged
+            ? `updated open item ${item.id} and routed it to housesitter${mid}. Keep working; it resumes with: ${item.resume}`
+            : `routed ${item.id} to housesitter${mid}: ${item.what}. Keep working; it resumes with: ${item.resume}`);
+          if (hs.failed.length) return withText(item, queued.merged
+            ? `updated open item ${item.id}, queued for the morning (housesitter failed: ${hs.failed[0].error}). Keep working; it resumes with: ${item.resume}`
+            : `queued ${item.id} for the morning (housesitter failed: ${hs.failed[0].error}): ${item.what}. Keep working; it resumes with: ${item.resume}`);
+          if (item.routed === 'housesitter') return withText(item, `merged into open item ${item.id} (same ${item.key ? 'key' : 'tool and what'}); already routed to housesitter${mid}. It resumes with: ${item.resume}`);
+          return withText(item, queued.merged
+            ? `merged into open item ${item.id} (same ${item.key ? 'key' : 'tool and what'}); nothing new queued. It resumes with: ${item.resume}`
+            : `queued ${item.id} for the morning: ${item.what}. Keep working; it resumes with: ${item.resume}`);
+        }
+        if (queued.merged) return withText(queued, `merged into open item ${queued.id} (same ${queued.key ? 'key' : 'tool and what'}); nothing new queued. It resumes with: ${queued.resume}`);
+        if (queued.for) return withText(queued, `queued ${queued.id} for ${queued.for}, not the owner: it stays out of the owner's morning batch. It resumes with: ${queued.resume}`);
+        return withText(queued, `queued ${queued.id} for the morning: ${queued.what}. Keep working; it resumes with: ${queued.resume}`);
       }
       if (id === 'preview') {
         const cfg = signin.signinConfig();
-        const parts = signin.split(signin.mine(signin.list(d)), cfg);
+        const open = signin.list(d);
+        const parts = signin.split(signin.forMorning(open), cfg);
+        const routed = open.filter((i) => !i.for && signin.routedToHousesitter(i));
         const message = signin.batchMessage(parts.work);
         const personal = cfg.personal ? { to: cfg.personal.card, items: parts.personal, message: signin.personalMessage(parts.personal, { owner: cfg.personal.owner, now: d.now() }) } : null;
-        const text = [personal?.message && `To ${cfg.personal.name} (${personal.to}):\n${personal.message}`, message && (personal ? `To the session:\n${message}` : message)].filter(Boolean).join('\n\n');
-        return withText({ due: signin.due(d, cfg), session: cfg.session, hour: cfg.hour, items: parts.work, message, personal }, text || 'nothing is queued for the morning');
+        const housesitter = cfg.housesitter || routed.length ? { as: cfg.housesitter?.as ?? signin.DEFAULT_HOUSESITTER_AS, items: routed } : null;
+        const batchText = [personal?.message && `To ${cfg.personal.name} (${personal.to}):\n${personal.message}`, message && (personal ? `To the session:\n${message}` : message)].filter(Boolean).join('\n\n');
+        const routedText = routed.length ? `Routed to housesitter (${routed.length}, kept out of the morning batch):\n${routed.map(show).join('\n')}` : '';
+        const text = [batchText || 'nothing is queued for the morning', routedText].filter(Boolean).join('\n\n');
+        return withText({ due: signin.due(d, cfg), session: cfg.session, hour: cfg.hour, items: parts.work, message, personal, housesitter }, text);
       }
       if (id === 'done' || id === 'status' || id === 'withdraw') {
         if (!input.id) throw usage('signin', `${id} needs an item id`, `shepherd signin ${id} <id>`);
@@ -358,7 +385,13 @@ export const COMMANDS = [
           const item = signin.status(d, input.id);
           if (!item) throw usage('signin', `no item ${input.id}`, 'shepherd signin list');
           if (item.dropped) return withText({ ...item, state: 'dropped' }, `dropped, never sent: ${item.reason}`);
-          return withText({ ...item, state: item.doneAt ? 'done' : 'open' }, item.doneAt ? 'done' : 'open');
+          const state = item.doneAt ? 'done' : 'open';
+          const text = item.doneAt ? 'done' : signin.routedToHousesitter(item)
+            ? `open (routed to housesitter at ${item.housesitter.sentAt}${item.housesitter.messageId ? `, message ${item.housesitter.messageId}` : ''})`
+            : item.housesitter?.status === 'failed'
+              ? `open (housesitter failed: ${item.housesitter.error}; queued for the morning)`
+              : 'open';
+          return withText({ ...item, state }, text);
         }
         if (id === 'withdraw') {
           const w = signin.withdraw(d, input.id, input.note);
