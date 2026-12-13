@@ -323,13 +323,35 @@ export function watchRetire(deps: Deps, opts?: { apply?: boolean; idleLanded?: b
 export function noticeOversizedSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean }): Promise<{ nudged: number; archived: number; actions: RetireAction[] }>;
 export function whereItLeftOff(row: { id: string; branch?: string | null; projectRepo?: string | null }, deps: Deps): string;
 
-/** One wake runner from wakes.json: its command runs every everySeconds, and its wakes go to session (or to the one it names). */
+export type WakeFallback = string | { session?: string; role?: string };
+export type WakeDecisionKind = 'counted' | 'infra' | 'below_threshold' | 'delivered' | 'fallback' | 'held' | 'undeliverable';
+
+export interface WakeDecision {
+  at: string;
+  runner: string;
+  decision: WakeDecisionKind;
+  repo?: string;
+  target?: string;
+  targetKind?: 'role' | 'session';
+  resolvedSession?: string;
+  resolvedName?: string;
+  fallbackFrom?: string;
+  seenAt?: string;
+  sentAt?: string;
+  delaySeconds?: number;
+  reason?: string;
+}
+
+/** One wake runner from wakes.json: its command runs every everySeconds, and its wakes go to session or role (or to the one the wake names). */
 export interface WakeRunner {
   name: string;
   command: string[];
   everySeconds: number;
   delivery: 'immediate' | 'enqueue';
   session?: string;
+  role?: string;
+  fallback?: WakeFallback;
+  fallbackRole?: string;
 }
 
 export interface WakeState {
@@ -342,6 +364,29 @@ export interface WakeState {
   open?: Record<string, { at: string; message: string }>;
 }
 
+export type RoleResolution =
+  | { ok: true; row: AppSessionRow; from?: string; note?: string }
+  | { ok: false; code: 'no-role' | 'ambiguous-role' | 'archived-role'; reason: string };
+
+export type WakeTargetResolution =
+  | { ok: true; row: AppSessionRow; session: string; name: string; target: string; targetKind: 'role' | 'session'; from?: string; note?: string }
+  | { ok: false; code: string; row?: AppSessionRow; session?: string; name?: string; target?: string; targetKind?: 'role' | 'session'; reason: string };
+
+export const MAX_WAKE_DECISIONS: number;
+export const WAKE_DECISIONS: WakeDecisionKind[];
+
+/** Resolves a stable role name to a live, non-archived session, following hand-off chains and numbered successor titles. */
+export function resolveRoleSession(deps: Deps | null, listed: AppSessionRow[], role: string, opts?: { write?: boolean }): RoleResolution;
+/** Resolves a wake target spec against listed sidebar sessions and flags archived or stopped sessions. */
+export function resolveWakeTarget(deps: Deps | null, listed: AppSessionRow[], spec: { role?: string; session?: string; stringTarget?: string }, opts?: { write?: boolean }): WakeTargetResolution;
+/** Returns why a listed session cannot accept a wake right now (stopped, archived, loop stopped, interrupted, oversize), or null. */
+export function stoppedReason(deps: Deps | null, row: AppSessionRow | null | undefined): string | null;
+export function formatFallbackMessage(primaryReason: string, message: string): string;
+export function formatWakeDecision(entry: WakeDecision): string;
+export function wakeDecisionsFile(stateDir: string): string;
+export function recordWakeDecisions(stateDir: string, entries: WakeDecision[], max?: number): void;
+export function readWakeDecisions(stateDir: string, opts?: { runner?: string | null; repo?: string | null; limit?: number | null }): WakeDecision[];
+
 /** The wake runners from wakes.json (SHEPHERD_WAKES_CONFIG overrides the path). No file: { enabled: false, runners: [] }. */
 export function wakesConfig(file?: string): { enabled: boolean; runners: WakeRunner[] };
 export function wakesFile(env?: Record<string, string | undefined>, home?: string): string;
@@ -349,9 +394,9 @@ export function runWakeRunners(stateDir: string, runners: WakeRunner[], runnerDe
 export function runnerDeps(deps: Deps, now: number): object;
 /** Runs the runners that are due (each at its own everySeconds); due remembers the next run between passes. Returns the states of those that ran. */
 export function runDueWakes(deps: Deps, runners: WakeRunner[], due: Map<string, number>, now?: number): Promise<Record<string, WakeState>>;
-export function planWakes(runners: WakeRunner[]): Promise<{ name: string; error: string | null; status: string[]; wakes: { session: string | null; message: string; replaces: string | null }[] }[]>;
+export function planWakes(runners: WakeRunner[]): Promise<{ name: string; error: string | null; status: string[]; decisions?: Omit<WakeDecision, 'at' | 'runner'>[]; wakes: { session: string | null; role?: string; fallback?: WakeFallback; fallbackRole?: string; repo?: string; seenAt?: string; message: string; replaces: string | null }[] }[]>;
 export function readWakeStates(stateDir: string): Record<string, WakeState>;
-export function wakeStatusLines(runners: WakeRunner[], states: Record<string, WakeState>, now: number): string[];
+export function wakeStatusLines(runners: WakeRunner[], states: Record<string, WakeState>, now: number, decisions?: WakeDecision[]): string[];
 
 export function stuckResumeFile(env?: Record<string, string | undefined>, home?: string): string;
 /** The stuck-resume config from stuck-resume.json (SHEPHERD_STUCK_RESUME_CONFIG overrides the path). No file: { enabled: false }. */

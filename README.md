@@ -148,7 +148,8 @@ A wake is a message for a Copilot app session, sent because something outside th
 
 ```json
 {
-  "wakes": [{ "session": "<session id>", "message": "New issue in example/project: fix the build", "done": ["/Users/you/bin/issue-poll", "ack", "42"], "replaces": "New issue in example/project:" }],
+  "wakes": [{ "role": "widget issue drain", "fallbackRole": "owner", "repo": "example/project", "seenAt": "2026-11-22T06:15:34Z", "message": "New issue in example/project: fix the build", "done": ["/Users/you/bin/issue-poll", "ack", "42"], "replaces": "New issue in example/project:" }],
+  "decisions": [{ "repo": "example/other", "decision": "below_threshold", "seenAt": "2026-11-22T06:10:00Z", "reason": "1 of 2 failing runs" }],
   "status": ["polled just now, 3 open"]
 }
 ```
@@ -159,7 +160,7 @@ Write `~/.config/shepherd/wakes.json`:
 {
   "enabled": true,
   "runners": [
-    { "name": "issues", "command": ["/Users/you/bin/issue-poll", "poll"], "everySeconds": 300, "session": "<session id>" }
+    { "name": "issues", "command": ["/Users/you/bin/issue-poll", "poll"], "everySeconds": 300, "role": "widget issue drain", "fallbackRole": "owner" }
   ]
 }
 ```
@@ -167,11 +168,13 @@ Write `~/.config/shepherd/wakes.json`:
 - `enabled`: only `true` turns delivery on. With no file, or `false`, the duty does nothing.
 - `runners[].command`: a program and its arguments, run with no shell. It has two minutes to print its JSON.
 - `everySeconds` (default 300, 10 or more): how often it runs. The watch passes every 60 seconds, so a runner runs on the first pass at or after its time.
-- `session` (optional): receives a wake that names none. `delivery` (optional): `immediate` (the default, admitted at the session's next turn boundary) or `enqueue` (held until the session's current run ends).
+- `session` or `role` (optional): receives a wake that names none. `role` names a stable session role (for example `"widget issue drain"`), resolved at send time to the live session across case differences, numbered hand-off titles (`(2)`), and `Succeeds:` chains. `delivery` (optional): `immediate` (the default, admitted at the session's next turn boundary) or `enqueue` (held until the session's current run ends).
+- `fallback` (session id, role name, or `{ session, role }`) or `fallbackRole` (optional, on a wake or runner): when the primary target is stopped, archived, or missing, the wake falls through immediately with a fallback notice naming what could not be reached and why.
+- `decisions` (optional): runner-reported non-wake decisions (`counted`, `infra`, `below_threshold`, `delivered`, `fallback`, `held`, `undeliverable`) are merged with Shepherd's own delivery outcomes into `<state>/wake-decisions.jsonl` (bounded to 500 entries) with `seenAt`, `sentAt`, `delaySeconds`, and `reason`.
 - A wake's `done` runs after its send, with `--error <reason>` added when the send failed, so the command can keep the wake pending. `replaces` takes back the session's queued user messages that start with that prefix before the wake goes out.
 - A session gets one wake at a time: while the last one has not reached its log, the next is held and offered again on the next run. A wake still missing after 30 minutes is taken as lost.
 
-`SHEPHERD_WAKES_CONFIG` overrides the file. `shepherd wakes` shows each runner's last run, wakes delivered and open wakes. `shepherd wakes poll` runs each command now: it sends the wakes only when the config enables them, and otherwise shows what it would send.
+`SHEPHERD_WAKES_CONFIG` overrides the file. `shepherd wakes` shows each runner's last run, wakes delivered, open wakes, and recent wake decisions. `shepherd wakes poll` runs each command now: it sends the wakes only when the config enables them, and otherwise shows what it would send.
 
 ## The morning sign-in queue
 

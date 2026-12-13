@@ -1,11 +1,19 @@
 // Wake runners: a command the watch runs on a cadence, whose wakes are delivered to the GitHub Copilot app's sessions. The
 // command watches whatever it likes and prints one JSON value:
 //
-//   { "wakes": [{ "session", "message", "done", "replaces" }], "status": ["…"] }
+//   {
+//     "wakes": [{ "session"?, "role"?, "fallback"?, "fallbackRole"?, "repo"?, "seenAt"?, "message", "done"?, "replaces"? }],
+//     "decisions": [{ "repo"?, "decision", "target"?, "role"?, "session"?, "seenAt"?, "sentAt"?, "at"?, "reason"? }],
+//     "status": ["…"]
+//   }
 //
-// Each wake's message goes to its session (`session` is optional when the runner names one). `done` is an argv that reports
-// the wake's delivery: it runs after a successful send, and with `--error <reason>` added after a failed one, so the command
-// can keep the wake pending until it lands. `status` lines show under `shepherd wakes`.
+// Each wake targets a session by id (`session`) or by stable role name (`role`, resolved to the live session at send time,
+// following hand-off chains; optional when the runner names a default). When a wake's target is stopped, archived, or missing
+// and a `fallback` (session id, role name, or `{ session?, role? }`) or `fallbackRole` is set on the wake or runner, delivery
+// falls through immediately with a notice explaining why. `done` is an argv that reports the wake's delivery: it runs after a
+// successful send (including fallback delivery), and with `--error <reason>` added after a failed one, so the command can keep
+// the wake pending until it lands. `status` lines show under `shepherd wakes`, and every wake and runner-reported decision is
+// recorded in `<state>/wake-decisions.jsonl` (bounded) with `seenAt`, `sentAt`, `delaySeconds` and `reason`.
 //
 // A wake is delivered "immediate" by default: the app admits it at the session's next turn boundary. A session that works for
 // hours in one run never goes idle, so a runner can ask for "enqueue" when a wake should never interrupt.
@@ -34,30 +42,87 @@ import path from 'node:path';
 import { ShepherdError } from './error.mjs';
 import { allSuccessions, successorOf } from './handoff.mjs';
 import { sendTo } from './socket.mjs';
-import { followSession } from './operate.mjs';
+import { followSession, resolveRoleSession } from './operate.mjs';
 import { rows } from './rows.mjs';
-import { readJson, writeJson } from './store.mjs';
+import { isOversizeSession, readJson, writeJson } from './store.mjs';
 
 export const WAKE_DEFAULT_SECONDS = 300;
 export const WAKE_TIMEOUT_MS = 2 * 60000;
 export const WAKE_HOLD_MS = 30 * 60000;
 export const WAKE_SEND_MS = 120000;
+export const MAX_WAKE_DECISIONS = 500;
+export const WAKE_DECISIONS = ['counted', 'infra', 'below_threshold', 'delivered', 'fallback', 'held', 'undeliverable'];
+const DECISION_ALIASES = { 'below threshold': 'below_threshold', 'below-threshold': 'below_threshold' };
 const MAX_STATUS_LINES = 20;
+const MAX_OUTPUT_DECISIONS = 200;
 const MAX_LINE = 300;
 const MAX_OUTPUT = 10 * 1024 * 1024;
 const PROBE_CHARS = 160;
 const CLOCK_SLACK_MS = 60000;
 const MINUTE = 60000;
+const SESSION_ID_LIKE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$/i;
 export const UNANSWERED = 'the app did not answer in time';
 export const UNANSWERED_KEEP_MS = 60 * MINUTE;
 
 const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const squash = (text) => text.replace(/\s+/g, ' ').trim();
+const cleanLine = (line) => line.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim().slice(0, MAX_LINE);
+const shortId = (id) => (typeof id === 'string' && id.length > 8 ? id.slice(0, 8) : String(id ?? ''));
 
 export const wakesFile = (env = process.env, home = os.homedir()) => env.SHEPHERD_WAKES_CONFIG || path.join(home, '.config', 'shepherd', 'wakes.json');
 export const wakeStateFile = (stateDir) => path.join(stateDir, 'wake-runners.json');
+export const wakeDecisionsFile = (stateDir) => path.join(stateDir, 'wake-decisions.jsonl');
 
-// The wake runners from wakes.json: { enabled, runners }, each runner { name, command, everySeconds, delivery, session? }.
+function validateFallback(raw, label, makeError) {
+  if (raw === undefined) return undefined;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) throw makeError(`${label}.fallback must be a non-empty session id, role name, or { session, role }`);
+    return trimmed;
+  }
+  if (isRecord(raw)) {
+    const out = {};
+    if (raw.session !== undefined) {
+      if (typeof raw.session !== 'string' || !raw.session.trim()) throw makeError(`${label}.fallback.session must be a non-empty session id`);
+      out.session = raw.session.trim();
+    }
+    if (raw.role !== undefined) {
+      if (typeof raw.role !== 'string' || !raw.role.trim()) throw makeError(`${label}.fallback.role must be a non-empty role name`);
+      out.role = raw.role.trim();
+    }
+    if (!out.session && !out.role) throw makeError(`${label}.fallback must specify session or role`);
+    return out;
+  }
+  throw makeError(`${label}.fallback must be a non-empty session id, role name, or { session, role }`);
+}
+
+function validateTimestamp(raw, label, makeError) {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || !raw.trim() || Number.isNaN(Date.parse(raw))) {
+    throw makeError(`${label} is not a valid ISO timestamp`);
+  }
+  return raw.trim();
+}
+
+function normalizeDecisionName(raw, label, makeError) {
+  if (typeof raw !== 'string' || !raw.trim()) throw makeError(`${label}.decision must be a non-empty decision name`);
+  const key = raw.trim().toLowerCase().replace(/\s+/g, ' ');
+  const normalized = DECISION_ALIASES[key] ?? key;
+  if (!WAKE_DECISIONS.includes(normalized)) {
+    throw makeError(`${label}.decision must be one of: ${WAKE_DECISIONS.join(', ')}`);
+  }
+  return normalized;
+}
+
+function computeDelaySeconds(seenAt, sentAt) {
+  if (!seenAt || !sentAt) return undefined;
+  const seenMs = Date.parse(seenAt);
+  const sentMs = Date.parse(sentAt);
+  if (Number.isNaN(seenMs) || Number.isNaN(sentMs)) return undefined;
+  return Math.max(0, Math.round((sentMs - seenMs) / 1000));
+}
+
+// The wake runners from wakes.json: { enabled, runners }, each runner { name, command, everySeconds, delivery, session?, role?, fallback?, fallbackRole? }.
 // No file: off, with no runners. A file that is not valid is an error.
 export function wakesConfig(file = wakesFile()) {
   let text;
@@ -87,6 +152,9 @@ function runnersOf(list, file) {
     if (!Array.isArray(r.command) || r.command.length === 0 || r.command.some((part) => typeof part !== 'string' || !part)) throw bad(`runners[${i}].command must be a non-empty array of strings`);
     if (r.everySeconds !== undefined && (!Number.isInteger(r.everySeconds) || r.everySeconds < 10)) throw bad(`runners[${i}].everySeconds must be a whole number of seconds, 10 or more`);
     if (r.session !== undefined && (typeof r.session !== 'string' || !r.session.trim())) throw bad(`runners[${i}].session must be a Copilot app session id`);
+    if (r.role !== undefined && (typeof r.role !== 'string' || !r.role.trim())) throw bad(`runners[${i}].role must be a non-empty role name`);
+    const fallback = validateFallback(r.fallback, `runners[${i}]`, bad);
+    if (r.fallbackRole !== undefined && (typeof r.fallbackRole !== 'string' || !r.fallbackRole.trim())) throw bad(`runners[${i}].fallbackRole must be a non-empty role name`);
     if (r.delivery !== undefined && r.delivery !== 'immediate' && r.delivery !== 'enqueue') throw bad(`runners[${i}].delivery must be "immediate" or "enqueue"`);
     const name = r.name.trim();
     if (names.has(name)) throw bad(`runners[${i}].name ${name} is listed twice`);
@@ -97,11 +165,14 @@ function runnersOf(list, file) {
       everySeconds: r.everySeconds ?? WAKE_DEFAULT_SECONDS,
       delivery: r.delivery ?? 'immediate',
       ...(r.session !== undefined ? { session: r.session.trim() } : {}),
+      ...(r.role !== undefined ? { role: r.role.trim() } : {}),
+      ...(fallback !== undefined ? { fallback } : {}),
+      ...(r.fallbackRole !== undefined ? { fallbackRole: r.fallbackRole.trim() } : {}),
     };
   });
 }
 
-// The command's output as wakes and status lines, or the reason it is not one.
+// The command's output as wakes, status lines, and optional runner decisions, or the reason it is not one.
 export function parseWakeOutput(stdout) {
   let parsed;
   try {
@@ -109,26 +180,65 @@ export function parseWakeOutput(stdout) {
   } catch {
     throw new Error('the command did not print JSON');
   }
+  const err = (msg) => new Error(msg);
   const record = isRecord(parsed) ? parsed : {};
   if (!Array.isArray(record.wakes)) throw new Error('the command printed no "wakes" array');
   const wakes = record.wakes.map((entry, index) => {
     const wake = isRecord(entry) ? entry : {};
     if (typeof wake.message !== 'string' || !wake.message.trim()) throw new Error(`wakes[${index}] has no message`);
     if (wake.session !== undefined && (typeof wake.session !== 'string' || !wake.session.trim())) throw new Error(`wakes[${index}].session is not a session id`);
+    if (wake.role !== undefined && (typeof wake.role !== 'string' || !wake.role.trim())) throw new Error(`wakes[${index}].role is not a role name`);
+    const fallback = validateFallback(wake.fallback, `wakes[${index}]`, err);
+    if (wake.fallbackRole !== undefined && (typeof wake.fallbackRole !== 'string' || !wake.fallbackRole.trim())) throw new Error(`wakes[${index}].fallbackRole is not a role name`);
+    if (wake.repo !== undefined && (typeof wake.repo !== 'string' || !wake.repo.trim())) throw new Error(`wakes[${index}].repo is not a repository name`);
+    const seenAt = validateTimestamp(wake.seenAt, `wakes[${index}].seenAt`, err);
     if (wake.done !== undefined && (!Array.isArray(wake.done) || wake.done.length === 0 || wake.done.some((part) => typeof part !== 'string'))) throw new Error(`wakes[${index}].done is not an argv`);
     if (wake.replaces !== undefined && (typeof wake.replaces !== 'string' || !wake.replaces.trim())) throw new Error(`wakes[${index}].replaces is not a message prefix`);
     return {
       message: wake.message,
       ...(wake.session !== undefined ? { session: wake.session } : {}),
+      ...(wake.role !== undefined ? { role: wake.role.trim() } : {}),
+      ...(fallback !== undefined ? { fallback } : {}),
+      ...(wake.fallbackRole !== undefined ? { fallbackRole: wake.fallbackRole.trim() } : {}),
+      ...(wake.repo !== undefined ? { repo: cleanLine(wake.repo) } : {}),
+      ...(seenAt !== undefined ? { seenAt } : {}),
       ...(wake.done !== undefined ? { done: wake.done } : {}),
       ...(wake.replaces !== undefined ? { replaces: wake.replaces } : {}),
     };
   });
-  const clean = (line) => line.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim().slice(0, MAX_LINE);
+  let decisions = [];
+  if (record.decisions !== undefined) {
+    if (!Array.isArray(record.decisions)) throw new Error('the command printed a non-array "decisions" field');
+    decisions = record.decisions.slice(0, MAX_OUTPUT_DECISIONS).map((entry, index) => {
+      const item = isRecord(entry) ? entry : {};
+      const decision = normalizeDecisionName(item.decision, `decisions[${index}]`, err);
+      if (item.repo !== undefined && (typeof item.repo !== 'string' || !item.repo.trim())) throw new Error(`decisions[${index}].repo is not a repository name`);
+      if (item.target !== undefined && (typeof item.target !== 'string' || !item.target.trim())) throw new Error(`decisions[${index}].target is not a string`);
+      if (item.role !== undefined && (typeof item.role !== 'string' || !item.role.trim())) throw new Error(`decisions[${index}].role is not a role name`);
+      if (item.session !== undefined && (typeof item.session !== 'string' || !item.session.trim())) throw new Error(`decisions[${index}].session is not a session id`);
+      if (item.reason !== undefined && typeof item.reason !== 'string') throw new Error(`decisions[${index}].reason is not a string`);
+      const seenAt = validateTimestamp(item.seenAt, `decisions[${index}].seenAt`, err);
+      const sentAt = validateTimestamp(item.sentAt, `decisions[${index}].sentAt`, err);
+      const at = validateTimestamp(item.at, `decisions[${index}].at`, err);
+      const target = item.target !== undefined ? cleanLine(item.target) : item.role !== undefined ? item.role.trim() : item.session !== undefined ? item.session.trim() : undefined;
+      const targetKind = item.role !== undefined ? 'role' : item.session !== undefined ? 'session' : undefined;
+      const reason = item.reason !== undefined ? cleanLine(item.reason) : undefined;
+      return {
+        decision,
+        ...(item.repo !== undefined ? { repo: cleanLine(item.repo) } : {}),
+        ...(target ? { target } : {}),
+        ...(targetKind ? { targetKind } : {}),
+        ...(seenAt !== undefined ? { seenAt } : {}),
+        ...(sentAt !== undefined ? { sentAt } : {}),
+        ...(at !== undefined ? { at } : {}),
+        ...(reason ? { reason } : {}),
+      };
+    });
+  }
   const status = Array.isArray(record.status)
-    ? record.status.filter((line) => typeof line === 'string').map(clean).filter(Boolean).slice(0, MAX_STATUS_LINES)
+    ? record.status.filter((line) => typeof line === 'string').map(cleanLine).filter(Boolean).slice(0, MAX_STATUS_LINES)
     : [];
-  return { wakes, status };
+  return { wakes, status, decisions };
 }
 
 // Runs an argv with no shell, returning what it printed. A non-zero exit, a timeout or a missing program is a failure with its reason.
@@ -189,6 +299,118 @@ export function wakeDelivered(d, id, text, sinceMs) {
   return logHasMessage(d, id, probe, sinceMs);
 }
 
+// Why a sidebar session cannot receive a wake right now (stopped, archived, loop stopped, interrupted, or oversize while idle),
+// or null when the session is healthy (working, waiting, or idle after a normal turn).
+export function stoppedReason(d, row) {
+  if (!row) return 'is archived or missing';
+  if (row.archived === true) return 'is archived';
+  if (row.state === 'stopped') return row.detail && /stop/i.test(row.detail) ? row.detail : 'is stopped';
+  if (row.state === 'stuck') return row.detail || 'loop stopped';
+  if (row.state === 'idle' && row.detail === 'stopped by the person') return 'was stopped by the person';
+  if (row.state === 'idle' && row.wasInterrupted === true) return 'was interrupted and has not resumed';
+  if (!row.isRunning && d && isOversizeSession(d, row.id)) return 'history is over the 500 MB resume cap';
+  return null;
+}
+
+function normalizeFallbackSpec(fallback, fallbackRole) {
+  const spec = {};
+  if (fallbackRole) spec.role = fallbackRole;
+  if (typeof fallback === 'string') {
+    if (SESSION_ID_LIKE.test(fallback)) spec.session = fallback;
+    else spec.stringTarget = fallback;
+  } else if (isRecord(fallback)) {
+    if (fallback.role) spec.role = fallback.role;
+    if (fallback.session) spec.session = fallback.session;
+  }
+  return spec.role || spec.session || spec.stringTarget ? spec : null;
+}
+
+function targetSpecOf(wake, runner) {
+  if (wake.role !== undefined || wake.session !== undefined) {
+    return { ...(wake.role ? { role: wake.role } : {}), ...(wake.session ? { session: wake.session } : {}) };
+  }
+  if (runner.role !== undefined || runner.session !== undefined) {
+    return { ...(runner.role ? { role: runner.role } : {}), ...(runner.session ? { session: runner.session } : {}) };
+  }
+  return null;
+}
+
+function fallbackSpecOf(wake, runner) {
+  if (wake.fallback !== undefined || wake.fallbackRole !== undefined) {
+    return normalizeFallbackSpec(wake.fallback, wake.fallbackRole);
+  }
+  return normalizeFallbackSpec(runner.fallback, runner.fallbackRole);
+}
+
+// Resolves a wake target spec ({ role?, session?, stringTarget? }) against the sidebar rows, following hand-off chains and
+// flagging archived or stopped sessions so wakes can fall through immediately to an owner fallback.
+export function resolveWakeTarget(d, listed, spec, { write = false } = {}) {
+  const all = Array.isArray(listed) ? listed : [];
+  const live = all.filter((r) => !r.archived);
+
+  const checkLiveRow = (row, target, targetKind, extra = {}) => {
+    const why = stoppedReason(d, row);
+    if (why) {
+      const prefix = targetKind === 'role' ? `role "${target}" -> ` : '';
+      return { ok: false, code: 'stopped', row, session: row.id, name: row.name, target, targetKind, reason: `${prefix}session "${row.name}" (${shortId(row.id)}) ${why}` };
+    }
+    return { ok: true, row, session: row.id, name: row.name, target, targetKind, ...extra };
+  };
+
+  if (spec.role) {
+    const found = resolveRoleSession(d, all, spec.role, { write });
+    if (found.ok) return checkLiveRow(found.row, spec.role, 'role', found.from ? { from: found.from, note: found.note } : {});
+    if (!(found.code === 'no-role' && spec.session)) {
+      return { ok: false, code: found.code, target: spec.role, targetKind: 'role', reason: found.reason };
+    }
+  }
+
+  if (spec.session) {
+    try {
+      const found = followSession(d, live, spec.session);
+      return checkLiveRow(found.row, spec.session, 'session', found.from ? { from: found.from, note: found.note } : {});
+    } catch (error) {
+      const archived = all.find((r) => r.archived && (r.id === spec.session || r.workspaceId === spec.session || (spec.session.length >= 8 && (r.id.startsWith(spec.session) || r.workspaceId?.startsWith(spec.session)))));
+      const reason = archived
+        ? `session "${archived.name}" (${shortId(archived.id)}) is archived`
+        : error?.code === 'no-session'
+          ? `session ${shortId(spec.session)} is archived or missing`
+          : error?.problem ?? error?.message ?? `session ${shortId(spec.session)} is unavailable`;
+      return { ok: false, code: archived ? 'archived' : error?.code ?? 'no-session', session: archived?.id ?? spec.session, name: archived?.name, target: spec.session, targetKind: 'session', reason };
+    }
+  }
+
+  if (spec.stringTarget) {
+    const exact = all.find((r) => r.id === spec.stringTarget || r.workspaceId === spec.stringTarget);
+    if (exact) {
+      if (!exact.archived) return checkLiveRow(exact, spec.stringTarget, 'session');
+      try {
+        const found = followSession(d, live, exact.id);
+        return checkLiveRow(found.row, spec.stringTarget, 'session', found.from ? { from: found.from, note: found.note } : {});
+      } catch {
+        return { ok: false, code: 'archived', session: exact.id, name: exact.name, target: spec.stringTarget, targetKind: 'session', reason: `session "${exact.name}" (${shortId(exact.id)}) is archived` };
+      }
+    }
+    const byRole = resolveRoleSession(d, all, spec.stringTarget, { write });
+    if (byRole.ok) return checkLiveRow(byRole.row, spec.stringTarget, 'role', byRole.from ? { from: byRole.from, note: byRole.note } : {});
+    return { ok: false, code: byRole.code, target: spec.stringTarget, targetKind: 'role', reason: byRole.reason };
+  }
+
+  return { ok: false, code: 'no-target', reason: 'the wake names no session or role' };
+}
+
+export function formatFallbackMessage(primaryReason, message) {
+  return `Fallback (${primaryReason}):\n${message}`;
+}
+
+function isDefiniteSendRefusal(sent) {
+  if (!sent || sent.ok) return false;
+  if (sent.reply === 'no reply' || sent.reply === 'session_message_delivery_unknown') return false;
+  const err = String(sent.error ?? '');
+  if (err === UNANSWERED || /history_preserved|delivery may have started|delivery is unknown/i.test(err)) return false;
+  return sent.reply === 'error' || sent.refused === true || /\b(archived|not found|no session|stopped|missing|does not exist|closed|inactive)\b/i.test(err);
+}
+
 // Sends one wake. A wake that names what it replaces takes the older queued ones back first, and still goes out when that fails.
 export const wakeSender = (d) => async (session, message, delivery, replaces) => {
   // A wake aimed at a session that was handed off goes to its live successor; any trouble finding one sends to the id as named.
@@ -197,14 +419,20 @@ export const wakeSender = (d) => async (session, message, delivery, replaces) =>
   if (replaces) await withdrawQueued(d, target, replaces).catch(() => 0);
   const sent = await sendTo(d, target, message, WAKE_SEND_MS, delivery);
   if (sent.ok) return { ok: true, error: null, ...(found?.from ? { note: found.note } : {}) };
-  return { ok: false, error: sent.error ?? (sent.reply === 'no reply' ? UNANSWERED : `the app answered ${sent.reply}, not that it took the message`) };
+  return {
+    ok: false,
+    error: sent.error ?? (sent.reply === 'no reply' ? UNANSWERED : `the app answered ${sent.reply}, not that it took the message`),
+    ...(sent.reply === 'error' ? { refused: true } : {}),
+  };
 };
 
-// The deps a runner uses, over the app: the command runner, the sender, the delivery check, and the clock.
+// The deps a runner uses, over the app: the command runner, the sender, the delivery check, the sidebar resolver, and the clock.
 export const runnerDeps = (d, now, run = runCommand) => ({
   run,
   send: wakeSender(d),
   delivered: (session, message, sinceMs) => wakeDelivered(d, session, message, sinceMs),
+  listSessions: () => rows(d, now),
+  resolveTarget: (listed, spec) => resolveWakeTarget(d, listed, spec, { write: true }),
   now,
 });
 
@@ -213,6 +441,88 @@ const ago = (iso, now) => {
   const minutes = Math.max(0, Math.round((now - Date.parse(iso)) / MINUTE));
   return minutes < 1 ? 'just now' : minutes < 90 ? `${minutes}m ago` : `${Math.round(minutes / 60)}h ago`;
 };
+
+function delayLabel(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return null;
+  if (seconds < 90) return `${seconds}s`;
+  const mins = Math.round(seconds / 60);
+  if (mins < 90) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem ? `${hours}h${rem}m` : `${hours}h`;
+}
+
+// Persists wake decisions to `<state>/wake-decisions.jsonl`, bounded to the newest `max` records via atomic write in stateDir.
+export function recordWakeDecisions(stateDir, entries, max = MAX_WAKE_DECISIONS) {
+  if (!stateDir || !Array.isArray(entries) || entries.length === 0) return;
+  const file = wakeDecisionsFile(stateDir);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    let existing = [];
+    try {
+      existing = fs.readFileSync(file, 'utf8').split('\n').filter((line) => line.trim());
+    } catch { /* no file yet */ }
+    const combined = [...existing, ...entries.map((entry) => JSON.stringify(entry))];
+    const bounded = combined.length > max ? combined.slice(-max) : combined;
+    const tmpFile = path.join(path.dirname(file), `.wake-decisions.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
+    try {
+      fs.writeFileSync(tmpFile, `${bounded.join('\n')}\n`);
+      fs.renameSync(tmpFile, file);
+    } catch {
+      try { fs.unlinkSync(tmpFile); } catch { /* ignore cleanup error */ }
+    }
+  } catch { /* decision log is best effort */ }
+}
+
+// Reads recent wake decisions from `<state>/wake-decisions.jsonl`, oldest to newest.
+export function readWakeDecisions(stateDir, { runner = null, repo = null, limit = null } = {}) {
+  let text;
+  try {
+    text = fs.readFileSync(wakeDecisionsFile(stateDir), 'utf8');
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (!isRecord(parsed)) continue;
+      if (runner && parsed.runner !== runner) continue;
+      if (repo && parsed.repo !== repo) continue;
+      out.push(parsed);
+    } catch { /* skip malformed line */ }
+  }
+  if (Number.isInteger(limit) && limit >= 0) return limit === 0 ? [] : out.slice(-limit);
+  return out;
+}
+
+// Formats one decision entry into a single plain-language line showing repo, target, seenAt, sentAt, delay, and reason.
+export function formatWakeDecision(entry) {
+  const resolvedLabel = entry.resolvedName
+    ? `"${entry.resolvedName}"${entry.resolvedSession ? ` (${shortId(entry.resolvedSession)})` : ''}`
+    : entry.resolvedSession ? shortId(entry.resolvedSession) : null;
+  const targetLabel = entry.decision === 'fallback' && entry.fallbackFrom
+    ? `${entry.fallbackFrom} -> ${resolvedLabel ?? entry.target ?? '?'}`
+    : resolvedLabel
+      ? `${entry.target && entry.target !== entry.resolvedName ? `${entry.target} -> ` : ''}${resolvedLabel}`
+      : entry.target ?? null;
+  const delay = entry.delaySeconds !== undefined ? delayLabel(entry.delaySeconds) : null;
+  return [
+    `decision [${entry.runner ?? '?'}] ${entry.decision}`,
+    entry.repo ?? null,
+    targetLabel,
+    entry.seenAt ? `seen ${entry.seenAt}` : null,
+    entry.sentAt ? `sent ${entry.sentAt}` : null,
+    delay ? `delay ${delay}` : null,
+    entry.reason ? `(${entry.reason})` : null,
+  ].filter(Boolean).join('  ');
+}
+
+function makeDecision(base) {
+  const delaySeconds = computeDelaySeconds(base.seenAt, base.sentAt);
+  return Object.fromEntries(Object.entries({ ...base, ...(delaySeconds !== undefined ? { delaySeconds } : {}) }).filter(([, v]) => v !== undefined && v !== null && v !== ''));
+}
 
 // The wakes sent earlier that are still in the app's queue, by session: the ones the session's log does not show and that are
 // younger than the hold.
@@ -228,9 +538,11 @@ function fail(state, reason) {
   return state;
 }
 
-// Runs one runner's command, delivers its wakes and reports each one back. Returns the runner's new state.
+// Runs one runner's command, delivers its wakes (resolving roles and falling through to fallback when stopped or archived)
+// and reports each one back. Returns the runner's new state.
 export async function runWakeRunner(runner, deps, previous = {}) {
-  const state = { lastRunAt: new Date(deps.now).toISOString() };
+  const nowIso = new Date(deps.now).toISOString();
+  const state = { lastRunAt: nowIso };
   const unanswered = (Array.isArray(previous.unanswered) ? previous.unanswered : []).filter((at) => deps.now - Date.parse(at) < UNANSWERED_KEEP_MS);
   if (unanswered.length) state.unanswered = unanswered;
   const open = openWakes(previous, deps);
@@ -246,26 +558,180 @@ export async function runWakeRunner(runner, deps, previous = {}) {
   state.status = output.status;
   state.lastWakes = output.wakes.length;
   state.lastDelivered = 0;
+
+  const decisions = output.decisions.map((item) => makeDecision({
+    at: item.at ?? nowIso,
+    runner: runner.name,
+    decision: item.decision,
+    repo: item.repo,
+    target: item.target,
+    targetKind: item.targetKind,
+    seenAt: item.seenAt,
+    sentAt: item.sentAt,
+    reason: item.reason,
+  }));
+
+  let listed = null;
+  let listError = null;
+  if (output.wakes.length > 0 && typeof deps.listSessions === 'function') {
+    try {
+      listed = await deps.listSessions();
+    } catch (error) {
+      listError = error instanceof Error ? error.message : String(error);
+    }
+  }
+  const resolveTarget = (spec) => {
+    if (typeof deps.listSessions === 'function') {
+      if (listError) {
+        if (!spec.role && spec.session) return { ok: true, session: spec.session, target: spec.session, targetKind: 'session' };
+        return { ok: false, code: 'sidebar-unlisted', target: spec.role ?? spec.stringTarget ?? spec.session, targetKind: spec.role ? 'role' : 'session', reason: `could not list sessions: ${listError}` };
+      }
+      return typeof deps.resolveTarget === 'function' ? deps.resolveTarget(listed, spec) : resolveWakeTarget(null, listed, spec);
+    }
+    if (spec.role) {
+      return { ok: false, code: 'no-sidebar', target: spec.role, targetKind: 'role', reason: `cannot resolve role "${spec.role}": session listing is unavailable` };
+    }
+    const rawSession = spec.session ?? spec.stringTarget;
+    return { ok: true, session: rawSession, target: rawSession, targetKind: 'session' };
+  };
+
   const problems = [];
-  for (const wake of output.wakes) {
-    const session = wake.session ?? runner.session;
-    // A wake that replaces older ones takes them back from the app's queue and goes out; only a wake that cannot is held behind the last one.
-    const holding = session && !wake.replaces ? state.open?.[session] : undefined;
-    const sent = !session
-      ? { ok: false, error: 'the wake names no session and the runner has none' }
-      : holding
-        ? { ok: false, error: `held: the wake sent ${ageLabel(deps.now - Date.parse(holding.at))} ago has not reached the session yet` }
-        : await deps.send(session, wake.message, runner.delivery ?? 'immediate', wake.replaces).catch((error) => ({ ok: false, error: error.message }));
-    if (session && sent.ok) (state.open ??= {})[session] = { at: new Date(deps.now).toISOString(), message: wake.message };
-    const reason = sent.ok ? null : sent.error ?? 'the app refused the message';
-    if (!reason) state.lastDelivered += 1;
-    if (reason === UNANSWERED) (state.unanswered ??= []).push(new Date(deps.now).toISOString());
+  const finishWake = async (wake, reason) => {
+    if (reason === UNANSWERED) (state.unanswered ??= []).push(nowIso);
     if (reason) problems.push(`could not deliver a wake: ${reason}`);
     if (wake.done) {
       const reported = await deps.run(reason === null ? wake.done : [...wake.done, '--error', reason], WAKE_TIMEOUT_MS);
       if (!reported.ok) problems.push(`could not report a wake's delivery: ${reported.error ?? 'the command failed'}`);
     }
+  };
+
+  for (const wake of output.wakes) {
+    const primarySpec = targetSpecOf(wake, runner);
+    const fallbackSpec = fallbackSpecOf(wake, runner);
+    if (!primarySpec) {
+      const reason = 'the wake names no session and the runner has none';
+      decisions.push(makeDecision({ at: nowIso, runner: runner.name, decision: 'undeliverable', repo: wake.repo, seenAt: wake.seenAt, reason }));
+      await finishWake(wake, reason);
+      continue;
+    }
+
+    const primary = resolveTarget(primarySpec);
+    let fallbackReason = null;
+    let primaryFailedId = null;
+
+    if (primary.ok) {
+      // A wake that replaces older ones takes them back from the app's queue and goes out; only a wake that cannot is held behind the last one.
+      const holding = !wake.replaces ? state.open?.[primary.session] : undefined;
+      if (holding) {
+        const reason = `held: the wake sent ${ageLabel(deps.now - Date.parse(holding.at))} ago has not reached the session yet`;
+        decisions.push(makeDecision({
+          at: nowIso, runner: runner.name, decision: 'held', repo: wake.repo,
+          target: primary.target, targetKind: primary.targetKind, resolvedSession: primary.session, resolvedName: primary.name,
+          seenAt: wake.seenAt, reason,
+        }));
+        await finishWake(wake, reason);
+        continue;
+      }
+
+      const sent = await deps.send(primary.session, wake.message, runner.delivery ?? 'immediate', wake.replaces).catch((error) => ({ ok: false, error: error.message }));
+      if (sent.ok) {
+        (state.open ??= {})[primary.session] = { at: nowIso, message: wake.message };
+        state.lastDelivered += 1;
+        decisions.push(makeDecision({
+          at: nowIso, runner: runner.name, decision: 'delivered', repo: wake.repo,
+          target: primary.target, targetKind: primary.targetKind, resolvedSession: primary.session, resolvedName: primary.name,
+          seenAt: wake.seenAt, sentAt: nowIso, reason: primary.note ?? sent.note,
+        }));
+        await finishWake(wake, null);
+        continue;
+      }
+
+      const sendErr = sent.error ?? 'the app refused the message';
+      if (fallbackSpec && isDefiniteSendRefusal(sent)) {
+        const label = primary.name ? `session "${primary.name}" (${shortId(primary.session)})` : `session ${shortId(primary.session)}`;
+        fallbackReason = `${primary.targetKind === 'role' ? `role "${primary.target}" -> ` : ''}${label} refused the wake: ${sendErr}`;
+        primaryFailedId = primary.session;
+      } else {
+        decisions.push(makeDecision({
+          at: nowIso, runner: runner.name, decision: 'undeliverable', repo: wake.repo,
+          target: primary.target, targetKind: primary.targetKind, resolvedSession: primary.session, resolvedName: primary.name,
+          seenAt: wake.seenAt, reason: sendErr,
+        }));
+        await finishWake(wake, sendErr);
+        continue;
+      }
+    } else {
+      fallbackReason = primary.reason;
+      primaryFailedId = primary.session ?? null;
+    }
+
+    if (!fallbackSpec) {
+      decisions.push(makeDecision({
+        at: nowIso, runner: runner.name, decision: 'undeliverable', repo: wake.repo,
+        target: primary.target, targetKind: primary.targetKind, resolvedSession: primary.session, resolvedName: primary.name,
+        seenAt: wake.seenAt, reason: fallbackReason,
+      }));
+      await finishWake(wake, fallbackReason);
+      continue;
+    }
+
+    const fb = resolveTarget(fallbackSpec);
+    if (!fb.ok) {
+      const reason = `${fallbackReason}; fallback unavailable (${fb.reason})`;
+      decisions.push(makeDecision({
+        at: nowIso, runner: runner.name, decision: 'undeliverable', repo: wake.repo,
+        target: primary.target, targetKind: primary.targetKind, fallbackFrom: primary.target, seenAt: wake.seenAt, reason,
+      }));
+      await finishWake(wake, reason);
+      continue;
+    }
+
+    if (primaryFailedId && fb.session === primaryFailedId) {
+      const reason = `${fallbackReason}; fallback resolved to the same session (${shortId(fb.session)})`;
+      decisions.push(makeDecision({
+        at: nowIso, runner: runner.name, decision: 'undeliverable', repo: wake.repo,
+        target: primary.target, targetKind: primary.targetKind, resolvedSession: fb.session, resolvedName: fb.name, fallbackFrom: primary.target, seenAt: wake.seenAt, reason,
+      }));
+      await finishWake(wake, reason);
+      continue;
+    }
+
+    const fbHolding = !wake.replaces ? state.open?.[fb.session] : undefined;
+    if (fbHolding) {
+      const reason = `held: fallback wake sent ${ageLabel(deps.now - Date.parse(fbHolding.at))} ago has not reached ${fb.name ? `"${fb.name}"` : shortId(fb.session)} yet (${fallbackReason})`;
+      decisions.push(makeDecision({
+        at: nowIso, runner: runner.name, decision: 'held', repo: wake.repo,
+        target: fb.target, targetKind: fb.targetKind, resolvedSession: fb.session, resolvedName: fb.name, fallbackFrom: primary.target, seenAt: wake.seenAt, reason,
+      }));
+      await finishWake(wake, reason);
+      continue;
+    }
+
+    const fallbackMessage = formatFallbackMessage(fallbackReason, wake.message);
+    const sentFb = await deps.send(fb.session, fallbackMessage, runner.delivery ?? 'immediate', wake.replaces).catch((error) => ({ ok: false, error: error.message }));
+    if (sentFb.ok) {
+      (state.open ??= {})[fb.session] = { at: nowIso, message: fallbackMessage };
+      state.lastDelivered += 1;
+      decisions.push(makeDecision({
+        at: nowIso, runner: runner.name, decision: 'fallback', repo: wake.repo,
+        target: fb.target, targetKind: fb.targetKind, resolvedSession: fb.session, resolvedName: fb.name,
+        fallbackFrom: primary.target, seenAt: wake.seenAt, sentAt: nowIso, reason: fallbackReason,
+      }));
+      await finishWake(wake, null);
+    } else {
+      const fbErr = sentFb.error ?? 'the app refused the message';
+      const reason = `${fallbackReason}; fallback failed: ${fbErr}`;
+      if (fbErr === UNANSWERED) (state.unanswered ??= []).push(nowIso);
+      decisions.push(makeDecision({
+        at: nowIso, runner: runner.name, decision: 'undeliverable', repo: wake.repo,
+        target: fb.target, targetKind: fb.targetKind, resolvedSession: fb.session, resolvedName: fb.name,
+        fallbackFrom: primary.target, seenAt: wake.seenAt, reason,
+      }));
+      await finishWake(wake, reason);
+    }
   }
+
+  if (decisions.length && typeof deps.onDecisions === 'function') deps.onDecisions(decisions);
   if (problems.length) state.lastError = problems[0];
   return state;
 }
@@ -280,10 +746,19 @@ export async function runWakeRunners(stateDir, runners, deps, only) {
   const ended = new Map();
   if (!chosen.length) writeJson(file, Object.fromEntries(runners.map((r) => [r.name, before[r.name] ?? {}])));
   await Promise.all(chosen.map(async (runner) => {
-    const state = await runWakeRunner(runner, deps, before[runner.name]);
+    let recorded = [];
+    const runnerSpecificDeps = {
+      ...deps,
+      onDecisions: (entries) => {
+        recorded = entries;
+        if (typeof deps.onDecisions === 'function') deps.onDecisions(entries);
+      },
+    };
+    const state = await runWakeRunner(runner, runnerSpecificDeps, before[runner.name]);
     ended.set(runner.name, state);
     const stored = readJson(file, {});
     writeJson(file, Object.fromEntries(runners.map((r) => [r.name, ended.get(r.name) ?? stored[r.name] ?? {}])));
+    if (recorded.length) recordWakeDecisions(stateDir, recorded);
   }));
   return Object.fromEntries(runners.map((runner) => [runner.name, ended.get(runner.name) ?? before[runner.name] ?? {}]));
 }
@@ -325,7 +800,28 @@ export async function planWakes(runners, run = runCommand) {
     }
     try {
       const out = parseWakeOutput(ran.stdout);
-      plans.push({ name: runner.name, error: null, status: out.status, wakes: out.wakes.map((wake) => ({ session: wake.session ?? runner.session ?? null, message: wake.message, replaces: wake.replaces ?? null })) });
+      plans.push({
+        name: runner.name,
+        error: null,
+        status: out.status,
+        ...(out.decisions.length ? { decisions: out.decisions } : {}),
+        wakes: out.wakes.map((wake) => {
+          const role = wake.role ?? (wake.session ? undefined : runner.role);
+          const session = wake.session ?? (wake.role ? null : runner.session ?? null);
+          const fallback = wake.fallback ?? (wake.fallbackRole ? undefined : runner.fallback);
+          const fallbackRole = wake.fallbackRole ?? (wake.fallback ? undefined : runner.fallbackRole);
+          return {
+            session,
+            ...(role !== undefined ? { role } : {}),
+            ...(fallback !== undefined ? { fallback } : {}),
+            ...(fallbackRole !== undefined ? { fallbackRole } : {}),
+            ...(wake.repo !== undefined ? { repo: wake.repo } : {}),
+            ...(wake.seenAt !== undefined ? { seenAt: wake.seenAt } : {}),
+            message: wake.message,
+            replaces: wake.replaces ?? null,
+          };
+        }),
+      });
     } catch (error) {
       plans.push({ name: runner.name, error: error.message, wakes: [], status: [] });
     }
@@ -333,9 +829,10 @@ export async function planWakes(runners, run = runCommand) {
   return plans;
 }
 
-// One `shepherd wakes` line per runner (last run, wakes delivered, open wakes, last error), then the lines its command reported.
-export function wakeStatusLines(runners, states, now) {
-  return runners.flatMap((runner) => {
+// One `shepherd wakes` line per runner (last run, wakes delivered, open wakes, last error), then the lines its command reported,
+// and optionally the recent wake decisions.
+export function wakeStatusLines(runners, states, now, decisions = []) {
+  const runnerLines = runners.flatMap((runner) => {
     const state = states[runner.name];
     if (!state?.lastRunAt) return [`wake runner ${runner.name}: not run yet`];
     const delivered = state.lastWakes === undefined ? '' : `, ${state.lastDelivered}/${state.lastWakes} wake${state.lastWakes === 1 ? '' : 's'} delivered`;
@@ -343,6 +840,8 @@ export function wakeStatusLines(runners, states, now) {
     const openLabel = open ? `, ${open} open` : '';
     return [`wake runner ${runner.name}: ran ${ago(state.lastRunAt, now)}${delivered}${openLabel}${state.lastError ? `, last error: ${state.lastError}` : ''}`, ...(state.status ?? [])];
   });
+  const decisionLines = Array.isArray(decisions) ? decisions.map(formatWakeDecision) : [];
+  return [...runnerLines, ...decisionLines];
 }
 
 export const readWakeStates = (stateDir) => readJson(wakeStateFile(stateDir), {});

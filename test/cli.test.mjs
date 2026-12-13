@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
+import { stateDir } from '../src/index.mjs';
 
 const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'shepherd.mjs');
 const run = (args, env = {}) => spawnSync(process.execPath, [bin, ...args], { encoding: 'utf8', env: { ...process.env, ...env } });
@@ -165,6 +166,53 @@ test('shepherd retire: apply is refused while retire.json is off, a bad subcomma
     const plan = run(['retire', '--copilot-home', home], env);
     assert.equal(plan.status, 1);
     assert.match(plan.stdout, /error: could not list the app's sessions: .*no ws\.port/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('shepherd wakes shows recent decisions from wake-decisions.jsonl in text and --json, and plans role targets when off', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-wakes-cli-'));
+  try {
+    const configFile = path.join(home, 'wakes.json');
+    fs.writeFileSync(configFile, JSON.stringify({
+      enabled: false,
+      runners: [{
+        name: 'red-main',
+        command: [process.execPath, '-e', 'process.stdout.write(JSON.stringify({ wakes: [{ role: "widget issue drain", fallbackRole: "owner", repo: "example/widget", seenAt: "2026-11-22T06:15:34Z", message: "Red main" }], decisions: [{ repo: "example/other", decision: "infra", reason: "runner timeout" }] }))'],
+      }],
+    }));
+    const stateFolder = stateDir(home);
+    fs.mkdirSync(stateFolder, { recursive: true });
+    fs.writeFileSync(path.join(stateFolder, 'wake-decisions.jsonl'), `${JSON.stringify({
+      at: '2026-11-22T06:21:00.000Z',
+      runner: 'red-main',
+      decision: 'fallback',
+      repo: 'example/widget',
+      fallbackFrom: 'widget issue drain',
+      resolvedSession: '99999999-0000-4000-8000-000000000009',
+      resolvedName: 'Owner',
+      seenAt: '2026-11-22T06:15:34Z',
+      sentAt: '2026-11-22T06:21:00.000Z',
+      delaySeconds: 326,
+      reason: 'no live session matches role "widget issue drain"',
+    })}\n`);
+    const env = { HOME: home, SHEPHERD_WAKES_CONFIG: configFile };
+    const status = run(['wakes', '--copilot-home', home], env);
+    assert.equal(status.status, 0, status.stderr);
+    assert.match(status.stdout, /decision \[red-main\] fallback {2}example\/widget {2}widget issue drain -> "Owner" \(99999999\)/);
+    assert.match(status.stdout, /delay 5m/);
+
+    const statusJson = run(['wakes', '--json', '--copilot-home', home], env);
+    assert.equal(statusJson.status, 0, statusJson.stderr);
+    const parsed = JSON.parse(statusJson.stdout);
+    assert.equal(parsed.decisions.length, 1);
+    assert.equal(parsed.decisions[0].decision, 'fallback');
+    assert.equal(parsed.decisions[0].delaySeconds, 326);
+
+    const poll = run(['wakes', 'poll', '--copilot-home', home], env);
+    assert.equal(poll.status, 0, poll.stderr);
+    assert.match(poll.stdout, /role:widget issue drain: Red main/);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
