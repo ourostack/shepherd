@@ -17,25 +17,32 @@ export const TARGETS = { appMs: 2000, gitMs: 1000, pressure: 4, swapInsPerSec: 1
 // while the load is high.
 export const STRESS = { pressure: 2, swapInsPerSec: TARGETS.swapInsPerSec, busySwapIns: 200, loadPerCore: 1.5 };
 export function memoryStress({ pressure = null, swapInsPerSec = null, load1 = null, cores = 1 } = {}, t = STRESS) {
+  const p = Number.isFinite(pressure) ? pressure : null;
+  const sw = Number.isFinite(swapInsPerSec) ? swapInsPerSec : null;
+  const l1 = Number.isFinite(load1) ? load1 : null;
+  const c = Number.isFinite(cores) && cores > 0 ? cores : 1;
   const why = [];
-  if (pressure !== null && pressure >= t.pressure) why.push(`memory pressure ${pressure === 2 ? 'warning' : 'critical'}`);
-  if (swapInsPerSec !== null && swapInsPerSec >= t.swapInsPerSec) why.push(`${swapInsPerSec} pages a second swapped in`);
-  else if (swapInsPerSec !== null && swapInsPerSec >= t.busySwapIns && load1 !== null && load1 / cores >= t.loadPerCore) why.push(`${swapInsPerSec} pages a second swapped in under load ${load1} on ${cores} cores`);
-  return { pressure, swapInsPerSec, load1, cores, stressed: why.length > 0, why: why.join(', ') };
+  if (p !== null && p >= t.pressure) why.push(`memory pressure ${p === 2 ? 'warning' : 'critical'}`);
+  if (sw !== null && sw >= t.swapInsPerSec) why.push(`${sw} pages a second swapped in`);
+  else if (sw !== null && sw >= t.busySwapIns && l1 !== null && l1 / c >= t.loadPerCore) why.push(`${sw} pages a second swapped in under load ${l1} on ${c} cores`);
+  return { pressure: p, swapInsPerSec: sw, load1: l1, cores: c, stressed: why.length > 0, why: why.join(', ') };
 }
 
 // One live reading for the duties: the pressure level, the swap-in rate over `windowMs`, and the load. A probe that fails leaves its number unknown.
 export async function readStress(probes, windowMs = 2000, wait = (ms) => new Promise((r) => setTimeout(r, ms))) {
-  const pressure = await probes.pressure().catch(() => null);
-  const first = await probes.swapIns().catch(() => null);
+  const rawPressure = await probes.pressure().catch(() => null);
+  const pressure = Number.isFinite(rawPressure) ? rawPressure : null;
+  const rawFirst = await probes.swapIns().catch(() => null);
+  const first = Number.isFinite(rawFirst) ? rawFirst : null;
   let swapInsPerSec = null;
   if (first !== null) {
     await wait(windowMs);
-    const second = await probes.swapIns().catch(() => null);
+    const rawSecond = await probes.swapIns().catch(() => null);
+    const second = Number.isFinite(rawSecond) ? rawSecond : null;
     if (second !== null && second >= first) swapInsPerSec = Math.round((second - first) / (windowMs / 1000));
   }
   const [load1] = probes.loadavg();
-  return memoryStress({ pressure, swapInsPerSec, load1: Math.round(load1 * 10) / 10, cores: probes.cores() });
+  return memoryStress({ pressure, swapInsPerSec, load1: Number.isFinite(load1) ? Math.round(load1 * 10) / 10 : null, cores: probes.cores() });
 }
 
 export const KEEP_MS = 24 * 3600000;
@@ -121,13 +128,20 @@ const run = (cmd, args, opts = {}) => new Promise((resolve, reject) => execFile(
 export function realProbes(d) {
   return {
     loadavg: () => os.loadavg(),
-    cores: () => os.cpus().length,
+    cores: () => Math.max(1, os.cpus().length || 1),
     swapPct: async () => {
       const m = /total = ([\d.]+)M\s+used = ([\d.]+)M/.exec(await run('/usr/sbin/sysctl', ['-n', 'vm.swapusage']));
       return m && Number(m[1]) > 0 ? Math.round((Number(m[2]) / Number(m[1])) * 100) : null;
     },
-    pressure: async () => Number((await run('/usr/sbin/sysctl', ['-n', 'kern.memorystatus_vm_pressure_level'])).trim()),
-    swapIns: async () => Number(/Swapins:\s+(\d+)/.exec(await run('/usr/bin/vm_stat', []))?.[1] ?? NaN),
+    pressure: async () => {
+      const raw = (await run('/usr/sbin/sysctl', ['-n', 'kern.memorystatus_vm_pressure_level'])).trim();
+      const n = raw === '' ? NaN : Number(raw);
+      return Number.isFinite(n) ? n : null;
+    },
+    swapIns: async () => {
+      const m = /Swapins:\s+(\d+)/.exec(await run('/usr/bin/vm_stat', []));
+      return m ? Number(m[1]) : null;
+    },
     worktrees: async () => (await d.sql(WORKTREE_SQL)).map((r) => r.path).filter((p) => p && fs.existsSync(p)),
     gitMs: async (dir) => {
       const t = process.hrtime.bigint();

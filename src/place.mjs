@@ -26,7 +26,8 @@ const mins = (ms) => Math.round(ms / 60000);
 
 // The 403 windows still open at `now`: { until, repo } where repo is null for a block on all repositories.
 export function cloudBlocks(d, now = d.now()) {
-  return readJson(at(d, BLOCKS), []).filter((b) => Number.isFinite(b.until) && b.until > now);
+  const raw = readJson(at(d, BLOCKS), []);
+  return (Array.isArray(raw) ? raw : []).filter((b) => b && Number.isFinite(b.until) && b.until > now);
 }
 
 export function blockCloud(d, { repo = null, minutes = LIMITS.blockMinutes } = {}) {
@@ -79,14 +80,18 @@ export function decide({ local = false, miniOnly = false, mini, laptop, cloud })
     if (!cloud.blocked) return done('cloud', 'it needs nothing local, and cloud is the default');
     parts.push(`cloud is blocked for ${cloud.minutesLeft} more min (403)`);
   }
-  if (!mini.loaded) return done('mini', [...parts, local ? 'it needs local tools and the mini has room' : 'the mini has room'].join('; '));
+  const probed = mini.pressure !== null || mini.swapInsPerSec !== null;
+  if (!mini.loaded) {
+    const room = probed ? (local ? 'it needs local tools and the mini has room' : 'the mini has room') : (local ? 'it needs local tools (host memory probes unavailable, assuming room)' : 'host memory probes unavailable, assuming room');
+    return done('mini', [...parts, room].join('; '));
+  }
   if (laptop.ready) return done('laptop', [...parts, `the mini is loaded (${mini.why})`, laptop.why].join('; '));
   return done('mini', [...parts, `the mini is loaded (${mini.why}) and ${laptop.why}: the mini is the only host up, so hold other lanes if you can`].join('; '));
 }
 
 // The laptop heartbeat the config names: { laptop: { gist, file, gh } }, read through the gh CLI. Null when unset or unreadable.
 export function laptopBeat(d) {
-  const cfg = (readJson(placeConfigFile(), null) ?? readJson(at(d, CONFIG), {})).laptop;
+  const cfg = (readJson(placeConfigFile(), null) ?? readJson(at(d, CONFIG), {}))?.laptop;
   if (!cfg?.gist) return Promise.resolve(null);
   return new Promise((resolve) => execFile(cfg.gh || 'gh', ['gist', 'view', cfg.gist, '-f', cfg.file || 'laptop.json'], { timeout: 20000 }, (err, out) => {
     try { resolve(err ? null : JSON.parse(String(out))); } catch { resolve(null); }
@@ -95,7 +100,7 @@ export function laptopBeat(d) {
 
 // How to start a lane on the laptop. The app's create_session remote_host_id cannot target it, so this is the Agency Hub route: `mac session` posts the prompt to the laptop's own Copilot app. Config: { laptop: { hub, cwd, mac } }.
 export function laptopStart(d) {
-  const cfg = (readJson(placeConfigFile(), null) ?? readJson(at(d, CONFIG), {})).laptop ?? {};
+  const cfg = (readJson(placeConfigFile(), null) ?? readJson(at(d, CONFIG), {}))?.laptop ?? {};
   return { route: 'hub', hub: cfg.hub ?? null, command: `${cfg.mac || './mac'} session laptop open ${cfg.cwd || '~/personal-desk'} '<prompt>' --agent desk:worker` };
 }
 
@@ -166,7 +171,10 @@ export async function report(d, { days = 7 } = {}) {
 
 export function renderPlace(r) {
   const l = r.laptop.ready ? 'ready' : 'not ready';
-  return `${r.place}: ${r.why}\n  mini: memory pressure ${r.mini.pressure ?? '?'} (1 normal), ${r.mini.swapInsPerSec ?? '?'} swap-ins/s, load ${r.mini.load1 ?? '?'}/${r.mini.cores} cores; laptop: ${l}; cloud: ${r.cloud.blocked ? `blocked ${r.cloud.minutesLeft} more min` : 'open'}${r.start ? `\n  start: ${r.start.command}${r.start.hub ? ` (hub device ${r.start.hub})` : ''}` : ''}`;
+  const miniDetail = r.mini.pressure === null && r.mini.swapInsPerSec === null
+    ? `memory probes unavailable, load ${r.mini.load1 ?? '?'}/${r.mini.cores} cores`
+    : `memory pressure ${r.mini.pressure ?? '?'} (1 normal), ${r.mini.swapInsPerSec ?? '?'} swap-ins/s, load ${r.mini.load1 ?? '?'}/${r.mini.cores} cores`;
+  return `${r.place}: ${r.why}\n  mini: ${miniDetail}; laptop: ${l}; cloud: ${r.cloud.blocked ? `blocked ${r.cloud.minutesLeft} more min` : 'open'}${r.start ? `\n  start: ${r.start.command}${r.start.hub ? ` (hub device ${r.start.hub})` : ''}` : ''}`;
 }
 
 export function renderReport(r) {

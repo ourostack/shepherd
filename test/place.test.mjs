@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { LIMITS, blockCloud, clearCloud, cloudState, decide, laptopBeat, laptopState, miniState, place, placeConfigFile, report } from '../src/place.mjs';
+import { LIMITS, blockCloud, clearCloud, cloudState, decide, laptopBeat, laptopState, miniState, place, placeConfigFile, renderPlace, report } from '../src/place.mjs';
+import { readStress } from '../src/responsiveness.mjs';
 import { fakeHistoryDeps } from './fake-history.mjs';
 import { historyFile } from '../src/index.mjs';
 
@@ -135,4 +136,29 @@ test('the laptop config is read from ~/.config/shepherd (or SHEPHERD_PLACE_CONFI
   } finally {
     if (saved === undefined) delete process.env.SHEPHERD_PLACE_CONFIG; else process.env.SHEPHERD_PLACE_CONFIG = saved;
   }
+});
+
+test('place degrades cleanly on a host without macOS memory probes, Copilot app state, or valid config files', async () => {
+  const d = fresh();
+  fs.writeFileSync(path.join(d.state, 'cloud-blocks.json'), '{}\n');
+  fs.writeFileSync(path.join(d.state, 'place.json'), 'null\n');
+  let slept = 0;
+  const stress = await readStress({
+    loadavg: () => [2.4, 1.5, 1.0],
+    cores: () => 0,
+    pressure: async () => NaN,
+    swapIns: async () => NaN,
+  }, 2000, async () => { slept++; });
+  assert.equal(slept, 0, 'unreadable swapIns skips the 2s wait');
+  assert.deepEqual(stress, { pressure: null, swapInsPerSec: null, load1: 2.4, cores: 1, stressed: false, why: '' });
+
+  const probes = { stress: async () => stress, laptop: async () => null };
+  const cloudAnswer = await place(d, { repo: 'example/project' }, probes);
+  assert.equal(cloudAnswer.place, 'cloud');
+  assert.match(renderPlace(cloudAnswer), /memory probes unavailable/);
+
+  const localAnswer = await place(d, { repo: 'example/project', local: true }, probes);
+  assert.equal(localAnswer.place, 'mini');
+  assert.match(localAnswer.why, /host memory probes unavailable, assuming room/);
+  assert.match(renderPlace(localAnswer), /memory probes unavailable, load 2\.4\/1 cores/);
 });

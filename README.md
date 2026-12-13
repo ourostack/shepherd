@@ -43,21 +43,49 @@ flowchart LR
 | Sidebar tidy | here now |
 | Waiting-prompt notices | here now: `sessions` and `session` say what each one waits on (`awaiting_input`), and the agent that talks to the person tells them |
 | Delivering Desk's wakes | here now, off until `wakes.json` enables it |
+| Where a lane should run (`shepherd place`) | here now |
+
+## Installing the `shepherd` CLI on an agent host
+
+- **Managed Macs:** run `housesitter deploy shepherd`. Housesitter owns releases and launch agents on those Macs.
+- **Any other agent host (macOS or Linux, Node 22.18+):** Shepherd's CLI imports vendored TypeScript (`lib/ouro-ui`), which Node runs only from a checkout or unpacked release folder and refuses from under `node_modules` (so `npx` and `npm install -g` fail). Install from a checkout or release folder instead; neither Housesitter nor the GitHub Copilot app is needed to run `shepherd place`.
+
+On a fresh agent host, clone and install the CLI shim onto `~/.local/bin` in one step:
+
+```sh
+git clone --depth 1 https://github.com/ourostack/shepherd.git ~/.local/share/shepherd && node ~/.local/share/shepherd/bin/shepherd.mjs install --cli
+```
+
+From an existing checkout or unpacked release folder `<dir>`:
+
+```sh
+node <dir>/bin/shepherd.mjs install --cli
+```
+
+To update an existing clone:
+
+```sh
+git -C ~/.local/share/shepherd pull --ff-only && node ~/.local/share/shepherd/bin/shepherd.mjs install --cli
+```
+
+`install --cli` writes an executable `shepherd` shim pinned to the Node 22.18+ binary that installed it, defaults to `~/.local/bin` (`--bin-dir <dir>` overrides it), accepts `--dry-run` and `--json`, refuses to overwrite an unrelated file at the target path, and prints the `export PATH=...` line if `<bin-dir>` is not on `PATH`. Verify the install with `shepherd place` (answers `cloud`, `mini`, or `laptop`).
 
 ## CLI
 
 ```sh
-npx github:ourostack/shepherd#v0.8.1 status                # one line per local session
-npx github:ourostack/shepherd#v0.8.1 status --json         # the same as data
-npx github:ourostack/shepherd#v0.8.1 restore-history <id>  # put back an archived session's compressed history
-npx github:ourostack/shepherd#v0.8.1 retire plan          # what retirement and the size watch would archive, flag or ask
-npx github:ourostack/shepherd#v0.8.1 watch --status        # what the health watch is following
-npx github:ourostack/shepherd#v0.8.1 quota                 # each Copilot account's quota, and the balancer's last tick
-npx github:ourostack/shepherd#v0.8.1 spend                 # which model each coordinator's lanes ran on, this week and today
-npx github:ourostack/shepherd#v0.8.1 sidebar               # which projects the sidebar shows, and what apply would change
-npx github:ourostack/shepherd#v0.8.1 wakes                 # each wake runner's last run and the wakes it delivered
-npx github:ourostack/shepherd#v0.8.1 stuck                 # which stopped sessions a stuck resume would resume
-npx github:ourostack/shepherd#v0.8.1 help
+shepherd place [--repo <owner/name>] [--local]   # where a lane should run: cloud, mini, or laptop
+shepherd status                                  # one line per local session
+shepherd status --json                           # the same as data
+shepherd restore-history <id>                    # put back an archived session's compressed history
+shepherd retire plan                             # what retirement and the size watch would archive, flag or ask
+shepherd watch --status                          # what the health watch is following
+shepherd quota                                   # each Copilot account's quota, and the balancer's last tick
+shepherd spend                                   # which model each coordinator's lanes ran on, this week and today
+shepherd sidebar                                 # which projects the sidebar shows, and what apply would change
+shepherd wakes                                   # each wake runner's last run and the wakes it delivered
+shepherd stuck                                   # which stopped sessions a stuck resume would resume
+shepherd install --cli                           # put the shepherd CLI shim onto ~/.local/bin
+shepherd help
 ```
 
 ## For agents: the CLI contract
@@ -93,7 +121,7 @@ Read-only except `restore-history`, `watch`, `install`, an applied quota tick, `
 
 ## Run it always
 
-`shepherd install` writes `~/Library/LaunchAgents/bot.ouro.shepherd.plist` and loads it. The agent runs `shepherd watch --every 60 --quiet` and is kept alive, so every 60 seconds one pass runs the health watch, then the quota balancer, then the sidebar tidy (at most every `everyMinutes`), with no one at a terminal. Its log is `~/Library/Logs/shepherd-watch.launchd.log`. `shepherd install --dry-run` prints the plist and changes nothing.
+`shepherd install` writes `~/Library/LaunchAgents/bot.ouro.shepherd.plist` and loads it (on macOS; pass `--cli` to install only the `shepherd` CLI shim onto `PATH` without the launch agent). The agent runs `shepherd watch --every 60 --quiet` and is kept alive, so every 60 seconds one pass runs the health watch, then the quota balancer, then the sidebar tidy (at most every `everyMinutes`), with no one at a terminal. Its log is `~/Library/Logs/shepherd-watch.launchd.log`. `shepherd install --dry-run` prints the plist and changes nothing.
 
 A duty that runs over 3 minutes (12 for the wake runners) is logged and left behind, and the pass moves on to the next one, so a stuck duty cannot stop the wake runners.
 
