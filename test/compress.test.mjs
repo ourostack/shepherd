@@ -81,3 +81,19 @@ test('compressHistory with dryRun changes nothing and writes no ledger row', asy
     assert.equal(ledger.length, 0);
   });
 });
+
+test('restoreHistory resolves a project-session id via data.db to the Copilot session id', async () => {
+  const PS = 'bb200000-0000-4000-8000-000000000002';
+  await withHome(async ({ home, file, gz }) => {
+    const d = fakeHistoryDeps(home, {
+      sql: async (q) => (q.includes('FROM workspaces w') ? [{ project_session_id: PS, session_id: ID, name: 'Lane', archived: 1 }] : ARCHIVED),
+    });
+    assert.equal((await compressHistory(d, ID)).ok, true);
+    assert.equal(fs.existsSync(gz), true);
+    const back = await restoreHistory(d, PS);
+    assert.equal(back.ok, true);
+    assert.equal(back.restored, true);
+    assert.equal(back.id, ID);
+    assert.equal(fs.readFileSync(file, 'utf8'), BODY);
+  });
+});

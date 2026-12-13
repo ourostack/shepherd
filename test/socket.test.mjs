@@ -155,3 +155,36 @@ test('sendError: the app\'s own words are kept, wherever the reply puts them', a
   assert.equal(sendError({ type: 'error' }), 'the app answered with an error and no text');
   assert.equal(sendError(undefined), null);
 });
+
+test('sendTo: when the socket replies not found for a project-session id, resolves it via the sidebar and delivers to the Copilot session id', { skip }, async () => {
+  const COPILOT_ID = 'aa100000-0000-4000-8000-000000000001';
+  const PROJECT_SESS = 'bb200000-0000-4000-8000-000000000002';
+  const ARCHIVED_ID = '11111111-0000-4000-8000-000000000011';
+  const ARCHIVED_PS = '22222222-0000-4000-8000-000000000022';
+  await withApp({
+    reply: (m) => {
+      if (m.type === 'list_workspaces') {
+        return [{
+          type: 'workspace_list',
+          workspaces: [
+            { id: PROJECT_SESS, name: 'Live drain', session: { sessionId: COPILOT_ID, isRunning: false, updatedAt: '2026-11-23T00:00:00Z' } },
+            { id: ARCHIVED_PS, name: 'Old drain', archivedAt: '2026-11-20T00:00:00Z', session: { sessionId: ARCHIVED_ID, isRunning: false, updatedAt: '2026-11-20T00:00:00Z' } },
+          ],
+        }];
+      }
+      if (m.type === 'list_general_chat_sessions') return [{ type: 'general_chat_sessions_list', sessions: [] }];
+      if (m.type === 'send_message' && m.session_id !== COPILOT_ID) {
+        return [{ type: 'error', request_id: m.request_id, message: `Failed to send message: not found: session ${m.session_id}` }];
+      }
+      return null;
+    },
+  }, async ({ app, d }) => {
+    const ok = await sendTo(d, PROJECT_SESS, 'deliver please', 3000);
+    assert.equal(ok.ok, true);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').at(-1).session_id, COPILOT_ID);
+    const archived = await sendTo(d, ARCHIVED_PS, 'deliver old', 3000);
+    assert.equal(archived.ok, false);
+    assert.match(archived.error, /project-session id of archived session "Old drain"/);
+    assert.match(archived.error, new RegExp(ARCHIVED_ID));
+  });
+});

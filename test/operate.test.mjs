@@ -443,3 +443,142 @@ test('workflows lists the app\'s workflows, runs one, and shows a session in the
     assert.deepEqual(await show(d, IDLE), { ok: true, session_id: IDLE, app_url: `ghapp://sessions/${IDLE}` });
   });
 });
+
+test('send and all session verbs resolve project-session ids (full, 8-char prefix, explicit projectSessionId, and data.db aliases) to the Copilot session id', async () => {
+  const COPILOT_ID = 'aa100000-0000-4000-8000-000000000001';
+  const PROJECT_SESS = 'bb200000-0000-4000-8000-000000000002';
+  const EXPLICIT_PS = 'cc300000-0000-4000-8000-000000000003';
+  const DB_ALIAS = 'dd400000-0000-4000-8000-000000000004';
+  const WAIT_PS = 'ee500000-0000-4000-8000-000000000005';
+  const PLAN_PS = 'ff600000-0000-4000-8000-000000000006';
+  const ARCHIVE_SESS = 'ab700000-0000-4000-8000-000000000007';
+  const ARCHIVE_PS = 'cd800000-0000-4000-8000-000000000008';
+
+  // Reject any send_message whose session_id is not a real Copilot session id, mirroring the Copilot app socket.
+  const validCopilotIds = new Set([COPILOT_ID, WAITING, PLANNING, ARCHIVE_SESS]);
+  await withCopilot({
+    workspaces: [
+      lane(PROJECT_SESS, COPILOT_ID, { name: 'Widget issue drain 4', projectSessionId: EXPLICIT_PS }),
+      lane(WAIT_PS, WAITING, { name: 'Wait lane' }),
+      lane(PLAN_PS, PLANNING, { name: 'Plan lane' }),
+      lane(ARCHIVE_PS, ARCHIVE_SESS, { name: 'Archive lane' }),
+    ],
+    reply: (m) => {
+      if (m.type === 'send_message' && !validCopilotIds.has(m.session_id)) {
+        return [{ type: 'error', request_id: m.request_id, message: `Failed to send message: not found: session ${m.session_id}` }];
+      }
+      return null;
+    },
+  }, async ({ d, app, home }) => {
+    writeHistory(home, COPILOT_ID, [{ type: 'user.message', data: { content: 'Hello.' }, at: at(60_000) }, { type: 'assistant.message', data: { content: 'Ready.' }, at: at(50_000) }, { type: 'assistant.turn_end', data: {}, at: at(40_000) }]);
+    writeHistory(home, WAITING, [{ type: 'tool.execution_start', data: { toolCallId: 'c1', toolName: 'ask_user' }, at: at(50_000) }]);
+    writeHistory(home, PLANNING, [{ type: 'tool.execution_start', data: { toolCallId: 'p1', toolName: 'exit_plan_mode' }, at: at(50_000) }]);
+    writePending(d, {
+      [WAITING]: { kind: 'input', requestId: 'q1', choices: ['main'], at: new Date().toISOString() },
+      [PLANNING]: { kind: 'plan', requestId: 'pl1', actions: ['go'], at: new Date().toISOString() },
+    });
+
+    // Duplicate workspaceId === projectSessionId on one row counts as one match, not ambiguous.
+    assert.equal(findSession([{ id: COPILOT_ID, workspaceId: PROJECT_SESS, projectSessionId: PROJECT_SESS }], PROJECT_SESS.slice(0, 8)).id, COPILOT_ID);
+    // Two distinct rows sharing a prefix across id and workspaceId are ambiguous.
+    assert.throws(() => findSession([{ id: COPILOT_ID, workspaceId: 'w-a' }, { id: ARCHIVE_SESS, workspaceId: `${COPILOT_ID.slice(0, 8)}-1111-4000-8000-000000000000` }], COPILOT_ID.slice(0, 8)), (e) => e.code === 'ambiguous-session');
+
+    // send addressed by full project-session id, 8-char prefix, and explicit projectSessionId all deliver to COPILOT_ID.
+    for (const target of [PROJECT_SESS, PROJECT_SESS.slice(0, 8), PROJECT_SESS.toUpperCase(), EXPLICIT_PS, EXPLICIT_PS.slice(0, 8)]) {
+      const out = await send(d, { session_id: target, message: `ping ${target}`, as_user: true });
+      assert.equal(out.ok, true, target);
+      assert.equal(out.session_id, COPILOT_ID, target);
+      assert.equal(app.received.at(-1).session_id, COPILOT_ID, `socket send_message must use Copilot id for ${target}`);
+    }
+
+    // data.db workspace_session_aliases lookup resolves an alias id to the live Copilot session.
+    const dWithAlias = {
+      ...d,
+      sql: async (q) => (q.includes('workspace_session_aliases')
+        ? [{ alias_id: DB_ALIAS, project_session_id: PROJECT_SESS, session_id: COPILOT_ID, name: 'Widget issue drain 4', archived: 0 }]
+        : []),
+    };
+    const viaAlias = await send(dWithAlias, { session_id: DB_ALIAS, message: 'via alias', as_user: true });
+    assert.equal(viaAlias.ok, true);
+    assert.equal(viaAlias.session_id, COPILOT_ID);
+    assert.equal(app.received.at(-1).session_id, COPILOT_ID);
+
+    // Every other verb accepts project-session ids and dispatches to the Copilot session id.
+    const s = await session(d, PROJECT_SESS.slice(0, 8));
+    assert.equal(s.id, COPILOT_ID);
+    assert.equal(s.workspace_id, PROJECT_SESS);
+    assert.equal(s.project_session_id, EXPLICIT_PS);
+    const m = await messages(d, PROJECT_SESS);
+    assert.equal(m.session_id, COPILOT_ID);
+    assert.equal(m.messages.at(-1).text, 'Ready.');
+    const ans = await answer(d, { session_id: WAIT_PS.slice(0, 8), answer: 'main' });
+    assert.equal(ans.ok, true);
+    assert.equal(ans.session_id, WAITING);
+    const pl = await plan(d, { session_id: PLAN_PS, approved: true });
+    assert.equal(pl.ok, true);
+    assert.equal(pl.session_id, PLANNING);
+    const auto = await automation(d, { session_id: PROJECT_SESS, prompt: 'Check', interval: 'minutes', every_minutes: 15 });
+    assert.equal(auto.ok, true);
+    assert.equal(auto.session_id, COPILOT_ID);
+    const readAuto = await automationOf(d, PROJECT_SESS.slice(0, 8));
+    assert.equal(readAuto.session_id, COPILOT_ID);
+    const shown = await show(d, PROJECT_SESS);
+    assert.equal(shown.session_id, COPILOT_ID);
+    // Drain protection recognizes a drain configured by project-session id.
+    const dProtected = { ...d, drainTargets: () => new Set([ARCHIVE_PS]) };
+    await assert.rejects(archiveSession(dProtected, { session_id: ARCHIVE_PS }), (e) => e.code === 'drain-target');
+    const arch = await archiveSession(d, { session_id: ARCHIVE_PS.slice(0, 8), owner_asked: true });
+    assert.equal(arch.ok, true);
+    assert.equal(arch.session_id, ARCHIVE_SESS);
+  });
+});
+
+test('archived or non-live project-session ids follow a live hand-off successor, or fail naming the matching session', async () => {
+  const OLD_SESS = '11110000-0000-4000-8000-000000000001';
+  const OLD_PS = '22220000-0000-4000-8000-000000000002';
+  const NEW_SESS = '33330000-0000-4000-8000-000000000003';
+  const GONE_SESS = '44440000-0000-4000-8000-000000000004';
+  const GONE_PS = '55550000-0000-4000-8000-000000000005';
+  const DB_ONLY_SESS = '66660000-0000-4000-8000-000000000006';
+  const DB_ONLY_PS = '77770000-0000-4000-8000-000000000007';
+
+  await withCopilot({
+    workspaces: [
+      lane(OLD_PS, OLD_SESS, { name: 'Drain 3', archivedAt: '2026-11-20T00:00:00Z' }),
+      lane('w-new', NEW_SESS, { name: 'Drain 4' }),
+      lane(GONE_PS, GONE_SESS, { name: 'Retired lane', archivedAt: '2026-11-20T00:00:00Z' }),
+    ],
+  }, async ({ d, app, home }) => {
+    writeHistory(home, NEW_SESS, [{ type: 'user.message', data: { content: `Succeeds: ${OLD_SESS}\n\nContinue.` }, at: at(60_000) }]);
+
+    // Archived project-session id with a live Succeeds: successor follows to the successor.
+    const followed = await send(d, { session_id: OLD_PS, message: 'new issue', as_user: true });
+    assert.equal(followed.ok, true);
+    assert.equal(followed.session_id, NEW_SESS);
+    assert.equal(followed.followed_from, OLD_SESS);
+    assert.equal(app.received.at(-1).session_id, NEW_SESS);
+
+    // Archived project-session id with no live successor names the matching archived session and its Copilot session id.
+    await assert.rejects(
+      send(d, { session_id: GONE_PS, message: 'hi', as_user: true }),
+      (e) => e.code === 'no-session' && e.problem.includes('project-session id of archived session "Retired lane"') && e.problem.includes(GONE_SESS),
+    );
+    // archive never follows hand-offs and also names the archived matching session.
+    await assert.rejects(
+      archiveSession(d, { session_id: OLD_PS, owner_asked: true }),
+      (e) => e.code === 'no-session' && e.problem.includes('project-session id of archived session "Drain 3"') && e.problem.includes(OLD_SESS),
+    );
+
+    // Non-live unarchived project-session id known in data.db names the matching session and its Copilot id.
+    const dWithDb = {
+      ...d,
+      sql: async (q) => (q.includes('FROM workspaces w')
+        ? [{ project_session_id: DB_ONLY_PS, session_id: DB_ONLY_SESS, name: 'Unlisted drain', archived: 0 }]
+        : []),
+    };
+    await assert.rejects(
+      send(dWithDb, { session_id: DB_ONLY_PS, message: 'hi', as_user: true }),
+      (e) => e.code === 'no-session' && e.problem.includes('project-session id of session "Unlisted drain"') && e.problem.includes(DB_ONLY_SESS) && e.fix.includes(DB_ONLY_SESS),
+    );
+  });
+});

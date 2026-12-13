@@ -849,3 +849,93 @@ test('stoppedReason treats normal idle and working sessions as healthy and flags
   assert.match(resolveWakeTarget(null, [row(SESSION, { state: 'idle', detail: 'stopped by the person' })], { session: SESSION }).reason, /stopped by the person/);
 });
 
+test('wakeSender and runWakeRunner deliver wakes addressed by project-session id (full, 8-char prefix, or alias) to the Copilot session id and track open holds by it', async () => {
+  const home = tmp('wake-project-session-id-');
+  const COPILOT_ID = 'aa100000-0000-4000-8000-000000000001';
+  const PROJECT_SESS = 'bb200000-0000-4000-8000-000000000002';
+  const ALIAS_ID = 'cc300000-0000-4000-8000-000000000003';
+  const ARCHIVED_COPILOT = 'aaaaaaaa-1111-4000-8000-000000000011';
+  const ARCHIVED_PS = 'bbbbbbbb-2222-4000-8000-000000000022';
+  try {
+    const workspaces = [
+      {
+        id: PROJECT_SESS, name: 'Widget issue drain 4', branch: 'work', workspaceType: 'worktree',
+        checkoutBindings: [{ repoFullName: 'example/widget' }],
+        session: { sessionId: COPILOT_ID, isRunning: false, updatedAt: new Date(NOW - 60_000).toISOString(), executionLocation: 'local' },
+      },
+      {
+        id: ARCHIVED_PS, name: 'Widget issue drain 3', branch: 'work', workspaceType: 'worktree',
+        archivedAt: new Date(NOW - 3600_000).toISOString(),
+        checkoutBindings: [{ repoFullName: 'example/widget' }],
+        session: { sessionId: ARCHIVED_COPILOT, isRunning: false, updatedAt: new Date(NOW - 3600_000).toISOString(), executionLocation: 'local' },
+      },
+      lane(OWNER, 'Owner'),
+    ];
+    writeHistory(home, COPILOT_ID, [{ type: 'assistant.turn_end', at: NOW - 60_000 }]);
+    writeHistory(home, OWNER, [{ type: 'assistant.turn_end', at: NOW - 60_000 }]);
+    const sent = [];
+    const baseApp = fakeApp({ workspaces });
+    const d = {
+      ...testDeps(home, { app: baseApp }),
+      sql: async (q) => (q.includes('workspace_session_aliases')
+        ? [{ alias_id: ALIAS_ID, project_session_id: PROJECT_SESS, session_id: COPILOT_ID, name: 'Widget issue drain 4', archived: 0 }]
+        : []),
+      exchange: async (messages, opts) => {
+        const [m] = messages;
+        if (m.type === 'send_message' && m.session_id !== COPILOT_ID && m.session_id !== OWNER) {
+          return [{ type: 'error', request_id: m.request_id, message: `Failed to send message: not found: session ${m.session_id}` }];
+        }
+        if (m.type === 'send_message') sent.push({ id: m.session_id, text: m.prompt });
+        return baseApp.exchange(messages, opts);
+      },
+    };
+
+    // 1. Direct wakeSender with full project-session id and 8-char prefix resolves to COPILOT_ID (never sending PROJECT_SESS raw).
+    assert.deepEqual(await wakeSender(d)(PROJECT_SESS, 'Wake via project-session id', 'immediate'), { ok: true, error: null });
+    assert.deepEqual(await wakeSender(d)(PROJECT_SESS.slice(0, 8), 'Wake via prefix', 'immediate'), { ok: true, error: null });
+    assert.deepEqual(await wakeSender(d)(ALIAS_ID, 'Wake via db alias', 'immediate'), { ok: true, error: null });
+    assert.deepEqual(sent.map((s) => s.id), [COPILOT_ID, COPILOT_ID, COPILOT_ID]);
+
+    // 2. Direct wakeSender to an archived project-session id names the matching archived session in its error.
+    const bad = await wakeSender(d)(ARCHIVED_PS, 'Wake archived', 'immediate');
+    assert.equal(bad.ok, false);
+    assert.match(bad.error, /Widget issue drain 3/);
+    assert.match(bad.error, new RegExp(ARCHIVED_COPILOT));
+
+    // 3. Full runWakeRunners addressed by project-session id delivers to COPILOT_ID, keys state.open by COPILOT_ID,
+    //    and clears the hold once COPILOT_ID's history logs the message.
+    sent.length = 0;
+    const runner = { name: 'issues', command: ['poll'], everySeconds: 300, delivery: 'immediate', session: PROJECT_SESS };
+    let nextWakes = [{ message: 'New issue #1', done: ['ack', '1'] }];
+    const run = async (argv) => (argv[0] === 'poll' ? printed({ wakes: nextWakes }) : { ok: true, stdout: '', error: null });
+    const first = await runWakeRunners(d.state, [runner], runnerDeps(d, NOW, run));
+    assert.equal(first.issues.lastDelivered, 1);
+    assert.deepEqual(sent, [{ id: COPILOT_ID, text: 'New issue #1' }]);
+    assert.ok(first.issues.open[COPILOT_ID], 'open hold is keyed by resolved Copilot session id');
+    assert.equal(first.issues.open[PROJECT_SESS], undefined);
+
+    // Hold clears once COPILOT_ID's history shows the message.
+    writeHistory(home, COPILOT_ID, [
+      { type: 'assistant.turn_end', at: NOW - 60_000 },
+      { type: 'user.message', data: { content: 'New issue #1' }, at: NOW + 5_000 },
+    ]);
+    nextWakes = [{ message: 'New issue #2', done: ['ack', '2'] }];
+    const second = await runWakeRunners(d.state, [runner], runnerDeps(d, NOW + 60_000, run));
+    assert.equal(second.issues.lastDelivered, 1);
+    assert.equal(sent.at(-1).id, COPILOT_ID);
+    assert.equal(sent.at(-1).text, 'New issue #2');
+
+    // 4. Archived project-session id in runner falls through to fallback and names the archived session.
+    sent.length = 0;
+    const fbRunner = { name: 'archived-ps', command: ['poll'], everySeconds: 300, delivery: 'immediate', session: ARCHIVED_PS, fallbackRole: 'owner' };
+    nextWakes = [{ message: 'New issue #3' }];
+    const fbState = await runWakeRunners(path.join(home, 'state-fb'), [fbRunner], runnerDeps(d, NOW, run));
+    assert.equal(fbState['archived-ps'].lastDelivered, 1);
+    assert.equal(sent[0].id, OWNER);
+    assert.match(sent[0].text, /Widget issue drain 3/);
+    assert.match(sent[0].text, /is archived/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+

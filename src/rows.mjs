@@ -18,6 +18,84 @@ const LOOP = new Set(['user.message', 'assistant.turn_start', 'assistant.message
 const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const str = (v) => (typeof v === 'string' && v.length > 0 ? v : null);
 const arr = (v) => (Array.isArray(v) ? v.filter(isRecord) : []);
+const strArr = (v) => (Array.isArray(v) ? v.map(str).filter(Boolean) : []);
+
+// Every id that names a sidebar row: its Copilot session id first, then any project-session id, workspace id and aliases.
+export function rowIds(row) {
+  if (!row || typeof row !== 'object') return [];
+  const out = [];
+  const seen = new Set();
+  const push = (v) => {
+    const s = str(v);
+    if (s && !seen.has(s)) { seen.add(s); out.push(s); }
+  };
+  push(row.id);
+  push(row.projectSessionId);
+  push(row.workspaceId);
+  if (Array.isArray(row.aliases)) for (const a of row.aliases) push(a);
+  return out;
+}
+
+// Whether `value` matches any id on `row` (exact match, or a prefix of at least `prefixMin` characters unless `exactOnly`).
+export function rowMatchesId(row, value, { prefixMin = 8, exactOnly = false } = {}) {
+  const wanted = str(value)?.trim() ?? '';
+  if (!wanted) return false;
+  const lower = wanted.toLowerCase();
+  const ids = rowIds(row);
+  if (ids.some((id) => id === wanted || id.toLowerCase() === lower)) return true;
+  if (exactOnly || wanted.length < prefixMin) return false;
+  return ids.some((id) => id.toLowerCase().startsWith(lower));
+}
+
+// Read-only lookup in data.db across workspaces (project-session ids), workspace_session_aliases, and sessions.
+// Safe against missing databases, older schemas without aliases, and non-SQL test doubles.
+export async function lookupSessionIds(d, value, { prefixMin = 8, exactOnly = false } = {}) {
+  const wanted = str(value)?.trim() ?? '';
+  if (!wanted || !SESSION_ID.test(wanted) || typeof d?.sql !== 'function') return [];
+  const lower = wanted.toLowerCase();
+  const allowPrefix = !exactOnly && wanted.length >= prefixMin;
+  const matches = (candidate) => {
+    const s = str(candidate)?.toLowerCase();
+    if (!s) return false;
+    return s === lower || (allowPrefix && s.startsWith(lower));
+  };
+  const where = (col) => (allowPrefix ? `LOWER(${col}) = '${lower}' OR LOWER(${col}) LIKE '${lower}%'` : `LOWER(${col}) = '${lower}'`);
+  const run = async (query) => {
+    try {
+      const res = await d.sql(query);
+      return Array.isArray(res) ? res : [];
+    } catch {
+      return [];
+    }
+  };
+  const found = [];
+  const addMatch = (entry) => {
+    if (!entry.sessionId) return;
+    found.push(entry);
+  };
+
+  for (const r of await run(`SELECT w.id AS project_session_id, w.session_id AS session_id, COALESCE(NULLIF(w.name, ''), s.title) AS name, CASE WHEN w.archived_at IS NOT NULL OR s.archived_at IS NOT NULL THEN 1 ELSE 0 END AS archived FROM workspaces w LEFT JOIN sessions s ON s.id = w.session_id WHERE ${where('w.id')}`)) {
+    if (!matches(r?.project_session_id)) continue;
+    addMatch({ sessionId: str(r.session_id), projectSessionId: str(r.project_session_id), name: str(r.name), archived: Boolean(r.archived), matchedBy: 'project-session', exact: str(r.project_session_id)?.toLowerCase() === lower });
+  }
+  for (const r of await run(`SELECT a.session_id AS alias_id, w.id AS project_session_id, w.session_id AS session_id, COALESCE(NULLIF(w.name, ''), s.title) AS name, CASE WHEN w.archived_at IS NOT NULL OR s.archived_at IS NOT NULL THEN 1 ELSE 0 END AS archived FROM workspace_session_aliases a JOIN workspaces w ON w.id = a.workspace_id LEFT JOIN sessions s ON s.id = w.session_id WHERE ${where('a.session_id')}`)) {
+    if (!matches(r?.alias_id)) continue;
+    addMatch({ sessionId: str(r.session_id), projectSessionId: str(r.project_session_id), aliasId: str(r.alias_id), name: str(r.name), archived: Boolean(r.archived), matchedBy: 'alias', exact: str(r.alias_id)?.toLowerCase() === lower });
+  }
+  for (const r of await run(`SELECT s.id AS session_id, w.id AS project_session_id, COALESCE(NULLIF(w.name, ''), s.title) AS name, CASE WHEN s.archived_at IS NOT NULL OR w.archived_at IS NOT NULL THEN 1 ELSE 0 END AS archived FROM sessions s LEFT JOIN workspaces w ON w.session_id = s.id WHERE ${where('s.id')}`)) {
+    if (!matches(r?.session_id)) continue;
+    addMatch({ sessionId: str(r.session_id), projectSessionId: str(r.project_session_id), name: str(r.name), archived: Boolean(r.archived), matchedBy: 'session', exact: str(r.session_id)?.toLowerCase() === lower });
+  }
+
+  const exact = found.filter((m) => m.exact);
+  const pool = exact.length ? exact : found;
+  const bySession = new Map();
+  for (const entry of pool) {
+    const prev = bySession.get(entry.sessionId);
+    if (!prev || (prev.matchedBy === 'session' && entry.matchedBy !== 'session')) bySession.set(entry.sessionId, entry);
+  }
+  return [...bySession.values()];
+}
 
 const PERMISSION_WHAT = { shell: 'run a shell command', write: 'change a file', read: 'read a file', url: 'open a web address', mcp: 'use a connected tool', 'custom-tool': 'use a custom tool', 'extension-management': 'change an extension' };
 
@@ -128,43 +206,152 @@ async function sidebarItems(d) {
   return { workspaces: arr(workspaces.workspaces), chats: arr(chats.sessions) };
 }
 
+function workspaceMeta(workspace) {
+  const session = isRecord(workspace.session) ? workspace.session : {};
+  const id = str(session.copilotSessionId) ?? str(session.sessionId) ?? str(workspace.activeSessionId) ?? str(workspace.sessionId);
+  if (!id || !SESSION_ID.test(id)) return null;
+  const workspaceId = str(workspace.id);
+  const explicitProjectSessionId = str(workspace.projectSessionId) ?? str(session.projectSessionId) ?? (str(session.id) && str(session.id) !== id ? str(session.id) : null);
+  const projectSessionId = explicitProjectSessionId && explicitProjectSessionId !== id ? explicitProjectSessionId : null;
+  const seen = new Set([id, workspaceId, projectSessionId].filter(Boolean));
+  const aliases = [];
+  const addAlias = (v) => {
+    const s = str(v);
+    if (s && !seen.has(s)) { seen.add(s); aliases.push(s); }
+  };
+  addAlias(session.sessionId);
+  addAlias(workspace.activeSessionId);
+  addAlias(workspace.sessionId);
+  addAlias(session.id);
+  for (const list of [workspace.sessionAliases, workspace.sessionIds, session.sessionAliases, session.aliases]) {
+    for (const v of strArr(list)) addAlias(v);
+  }
+  return {
+    id,
+    session,
+    name: str(workspace.name) ?? str(session.title) ?? '(unnamed)',
+    kind: 'workspace',
+    workspaceId,
+    ...(projectSessionId ? { projectSessionId } : {}),
+    ...(aliases.length ? { aliases } : {}),
+    ...(workspace.archivedAt ? { archived: true } : {}),
+  };
+}
+
+function chatMeta(chat) {
+  const id = str(chat.copilotSessionId) ?? str(chat.sessionId) ?? str(chat.id);
+  if (!id || !SESSION_ID.test(id)) return null;
+  const explicitProjectSessionId = str(chat.projectSessionId) ?? (str(chat.id) && str(chat.id) !== id ? str(chat.id) : null);
+  const projectSessionId = explicitProjectSessionId && explicitProjectSessionId !== id ? explicitProjectSessionId : null;
+  const seen = new Set([id, projectSessionId].filter(Boolean));
+  const aliases = [];
+  const addAlias = (v) => {
+    const s = str(v);
+    if (s && !seen.has(s)) { seen.add(s); aliases.push(s); }
+  };
+  addAlias(chat.id);
+  addAlias(chat.sessionId);
+  addAlias(chat.copilotSessionId);
+  for (const list of [chat.sessionAliases, chat.sessionIds, chat.aliases]) {
+    for (const v of strArr(list)) addAlias(v);
+  }
+  return {
+    id,
+    name: str(chat.title) ?? '(unnamed chat)',
+    kind: 'chat',
+    workspaceId: null,
+    ...(projectSessionId ? { projectSessionId } : {}),
+    ...(aliases.length ? { aliases } : {}),
+    ...(chat.archivedAt ? { archived: true } : {}),
+  };
+}
+
+function fullRow(d, now, id, row, isRunning) {
+  const { facts, writtenAtMs } = factsOf(d, id);
+  const { state, detail } = classify(isRunning, facts, now, writtenAtMs);
+  return { id, ...row, state, detail, lastActivity: facts.lastActivity ?? row.updatedAt, ...(facts.awaiting ? { awaiting: facts.awaiting } : {}), ...(facts.prompt ? { prompt: facts.prompt } : {}) };
+}
+
+function workspaceRow(d, now, workspace, meta) {
+  const session = meta.session;
+  const binding = arr(workspace.checkoutBindings)[0];
+  const openPr = arr(workspace.repoContexts).map((c) => (isRecord(c.createdPullRequest) ? c.createdPullRequest : null)).find((pr) => pr && !/^(merged|closed)$/i.test(str(pr.state) ?? ''));
+  return fullRow(d, now, meta.id, {
+    name: meta.name, kind: 'workspace', workspaceId: meta.workspaceId, ...(meta.projectSessionId ? { projectSessionId: meta.projectSessionId } : {}), ...(meta.aliases ? { aliases: meta.aliases } : {}),
+    workspaceType: str(workspace.workspaceType), project: str(workspace.projectName), projectId: str(workspace.projectId), projectRepo: str(binding?.repoFullName), branch: str(workspace.branch), path: str(workspace.displayPath),
+    createdAt: str(workspace.createdAt), creatorSessionId: str(workspace.creatorSessionId), parentSessionId: null,
+    coordinatingCreatorSessionId: str(workspace.coordinatingCreatorSessionId), wasInterrupted: session.wasInterrupted === true,
+    isRunning: session.isRunning === true, remote: (str(workspace.hostId) ?? 'local') !== 'local' || (str(session.executionLocation) ?? 'local') !== 'local',
+    updatedAt: str(session.updatedAt) ?? str(workspace.updatedAt),
+    ...(openPr ? { openPullRequest: str(openPr.htmlUrl) ?? `#${String(openPr.number)}` } : {}),
+    ...(meta.archived ? { archived: true } : {}),
+    ...(session.sessionAutomation || workspace.agentMergeEnabled === true ? { automation: true } : {}),
+  }, session.isRunning === true);
+}
+
+function chatRow(d, now, chat, meta) {
+  return fullRow(d, now, meta.id, {
+    name: meta.name, kind: 'chat', workspaceId: null, ...(meta.projectSessionId ? { projectSessionId: meta.projectSessionId } : {}), ...(meta.aliases ? { aliases: meta.aliases } : {}),
+    workspaceType: null, project: null, projectId: null, projectRepo: null, branch: null, path: null,
+    createdAt: str(chat.createdAt), creatorSessionId: null, coordinatingCreatorSessionId: str(chat.coordinatingCreatorSessionId), parentSessionId: str(chat.parentSessionId),
+    wasInterrupted: chat.wasInterrupted === true,
+    isRunning: chat.isRunning === true, remote: (str(chat.executionLocation) ?? 'local') !== 'local', updatedAt: str(chat.updatedAt),
+    ...(meta.archived ? { archived: true } : {}),
+  }, chat.isRunning === true);
+}
+
+// Live sidebar rows (with history state) plus lightweight archived metadata from one sidebar exchange, never reading archived histories.
+export async function rowsWithArchivedMeta(d, now = d.now()) {
+  const { workspaces, chats } = await sidebarItems(d);
+  const live = [];
+  const archived = [];
+  const liveIds = new Set();
+  const archivedSeen = new Set();
+  const stripSession = ({ session: _s, ...meta }) => meta;
+  for (const workspace of workspaces) {
+    const meta = workspaceMeta(workspace);
+    if (!meta) continue;
+    if (meta.archived) {
+      if (!archivedSeen.has(meta.id)) { archivedSeen.add(meta.id); archived.push(stripSession(meta)); }
+      continue;
+    }
+    if (liveIds.has(meta.id)) continue;
+    liveIds.add(meta.id);
+    live.push(workspaceRow(d, now, workspace, meta));
+  }
+  for (const chat of chats) {
+    const meta = chatMeta(chat);
+    if (!meta) continue;
+    if (meta.archived) {
+      if (!archivedSeen.has(meta.id)) { archivedSeen.add(meta.id); archived.push(meta); }
+      continue;
+    }
+    if (liveIds.has(meta.id)) continue;
+    liveIds.add(meta.id);
+    live.push(chatRow(d, now, chat, meta));
+  }
+  return { live, archived };
+}
+
 // Every session in the app's sidebar (not archived, unless `archived` asks for those too, each marked archived: true), with its state, what the state rests on, and what its history says it
 // waits on. Throws ShepherdError when the app is not serving.
 export async function rows(d, now = d.now(), { archived = false } = {}) {
   const { workspaces, chats } = await sidebarItems(d);
   const out = [];
-  const add = (id, row, isRunning) => {
-    if (!id || !SESSION_ID.test(id) || out.some((k) => k.id === id)) return;
-    const { facts, writtenAtMs } = factsOf(d, id);
-    const { state, detail } = classify(isRunning, facts, now, writtenAtMs);
-    out.push({ id, ...row, state, detail, lastActivity: facts.lastActivity ?? row.updatedAt, ...(facts.awaiting ? { awaiting: facts.awaiting } : {}), ...(facts.prompt ? { prompt: facts.prompt } : {}) });
-  };
+  const seen = new Set();
   for (const workspace of workspaces) {
     if (workspace.archivedAt && !archived) continue;
-    const session = isRecord(workspace.session) ? workspace.session : {};
-    const binding = arr(workspace.checkoutBindings)[0];
-    const openPr = arr(workspace.repoContexts).map((c) => (isRecord(c.createdPullRequest) ? c.createdPullRequest : null)).find((pr) => pr && !/^(merged|closed)$/i.test(str(pr.state) ?? ''));
-    add(str(session.sessionId) ?? str(workspace.activeSessionId), {
-      name: str(workspace.name) ?? str(session.title) ?? '(unnamed)', kind: 'workspace', workspaceId: str(workspace.id), workspaceType: str(workspace.workspaceType),
-      project: str(workspace.projectName), projectId: str(workspace.projectId), projectRepo: str(binding?.repoFullName), branch: str(workspace.branch), path: str(workspace.displayPath),
-      createdAt: str(workspace.createdAt), creatorSessionId: str(workspace.creatorSessionId), parentSessionId: null,
-      coordinatingCreatorSessionId: str(workspace.coordinatingCreatorSessionId), wasInterrupted: session.wasInterrupted === true,
-      isRunning: session.isRunning === true, remote: (str(workspace.hostId) ?? 'local') !== 'local' || (str(session.executionLocation) ?? 'local') !== 'local',
-      updatedAt: str(session.updatedAt) ?? str(workspace.updatedAt),
-      ...(openPr ? { openPullRequest: str(openPr.htmlUrl) ?? `#${String(openPr.number)}` } : {}),
-      ...(workspace.archivedAt ? { archived: true } : {}),
-      ...(session.sessionAutomation || workspace.agentMergeEnabled === true ? { automation: true } : {}),
-    }, session.isRunning === true);
+    const meta = workspaceMeta(workspace);
+    if (!meta || seen.has(meta.id)) continue;
+    seen.add(meta.id);
+    out.push(workspaceRow(d, now, workspace, meta));
   }
   for (const chat of chats) {
     if (chat.archivedAt && !archived) continue;
-    add(str(chat.id), {
-      name: str(chat.title) ?? '(unnamed chat)', kind: 'chat', workspaceId: null, workspaceType: null, project: null, projectId: null, projectRepo: null, branch: null, path: null,
-      createdAt: str(chat.createdAt), creatorSessionId: null, coordinatingCreatorSessionId: str(chat.coordinatingCreatorSessionId), parentSessionId: str(chat.parentSessionId),
-      wasInterrupted: chat.wasInterrupted === true,
-      isRunning: chat.isRunning === true, remote: (str(chat.executionLocation) ?? 'local') !== 'local', updatedAt: str(chat.updatedAt),
-      ...(chat.archivedAt ? { archived: true } : {}),
-    }, chat.isRunning === true);
+    const meta = chatMeta(chat);
+    if (!meta || seen.has(meta.id)) continue;
+    seen.add(meta.id);
+    out.push(chatRow(d, now, chat, meta));
   }
   return out;
 }
@@ -174,10 +361,12 @@ export async function archivedIds(d) {
   const { workspaces, chats } = await sidebarItems(d);
   const ids = [];
   for (const workspace of workspaces) {
-    const session = isRecord(workspace.session) ? workspace.session : {};
-    const id = str(session.sessionId) ?? str(workspace.activeSessionId);
-    if (workspace.archivedAt && id) ids.push(id);
+    const meta = workspaceMeta(workspace);
+    if (meta?.archived) ids.push(meta.id);
   }
-  for (const chat of chats) if (chat.archivedAt && str(chat.id)) ids.push(str(chat.id));
+  for (const chat of chats) {
+    const meta = chatMeta(chat);
+    if (meta?.archived) ids.push(meta.id);
+  }
   return ids;
 }

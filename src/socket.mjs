@@ -5,6 +5,7 @@ import path from 'node:path';
 import { ShepherdError } from './error.mjs';
 import { identityId } from './store.mjs';
 import { compressHistory, restoreHistory, waitForArchive } from './compress.mjs';
+import { lookupSessionIds, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
 
 export const ARCHIVE_WAIT_MS = 20000;
 
@@ -58,9 +59,9 @@ export function sendError(last) {
   return last.type === 'error' ? 'the app answered with an error and no text' : null;
 }
 
-// Send a prompt to a session; ok when the app queued or sent it. A session whose history was compressed gets it back first.
-// delivery is 'immediate' (the app admits it at the session's next turn boundary) or 'enqueue' (after the current run ends).
-export async function sendTo(deps, id, prompt, waitMs, delivery = 'immediate') {
+const NOT_FOUND = /not found/i;
+
+async function sendOnce(deps, id, prompt, waitMs, delivery) {
   // Best effort: a session restored after its history was compressed gets it back before it resumes. A restore that
   // can't run (deps without historyPath, an id that isn't a session id, a failed gunzip) never stops the send.
   if (typeof deps.historyPath === 'function') await restoreHistory(deps, id);
@@ -77,6 +78,49 @@ export async function sendTo(deps, id, prompt, waitMs, delivery = 'immediate') {
     reply: last?.type || 'no reply',
     error: sendError(last),
   };
+}
+
+// Resolves a project-session id or alias after the socket answers "not found": checks data.db, then the sidebar.
+async function resolveAfterNotFound(deps, id) {
+  const dbMatches = await lookupSessionIds(deps, id);
+  if (dbMatches.length === 1 && dbMatches[0].sessionId && dbMatches[0].sessionId.toLowerCase() !== String(id).toLowerCase()) {
+    return dbMatches[0];
+  }
+  if (typeof deps.exchange === 'function') {
+    try {
+      const { live, archived } = await rowsWithArchivedMeta(deps, typeof deps.now === 'function' ? deps.now() : Date.now());
+      const liveMatches = live.filter((r) => rowMatchesId(r, id));
+      if (liveMatches.length === 1 && liveMatches[0].id.toLowerCase() !== String(id).toLowerCase()) {
+        return { sessionId: liveMatches[0].id, name: liveMatches[0].name, archived: false, matchedBy: 'project-session' };
+      }
+      const archivedMatches = archived.filter((r) => rowMatchesId(r, id));
+      if (archivedMatches.length === 1 && archivedMatches[0].id.toLowerCase() !== String(id).toLowerCase()) {
+        const lower = String(id).trim().toLowerCase();
+        const isCopilotPrefix = lower.length >= 8 && archivedMatches[0].id.toLowerCase().startsWith(lower);
+        return { sessionId: archivedMatches[0].id, name: archivedMatches[0].name, archived: true, matchedBy: isCopilotPrefix ? 'session' : 'project-session' };
+      }
+    } catch { /* keep the original send error */ }
+  }
+  return null;
+}
+
+// Send a prompt to a session; ok when the app queued or sent it. A session whose history was compressed gets it back first.
+// delivery is 'immediate' (the app admits it at the session's next turn boundary) or 'enqueue' (after the current run ends).
+// When the app replies "not found" for a project-session id, resolves it to its Copilot session id once and retries (or names it).
+export async function sendTo(deps, id, prompt, waitMs, delivery = 'immediate') {
+  const first = await sendOnce(deps, id, prompt, waitMs, delivery);
+  if (first.ok || first.reply !== 'error' || !NOT_FOUND.test(first.error ?? '')) return first;
+  const resolved = await resolveAfterNotFound(deps, id);
+  if (!resolved) return first;
+  if (!resolved.archived) {
+    const retried = await sendOnce(deps, resolved.sessionId, prompt, waitMs, delivery);
+    if (retried.ok) return retried;
+    const label = resolved.name ? `"${resolved.name}" (${resolved.sessionId})` : resolved.sessionId;
+    return { ...retried, error: retried.error ? `${retried.error} (resolved project-session id ${id} -> ${label})` : retried.error };
+  }
+  const label = resolved.name ? `"${resolved.name}" (${resolved.sessionId})` : resolved.sessionId;
+  const prefix = resolved.matchedBy !== 'session' ? 'project-session id of ' : '';
+  return { ...first, error: `${first.error} (${prefix}archived session ${label})` };
 }
 
 // Archive a session row from snapshot or the sessions query. A row with a workspace archives the workspace, and deletes

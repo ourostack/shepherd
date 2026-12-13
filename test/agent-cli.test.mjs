@@ -261,3 +261,46 @@ test('shepherd watch <id> waits on a session and, when nothing happens in time, 
     assert.match(w.resume.command, new RegExp(`^shepherd watch ${IDLE} --timeout 100ms --cursor`));
   });
 });
+
+test('shepherd send addressed by project-session id (full or 8-char prefix) delivers to the Copilot session id, and an archived one names the matching session', async () => {
+  const COPILOT_ID = 'aa100000-0000-4000-8000-000000000001';
+  const PROJECT_SESS = 'bb200000-0000-4000-8000-000000000002';
+  const ARCHIVED_ID = '11111111-0000-4000-8000-000000000011';
+  const ARCHIVED_PS = '22222222-0000-4000-8000-000000000022';
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-ps-cli-'));
+  const home = path.join(root, 'home');
+  const appHome = path.join(root, 'app');
+  const workspaces = [
+    lane(PROJECT_SESS, COPILOT_ID, { name: 'Widget issue drain 4' }),
+    lane(ARCHIVED_PS, ARCHIVED_ID, { name: 'Widget issue drain 3', archivedAt: '2026-11-20T00:00:00Z' }),
+  ];
+  const base = copilotReplies({ workspaces });
+  const app = await startFakeApp(appHome, {
+    reply: (m) => {
+      if (m.type === 'send_message' && m.session_id !== COPILOT_ID) {
+        return [{ type: 'error', request_id: m.request_id, message: `Failed to send message: not found: session ${m.session_id}` }];
+      }
+      return base(m);
+    },
+  });
+  try {
+    for (const target of [PROJECT_SESS, PROJECT_SESS.slice(0, 8)]) {
+      const r = await cli(['send', target, '--message', 'issue arrived', '--as-user', '--json', '--copilot-home', appHome], { home });
+      assert.equal(r.status, 0, r.stderr);
+      const out = json(r);
+      assert.equal(out.ok, true);
+      assert.equal(out.session_id, COPILOT_ID);
+      assert.equal(app.received.filter((m) => m.type === 'send_message').at(-1).session_id, COPILOT_ID);
+    }
+    const archived = await cli(['send', ARCHIVED_PS, '--message', 'issue arrived', '--as-user', '--json', '--copilot-home', appHome], { home });
+    assert.equal(archived.status, 1);
+    const err = json(archived);
+    assert.equal(err.ok, false);
+    assert.equal(err.code, 'no-session');
+    assert.match(err.error, /project-session id of archived session "Widget issue drain 3"/);
+    assert.match(err.error, new RegExp(ARCHIVED_ID));
+  } finally {
+    await app.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

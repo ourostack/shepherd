@@ -42,8 +42,8 @@ import path from 'node:path';
 import { ShepherdError } from './error.mjs';
 import { allSuccessions, successorOf } from './handoff.mjs';
 import { sendTo } from './socket.mjs';
-import { followSession, resolveRoleSession } from './operate.mjs';
-import { rows } from './rows.mjs';
+import { followSession, resolveRoleSession, resolveSession } from './operate.mjs';
+import { lookupSessionIds, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
 import { isOversizeSession, readJson, writeJson } from './store.mjs';
 
 export const WAKE_DEFAULT_SECONDS = 300;
@@ -366,13 +366,18 @@ export function resolveWakeTarget(d, listed, spec, { write = false } = {}) {
   }
 
   if (spec.session) {
+    const archivedRows = all.filter((r) => r.archived);
     try {
-      const found = followSession(d, live, spec.session);
+      const found = followSession(d, live, spec.session, { archived: archivedRows });
       return checkLiveRow(found.row, spec.session, 'session', found.from ? { from: found.from, note: found.note } : {});
     } catch (error) {
-      const archived = all.find((r) => r.archived && (r.id === spec.session || r.workspaceId === spec.session || (spec.session.length >= 8 && (r.id.startsWith(spec.session) || r.workspaceId?.startsWith(spec.session)))));
+      const archived = archivedRows.find((r) => rowMatchesId(r, spec.session));
+      const trimmed = spec.session.trim().toLowerCase();
+      const isCopilotMatch = Boolean(archived) && (archived.id.toLowerCase() === trimmed || (trimmed.length >= 8 && archived.id.toLowerCase().startsWith(trimmed)));
       const reason = archived
-        ? `session "${archived.name}" (${shortId(archived.id)}) is archived`
+        ? (!isCopilotMatch
+          ? `session "${archived.name}" (${shortId(archived.id)}, project-session ${shortId(spec.session)}) is archived`
+          : `session "${archived.name}" (${shortId(archived.id)}) is archived`)
         : error?.code === 'no-session'
           ? `session ${shortId(spec.session)} is archived or missing`
           : error?.problem ?? error?.message ?? `session ${shortId(spec.session)} is unavailable`;
@@ -381,14 +386,17 @@ export function resolveWakeTarget(d, listed, spec, { write = false } = {}) {
   }
 
   if (spec.stringTarget) {
-    const exact = all.find((r) => r.id === spec.stringTarget || r.workspaceId === spec.stringTarget);
+    const exact = all.find((r) => rowMatchesId(r, spec.stringTarget, { exactOnly: true }));
     if (exact) {
       if (!exact.archived) return checkLiveRow(exact, spec.stringTarget, 'session');
       try {
-        const found = followSession(d, live, exact.id);
+        const found = followSession(d, live, exact.id, { archived: all.filter((r) => r.archived) });
         return checkLiveRow(found.row, spec.stringTarget, 'session', found.from ? { from: found.from, note: found.note } : {});
       } catch {
-        return { ok: false, code: 'archived', session: exact.id, name: exact.name, target: spec.stringTarget, targetKind: 'session', reason: `session "${exact.name}" (${shortId(exact.id)}) is archived` };
+        const reason = exact.id.toLowerCase() !== spec.stringTarget.trim().toLowerCase()
+          ? `session "${exact.name}" (${shortId(exact.id)}, project-session ${shortId(spec.stringTarget)}) is archived`
+          : `session "${exact.name}" (${shortId(exact.id)}) is archived`;
+        return { ok: false, code: 'archived', session: exact.id, name: exact.name, target: spec.stringTarget, targetKind: 'session', reason };
       }
     }
     const byRole = resolveRoleSession(d, all, spec.stringTarget, { write });
@@ -413,9 +421,19 @@ function isDefiniteSendRefusal(sent) {
 
 // Sends one wake. A wake that names what it replaces takes the older queued ones back first, and still goes out when that fails.
 export const wakeSender = (d) => async (session, message, delivery, replaces) => {
-  // A wake aimed at a session that was handed off goes to its live successor; any trouble finding one sends to the id as named.
-  const found = await rows(d).then((listed) => followSession(d, listed, session)).catch(() => null);
-  const target = found?.from ? found.row.id : session;
+  // Resolves Copilot session ids, project-session ids, aliases and hand-off chains to the live Copilot session id;
+  // falls back to sending as named when the sidebar has no match (for example in unit tests with an empty fake sidebar).
+  let found = null;
+  let lookupError = null;
+  try {
+    found = await resolveSession(d, session);
+  } catch (error) {
+    if (error instanceof ShepherdError && error.code === 'no-session') lookupError = error;
+  }
+  if (!found && lookupError && /project-session id of|is archived/.test(lookupError.problem)) {
+    return { ok: false, error: lookupError.problem, refused: true };
+  }
+  const target = found?.row?.id ?? session;
   if (replaces) await withdrawQueued(d, target, replaces).catch(() => 0);
   const sent = await sendTo(d, target, message, WAKE_SEND_MS, delivery);
   if (sent.ok) return { ok: true, error: null, ...(found?.from ? { note: found.note } : {}) };
@@ -426,13 +444,34 @@ export const wakeSender = (d) => async (session, message, delivery, replaces) =>
   };
 };
 
+// Resolves a wake target with a data.db fallback for aliases or project-session ids not present in the sidebar.
+async function resolveWakeTargetWithDb(d, listed, spec, { write = false } = {}) {
+  const first = resolveWakeTarget(d, listed, spec, { write });
+  if (first.ok || (first.code !== 'no-session' && first.code !== 'no-role')) return first;
+  const rawId = spec.session ?? (!spec.role ? spec.stringTarget : null);
+  if (!rawId) return first;
+  const dbMatches = await lookupSessionIds(d, rawId);
+  if (dbMatches.length !== 1) return first;
+  const match = dbMatches[0];
+  const retry = resolveWakeTarget(d, listed, { session: match.sessionId }, { write });
+  if (retry.ok) return { ...retry, target: rawId };
+  if (retry.code === 'stopped' || retry.code === 'archived') return { ...retry, target: rawId };
+  const label = match.name ? `"${match.name}" (${match.sessionId})` : match.sessionId;
+  const reason = match.matchedBy !== 'session'
+    ? (match.archived
+      ? `session ${label} (project-session ${shortId(rawId)}) is archived`
+      : `session ${label} (project-session ${shortId(rawId)}) is not live in the sidebar`)
+    : (match.archived ? `session ${label} is archived` : first.reason);
+  return { ok: false, code: match.archived ? 'archived' : 'no-session', session: match.sessionId, name: match.name ?? undefined, target: rawId, targetKind: 'session', reason };
+}
+
 // The deps a runner uses, over the app: the command runner, the sender, the delivery check, the sidebar resolver, and the clock.
 export const runnerDeps = (d, now, run = runCommand) => ({
   run,
   send: wakeSender(d),
   delivered: (session, message, sinceMs) => wakeDelivered(d, session, message, sinceMs),
-  listSessions: () => rows(d, now),
-  resolveTarget: (listed, spec) => resolveWakeTarget(d, listed, spec, { write: true }),
+  listSessions: () => rowsWithArchivedMeta(d, now).then(({ live, archived }) => [...live, ...archived]),
+  resolveTarget: (listed, spec) => resolveWakeTargetWithDb(d, listed, spec, { write: true }),
   now,
 });
 
@@ -615,7 +654,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
       continue;
     }
 
-    const primary = resolveTarget(primarySpec);
+    const primary = await resolveTarget(primarySpec);
     let fallbackReason = null;
     let primaryFailedId = null;
 
@@ -675,7 +714,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
       continue;
     }
 
-    const fb = resolveTarget(fallbackSpec);
+    const fb = await resolveTarget(fallbackSpec);
     if (!fb.ok) {
       const reason = `${fallbackReason}; fallback unavailable (${fb.reason})`;
       decisions.push(makeDecision({

@@ -4,7 +4,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { rows, tailFacts, classify, describePermission } from '../src/rows.mjs';
+import { classify, describePermission, lookupSessionIds, rowIds, rowMatchesId, rows, rowsWithArchivedMeta, tailFacts } from '../src/rows.mjs';
+import { spawnSync } from 'node:child_process';
+import { deps } from '../src/sessions.mjs';
 import { fakeApp, sessionHistory, testDeps, NOW, writeHistory } from './fake-sidebar.mjs';
 
 const WORKING = 'a0000000-0000-4000-8000-000000000001';
@@ -98,4 +100,88 @@ test('a sidebar the app does not answer for throws, with the reason', async () =
   const d = testDeps(home, { app: { exchange: async () => [{ type: 'socket_error', message: 'no ws.port' }] } });
   await assert.rejects(rows(d), (e) => e.code === 'sidebar-unlisted' && /no ws\.port/.test(e.problem));
   fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('rows capture explicit projectSessionId and aliases, and rowsWithArchivedMeta returns archived metadata without reading archived logs', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'rows-ids-'));
+  const PS_WS = '11111111-0000-4000-8000-000000000011';
+  const PS_EXPLICIT = '22222222-0000-4000-8000-000000000022';
+  const ALIAS = '33333333-0000-4000-8000-000000000033';
+  const ARCHIVED_SESS = '44444444-0000-4000-8000-000000000044';
+  const ARCHIVED_PS = '55555555-0000-4000-8000-000000000055';
+  const CHAT_PS = '66666666-0000-4000-8000-000000000066';
+  try {
+    const app = fakeApp({
+      workspaces: [
+        workspace(PS_WS, IDLE, {
+          projectSessionId: PS_EXPLICIT,
+          sessionAliases: [ALIAS],
+          session: { sessionId: IDLE, isRunning: false, updatedAt: '2026-11-16T15:00:00Z', executionLocation: 'local' },
+        }),
+        workspace(ARCHIVED_PS, ARCHIVED_SESS, { name: 'Old lane', archivedAt: '2026-11-16T10:00:00Z' }),
+      ],
+      chats: [{ id: CHAT_PS, copilotSessionId: CHAT, title: 'Chat', isRunning: false, updatedAt: '2026-11-16T15:00:00Z' }],
+    });
+    const historyPaths = [];
+    const base = testDeps(home, { app });
+    const d = { ...base, historyPath: (id) => { historyPaths.push(id); return base.historyPath(id); } };
+    const { live, archived } = await rowsWithArchivedMeta(d);
+    assert.equal(live.length, 2);
+    assert.equal(archived.length, 1);
+    assert.equal(historyPaths.includes(ARCHIVED_SESS), false, 'archived session history is never read');
+    const lane = live.find((r) => r.id === IDLE);
+    assert.equal(lane.workspaceId, PS_WS);
+    assert.equal(lane.projectSessionId, PS_EXPLICIT);
+    assert.deepEqual(lane.aliases, [ALIAS]);
+    assert.deepEqual(rowIds(lane), [IDLE, PS_EXPLICIT, PS_WS, ALIAS]);
+    assert.equal(rowMatchesId(lane, PS_WS), true);
+    assert.equal(rowMatchesId(lane, PS_EXPLICIT.slice(0, 8)), true);
+    assert.equal(rowMatchesId(lane, ALIAS.toUpperCase().slice(0, 8)), true);
+    assert.equal(rowMatchesId(lane, PS_WS.slice(0, 8), { exactOnly: true }), false);
+    const chat = live.find((r) => r.id === CHAT);
+    assert.equal(chat.projectSessionId, CHAT_PS);
+    assert.equal(rowMatchesId(chat, CHAT_PS), true);
+    assert.equal(archived[0].id, ARCHIVED_SESS);
+    assert.equal(archived[0].workspaceId, ARCHIVED_PS);
+    assert.equal(archived[0].name, 'Old lane');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+const haveSqlite = spawnSync('/usr/bin/sqlite3', ['-version']).status === 0;
+
+test('lookupSessionIds resolves workspaces.id, workspace_session_aliases, and sessions.id from data.db (exact and 8+ char prefix)', { skip: !haveSqlite && 'needs /usr/bin/sqlite3' }, async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'rows-db-'));
+  const SESS = 'aa100000-0000-4000-8000-000000000001';
+  const PS = 'bb200000-0000-4000-8000-000000000002';
+  const ALIAS = 'cc300000-0000-4000-8000-000000000003';
+  try {
+    const sql = [
+      'CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, archived_at TEXT);',
+      'CREATE TABLE workspaces (id TEXT PRIMARY KEY, session_id TEXT, name TEXT, archived_at TEXT);',
+      'CREATE TABLE workspace_session_aliases (session_id TEXT PRIMARY KEY, workspace_id TEXT);',
+      `INSERT INTO sessions VALUES ('${SESS}', 'Widget issue drain 4', NULL);`,
+      `INSERT INTO workspaces VALUES ('${PS}', '${SESS}', 'Widget issue drain 4', NULL);`,
+      `INSERT INTO workspace_session_aliases VALUES ('${ALIAS}', '${PS}');`,
+    ].join('\n');
+    spawnSync('/usr/bin/sqlite3', [path.join(home, 'data.db')], { input: sql });
+    const d = deps({ copilotHome: home, state: path.join(home, 'state') });
+    const byPs = await lookupSessionIds(d, PS);
+    assert.equal(byPs.length, 1);
+    assert.equal(byPs[0].sessionId, SESS);
+    assert.equal(byPs[0].matchedBy, 'project-session');
+    assert.equal(byPs[0].name, 'Widget issue drain 4');
+    assert.equal(byPs[0].archived, false);
+    const byPrefix = await lookupSessionIds(d, PS.slice(0, 8));
+    assert.equal(byPrefix.length, 1);
+    assert.equal(byPrefix[0].sessionId, SESS);
+    const byAlias = await lookupSessionIds(d, ALIAS.slice(0, 8));
+    assert.equal(byAlias.length, 1);
+    assert.equal(byAlias[0].sessionId, SESS);
+    assert.equal(byAlias[0].matchedBy, 'alias');
+    assert.deepEqual(await lookupSessionIds(d, PS.slice(0, 5)), [], 'short prefix is never matched');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

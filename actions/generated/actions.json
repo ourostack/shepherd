@@ -41,7 +41,7 @@
       "input": {
         "id": {
           "label": "Session",
-          "description": "The session: its whole id, or the first 8 or more characters of it.",
+          "description": "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.",
           "arg": true,
           "kind": "string"
         }
@@ -64,7 +64,7 @@
       "input": {
         "id": {
           "label": "Session",
-          "description": "The session: its whole id, or the first 8 or more characters of it.",
+          "description": "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.",
           "arg": true,
           "kind": "string"
         },
@@ -110,7 +110,7 @@
       "input": {
         "id": {
           "label": "Session",
-          "description": "The session: its whole id, or the first 8 or more characters of it.",
+          "description": "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.",
           "arg": true,
           "kind": "string"
         }
@@ -133,7 +133,7 @@
       "input": {
         "id": {
           "label": "Session",
-          "description": "The session: its whole id, or the first 8 or more characters of it.",
+          "description": "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.",
           "arg": true,
           "kind": "string"
         },
@@ -206,7 +206,7 @@
       "input": {
         "id": {
           "label": "Session",
-          "description": "The session: its whole id, or the first 8 or more characters of it.",
+          "description": "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.",
           "arg": true,
           "kind": "string"
         },
@@ -234,7 +234,7 @@
       "input": {
         "id": {
           "label": "Session",
-          "description": "The session: its whole id, or the first 8 or more characters of it.",
+          "description": "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.",
           "arg": true,
           "kind": "string"
         },
@@ -268,7 +268,7 @@
       "input": {
         "id": {
           "label": "Session",
-          "description": "The session: its whole id, or the first 8 or more characters of it.",
+          "description": "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.",
           "arg": true,
           "kind": "string"
         },
@@ -297,7 +297,7 @@
       "input": {
         "id": {
           "label": "Session",
-          "description": "The session: its whole id, or the first 8 or more characters of it.",
+          "description": "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.",
           "arg": true,
           "kind": "string"
         },

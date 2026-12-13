@@ -189,7 +189,7 @@ public struct SessionIntent: AppIntent {
     public static let title: LocalizedStringResource = "Read one session"
     public static let description = IntentDescription("One session, with what it waits on.")
 
-    @Parameter(title: "Session", description: "The session: its whole id, or the first 8 or more characters of it.")
+    @Parameter(title: "Session", description: "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.")
     public var id: String
 
     public init() {}
@@ -276,7 +276,7 @@ public struct MessagesIntent: AppIntent {
     public static let title: LocalizedStringResource = "Read a session's messages"
     public static let description = IntentDescription("A session's last messages, oldest first.")
 
-    @Parameter(title: "Session", description: "The session: its whole id, or the first 8 or more characters of it.")
+    @Parameter(title: "Session", description: "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.")
     public var id: String
     @Parameter(title: "Count", description: "How many messages. Defaults to 6.")
     public var count: Int?
@@ -443,7 +443,7 @@ public struct OpenIntent: AppIntent {
     public static let title: LocalizedStringResource = "Show a session"
     public static let description = IntentDescription("Show a session in the app's window.")
 
-    @Parameter(title: "Session", description: "The session: its whole id, or the first 8 or more characters of it.")
+    @Parameter(title: "Session", description: "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.")
     public var id: String
 
     public init() {}
@@ -547,7 +547,7 @@ public struct SendIntent: AppIntent {
     public static let title: LocalizedStringResource = "Message a session"
     public static let description = IntentDescription("Send a message to a session, as a peer message.")
 
-    @Parameter(title: "Session", description: "The session: its whole id, or the first 8 or more characters of it.")
+    @Parameter(title: "Session", description: "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.")
     public var id: String
     @Parameter(title: "Message", description: "The text to send.")
     public var message: String
@@ -749,7 +749,7 @@ public struct AnswerQuestionIntent: AppIntent {
     public static let title: LocalizedStringResource = "Answer a session's question"
     public static let description = IntentDescription("Answer a question the watch heard the session ask.")
 
-    @Parameter(title: "Session", description: "The session: its whole id, or the first 8 or more characters of it.")
+    @Parameter(title: "Session", description: "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.")
     public var id: String
     @Parameter(title: "Answer", description: "The answer.")
     public var answer: String
@@ -848,7 +848,7 @@ public struct PlanIntent: AppIntent {
     public static let title: LocalizedStringResource = "Approve or reject a plan"
     public static let description = IntentDescription("Approve or reject a plan the watch heard a session offer.")
 
-    @Parameter(title: "Session", description: "The session: its whole id, or the first 8 or more characters of it.")
+    @Parameter(title: "Session", description: "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.")
     public var id: String
     @Parameter(title: "Approved", description: "True to approve, false to reject.")
     public var approved: Bool
@@ -948,7 +948,7 @@ public struct ArchiveIntent: AppIntent {
     public static let title: LocalizedStringResource = "Archive a session"
     public static let description = IntentDescription("Archive a session this agent created, or one the owner asked to archive.")
 
-    @Parameter(title: "Session", description: "The session: its whole id, or the first 8 or more characters of it.")
+    @Parameter(title: "Session", description: "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.")
     public var id: String
     @Parameter(title: "Owner asked", description: "The owner asked for this archive, so a session this agent did not create may go.")
     public var ownerAsked: Bool?
@@ -1047,7 +1047,7 @@ public struct AutomationIntent: AppIntent {
     public static let title: LocalizedStringResource = "Read or change a session's automation"
     public static let description = IntentDescription("A session's automations (with no fields), replace one, or clear it.")
 
-    @Parameter(title: "Session", description: "The session: its whole id, or the first 8 or more characters of it.")
+    @Parameter(title: "Session", description: "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.")
     public var id: String
     @Parameter(title: "Clear", description: "Remove the session's automation.")
     public var clear: Bool?
