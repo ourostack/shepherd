@@ -115,8 +115,46 @@ test('shepherd install --dry-run prints the launch agent and writes nothing', ()
     assert.match(r.stdout, /<key>Label<\/key><string>bot\.ouro\.shepherd<\/string>/);
     assert.match(r.stdout, /<string>watch<\/string>\s*<string>--every<\/string>\s*<string>60<\/string>\s*<string>--quiet<\/string>/);
     assert.deepEqual(fs.readdirSync(home), []);
+    assert.equal(run(['install', '--bin-dir', home], { HOME: home }).status, 2);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('shepherd install --cli writes an executable shim, supports --dry-run and --json, warns when off PATH, and refuses to clobber', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-install-bin-'));
+  try {
+    const binDir = path.join(root, 'bin');
+    const env = { HOME: root, SHEPHERD_HOME: root, PATH: '/usr/bin:/bin' };
+
+    const dry = run(['install', '--cli', '--bin-dir', binDir, '--dry-run', '--json'], env);
+    assert.equal(dry.status, 0, dry.stderr);
+    const dryData = JSON.parse(dry.stdout);
+    assert.equal(dryData.ok, true);
+    assert.equal(dryData.dry_run, true);
+    assert.equal(dryData.on_path, false);
+    assert.equal(fs.existsSync(binDir), false);
+
+    const live = run(['install', '--cli', '--bin-dir', binDir], env);
+    assert.equal(live.status, 0, live.stderr);
+    assert.match(live.stdout, /installed shepherd CLI at /);
+    assert.match(live.stdout, /not on PATH/);
+    assert.match(live.stdout, /export PATH=/);
+
+    const shim = path.join(binDir, 'shepherd');
+    const placed = spawnSync(shim, ['place', '--repo', 'example/project', '--json'], { encoding: 'utf8', env });
+    assert.equal(placed.status, 0, placed.stderr);
+    assert.equal(JSON.parse(placed.stdout).place, 'cloud');
+
+    const blockedDir = path.join(root, 'blocked');
+    fs.mkdirSync(blockedDir, { recursive: true });
+    fs.writeFileSync(path.join(blockedDir, 'shepherd'), '#!/bin/sh\necho keep\n', { mode: 0o755 });
+    const refused = run(['install', '--cli', '--bin-dir', blockedDir, '--json'], env);
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /shepherd: install: .*already exists and was not installed by shepherd\. Fix: /);
+    assert.equal(JSON.parse(refused.stdout).error.code, 'exists');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

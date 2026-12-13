@@ -16,7 +16,7 @@ import { judge as judgeResponsiveness, readReadings as readResponsiveness, rende
 import { renderRetire, retireConfig, retireDeps, retireFile, watchRetire } from './retire.mjs';
 import { counts, healthDeps, pass, readWatch, renderWatch } from './health-watch.mjs';
 import * as signin from './signin.mjs';
-import { install } from './install.mjs';
+import { install, installCli, renderCliInstall } from './install.mjs';
 import { blockCloud, clearCloud, place, renderPlace, renderReport, report } from './place.mjs';
 import { renderQuota, renderReadings } from './quota.mjs';
 import { renderSpend, spend } from './spend.mjs';
@@ -372,16 +372,34 @@ export const COMMANDS = [
     },
   }),
   command({
-    name: 'install', summary: 'load the launch agent that runs "watch --every 60 --quiet" (--dry-run prints it)', effect: 'private',
-    flags: { 'dry-run': { type: 'boolean', description: 'print the launch agent and write nothing' } },
-    output: '{ ok, label, plist, log }',
+    name: 'install', summary: 'put shepherd on PATH (--cli) or load the watch launch agent (--dry-run)', effect: 'private',
+    flags: {
+      cli: { type: 'boolean', description: 'install the shepherd command onto PATH (default ~/.local/bin) without the launch agent' },
+      'bin-dir': { type: 'string', placeholder: '<dir>', description: 'with --cli, where to put the shepherd command (default ~/.local/bin)' },
+      'dry-run': { type: 'boolean', description: 'preview what install would write and change nothing' },
+    },
+    output: '--cli: { ok, dry_run, path, binDir, bin, node, on_path, path_hint, text }; launch agent: { ok, label, plist, log }',
     exit: (r) => (r.ok === false ? 'error' : 'ok'),
-    text: (r) => `installed ${r.label}: ${r.plist}; logs in ${r.log}`,
-    plan: async () => outcome({ action: 'install', state: 'planned', effect: 'private', summary: (await install({ dry: true })).text }),
-    async run(_input, ctx) {
-      if (ctx.json) throw usage('install', 'it loads a launch agent and has no --json', 'shepherd install, or shepherd install --dry-run to see it');
+    text: (r) => (r.path ? renderCliInstall(r) : `installed ${r.label}: ${r.plist}; logs in ${r.log}`),
+    plan: async (input) => {
+      if (input['bin-dir'] !== undefined && !input.cli) throw usage('install', '--bin-dir is only used with --cli', 'shepherd install --cli --bin-dir <dir>');
+      if (input.cli) {
+        const r = installCli({ binDir: input['bin-dir'], dry: true });
+        if (!r.ok) throw new AxError({ code: r.code || 'install-cli', exit: 1, thing: 'install', problem: r.error, fix: r.code === 'exists' ? `move or remove ${r.path}, or run shepherd install --cli --bin-dir <dir>` : 'install from a Shepherd checkout or release folder, then run shepherd install --cli' });
+        return r;
+      }
+      return outcome({ action: 'install', state: 'planned', effect: 'private', summary: (await install({ dry: true })).text });
+    },
+    async run(input, ctx) {
+      if (input['bin-dir'] !== undefined && !input.cli) throw usage('install', '--bin-dir is only used with --cli', 'shepherd install --cli --bin-dir <dir>');
+      if (input.cli) {
+        const r = installCli({ binDir: input['bin-dir'], dry: false });
+        if (!r.ok) throw new AxError({ code: r.code || 'install-cli', exit: 1, thing: 'install', problem: r.error, fix: r.code === 'exists' ? `move or remove ${r.path}, or run shepherd install --cli --bin-dir <dir>` : 'install from a Shepherd checkout or release folder, then run shepherd install --cli' });
+        return r;
+      }
+      if (ctx.json) throw usage('install', 'it loads a launch agent and has no --json', 'shepherd install, shepherd install --dry-run, or shepherd install --cli --json');
       const r = await install({ dry: false });
-      if (!r.ok) throw new AxError({ code: 'launchctl', exit: 1, thing: 'install', problem: `launchctl could not load ${r.label}: ${r.error || 'no reason given'}`, fix: `check ${r.plist}, then run shepherd install again while logged in to this Mac` });
+      if (!r.ok) throw new AxError({ code: 'launchctl', exit: 1, thing: 'install', problem: `launchctl could not load ${r.label}: ${r.error || 'no reason given'}`, fix: `check ${r.plist} and run shepherd install on macOS, or run shepherd install --cli to install only the CLI` });
       return r;
     },
   }),
