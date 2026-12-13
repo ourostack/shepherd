@@ -25,19 +25,23 @@ export function readTail(f, bytes = TAIL_BYTES, { keepPartial = false } = {}) {
   } catch { return []; } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
-// What `derive` reads off (kept per `kind`) a session's history, computed again only when the file changed. The resident watch asks about
-// every session each pass, and reading and parsing megabytes of an idle one every minute burned a core. `d.historyStamp(id)`
-// is { key, mtime } (a file's mtime and size); without it, or when the file is newer than `now`, nothing is kept. The
-// stamp is taken before the read, so a write in between only makes the next pass read again.
+// What `derive` reads off (kept per `kind`) a session's history, computed again only when the file changed or `valid(value, now)`
+// stops holding. The resident watch asks about every session each pass, and reading and parsing megabytes of an idle one every
+// minute burned a core. `d.historyStamp(id)` is { key, mtime } (a file's mtime and size); without it, or when the file is newer
+// than `now`, nothing is kept or reused. The stamp is taken before the read, so a write in between only makes the next pass read again.
 const derived = new WeakMap();
-export function derivedFromHistory(d, id, now, kind, derive) {
+const cacheSlot = (d, id, kind) => `${kind}\0${d.copilotHome ?? ''}\0${d.historyPath?.(id) ?? ''}\0${id}`;
+export function derivedFromHistory(d, id, now, kind, derive, valid = null) {
   const stamp = d.historyStamp?.(id);
   let cache = derived.get(d);
   if (!cache) derived.set(d, (cache = new Map()));
-  const hit = stamp && cache.get(`${kind}:${id}`);
-  if (hit && hit.key === stamp.key) return hit.value;
+  const slot = cacheSlot(d, id, kind);
+  const stampable = Boolean(stamp && stamp.key != null && typeof stamp.mtime === 'number' && stamp.mtime <= now);
+  const hit = stampable ? cache.get(slot) : null;
+  if (hit && hit.key === stamp.key && (!valid || valid(hit.value, now))) return hit.value;
   const value = derive(d.history(id));
-  if (stamp && stamp.mtime <= now) cache.set(`${kind}:${id}`, { key: stamp.key, value });
+  if (stampable && (!valid || valid(value, now))) cache.set(slot, { key: stamp.key, value });
+  else cache.delete(slot);
   return value;
 }
 
@@ -181,12 +185,30 @@ export function tookTurnSince(lines, since) {
   return false;
 }
 
+// The history as it stood at `at` (ms): the lines stamped at or before it, and the [from, until) window of `at` values
+// that keep that exact subset. A line with no timestamp is left out.
+export function linesUntilWindow(lines, at) {
+  const kept = [];
+  let from = -Infinity;
+  let until = Infinity;
+  for (const l of lines) {
+    const e = parse(l);
+    if (!e) continue;
+    const ts = Date.parse(e.timestamp || '');
+    if (!Number.isFinite(ts)) continue;
+    if (ts <= at) {
+      kept.push(l);
+      if (ts > from) from = ts;
+    } else if (ts < until) {
+      until = ts;
+    }
+  }
+  return { lines: kept, from, until };
+}
+
 // The history as it stood at `at` (ms): the lines stamped at or before it. A line with no timestamp is left out.
 export function linesUntil(lines, at) {
-  return lines.filter((l) => {
-    const e = parse(l);
-    return Boolean(e) && Date.parse(e.timestamp || '') <= at;
-  });
+  return linesUntilWindow(lines, at).lines;
 }
 
 // What the session last answered after `since`: { kind: 'ready', at } or { kind: 'defer', at, lanes, minutes }, or null.

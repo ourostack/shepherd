@@ -75,7 +75,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ShepherdError } from './error.mjs';
-import { continuedSince, derivedFromHistory, linesUntil, loopState, tookTurnSince } from './history.mjs';
+import { continuedSince, derivedFromHistory, linesUntil, linesUntilWindow, loopState, tookTurnSince } from './history.mjs';
 import { sendTo, socketUrl } from './socket.mjs';
 
 const PATHS = `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || ''}`;
@@ -825,14 +825,24 @@ function liveOf(d, st, now) {
   const since = now - 14 * 86400000;
   for (const s of st.sessions) {
     if (Date.parse(s.updated_at || 0) < since && !s.is_running) continue;
-    const h = derivedFromHistory(d, s.id, now, 'live', ({ lines }) => ({ loop: loopState(linesUntil(lines, now)).working, stall: quotaStall(lines) }));
+    const h = derivedFromHistory(
+      d,
+      s.id,
+      now,
+      'live',
+      ({ lines }) => {
+        const w = linesUntilWindow(lines, now);
+        return { loop: loopState(w.lines).working, stall: quotaStall(w.lines), from: w.from, until: w.until };
+      },
+      (v, at) => at >= v.from && at < v.until,
+    );
     const w = warm(d, s.id);
     live[s.id] = { warm: w, running: Boolean(s.is_running), working: Boolean(w && h.loop), stall: h.stall };
   }
   return live;
 }
 
-export async function tick(d, { apply = false, only = null, cfg = config(), now = Date.now(), fetchDirect = direct } = {}) {
+export async function tick(d, { apply = false, only = null, cfg = config(), now = d?.now?.() ?? Date.now(), fetchDirect = direct } = {}) {
   // Off means off: nothing is moved, resumed or written without enabled: true. A plan (apply false) still reads, and changes nothing.
   if (apply && !cfg.enabled) return { ok: true, disabled: true, applied: false };
   const state = readState();

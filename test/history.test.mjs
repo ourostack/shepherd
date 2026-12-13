@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFER, READY, continuedSince, lastReply, lastTurnAt, loopState, readTail, tookTurnSince } from '../src/index.mjs';
+import { derivedFromHistory, linesUntilWindow } from '../src/history.mjs';
 
 const ev = (type, data = {}, at = Date.now()) => JSON.stringify({ type, data, timestamp: new Date(at).toISOString() });
 
@@ -65,4 +66,65 @@ test('readTail: the last lines of a file, a missing file is no lines, a partial 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('derivedFromHistory and linesUntilWindow: reuse unchanged history, invalidate on file change or time boundary, and isolate sessions and homes', () => {
+  const t0 = Date.parse('2026-11-16T12:00:00Z');
+  const sidA = 'aaaaaaaa-0000-4000-8000-000000000011';
+  const sidB = 'bbbbbbbb-0000-4000-8000-000000000022';
+  const linesById = {
+    [sidA]: [ev('user.message', {}, t0 - 60_000), ev('assistant.turn_start', {}, t0 - 30_000), ev('assistant.turn_end', {}, t0 + 60_000)],
+    [sidB]: [ev('user.message', {}, t0 - 60_000), ev('assistant.turn_start', {}, t0 - 50_000), ev('assistant.turn_end', {}, t0 - 40_000)],
+  };
+  const stamps = new Map([
+    [sidA, { key: 'a1', mtime: t0 - 10_000 }],
+    [sidB, { key: 'b1', mtime: t0 - 10_000 }],
+  ]);
+  const reads = new Map();
+  const makeFake = (copilotHome) => ({
+    copilotHome,
+    historyPath: (id) => path.join(copilotHome, 'session-state', id, 'events.jsonl'),
+    historyStamp: (id) => stamps.get(id) ?? null,
+    history: (id) => {
+      reads.set(`${copilotHome}:${id}`, (reads.get(`${copilotHome}:${id}`) ?? 0) + 1);
+      return { lines: linesById[id] ?? [], mtime: stamps.get(id)?.mtime ?? 0 };
+    },
+  });
+  const deriveLive = (at) => ({ lines }) => {
+    const w = linesUntilWindow(lines, at);
+    return { loop: loopState(w.lines).working, from: w.from, until: w.until };
+  };
+  const validLive = (v, at) => at >= v.from && at < v.until;
+
+  const home1 = makeFake('/fake/home-1');
+  const home2 = makeFake('/fake/home-2');
+
+  // Repeated unchanged passes before the future event reuse the cache.
+  assert.equal(derivedFromHistory(home1, sidA, t0, 'live', deriveLive(t0), validLive).loop, true);
+  assert.equal(derivedFromHistory(home1, sidA, t0 + 30_000, 'live', deriveLive(t0 + 30_000), validLive).loop, true);
+  assert.equal(reads.get(`/fake/home-1:${sidA}`), 1, 'unchanged history within the validity window is read once');
+
+  // Crossing the future event timestamp invalidates the cache without any file change.
+  assert.equal(derivedFromHistory(home1, sidA, t0 + 60_000, 'live', deriveLive(t0 + 60_000), validLive).loop, false);
+  assert.equal(reads.get(`/fake/home-1:${sidA}`), 2, 'reaching the future event re-reads and updates the verdict');
+  assert.equal(derivedFromHistory(home1, sidA, t0 + 120_000, 'live', deriveLive(t0 + 120_000), validLive).loop, false);
+  assert.equal(reads.get(`/fake/home-1:${sidA}`), 2, 'passes after the last event stay cached');
+
+  // Stepping `now` back earlier than `from` or earlier than `stamp.mtime` never serves a newer cached verdict.
+  assert.equal(derivedFromHistory(home1, sidA, t0, 'live', deriveLive(t0), validLive).loop, true);
+  assert.equal(reads.get(`/fake/home-1:${sidA}`), 3, 'an earlier clock invalidates a later window');
+  assert.equal(derivedFromHistory(home1, sidA, t0 - 20_000, 'live', deriveLive(t0 - 20_000), validLive).loop, true);
+  assert.equal(reads.get(`/fake/home-1:${sidA}`), 4, 'a file newer than now is never served from cache');
+
+  // Different sessions and different homes never mix.
+  assert.equal(derivedFromHistory(home1, sidB, t0, 'live', deriveLive(t0), validLive).loop, false);
+  assert.equal(reads.get(`/fake/home-1:${sidB}`), 1);
+  assert.equal(derivedFromHistory(home2, sidA, t0, 'live', deriveLive(t0), validLive).loop, true);
+  assert.equal(reads.get(`/fake/home-2:${sidA}`), 1, 'a second home has its own cache slot');
+
+  // Changing a session's file stamp invalidates only that session.
+  linesById[sidB] = [ev('user.message', {}, t0 - 60_000), ev('assistant.turn_start', {}, t0 - 50_000)];
+  stamps.set(sidB, { key: 'b2', mtime: t0 });
+  assert.equal(derivedFromHistory(home1, sidB, t0, 'live', deriveLive(t0), validLive).loop, true);
+  assert.equal(reads.get(`/fake/home-1:${sidB}`), 2);
 });
