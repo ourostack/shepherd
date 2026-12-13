@@ -119,6 +119,108 @@ export function followSession(d, listed, value) {
   }
 }
 
+const normalizeRole = (value) => String(value ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+
+// Generation number when a session title is the exact role (1) or a numbered successor (`Role (2)`, `Role 2`, `Role #2`, `Role v2`).
+function roleGeneration(normalizedName, normalizedRole) {
+  if (normalizedName === normalizedRole) return 1;
+  if (!normalizedName.startsWith(normalizedRole)) return null;
+  const rest = normalizedName.slice(normalizedRole.length);
+  const match = /^(?:\s*\((\d+)\)|\s+#?(\d+)|\s+v(\d+))$/.exec(rest);
+  if (!match) return null;
+  const n = Number(match[1] ?? match[2] ?? match[3]);
+  return Number.isInteger(n) && n >= 1 ? n : null;
+}
+
+// Delimited hand-off title: `Role — successor`, `Role - handoff`, `Role: 2`.
+function isDelimitedRoleMatch(normalizedName, normalizedRole) {
+  if (!normalizedName.startsWith(normalizedRole)) return false;
+  const rest = normalizedName.slice(normalizedRole.length);
+  return /^\s*[-—–:]\s+.+$/.test(rest);
+}
+
+// Resolves a stable role name (for example "widget issue drain") to a live, non-archived session in `listed`.
+// Matches case-insensitively on exact title or numbered hand-off titles (`Role (2)`, `Role 2`, `Role #2`, `Role v2`),
+// follows `Succeeds:` hand-off chains to their live end, and falls back to delimited suffix titles (`Role — ...`, `Role - ...`,
+// `Role: ...`) when no exact or numbered match exists. Returns `{ ok: true, row, from?, note? }` or `{ ok: false, code, reason }`.
+export function resolveRoleSession(d, listed, role, { write = false } = {}) {
+  const rawRole = str(role)?.trim() ?? '';
+  const wanted = normalizeRole(rawRole);
+  if (!wanted) return { ok: false, code: 'no-role', reason: 'no role name was given' };
+  const all = Array.isArray(listed) ? listed : [];
+  const live = all.filter((r) => !r.archived);
+  const liveIds = live.map((r) => r.id);
+  const byId = new Map(live.map((r) => [r.id, r]));
+  let successions = {};
+  if (d) {
+    try { successions = allSuccessions(d, liveIds, { write }); } catch { successions = {}; }
+  }
+
+  const followCandidates = (candidates) => {
+    const resolved = new Map();
+    for (const candidate of candidates) {
+      const end = liveSuccessorOf(candidate.id, liveIds, successions);
+      if (end && byId.has(end)) {
+        const target = byId.get(end);
+        const chain = followChain(candidate.id, live, successions);
+        const existing = resolved.get(target.id);
+        const gen = roleGeneration(normalizeRole(target.name), wanted) ?? roleGeneration(normalizeRole(candidate.name), wanted) ?? 1;
+        if (!existing || gen > existing.gen) {
+          resolved.set(target.id, { row: target, from: candidate.id, note: chain?.note, gen, followed: true });
+        }
+      } else if (!candidate.archived && byId.has(candidate.id)) {
+        const gen = roleGeneration(normalizeRole(candidate.name), wanted) ?? 1;
+        const existing = resolved.get(candidate.id);
+        if (!existing || (!existing.followed && gen > existing.gen)) {
+          resolved.set(candidate.id, { row: candidate, gen, followed: false });
+        }
+      }
+    }
+    const ids = new Set(resolved.keys());
+    return [...resolved.values()].filter((entry) => {
+      for (const otherId of ids) {
+        if (otherId === entry.row.id) continue;
+        if (succeedsAny(otherId, new Set([entry.row.id]), successions)) return false;
+      }
+      return true;
+    });
+  };
+
+  const family = all.filter((r) => roleGeneration(normalizeRole(r.name), wanted) !== null);
+  const familySurvivors = followCandidates(family);
+  if (familySurvivors.length === 1) {
+    const hit = familySurvivors[0];
+    return { ok: true, row: hit.row, ...(hit.from ? { from: hit.from, note: hit.note } : {}) };
+  }
+  if (familySurvivors.length > 1) {
+    const maxGen = Math.max(...familySurvivors.map((s) => s.gen));
+    const top = familySurvivors.filter((s) => s.gen === maxGen);
+    if (top.length === 1) {
+      const hit = top[0];
+      return { ok: true, row: hit.row, ...(hit.from ? { from: hit.from, note: hit.note } : {}) };
+    }
+    const names = top.map((s) => `"${s.row.name}" (${s.row.id.slice(0, 8)})`).join(', ');
+    return { ok: false, code: 'ambiguous-role', reason: `role "${rawRole}" is ambiguous: matches ${top.length} live sessions (${names})` };
+  }
+
+  const delimited = all.filter((r) => isDelimitedRoleMatch(normalizeRole(r.name), wanted));
+  const delimitedSurvivors = followCandidates(delimited);
+  if (delimitedSurvivors.length === 1) {
+    const hit = delimitedSurvivors[0];
+    return { ok: true, row: hit.row, ...(hit.from ? { from: hit.from, note: hit.note } : {}) };
+  }
+  if (delimitedSurvivors.length > 1) {
+    const names = delimitedSurvivors.map((s) => `"${s.row.name}" (${s.row.id.slice(0, 8)})`).join(', ');
+    return { ok: false, code: 'ambiguous-role', reason: `role "${rawRole}" is ambiguous: matches ${delimitedSurvivors.length} live sessions (${names})` };
+  }
+
+  const archivedMatch = all.find((r) => r.archived && (roleGeneration(normalizeRole(r.name), wanted) !== null || isDelimitedRoleMatch(normalizeRole(r.name), wanted)));
+  if (archivedMatch) {
+    return { ok: false, code: 'archived-role', reason: `role "${rawRole}" matched archived session "${archivedMatch.name}" (${archivedMatch.id.slice(0, 8)}) with no live successor` };
+  }
+  return { ok: false, code: 'no-role', reason: `no live session matches role "${rawRole}"` };
+}
+
 const resolve = async (d, value) => (await resolved(d, value)).row;
 const resolved = async (d, value) => {
   const listed = await rows(d);

@@ -9,11 +9,11 @@ export { renderSidebar, sidebarConfig, sidebarFile, sidebarPlan, tidy as sidebar
 export { rows } from './rows.mjs';
 export { SERVED_VERBS, heldExchange, readViaWatch, servePath, startReadServer } from './serve.mjs';
 export { applyFrame, listenPrompts } from './prompts.mjs';
-export { SESSION_STATES, answer, archiveSession, automation, automationOf, create, createConfig, createFile, deliver, findSession, messages, plan, readMessages, runOperation, runWorkflow, send, session, sessions, show, workflows } from './operate.mjs';
+export { SESSION_STATES, answer, archiveSession, automation, automationOf, create, createConfig, createFile, deliver, findSession, messages, plan, readMessages, resolveRoleSession, runOperation, runWorkflow, send, session, sessions, show, workflows } from './operate.mjs';
 export { retireConfig, retireDeps, retireFile, retireSessions, watchRetire } from './retire.mjs';
 export { SOFT_ROTATE_BYTES, noticeOversizedSessions, softRotateNudge, whereItLeftOff } from './size-watch.mjs';
 export { coldHandoff, coldHandoffPrompt, latestCheckpoint, nextSessionName, predecessorMeta, tailSummary } from './cold-handoff.mjs';
-export { UNANSWERED, planWakes, readWakeStates, runDueWakes, runWakeRunners, runnerDeps, unansweredWakes, wakeStatusLines, wakesConfig, wakesFile } from './wakes.mjs';
+export { MAX_WAKE_DECISIONS, UNANSWERED, WAKE_DECISIONS, formatFallbackMessage, formatWakeDecision, planWakes, readWakeDecisions, readWakeStates, recordWakeDecisions, resolveWakeTarget, runDueWakes, runWakeRunners, runnerDeps, stoppedReason, unansweredWakes, wakeDecisionsFile, wakeStatusLines, wakesConfig, wakesFile } from './wakes.mjs';
 export { resumeStuck, stuckPlan, stuckResumeConfig, stuckResumeFile } from './stuck-resume.mjs';
 export { trustAll, trustConfig, trustFile, untrusted } from './trust.mjs';
 export { TARGETS as RESPONSIVENESS_TARGETS, judge as judgeResponsiveness, percentile, readReadings as readResponsiveness, render as renderResponsiveness, sample as sampleResponsiveness } from './responsiveness.mjs';

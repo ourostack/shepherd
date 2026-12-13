@@ -6,8 +6,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { UNANSWERED, UNANSWERED_KEEP_MS, WAKE_HOLD_MS, parseWakeOutput, planWakes, readWakeStates, runCommand, runDueWakes, runWakeRunner, runWakeRunners, unansweredWakes, wakeDelivered, wakeSender, wakeStatusLines, wakesConfig, withdrawQueued } from '../src/wakes.mjs';
-import { fakeApp, NOW, testDeps, writeHistory } from './fake-sidebar.mjs';
+import { UNANSWERED, UNANSWERED_KEEP_MS, WAKE_HOLD_MS, formatWakeDecision, parseWakeOutput, planWakes, readWakeDecisions, readWakeStates, recordWakeDecisions, resolveWakeTarget, runCommand, runDueWakes, runWakeRunner, runWakeRunners, runnerDeps, stoppedReason, unansweredWakes, wakeDelivered, wakeSender, wakeStatusLines, wakesConfig, withdrawQueued } from '../src/wakes.mjs';
+import { resolveRoleSession } from '../src/operate.mjs';
+import { fakeApp, NOW, row, sessionHistory, testDeps, writeHistory } from './fake-sidebar.mjs';
 
 const SESSION = 'aaaaaaaa-0000-4000-8000-0000000000a1';
 const OTHER = 'aaaaaaaa-0000-4000-8000-0000000000a2';
@@ -411,3 +412,440 @@ test('a wake the app did not answer in time is remembered for an hour, and unans
   assert.equal(unansweredWakes(states, later - 1, 30 * 60000), 2, 'a time after now is not counted');
   assert.equal(unansweredWakes(null, later), 0);
 });
+
+const DRAIN_1 = '11111111-0000-4000-8000-000000000001';
+const DRAIN_2 = '22222222-0000-4000-8000-000000000002';
+const OWNER = '99999999-0000-4000-8000-000000000009';
+const lane = (sessionId, name, { isRunning = false, wasInterrupted = false, archivedAt = null } = {}) => ({
+  id: `w-${sessionId.slice(0, 4)}`, name, branch: 'work', workspaceType: 'worktree', checkoutBindings: [{ repoFullName: 'example/widget' }],
+  ...(archivedAt ? { archivedAt } : {}),
+  session: { sessionId, isRunning, wasInterrupted, updatedAt: new Date(NOW - 60_000).toISOString(), executionLocation: 'local' },
+});
+
+test('resolveRoleSession matches exact, case-insensitive, numbered generations, delimited suffixes, and Succeeds chains while rejecting missing and ambiguous roles', () => {
+  const home = tmp('wake-role-resolve-');
+  try {
+    const d = testDeps(home);
+    // Exact and case-insensitive with extra whitespace.
+    const single = [row(DRAIN_1, { name: 'Widget  Issue Drain' }), row(OWNER, { name: 'Owner' })];
+    assert.equal(resolveRoleSession(d, single, 'widget issue drain').row.id, DRAIN_1);
+    assert.equal(resolveRoleSession(d, single, 'unrelated role').code, 'no-role');
+    assert.equal(resolveRoleSession(d, [row(DRAIN_1, { name: 'Widget issue drain helper' })], 'widget issue drain').code, 'no-role');
+
+    // Numbered hand-off generation beats older generation without needing config edits, and sub-lane does not interfere.
+    const generations = [
+      row(DRAIN_1, { name: 'Widget issue drain' }),
+      row(DRAIN_2, { name: 'Widget issue drain (2)' }),
+      row(OTHER, { name: 'Widget issue drain - PR 42' }),
+    ];
+    assert.equal(resolveRoleSession(d, generations, 'widget issue drain').row.id, DRAIN_2);
+
+    // Space-number / # / v2 variants match too.
+    assert.equal(resolveRoleSession(d, [row(DRAIN_2, { name: 'Widget issue drain 3' })], 'widget issue drain').row.id, DRAIN_2);
+    assert.equal(resolveRoleSession(d, [row(DRAIN_2, { name: 'Widget issue drain #2' })], 'widget issue drain').row.id, DRAIN_2);
+    assert.equal(resolveRoleSession(d, [row(DRAIN_2, { name: 'Widget issue drain v2' })], 'widget issue drain').row.id, DRAIN_2);
+
+    // Delimited suffix matches when no exact or numbered session exists.
+    assert.equal(resolveRoleSession(d, [row(DRAIN_2, { name: 'Widget issue drain — successor' })], 'widget issue drain').row.id, DRAIN_2);
+
+    // Hand-off chain (`Succeeds:`) follows from an old role session even when the successor has a different name.
+    sessionHistory(home, DRAIN_1, 'Original.');
+    sessionHistory(home, DRAIN_2, `Succeeds: ${DRAIN_1}\n\nTaking over.`);
+    const handed = [row(DRAIN_1, { name: 'Widget issue drain' }), row(DRAIN_2, { name: 'Fresh successor' })];
+    const followed = resolveRoleSession(d, handed, 'widget issue drain');
+    assert.equal(followed.ok, true);
+    assert.equal(followed.row.id, DRAIN_2);
+    assert.equal(followed.from, DRAIN_1);
+    assert.match(followed.note, /delivered to its successor Fresh successor/);
+
+    // Archived role with no live successor is not picked.
+    const archivedOnly = [row(OWNER, { name: 'Widget issue drain', archived: true })];
+    assert.equal(resolveRoleSession(d, archivedOnly, 'widget issue drain').code, 'archived-role');
+
+    // Two unrelated live peers with the same role name (no Succeeds link) are ambiguous.
+    const dupes = [row(SESSION, { name: 'Widget issue drain' }), row(OTHER, { name: 'Widget issue drain' })];
+    const ambig = resolveRoleSession(d, dupes, 'widget issue drain');
+    assert.equal(ambig.ok, false);
+    assert.equal(ambig.code, 'ambiguous-role');
+    assert.match(ambig.reason, /ambiguous: matches 2 live sessions/);
+
+    // Two unrelated delimited peers with no exact match are also ambiguous.
+    const delimitedDupes = [row(SESSION, { name: 'Widget issue drain - alpha' }), row(OTHER, { name: 'Widget issue drain - beta' })];
+    assert.equal(resolveRoleSession(d, delimitedDupes, 'widget issue drain').code, 'ambiguous-role');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('wakesConfig, parseWakeOutput and planWakes support role, fallback, fallbackRole, repo, seenAt and decisions, and reject invalid shapes', () => {
+  const dir = tmp('wake-schema-');
+  try {
+    const file = path.join(dir, 'wakes.json');
+    fs.writeFileSync(file, JSON.stringify({
+      enabled: true,
+      runners: [
+        { name: 'red-main', command: ['/bin/red-main'], role: ' widget issue drain ', fallback: { role: 'owner', session: OWNER } },
+        { name: 'alerts', command: ['/bin/alerts'], session: SESSION, fallbackRole: ' owner ' },
+      ],
+    }));
+    assert.deepEqual(wakesConfig(file), {
+      enabled: true,
+      runners: [
+        { name: 'red-main', command: ['/bin/red-main'], everySeconds: 300, delivery: 'immediate', role: 'widget issue drain', fallback: { role: 'owner', session: OWNER } },
+        { name: 'alerts', command: ['/bin/alerts'], everySeconds: 300, delivery: 'immediate', session: SESSION, fallbackRole: 'owner' },
+      ],
+    });
+    for (const badRunner of [
+      { name: 'a', command: ['x'], role: ' ' },
+      { name: 'a', command: ['x'], fallback: '' },
+      { name: 'a', command: ['x'], fallback: {} },
+      { name: 'a', command: ['x'], fallback: { role: '' } },
+      { name: 'a', command: ['x'], fallbackRole: 7 },
+    ]) {
+      fs.writeFileSync(file, JSON.stringify({ enabled: true, runners: [badRunner] }));
+      assert.throws(() => wakesConfig(file), (e) => e.code === 'wakes-config', JSON.stringify(badRunner));
+    }
+
+    const out = parseWakeOutput(JSON.stringify({
+      wakes: [{
+        role: 'widget issue drain',
+        fallback: OWNER,
+        repo: 'example/widget',
+        seenAt: '2026-11-22T06:15:34Z',
+        message: 'Red main on example/widget',
+      }],
+      decisions: [
+        { repo: 'example/other', decision: 'below threshold', seenAt: '2026-11-22T06:10:00Z', reason: '1 of 2 failing runs' },
+        { repo: 'example/infra', decision: 'infra', reason: 'runner timeout' },
+        { repo: 'example/counted', decision: 'counted', role: 'other drain', reason: 'already counted' },
+      ],
+    }));
+    assert.deepEqual(out.wakes, [{
+      message: 'Red main on example/widget',
+      role: 'widget issue drain',
+      fallback: OWNER,
+      repo: 'example/widget',
+      seenAt: '2026-11-22T06:15:34Z',
+    }]);
+    assert.deepEqual(out.decisions, [
+      { decision: 'below_threshold', repo: 'example/other', seenAt: '2026-11-22T06:10:00Z', reason: '1 of 2 failing runs' },
+      { decision: 'infra', repo: 'example/infra', reason: 'runner timeout' },
+      { decision: 'counted', repo: 'example/counted', target: 'other drain', targetKind: 'role', reason: 'already counted' },
+    ]);
+
+    for (const [stdout, expected] of [
+      ['{"wakes":[{"message":"m","role":" "}]}', 'wakes[0].role'],
+      ['{"wakes":[{"message":"m","fallback":{}}]}', 'wakes[0].fallback'],
+      ['{"wakes":[{"message":"m","seenAt":"not-a-date"}]}', 'wakes[0].seenAt'],
+      ['{"wakes":[],"decisions":"nope"}', 'non-array "decisions"'],
+      ['{"wakes":[],"decisions":[{"decision":"mystery"}]}', 'decisions[0].decision'],
+      ['{"wakes":[],"decisions":[{"decision":"infra","seenAt":"bad"}]}', 'decisions[0].seenAt'],
+    ]) assert.throws(() => parseWakeOutput(stdout), (e) => e.message.includes(expected), stdout);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('planWakes preserves role, fallback, repo, seenAt and decisions, and wake role overrides runner session', async () => {
+  const plans = await planWakes([
+    { name: 'red-main', command: ['rm'], session: SESSION, fallbackRole: 'Owner' },
+  ], async () => printed({
+    wakes: [{ role: 'widget issue drain', repo: 'example/widget', seenAt: '2026-11-22T06:15:34Z', message: 'Red main' }],
+    decisions: [{ repo: 'example/other', decision: 'infra', reason: 'runner outage' }],
+  }));
+  assert.deepEqual(plans, [{
+    name: 'red-main',
+    error: null,
+    status: [],
+    decisions: [{ decision: 'infra', repo: 'example/other', reason: 'runner outage' }],
+    wakes: [{
+      session: null,
+      role: 'widget issue drain',
+      fallbackRole: 'Owner',
+      repo: 'example/widget',
+      seenAt: '2026-11-22T06:15:34Z',
+      message: 'Red main',
+      replaces: null,
+    }],
+  }]);
+});
+
+test('role-routed wakes resolve at send time across hand-offs and track open holds by the resolved session id', async () => {
+  const home = tmp('wake-role-send-');
+  try {
+    const workspaces = [lane(DRAIN_2, 'Widget issue drain (2)')];
+    writeHistory(home, DRAIN_2, [{ type: 'assistant.turn_end', at: NOW - 60_000 }]);
+    const app = fakeApp({ workspaces });
+    const d = testDeps(home, { app });
+    const seenAt = new Date(NOW - 5 * 60_000).toISOString();
+    const runner = { name: 'red-main', command: ['red-main'], everySeconds: 300, delivery: 'immediate' };
+    const reports = [];
+    let wakes = [{ role: 'widget issue drain', repo: 'example/widget', seenAt, message: 'Red main commit abc', done: ['ack', '1'] }];
+    const run = async (argv) => {
+      if (argv[0] === 'red-main') return printed({ wakes });
+      reports.push(argv);
+      return { ok: true, stdout: '', error: null };
+    };
+
+    const first = await runWakeRunners(d.state, [runner], runnerDeps(d, NOW, run));
+    assert.deepEqual(app.sent, [{ id: DRAIN_2, text: 'Red main commit abc' }]);
+    assert.deepEqual(reports, [['ack', '1']]);
+    assert.equal(first['red-main'].lastDelivered, 1);
+    assert.ok(first['red-main'].open[DRAIN_2], 'open hold is keyed by resolved session id');
+
+    // Second wake before first lands in DRAIN_2's log is held.
+    wakes = [{ role: 'widget issue drain', repo: 'example/widget', seenAt, message: 'Red main commit def', done: ['ack', '2'] }];
+    const second = await runWakeRunners(d.state, [runner], runnerDeps(d, NOW + 60_000, run));
+    assert.equal(app.sent.length, 1);
+    assert.equal(second['red-main'].lastDelivered, 0);
+    assert.match(reports[1][3], /^held:/);
+
+    // Once DRAIN_2 logs the first wake, the next wake goes through.
+    writeHistory(home, DRAIN_2, [
+      { type: 'user.message', data: { content: 'Red main commit abc' }, at: NOW + 1000 },
+      { type: 'assistant.turn_end', at: NOW + 2000 },
+    ]);
+    const third = await runWakeRunners(d.state, [runner], runnerDeps(d, NOW + 120_000, run));
+    assert.equal(app.sent.length, 2);
+    assert.equal(third['red-main'].lastDelivered, 1);
+
+    const decisions = readWakeDecisions(d.state);
+    assert.deepEqual(decisions.map((x) => x.decision), ['delivered', 'held', 'delivered']);
+    assert.equal(decisions[0].repo, 'example/widget');
+    assert.equal(decisions[0].target, 'widget issue drain');
+    assert.equal(decisions[0].resolvedSession, DRAIN_2);
+    assert.equal(decisions[0].resolvedName, 'Widget issue drain (2)');
+    assert.equal(decisions[0].seenAt, seenAt);
+    assert.equal(decisions[0].sentAt, new Date(NOW).toISOString());
+    assert.equal(decisions[0].delaySeconds, 300);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('stopped, interrupted, stuck, or archived primary sessions fall through immediately to the fallback owner with a notice', async () => {
+  const home = tmp('wake-fallback-');
+  try {
+    const scenarios = [
+      {
+        label: 'archived/missing session id',
+        workspaces: [lane(OWNER, 'Owner')],
+        setupHistory: () => writeHistory(home, OWNER, [{ type: 'assistant.turn_end', at: NOW - 60_000 }]),
+        wake: { session: DRAIN_1, fallbackRole: 'owner', repo: 'example/widget', seenAt: new Date(NOW - 45_000).toISOString(), message: 'Red main 1', done: ['ack', '1'] },
+        expectReason: /is archived or missing/,
+      },
+      {
+        label: 'stopped by the person (abort)',
+        workspaces: [lane(DRAIN_1, 'Widget issue drain'), lane(OWNER, 'Owner')],
+        setupHistory: () => {
+          writeHistory(home, DRAIN_1, [{ type: 'abort', data: { reason: 'user_initiated' }, at: NOW - 300_000 }]);
+          writeHistory(home, OWNER, [{ type: 'assistant.turn_end', at: NOW - 60_000 }]);
+        },
+        wake: { role: 'widget issue drain', fallback: OWNER, repo: 'example/widget', seenAt: new Date(NOW - 30_000).toISOString(), message: 'Red main 2', done: ['ack', '2'] },
+        expectReason: /stopped by the person/,
+      },
+      {
+        label: 'loop stopped (stuck)',
+        workspaces: [lane(DRAIN_1, 'Widget issue drain'), lane(OWNER, 'Owner')],
+        setupHistory: () => {
+          writeHistory(home, DRAIN_1, [{ type: 'assistant.turn_start', at: NOW - 600_000 }]);
+          writeHistory(home, OWNER, [{ type: 'assistant.turn_end', at: NOW - 60_000 }]);
+        },
+        wake: { role: 'widget issue drain', fallback: { role: 'owner' }, repo: 'example/widget', seenAt: new Date(NOW - 20_000).toISOString(), message: 'Red main 3', done: ['ack', '3'] },
+        expectReason: /loop stopped/,
+      },
+      {
+        label: 'interrupted and not resumed',
+        workspaces: [lane(DRAIN_1, 'Widget issue drain', { wasInterrupted: true }), lane(OWNER, 'Owner')],
+        setupHistory: () => {
+          writeHistory(home, DRAIN_1, [{ type: 'assistant.turn_end', at: NOW - 600_000 }]);
+          writeHistory(home, OWNER, [{ type: 'assistant.turn_end', at: NOW - 60_000 }]);
+        },
+        wake: { role: 'widget issue drain', fallback: 'Owner', repo: 'example/widget', seenAt: new Date(NOW - 10_000).toISOString(), message: 'Red main 4', done: ['ack', '4'] },
+        expectReason: /interrupted and has not resumed/,
+      },
+    ];
+
+    for (const [idx, scenario] of scenarios.entries()) {
+      const stateDir = path.join(home, `state-${idx}`);
+      scenario.setupHistory();
+      const app = fakeApp({ workspaces: scenario.workspaces });
+      const d = testDeps(home, { app, state: stateDir });
+      const reports = [];
+      const runner = { name: 'red-main', command: ['poll'], everySeconds: 300, delivery: 'immediate' };
+      const run = async (argv) => {
+        if (argv[0] === 'poll') return printed({ wakes: [scenario.wake] });
+        reports.push(argv);
+        return { ok: true, stdout: '', error: null };
+      };
+      const states = await runWakeRunners(stateDir, [runner], runnerDeps(d, NOW, run));
+      assert.equal(states['red-main'].lastDelivered, 1, scenario.label);
+      assert.equal(states['red-main'].lastError, undefined, scenario.label);
+      assert.equal(app.sent.length, 1, scenario.label);
+      assert.equal(app.sent[0].id, OWNER, scenario.label);
+      assert.match(app.sent[0].text, /^Fallback \(/, scenario.label);
+      assert.match(app.sent[0].text, scenario.expectReason, scenario.label);
+      assert.ok(app.sent[0].text.endsWith(`\n${scenario.wake.message}`), scenario.label);
+      assert.deepEqual(reports, [scenario.wake.done], `${scenario.label}: done reports success after fallback delivery`);
+      const decisions = readWakeDecisions(stateDir);
+      assert.equal(decisions.length, 1, scenario.label);
+      assert.equal(decisions[0].decision, 'fallback', scenario.label);
+      assert.equal(decisions[0].resolvedSession, OWNER, scenario.label);
+      assert.equal(decisions[0].resolvedName, 'Owner', scenario.label);
+      assert.match(decisions[0].reason, scenario.expectReason, scenario.label);
+      assert.equal(decisions[0].sentAt, new Date(NOW).toISOString(), scenario.label);
+      assert.ok(decisions[0].delaySeconds >= 10, scenario.label);
+      assert.ok(states['red-main'].open[OWNER], `${scenario.label}: fallback hold tracks owner session`);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a send refusal falls through to fallback, while UNANSWERED does not double-send, and self-fallback or double-missing is undeliverable', async () => {
+  const home = tmp('wake-fallback-edge-');
+  try {
+    // 1. Primary appears healthy in rows(), but app refuses send_message -> falls through immediately to fallback.
+    const workspaces = [lane(DRAIN_1, 'Widget issue drain'), lane(OWNER, 'Owner')];
+    writeHistory(home, DRAIN_1, [{ type: 'assistant.turn_end', at: NOW - 60_000 }]);
+    writeHistory(home, OWNER, [{ type: 'assistant.turn_end', at: NOW - 60_000 }]);
+    const sent = [];
+    const baseApp = fakeApp({ workspaces });
+    const d = {
+      ...testDeps(home, { app: baseApp, state: path.join(home, 's1') }),
+      exchange: async (messages, opts) => {
+        const [m] = messages;
+        if (m.type === 'send_message' && m.session_id === DRAIN_1) {
+          return [{ type: 'error', request_id: m.request_id, message: `${DRAIN_1} is archived` }];
+        }
+        if (m.type === 'send_message') sent.push({ id: m.session_id, text: m.prompt });
+        return baseApp.exchange(messages, opts);
+      },
+    };
+    const runner = { name: 'red-main', command: ['poll'], everySeconds: 300, delivery: 'immediate' };
+    await runWakeRunners(d.state, [runner], runnerDeps(d, NOW, async () => printed({
+      wakes: [{ role: 'widget issue drain', fallbackRole: 'owner', repo: 'example/widget', message: 'Red main' }],
+    })));
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].id, OWNER);
+    assert.match(sent[0].text, /refused the wake: .*is archived/);
+    assert.equal(readWakeDecisions(d.state)[0].decision, 'fallback');
+
+    // 2. Primary times out (UNANSWERED): delivery is unknown, so do NOT double-send to fallback.
+    const wUnanswered = world(
+      { wakes: [{ session: DRAIN_1, fallback: OWNER, message: 'Red main', done: ['ack'] }] },
+      async () => ({ ok: false, error: UNANSWERED }),
+    );
+    const decisionsUnanswered = [];
+    const stUnanswered = await runWakeRunner(RUNNER, { ...wUnanswered.deps(), onDecisions: (entries) => decisionsUnanswered.push(...entries) });
+    assert.deepEqual(wUnanswered.sent.map(([s]) => s), [DRAIN_1], 'never sends to fallback after UNANSWERED');
+    assert.equal(stUnanswered.lastDelivered, 0);
+    assert.equal(stUnanswered.unanswered.length, 1);
+    assert.equal(decisionsUnanswered[0].decision, 'undeliverable');
+
+    // 3. Fallback resolves to the exact same session as the failed primary -> no duplicate send, undeliverable.
+    const wSame = world(
+      { wakes: [{ session: DRAIN_1, fallback: DRAIN_1, message: 'Red main', done: ['ack'] }] },
+      async () => ({ ok: false, error: 'session is stopped' }),
+    );
+    const decisionsSame = [];
+    const stSame = await runWakeRunner(RUNNER, { ...wSame.deps(), onDecisions: (entries) => decisionsSame.push(...entries) });
+    assert.deepEqual(wSame.sent.map(([s]) => s), [DRAIN_1], 'does not double-send when fallback is the same session');
+    assert.equal(stSame.lastDelivered, 0);
+    assert.equal(decisionsSame[0].decision, 'undeliverable');
+    assert.match(decisionsSame[0].reason, /same session/);
+
+    // 4. Both primary and fallback are missing -> undeliverable with combined reason and --error to done.
+    const dEmpty = testDeps(home, { app: fakeApp({ workspaces: [] }), state: path.join(home, 's4') });
+    const reports = [];
+    const runEmpty = async (argv) => {
+      if (argv[0] === 'poll') return printed({ wakes: [{ role: 'widget issue drain', fallbackRole: 'owner', repo: 'example/widget', message: 'Red main', done: ['ack'] }] });
+      reports.push(argv);
+      return { ok: true, stdout: '', error: null };
+    };
+    const stBoth = await runWakeRunners(dEmpty.state, [runner], runnerDeps(dEmpty, NOW, runEmpty));
+    assert.equal(stBoth['red-main'].lastDelivered, 0);
+    assert.match(stBoth['red-main'].lastError, /no live session matches role "widget issue drain"; fallback unavailable/);
+    assert.equal(reports[0][1], '--error');
+    assert.equal(readWakeDecisions(dEmpty.state)[0].decision, 'undeliverable');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('runner-reported decisions and Shepherd delivery decisions persist in bounded wake-decisions.jsonl and render in wakeStatusLines', async () => {
+  const dir = tmp('wake-decisions-');
+  try {
+    const seenAt = new Date(NOW - 360_000).toISOString();
+    const runner = { name: 'red-main', command: ['poll'], everySeconds: 300, delivery: 'immediate', session: SESSION };
+    const deps = {
+      run: async () => printed({
+        wakes: [{ repo: 'example/widget', seenAt, message: 'Red main on widget' }],
+        decisions: [
+          { repo: 'example/other', decision: 'infra', seenAt, reason: 'runner timeout' },
+          { repo: 'example/third', decision: 'below threshold', seenAt, reason: '1 of 2 failing runs' },
+          { repo: 'example/fourth', decision: 'counted', seenAt, reason: 'already counted for sha' },
+        ],
+      }),
+      send: async () => ({ ok: true, error: null }),
+      delivered: () => false,
+      now: NOW,
+    };
+    const states = await runWakeRunners(dir, [runner], deps);
+    const logged = readWakeDecisions(dir);
+    assert.deepEqual(logged.map((d) => [d.repo, d.decision]), [
+      ['example/other', 'infra'],
+      ['example/third', 'below_threshold'],
+      ['example/fourth', 'counted'],
+      ['example/widget', 'delivered'],
+    ]);
+    assert.equal(logged[3].delaySeconds, 360);
+    assert.equal(logged[3].sentAt, new Date(NOW).toISOString());
+    assert.equal(readWakeDecisions(dir, { repo: 'example/third' }).length, 1);
+
+    // Runner-emitted decisions persist even when wakes is empty.
+    await runWakeRunners(dir, [runner], {
+      ...deps,
+      run: async () => printed({ wakes: [], decisions: [{ repo: 'example/fifth', decision: 'infra', reason: 'github 502' }] }),
+      now: NOW + 60_000,
+    });
+    assert.equal(readWakeDecisions(dir).length, 5);
+
+    // Formatting shows repo, decision, seenAt, sentAt, delay, and reason without needing a transcript.
+    const statusLines = wakeStatusLines([runner], states, NOW, logged);
+    assert.ok(statusLines.some((l) => l.includes('decision [red-main] infra') && l.includes('example/other') && l.includes('runner timeout')));
+    assert.ok(statusLines.some((l) => l.includes('decision [red-main] below_threshold') && l.includes('example/third')));
+    assert.ok(statusLines.some((l) => l.includes('decision [red-main] delivered') && l.includes('example/widget') && l.includes(`seen ${seenAt}`) && l.includes('delay 6m')));
+    assert.match(formatWakeDecision({
+      runner: 'red-main', decision: 'fallback', repo: 'example/widget', fallbackFrom: 'widget issue drain',
+      resolvedSession: OWNER, resolvedName: 'Owner', seenAt, sentAt: new Date(NOW).toISOString(), delaySeconds: 360, reason: 'stopped',
+    }), /decision \[red-main\] fallback {2}example\/widget {2}widget issue drain -> "Owner" \(99999999\) {2}seen .* {2}sent .* {2}delay 6m {2}\(stopped\)/);
+
+    // Decision log stays bounded to max entries.
+    const boundedDir = tmp('wake-decisions-cap-');
+    try {
+      recordWakeDecisions(boundedDir, Array.from({ length: 12 }, (_, i) => ({ at: new Date(NOW + i * 1000).toISOString(), runner: 'r', decision: 'counted', repo: `example/r${i}` })), 5);
+      const kept = readWakeDecisions(boundedDir);
+      assert.equal(kept.length, 5);
+      assert.equal(kept[0].repo, 'example/r7');
+      assert.equal(kept[4].repo, 'example/r11');
+    } finally {
+      fs.rmSync(boundedDir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stoppedReason treats normal idle and working sessions as healthy and flags stopped, stuck, archived, interrupted and idle oversize sessions', () => {
+  assert.equal(stoppedReason(null, row(SESSION, { state: 'idle', detail: 'its turn ended' })), null);
+  assert.equal(stoppedReason(null, row(SESSION, { state: 'working', isRunning: true })), null);
+  assert.equal(stoppedReason(null, row(SESSION, { state: 'waiting', awaiting: 'input' })), null);
+  assert.match(stoppedReason(null, row(SESSION, { archived: true })), /archived/);
+  assert.match(stoppedReason(null, row(SESSION, { state: 'stopped' })), /stopped/);
+  assert.match(stoppedReason(null, row(SESSION, { state: 'stuck', detail: 'not running, but its loop stopped' })), /loop stopped/);
+  assert.match(stoppedReason(null, row(SESSION, { state: 'idle', detail: 'stopped by the person' })), /stopped by the person/);
+  assert.match(stoppedReason(null, row(SESSION, { state: 'idle', wasInterrupted: true })), /interrupted/);
+  assert.match(resolveWakeTarget(null, [row(SESSION, { state: 'idle', detail: 'stopped by the person' })], { session: SESSION }).reason, /stopped by the person/);
+});
+
