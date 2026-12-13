@@ -6,10 +6,10 @@ export { LOOKBACK_MS, MAX_HISTORY_BYTES, ROWS, STALE_MS, deps, historyFile, snap
 export { RESUME_T, pickTargets, resume, resumeText } from './resume.mjs';
 export { config as quotaConfig, listen as listenQuota, readAll as quotaRead, status as quotaStatus, tick as quotaTick } from './quota.mjs';
 export { renderSidebar, sidebarConfig, sidebarFile, sidebarPlan, tidy as sidebarTidy } from './sidebar.mjs';
-export { rows } from './rows.mjs';
+export { lookupSessionIds, rowIds, rowMatchesId, rows, rowsWithArchivedMeta } from './rows.mjs';
 export { SERVED_VERBS, heldExchange, readViaWatch, servePath, startReadServer } from './serve.mjs';
 export { applyFrame, listenPrompts } from './prompts.mjs';
-export { SESSION_STATES, answer, archiveSession, automation, automationOf, create, createConfig, createFile, deliver, findSession, messages, plan, readMessages, resolveRoleSession, runOperation, runWorkflow, send, session, sessions, show, workflows } from './operate.mjs';
+export { SESSION_STATES, answer, archiveSession, automation, automationOf, create, createConfig, createFile, deliver, findSession, followSession, messages, plan, readMessages, resolveRoleSession, resolveSession, runOperation, runWorkflow, send, session, sessions, show, workflows } from './operate.mjs';
 export { retireConfig, retireDeps, retireFile, retireSessions, watchRetire } from './retire.mjs';
 export { SOFT_ROTATE_BYTES, noticeOversizedSessions, softRotateNudge, whereItLeftOff } from './size-watch.mjs';
 export { coldHandoff, coldHandoffPrompt, latestCheckpoint, nextSessionName, predecessorMeta, tailSummary } from './cold-handoff.mjs';

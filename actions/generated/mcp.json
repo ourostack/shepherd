@@ -51,7 +51,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "The session: its whole id, or the first 8 or more characters of it."
+            "description": "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it."
           }
         },
         "required": [
@@ -87,7 +87,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "The session: its whole id, or the first 8 or more characters of it."
+            "description": "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it."
           },
           "count": {
             "type": "integer",
@@ -157,7 +157,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "The session: its whole id, or the first 8 or more characters of it."
+            "description": "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it."
           }
         },
         "required": [
@@ -193,7 +193,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "The session: its whole id, or the first 8 or more characters of it."
+            "description": "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it."
           },
           "message": {
             "type": "string",
@@ -290,7 +290,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "The session: its whole id, or the first 8 or more characters of it."
+            "description": "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it."
           },
           "answer": {
             "type": "string",
@@ -334,7 +334,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "The session: its whole id, or the first 8 or more characters of it."
+            "description": "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it."
           },
           "approved": {
             "type": "boolean",
@@ -382,7 +382,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "The session: its whole id, or the first 8 or more characters of it."
+            "description": "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it."
           },
           "ownerAsked": {
             "type": "boolean",
@@ -425,7 +425,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "The session: its whole id, or the first 8 or more characters of it."
+            "description": "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it."
           },
           "clear": {
             "type": "boolean",

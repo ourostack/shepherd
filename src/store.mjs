@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { allSuccessions, liveSuccessorOf, mergeSuccessions, refreshSuccessions, succeedsAny } from './handoff.mjs';
-import { rows } from './rows.mjs';
+import { rowIds, rows } from './rows.mjs';
 import { MAX_HISTORY_BYTES } from './sessions.mjs';
 import { ALREADY_ARCHIVED, archive, deleteWorkspace } from './socket.mjs';
 
@@ -61,12 +61,22 @@ export function isOversizeSession(d, id) {
   return false;
 }
 
+function expandTargets(targets, listed) {
+  if (!targets?.size || !Array.isArray(listed)) return targets;
+  const expanded = new Set(targets);
+  for (const row of listed) {
+    if (rowIds(row).some((x) => targets.has(x))) expanded.add(row.id);
+  }
+  return expanded;
+}
+
 // Whether `id` is protected from archiving as an active issue-drain target (configured, or a live successor of one).
 // An oversize drain session that already has a verified live (unarchived) successor may be retired; every other drain
 // session — including any drain target with no live successor — stays protected.
 export async function isDrainProtected(d, id, { reason = null, listed = null } = {}) {
-  const targets = d.drainTargets ? d.drainTargets() : drainTargets();
-  if (!targets.size) return false;
+  const rawTargets = d.drainTargets ? d.drainTargets() : drainTargets();
+  if (!rawTargets.size) return false;
+  let targets = expandTargets(rawTargets, listed);
   let successions = allSuccessions(d);
   let knownDrain = succeedsAny(id, targets, successions);
   if (!knownDrain) {
@@ -79,6 +89,15 @@ export async function isDrainProtected(d, id, { reason = null, listed = null } =
         knownDrain = succeedsAny(id, targets, successions);
       } catch { /* unreadable history: rely on recorded successions */ }
     }
+  }
+  if (!knownDrain && !listed && typeof d?.exchange === 'function') {
+    try {
+      const liveRows = await rows(d);
+      targets = expandTargets(rawTargets, liveRows);
+      successions = allSuccessions(d, liveRows.map((r) => r.id), { write: false });
+      knownDrain = succeedsAny(id, targets, successions);
+      if (knownDrain) listed = liveRows;
+    } catch { /* ignore sidebar failure */ }
   }
   if (!knownDrain) return false;
   const oversize = reason === 'oversize-handoff' || isOversizeSession(d, id);

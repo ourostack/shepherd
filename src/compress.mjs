@@ -1,6 +1,7 @@
 // Compresses an archived session's history (events.jsonl to events.jsonl.gz) and puts it back. Everything outside this
 // file (the app's database, the open-file check, gzip, the ledger) comes through deps, so tests use fakes.
 import fs from 'node:fs';
+import { lookupSessionIds } from './rows.mjs';
 
 export const COMPRESS_WAIT_MS = 10000;
 const POLL_MS = 500;
@@ -44,14 +45,24 @@ export async function compressHistory(deps, id, { dryRun = false } = {}) {
 }
 
 // Put a compressed history back: gunzip events.jsonl.gz when events.jsonl is missing. Nothing to restore is ok too.
+// Accepts a project-session id when data.db maps it to a Copilot session id.
 export async function restoreHistory(deps, id) {
   if (!ID.test(id)) return { id, ok: false, restored: false, why: `"${id}" is not a session id` };
   try {
-    const file = deps.historyPath(id), gz = `${file}.gz`;
-    if (fs.existsSync(file)) return { id, ok: true, restored: false, why: 'its history is not compressed' };
-    if (!fs.existsSync(gz)) return { id, ok: true, restored: false, why: 'there is no compressed history to restore' };
+    let targetId = id;
+    let file = deps.historyPath(targetId), gz = `${file}.gz`;
+    if (!fs.existsSync(file) && !fs.existsSync(gz) && typeof deps.sql === 'function') {
+      const matches = await lookupSessionIds(deps, id);
+      if (matches.length === 1 && matches[0].sessionId && matches[0].sessionId !== id) {
+        targetId = matches[0].sessionId;
+        file = deps.historyPath(targetId);
+        gz = `${file}.gz`;
+      }
+    }
+    if (fs.existsSync(file)) return { id: targetId, ok: true, restored: false, why: 'its history is not compressed' };
+    if (!fs.existsSync(gz)) return { id: targetId, ok: true, restored: false, why: 'there is no compressed history to restore' };
     await deps.gunzip(gz);
-    return { id, ok: true, restored: true, why: null };
+    return { id: targetId, ok: true, restored: true, why: null };
   } catch (e) {
     return { id, ok: false, restored: false, why: e.message };
   }

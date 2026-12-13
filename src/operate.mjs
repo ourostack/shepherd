@@ -14,7 +14,7 @@ import { restoreHistory } from './compress.mjs';
 import { addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, readProbes, removeProbe } from './store.mjs';
 import { archive } from './socket.mjs';
 import { sendAsPeer } from './peer.mjs';
-import { rows } from './rows.mjs';
+import { lookupSessionIds, rowIds, rowMatchesId, rows, rowsWithArchivedMeta } from './rows.mjs';
 
 const REQUEST_WAIT_MS = 30000;
 const CREATE_WAIT_MS = 300000;
@@ -49,17 +49,83 @@ export async function ask(d, frame, settle, waitMs) {
   return { ok: false, frame: last ?? null, error: last && verdict(last) === 'fail' ? reasonOf(last) : 'the app did not answer in time' };
 }
 
-// A session by its id or its workspace id, or a unique start of either of at least PREFIX_MIN characters.
+// A session by its Copilot session id, project-session id, workspace id or alias, or a unique start of any of them of at least PREFIX_MIN characters.
 export function findSession(listed, value) {
   const wanted = str(value)?.trim() ?? '';
   if (!wanted) throw new ShepherdError({ code: 'no-session', problem: 'no session id was given', fix: 'name a session: its id, or the first 8 characters of it, from shepherd sessions' });
-  const exact = listed.find((r) => r.id === wanted) ?? listed.find((r) => r.workspaceId === wanted);
+  const lower = wanted.toLowerCase();
+  const exact = listed.find((r) => r.id === wanted)
+    ?? listed.find((r) => r.projectSessionId === wanted)
+    ?? listed.find((r) => r.workspaceId === wanted)
+    ?? listed.find((r) => Array.isArray(r.aliases) && r.aliases.includes(wanted))
+    ?? listed.find((r) => r.id?.toLowerCase() === lower)
+    ?? listed.find((r) => r.projectSessionId?.toLowerCase() === lower)
+    ?? listed.find((r) => r.workspaceId?.toLowerCase() === lower)
+    ?? listed.find((r) => Array.isArray(r.aliases) && r.aliases.some((a) => a.toLowerCase() === lower));
   if (exact) return exact;
   if (wanted.length < PREFIX_MIN) throw new ShepherdError({ code: 'short-id', problem: `'${wanted}' is not a whole session id, and a start of one needs ${PREFIX_MIN} or more characters`, fix: 'give the whole id, or the first 8 characters, from shepherd sessions' });
-  const matches = listed.filter((r) => r.id.startsWith(wanted) || r.workspaceId?.startsWith(wanted));
+  const matches = listed.filter((r) => rowMatchesId(r, wanted, { prefixMin: PREFIX_MIN }));
   if (matches.length === 1) return matches[0];
   if (matches.length) throw new ShepherdError({ code: 'ambiguous-session', problem: `'${wanted}' matches ${matches.length} sessions`, fix: 'give more of the id, from shepherd sessions' });
   throw new ShepherdError({ code: 'no-session', problem: `no session '${wanted}' in the Copilot app`, fix: 'list the sessions with shepherd sessions' });
+}
+
+export function knownSessionError(wanted, match) {
+  const label = match.name ? `"${match.name}" (${match.sessionId})` : match.sessionId;
+  const sameAsCopilot = Boolean(match.sessionId) && match.sessionId.toLowerCase() === wanted.toLowerCase();
+  if (!sameAsCopilot && match.matchedBy !== 'session') {
+    if (match.archived) {
+      return new ShepherdError({
+        code: 'no-session',
+        problem: `no live session '${wanted}'; it is the project-session id of archived session ${label}`,
+        fix: `restore ${label} in the Copilot app, or list live sessions with shepherd sessions`,
+      });
+    }
+    return new ShepherdError({
+      code: 'no-session',
+      problem: `no live session '${wanted}'; it is the project-session id of session ${label}`,
+      fix: `retry with Copilot session id ${match.sessionId}, or list live sessions with shepherd sessions`,
+    });
+  }
+  if (match.archived) {
+    return new ShepherdError({
+      code: 'no-session',
+      problem: `session ${label} is archived`,
+      fix: `restore ${label} in the Copilot app, or list live sessions with shepherd sessions`,
+    });
+  }
+  return new ShepherdError({ code: 'no-session', problem: `no session '${wanted}' in the Copilot app`, fix: 'list the sessions with shepherd sessions' });
+}
+
+function matchRows(candidates, wanted, { exactOnly = false } = {}) {
+  if (!Array.isArray(candidates) || !candidates.length || !wanted) return { status: 'none' };
+  const lower = wanted.toLowerCase();
+  const exact = candidates.find((r) => r.id === wanted)
+    ?? candidates.find((r) => r.projectSessionId === wanted)
+    ?? candidates.find((r) => r.workspaceId === wanted)
+    ?? candidates.find((r) => Array.isArray(r.aliases) && r.aliases.includes(wanted))
+    ?? candidates.find((r) => rowIds(r).some((id) => id.toLowerCase() === lower));
+  if (exact) return { status: 'hit', row: exact };
+  if (exactOnly || wanted.length < PREFIX_MIN) return { status: 'none' };
+  const matches = candidates.filter((r) => rowMatchesId(r, wanted, { prefixMin: PREFIX_MIN }));
+  if (matches.length === 1) return { status: 'hit', row: matches[0] };
+  if (matches.length > 1) return { status: 'ambiguous', count: matches.length };
+  return { status: 'none' };
+}
+
+function archivedMatchKind(row, wanted) {
+  const lower = wanted.toLowerCase();
+  const idLower = row.id.toLowerCase();
+  return idLower === lower || (wanted.length >= PREFIX_MIN && idLower.startsWith(lower)) ? 'session' : 'project-session';
+}
+
+function expandDrainTargets(targets, listed) {
+  if (!targets?.size || !Array.isArray(listed)) return targets;
+  const expanded = new Set(targets);
+  for (const row of listed) {
+    if (rowIds(row).some((x) => targets.has(x))) expanded.add(row.id);
+  }
+  return expanded;
 }
 
 function followChain(from, listed, successions) {
@@ -81,12 +147,12 @@ function followChain(from, listed, successions) {
 // - when the named id is still listed but is an oversize session or an issue-drain target with a verified live successor,
 //   follows the live successor immediately so wakes and messages do not reload the oversize predecessor while it is being retired.
 // A prefix of 8 or more characters names the predecessor too. Anything else, including two different predecessors for one prefix,
-// fails as findSession does.
-export function followSession(d, listed, value) {
+// fails as findSession does (naming the matching archived session when one is known in `archived`).
+export function followSession(d, listed, value, { archived = [] } = {}) {
   const liveIds = listed.map((r) => r.id);
   try {
     const direct = findSession(listed, value);
-    const targets = d?.drainTargets ? d.drainTargets() : drainTargets();
+    const targets = expandDrainTargets(d?.drainTargets ? d.drainTargets() : drainTargets(), listed);
     let shouldFollow = isOversizeSession(d, direct.id);
     if (!shouldFollow && targets.size) {
       let known = allSuccessions(d);
@@ -104,18 +170,41 @@ export function followSession(d, listed, value) {
     }
     return { row: direct };
   } catch (error) {
-    if (error?.code !== 'no-session') throw error;
-    const wanted = str(value)?.trim().toLowerCase() ?? '';
-    let successions;
+    if (error?.code !== 'no-session' && error?.code !== 'short-id') throw error;
+    const raw = str(value)?.trim() ?? '';
+    const wanted = raw.toLowerCase();
+    const archivedHit = matchRows(archived, raw, { exactOnly: error.code === 'short-id' });
+    if (archivedHit.status === 'ambiguous') {
+      throw new ShepherdError({ code: 'ambiguous-session', problem: `'${raw}' matches ${archivedHit.count} sessions`, fix: 'give more of the id, from shepherd sessions' });
+    }
+    if (error.code === 'short-id' && archivedHit.status !== 'hit') throw error;
+    let successions = {};
     try {
       successions = allSuccessions(d, liveIds, { write: true });
-    } catch { throw error; }
-    const named = new Set(Object.values(successions).map((e) => e.predecessor).filter((p) => typeof p === 'string' && wanted.length >= PREFIX_MIN && p.startsWith(wanted)));
-    if (named.size !== 1) throw error;
-    const [from] = named;
-    const redirected = followChain(from, listed, successions);
-    if (!redirected) throw error;
-    return redirected;
+    } catch {
+      if (archivedHit.status === 'hit') {
+        throw knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) });
+      }
+      throw error;
+    }
+    if (archivedHit.status === 'hit') {
+      for (const candidate of rowIds(archivedHit.row)) {
+        const redirected = followChain(candidate, listed, successions);
+        if (redirected) return redirected;
+      }
+    }
+    if (wanted.length >= PREFIX_MIN) {
+      const named = new Set(Object.values(successions).map((e) => e.predecessor).filter((p) => typeof p === 'string' && p.toLowerCase().startsWith(wanted)));
+      if (named.size === 1) {
+        const [from] = named;
+        const redirected = followChain(from, listed, successions);
+        if (redirected) return redirected;
+      }
+    }
+    if (archivedHit.status === 'hit') {
+      throw knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) });
+    }
+    throw error;
   }
 }
 
@@ -221,11 +310,65 @@ export function resolveRoleSession(d, listed, role, { write = false } = {}) {
   return { ok: false, code: 'no-role', reason: `no live session matches role "${rawRole}"` };
 }
 
-const resolve = async (d, value) => (await resolved(d, value)).row;
-const resolved = async (d, value) => {
-  const listed = await rows(d);
-  return { ...followSession(d, listed, value), listed };
-};
+// Resolves a session id (Copilot session id, project-session id, workspace id, alias, or 8+ char prefix) against the live
+// sidebar, falling back to archived sidebar metadata and data.db (workspaces + workspace_session_aliases) so aliases reach live
+// sessions, archived project-session ids follow hand-off chains when `follow` is true, and not-found errors name matching sessions.
+export async function resolveSession(d, value, { follow = true } = {}) {
+  const { live: listed, archived } = await rowsWithArchivedMeta(d);
+  try {
+    if (follow) return { ...followSession(d, listed, value, { archived }), listed };
+    return { row: findSession(listed, value), listed };
+  } catch (error) {
+    if (error?.code !== 'no-session' && error?.code !== 'short-id') throw error;
+    const raw = str(value)?.trim() ?? '';
+    const exactOnly = error.code === 'short-id';
+    const archivedHit = !follow ? matchRows(archived, raw, { exactOnly }) : { status: 'none' };
+    if (archivedHit.status === 'ambiguous') {
+      throw new ShepherdError({ code: 'ambiguous-session', problem: `'${raw}' matches ${archivedHit.count} sessions`, fix: 'give more of the id, from shepherd sessions' });
+    }
+    const dbMatches = await lookupSessionIds(d, raw, { prefixMin: PREFIX_MIN, exactOnly });
+    if (dbMatches.length) {
+      const liveHits = [];
+      const seenLive = new Set();
+      for (const m of dbMatches) {
+        const hit = listed.find((r) => r.id === m.sessionId || (m.projectSessionId && rowMatchesId(r, m.projectSessionId, { exactOnly: true })));
+        if (hit && !seenLive.has(hit.id)) { seenLive.add(hit.id); liveHits.push(hit); }
+      }
+      if (liveHits.length === 1) {
+        if (follow) return { ...followSession(d, listed, liveHits[0].id, { archived }), listed };
+        return { row: liveHits[0], listed };
+      }
+      if (liveHits.length > 1) {
+        throw new ShepherdError({ code: 'ambiguous-session', problem: `'${raw}' matches ${liveHits.length} sessions`, fix: 'give more of the id, from shepherd sessions' });
+      }
+      if (follow) {
+        let successions = {};
+        try { successions = allSuccessions(d, listed.map((r) => r.id), { write: true }); } catch { successions = {}; }
+        const followedHits = [];
+        const seenFollowed = new Set();
+        for (const m of dbMatches) {
+          for (const candidate of [m.sessionId, m.projectSessionId, m.aliasId].filter(Boolean)) {
+            const redirected = followChain(candidate, listed, successions);
+            if (redirected && !seenFollowed.has(redirected.row.id)) { seenFollowed.add(redirected.row.id); followedHits.push(redirected); }
+          }
+        }
+        if (followedHits.length === 1) return { ...followedHits[0], listed };
+        if (followedHits.length > 1) {
+          throw new ShepherdError({ code: 'ambiguous-session', problem: `'${raw}' matches ${followedHits.length} sessions`, fix: 'give more of the id, from shepherd sessions' });
+        }
+      }
+      if (dbMatches.length === 1) throw knownSessionError(raw, dbMatches[0]);
+      throw new ShepherdError({ code: 'ambiguous-session', problem: `'${raw}' matches ${dbMatches.length} sessions`, fix: 'give more of the id, from shepherd sessions' });
+    }
+    if (archivedHit.status === 'hit') {
+      throw knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) });
+    }
+    throw error;
+  }
+}
+
+const resolve = async (d, value) => (await resolveSession(d, value)).row;
+const resolved = (d, value) => resolveSession(d, value);
 const followed = (found) => (found.from ? { followed_from: found.from, note: found.note } : {});
 
 // Who coordinates a session now, beside the app's own field (see coordinator.mjs).
@@ -238,7 +381,7 @@ function coordination(row, listed, d, successors) {
 
 function item(row, listed, d, successors) {
   return compact({
-    type: row.kind === 'chat' ? 'chat' : 'session', id: row.id, app_url: appUrl(row.id), name: row.name, project_id: row.projectId, project_name: row.project, project_repo: row.projectRepo,
+    type: row.kind === 'chat' ? 'chat' : 'session', id: row.id, workspace_id: row.workspaceId, project_session_id: row.projectSessionId, app_url: appUrl(row.id), name: row.name, project_id: row.projectId, project_name: row.project, project_repo: row.projectRepo,
     branch: row.branch, path: row.path, created_at: row.createdAt, updated_at: row.updatedAt, creator_session_id: row.creatorSessionId,
     coordinating_creator_session_id: row.coordinatingCreatorSessionId, ...coordination(row, listed, d, successors), parent_session_id: row.parentSessionId, is_running: row.isRunning, ...(row.remote ? { remote: true } : {}),
   });
@@ -287,9 +430,8 @@ export async function sessions(d, { state } = {}) {
 }
 
 export async function session(d, id) {
-  const listed = await rows(d);
-  const found = followSession(d, listed, id);
-  return { ...status(found.row, listed, readPending(d), d, handoffSuccessors(d)), ...followed(found) };
+  const found = await resolved(d, id);
+  return { ...status(found.row, found.listed, readPending(d), d, handoffSuccessors(d)), ...followed(found) };
 }
 
 // The last `count` user and assistant messages of a session, oldest first, from its history. The read widens (4 MB, 16 MB,
@@ -321,8 +463,7 @@ export function readMessages(d, id, count = 6) {
 }
 
 export async function messages(d, id, count = 6) {
-  const listed = await rows(d);
-  const found = followSession(d, listed, id);
+  const found = await resolved(d, id);
   const row = found.row;
   const history = readMessages(d, row.id, count);
   return {
@@ -554,8 +695,7 @@ function handedOff(d, row, listed) {
 // Archives a session. A session this agent did not create is archived only when the owner asked for it (owner_asked) or it is
 // oversize and a newer session names it as handed off. Archiving a workspace deletes its worktree.
 export async function archiveSession(d, args) {
-  const listed = await rows(d);
-  const row = findSession(listed, args.session_id);
+  const { row, listed } = await resolveSession(d, args.session_id, { follow: false });
   const made = readProbes(d);
   if (args.owner_asked !== true && await isDrainProtected(d, row.id, { listed })) throw new ShepherdError({ code: 'drain-target', problem: `session ${row.id} is where an issue drain sends its wakes, so it will not archive it`, fix: 'pass --owner-asked only when the owner asked for this session in this conversation' });
   let reason = null;

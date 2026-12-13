@@ -9,6 +9,7 @@
 // `gone` means none of these finds one: only then may anyone say the lane has no coordinator.
 import { readTail } from './history.mjs';
 import { allSuccessions, successorOf } from './handoff.mjs';
+import { rowMatchesId } from './rows.mjs';
 
 export const REPORT_SCAN_BYTES = 16 * 1024 * 1024;
 const SEND_TOOL = /(?:^|-)send_session_message$/;
@@ -19,7 +20,7 @@ export function handoffSuccessors(d) {
   return (id) => successorOf(id, (successions ??= allSuccessions(d)));
 }
 
-const listedAs = (rows, id) => (id ? rows.find((row) => row.id === id || row.workspaceId === id) : undefined);
+const listedAs = (rows, id) => (id ? rows.find((row) => rowMatchesId(row, id, { exactOnly: true })) : undefined);
 
 // The session ids this lane sent messages to, oldest first, from the end of its history.
 export function reportTargets(id, d, maxBytes = REPORT_SCAN_BYTES) {

@@ -7,7 +7,7 @@ import { allSuccessions, liveSuccessorOf, readLineage, readSuccessions } from '.
 import { readTail } from './history.mjs';
 import { mb, plain } from './notice.mjs';
 import { create } from './operate.mjs';
-import { rows } from './rows.mjs';
+import { rowMatchesId, rows } from './rows.mjs';
 import { MAX_HISTORY_BYTES } from './sessions.mjs';
 import { archiveRow, sessionsRoot, statePath, writeJson } from './store.mjs';
 import { whereItLeftOff } from './size-watch.mjs';
@@ -199,26 +199,27 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
   if (!liveRows && d?.exchange) {
     try { liveRows = await rows(d); } catch { liveRows = null; }
   }
+  const targetRow = row ?? liveRows?.find((r) => rowMatchesId(r, id)) ?? null;
+  const sessionId = targetRow?.id ?? id;
   if (liveRows) {
     const liveIds = liveRows.map((r) => r.id);
     const successions = allSuccessions(d, liveIds, { write: false });
-    const existing = liveSuccessorOf(id, liveIds, successions);
+    const existing = liveSuccessorOf(sessionId, liveIds, successions);
     if (existing) {
       const heir = liveRows.find((r) => r.id === existing);
-      return { ok: true, alreadyHandedOff: true, predecessor_id: id, successor_id: existing, name: heir?.name ?? null, archived: false };
+      return { ok: true, alreadyHandedOff: true, predecessor_id: sessionId, successor_id: existing, name: heir?.name ?? null, archived: false };
     }
   }
 
-  const targetRow = row ?? liveRows?.find((r) => r.id === id) ?? null;
-  const meta = await predecessorMeta(d, id, targetRow);
-  const oldName = name ?? meta.name ?? id;
+  const meta = await predecessorMeta(d, sessionId, targetRow);
+  const oldName = name ?? meta.name ?? sessionId;
   const nextName = nextSessionName(oldName);
-  const sizeBytes = bytes ?? d.historySize?.(id) ?? 0;
-  const checkpointPath = latestCheckpoint(d.copilotHome, id);
-  const recent = d.historyPath ? tailSummary(d.historyPath(id)) : [];
-  const where = d.historyPath ? whereItLeftOff({ id, branch: meta.branch, projectRepo: meta.projectRepo }, d) : (meta.branch ? `branch ${meta.branch}` : 'unknown');
+  const sizeBytes = bytes ?? d.historySize?.(sessionId) ?? 0;
+  const checkpointPath = latestCheckpoint(d.copilotHome, sessionId);
+  const recent = d.historyPath ? tailSummary(d.historyPath(sessionId)) : [];
+  const where = d.historyPath ? whereItLeftOff({ id: sessionId, branch: meta.branch, projectRepo: meta.projectRepo }, d) : (meta.branch ? `branch ${meta.branch}` : 'unknown');
   const prompt = coldHandoffPrompt({
-    id,
+    id: sessionId,
     name: oldName,
     nextName,
     bytes: sizeBytes,
@@ -254,18 +255,18 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
   try {
     created = await createSession(d, createArgs);
   } catch (e) {
-    return { ok: false, predecessor_id: id, error: e?.message || String(e) };
+    return { ok: false, predecessor_id: sessionId, error: e?.message || String(e) };
   }
   if (!created?.ok || !created?.session_id) {
-    return { ok: false, predecessor_id: id, successor_id: created?.session_id ?? null, error: created?.error || 'could not create successor session' };
+    return { ok: false, predecessor_id: sessionId, successor_id: created?.session_id ?? null, error: created?.error || 'could not create successor session' };
   }
 
-  recordHandoffLineage(d, id, created.session_id);
+  recordHandoffLineage(d, sessionId, created.session_id);
 
   let archived = false;
   if (archive) {
     const archiveTarget = targetRow ?? {
-      id,
+      id: sessionId,
       name: oldName,
       kind: isChat ? 'chat' : 'session',
       workspaceId: meta.workspaceId,
@@ -282,7 +283,7 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
   return {
     ok: true,
     alreadyHandedOff: false,
-    predecessor_id: id,
+    predecessor_id: sessionId,
     successor_id: created.session_id,
     name: nextName,
     archived,

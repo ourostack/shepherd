@@ -276,6 +276,8 @@ export interface AppSessionRow {
   name: string;
   kind: 'workspace' | 'chat';
   workspaceId: string | null;
+  projectSessionId?: string;
+  aliases?: string[];
   workspaceType: string | null;
   projectRepo: string | null;
   branch: string | null;
@@ -311,6 +313,10 @@ export interface RetireResult {
 
 /** The app's sidebar sessions with their state (throws ShepherdError when the app is not serving). */
 export function rows(deps: Deps, now?: number): Promise<AppSessionRow[]>;
+export function rowIds(row: Pick<AppSessionRow, 'id' | 'workspaceId' | 'projectSessionId' | 'aliases'>): string[];
+export function rowMatchesId(row: Pick<AppSessionRow, 'id' | 'workspaceId' | 'projectSessionId' | 'aliases'>, value: string, opts?: { prefixMin?: number; exactOnly?: boolean }): boolean;
+export function rowsWithArchivedMeta(deps: Deps, now?: number): Promise<{ live: AppSessionRow[]; archived: Array<Pick<AppSessionRow, 'id' | 'name' | 'kind' | 'workspaceId' | 'projectSessionId' | 'aliases'> & { archived: true }> }>;
+export function lookupSessionIds(deps: Deps, value: string, opts?: { prefixMin?: number; exactOnly?: boolean }): Promise<Array<{ sessionId: string; projectSessionId: string | null; aliasId?: string | null; name: string | null; archived: boolean; matchedBy: 'project-session' | 'alias' | 'session'; exact: boolean }>>;
 /** The retire config from retire.json (SHEPHERD_RETIRE_CONFIG overrides the path). No file: { enabled: false }. */
 export function retireConfig(file?: string): { enabled: boolean; idleLanded: boolean };
 export function retireFile(env?: Record<string, string | undefined>, home?: string): string;
@@ -414,6 +420,9 @@ export interface AgentOperation {
   delivery_state?: 'accepted' | 'not_sent' | 'unknown';
   [key: string]: unknown;
 }
+export function findSession(listed: AppSessionRow[], value: string): AppSessionRow;
+export function followSession(deps: Deps | null, listed: AppSessionRow[], value: string, opts?: { archived?: Array<Pick<AppSessionRow, 'id' | 'name' | 'kind' | 'workspaceId' | 'projectSessionId' | 'aliases'>> }): { row: AppSessionRow; from?: string; note?: string };
+export function resolveSession(deps: Deps, value: string, opts?: { follow?: boolean }): Promise<{ row: AppSessionRow; listed: AppSessionRow[]; from?: string; note?: string }>;
 export function sessions(deps: Deps, opts?: { state?: 'busy' | 'idle' | 'waiting' | 'stuck' }): Promise<{ summary: Record<string, number>; sessions: Record<string, unknown>[] }>;
 export function session(deps: Deps, id: string): Promise<Record<string, unknown>>;
 export function messages(deps: Deps, id: string, count?: number): Promise<Record<string, unknown>>;
