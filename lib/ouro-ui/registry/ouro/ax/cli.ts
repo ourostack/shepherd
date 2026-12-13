@@ -208,7 +208,9 @@ async function runCli(cli: Cli, argv: readonly string[], io: CliIo, options: Run
     const result = await dispatch(cli, { ...parsed, input }, { stdin, json });
     return printResult(cli, cmd, input, result, json, io, voice, options.env ?? processEnv());
   } catch (e) {
-    const shape: AxErrorShape = isAxError(e) ? e.shape : { code: "error", exit: cli.exits.code("error"), thing: cli.name, problem: e instanceof Error ? e.message : String(e), fix: null };
+    // An error the tool did not expect has no fix of its own; a tool with a feedback command (ax-feedback-command) names it.
+    const feedback = cli.commands.some((c) => c.name === "feedback") ? `${cli.name} feedback "<what you were doing when it failed>"` : null;
+    const shape: AxErrorShape = isAxError(e) ? e.shape : { code: "error", exit: cli.exits.code("error"), thing: cli.name, problem: e instanceof Error ? e.message : String(e), fix: feedback };
     // A message that is already a whole `<tool>: ...` line (a failure the tool's own code built) is printed as it is, not prefixed again.
     const whole = !isAxError(e) && e instanceof Error && /^[a-z][a-z0-9-]*: /.test(e.message);
     io.stderr.write(`${whole ? shape.problem.replace(/\s*[\r\n]+\s*/g, " ") : errorLine(cli.name, shape)}\n`);
