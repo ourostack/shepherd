@@ -14,7 +14,7 @@ import { outcome } from '../lib/ouro-ui/registry/ouro/ax/outcome.ts';
 import { ShepherdError, deps, inboxConfig, inboxFile, inboxStatus, pollInboxes, renderInbox, planWakes, quotaConfig, quotaRead, quotaStatus, quotaTick, readWakeDecisions, readWakeStates, rows, restoreHistory, runWakeRunners, runnerDeps, sidebarConfig, sidebarFile, sidebarTidy, renderSidebar, snapshot, stateDir, stuckPlan, stuckResumeConfig, stuckResumeFile, trustAll, trustConfig, trustFile, untrusted, wakeStatusLines, wakesConfig, wakesFile } from './index.mjs';
 import { judge as judgeResponsiveness, readReadings as readResponsiveness, render as renderResponsiveness, sample as sampleResponsiveness } from './responsiveness.mjs';
 import { renderRetire, retireConfig, retireDeps, retireFile, watchRetire } from './retire.mjs';
-import { counts, healthDeps, pass, readWatch, renderWatch } from './health-watch.mjs';
+import { healthDeps, pass, renderWatch, watchStatus } from './health-watch.mjs';
 import * as signin from './signin.mjs';
 import { install, installCli, renderCliInstall } from './install.mjs';
 import { blockCloud, clearCloud, place, renderPlace, renderReport, report } from './place.mjs';
@@ -113,7 +113,7 @@ export const COMMANDS = [
       status: { type: 'boolean', description: 'what the health watch is following: healthy, waiting, asked again, broken' },
       every: { type: 'number', min: 1, placeholder: '<seconds>', description: 'stay resident: each pass runs the health watch, then the quota balancer, the sidebar tidy, and the retire, wake, stuck-resume and trust duties (each only when its config enables it)' },
     },
-    output: 'with a session: a wait (wait/1); --status: { watch, counts }; a pass: { action, counts }',
+    output: 'with a session: a wait (wait/1); --status: { watch, last_pass, counts, signin? }; a pass: { action, counts }',
     exit: () => 'ok',
     text: (r, input) => (r === null ? '' : isWait(r) ? waitText(r) : r.watch !== undefined ? renderWatch(r) : !input.quiet && r.action === 'none' ? 'health watch: nothing to follow yet' : ''),
     async run(input) {
@@ -124,8 +124,7 @@ export const COMMANDS = [
       }
       if (input.every !== undefined && input.status) throw usage('watch', '--every and --status cannot be used together', 'shepherd watch --status');
       if (input.status) {
-        const r = readWatch(stateDir());
-        return { ...r, counts: r.watch ? counts(r.watch) : null };
+        return watchStatus(stateDir());
       }
       if (input.every !== undefined) {
         if (!Number.isInteger(input.every)) throw usage('watch', '--every takes whole seconds, 1 or more', 'shepherd watch --every 60');
@@ -342,7 +341,7 @@ export const COMMANDS = [
         : i.housesitter?.status === 'failed'
           ? `  [housesitter failed: ${i.housesitter.error}; queued for morning]`
           : '');
-      const show = (i) => `${i.id}  ${i.what}: ${i.why}  (resume: ${i.resume})${i.for ? `  [for ${i.for}]` : ''}${hsTag(i)}`;
+      const show = (i) => `${i.id}  ${i.what}: ${i.why}  (resume: ${i.resume})${i.for ? `  [for ${i.for}]` : ''}${i.staleEvidence ? '  [stale evidence: older than a day]' : ''}${hsTag(i)}`;
       if (id === 'queue') {
         const queued = signin.queue(d, { ...input, forWhom: input.for, evidence: { command: input['evidence-command'], output: input['evidence-output'], at: input['evidence-at'] } });
         const cfg = signin.signinConfig();
@@ -371,7 +370,7 @@ export const COMMANDS = [
         const open = signin.list(d);
         const parts = signin.split(signin.forMorning(open), cfg);
         const routed = open.filter((i) => !i.for && signin.routedToHousesitter(i));
-        const message = signin.batchMessage(parts.work);
+        const message = signin.batchMessage(parts.work, { now: d.now() });
         const personal = cfg.personal ? { to: cfg.personal.card, items: parts.personal, message: signin.personalMessage(parts.personal, { owner: cfg.personal.owner, now: d.now() }) } : null;
         const housesitter = cfg.housesitter || routed.length ? { as: cfg.housesitter?.as ?? signin.DEFAULT_HOUSESITTER_AS, items: routed } : null;
         const batchText = [personal?.message && `To ${cfg.personal.name} (${personal.to}):\n${personal.message}`, message && (personal ? `To the session:\n${message}` : message)].filter(Boolean).join('\n\n');
@@ -384,13 +383,16 @@ export const COMMANDS = [
         if (id === 'status') {
           const item = signin.status(d, input.id);
           if (!item) throw usage('signin', `no item ${input.id}`, 'shepherd signin list');
-          if (item.dropped) return withText({ ...item, state: 'dropped' }, `dropped, never sent: ${item.reason}`);
+          if (item.dropped) return withText({ ...item, state: 'dropped' }, item.sent || item.sentAt ? `dropped (${item.sentAt ? `sent ${item.sentAt}` : 'sent'}): ${item.reason}` : `dropped, never sent: ${item.reason}`);
           const state = item.doneAt ? 'done' : 'open';
+          const staleNote = item.staleEvidence ? '; stale evidence: older than a day' : '';
           const text = item.doneAt ? 'done' : signin.routedToHousesitter(item)
-            ? `open (routed to housesitter at ${item.housesitter.sentAt}${item.housesitter.messageId ? `, message ${item.housesitter.messageId}` : ''})`
+            ? `open (routed to housesitter at ${item.housesitter.sentAt}${item.housesitter.messageId ? `, message ${item.housesitter.messageId}` : ''}${staleNote})`
             : item.housesitter?.status === 'failed'
-              ? `open (housesitter failed: ${item.housesitter.error}; queued for the morning)`
-              : 'open';
+              ? `open (housesitter failed: ${item.housesitter.error}; queued for the morning${staleNote})`
+              : item.staleEvidence
+                ? 'open (stale evidence: older than a day)'
+                : 'open';
           return withText({ ...item, state }, text);
         }
         if (id === 'withdraw') {
@@ -402,7 +404,7 @@ export const COMMANDS = [
       }
       const items = signin.list(d);
       const gone = signin.dropped(d);
-      const goneText = gone.length ? `\nDropped, never sent: ${gone.map((g) => `${g.id} (${g.reason})`).join('; ')}` : '';
+      const goneText = gone.length ? `\nDropped: ${gone.map((g) => `${g.id} (${g.sentAt ? `sent ${g.sentAt}; ` : g.sent ? 'sent; ' : 'never sent; '}${g.reason})`).join('; ')}` : '';
       return withText({ items, dropped: gone }, (items.length ? items.map(show).join('\n') : 'nothing is queued for the morning') + goneText);
     },
   }),

@@ -12,7 +12,7 @@ import { runDueWakes, wakesConfig } from './wakes.mjs';
 import { resumeStuck, stuckResumeConfig } from './stuck-resume.mjs';
 import { trustAll, trustConfig } from './trust.mjs';
 import { inboxConfig, pollInboxes } from './inbox.mjs';
-import { morning as signinMorning, routeHousesitter, signinConfig } from './signin.mjs';
+import { morning as signinMorning, routeHousesitter, signinConfig, undeliveredMorning } from './signin.mjs';
 import { listenPrompts } from './prompts.mjs';
 import { approveStalePlans } from './plan-backstop.mjs';
 import { sample as sampleResponsiveness } from './responsiveness.mjs';
@@ -167,7 +167,8 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
           if (!quiet && hs.routed.length) say(`morning sign-ins: ${hs.routed.length} item(s) routed to housesitter`);
         }
         const r = await signinMorning(d, cfg);
-        if (r.error) log(`shepherd: morning sign-ins: ${r.error}`);
+        const overdue = r.error ? undeliveredMorning(d, cfg) : null;
+        if (r.error) log(`shepherd: morning sign-ins: ${r.error}${overdue ? ` (undelivered for ${overdue.undeliveredMinutes}m; watch --status reports broken)` : ''}`);
         if (r.personal === 'sent' && r.personalError) log(`shepherd: morning sign-ins: personal items ${r.personalError}`);
         if (r.personal === 'fallback') log(`shepherd: morning sign-ins: the personal agent was unreachable (${r.personalError}), so its items went to the session`);
         if (!quiet && r.sent) say(`morning sign-ins: ${r.count} item(s) sent${r.personal === 'sent' ? ', personal ones to the personal agent' : ' as one message'}`);
