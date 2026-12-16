@@ -276,6 +276,25 @@ test('create applies defaults from create.json (falling back to settings.json) w
   });
 });
 
+test('require_model stops a missing handoff model before creation and keeps explicit models despite app defaults', async () => {
+  await withCopilot({ projects: [{ id: 'proj-1', name: 'Example' }] }, async ({ d, app, home, root }) => {
+    fs.writeFileSync(path.join(root, 'create.json'), JSON.stringify({ require_model: true }));
+    fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ model: 'other-model', effortLevel: 'high', contextTier: 'long_context' }));
+    await assert.rejects(create(d, { session_kind: 'chat' }), { code: 'missing-model' });
+    assert.equal(app.received.length, 0);
+
+    for (const model of ['caller-one', 'caller-two', 'auto', 'claude-sonnet-5.5']) {
+      app.received.length = 0;
+      await create(d, { project_id: 'proj-1', kickoff: { model } });
+      assert.equal(app.received.find((m) => m.type === 'create_worktree_workspace').kickoff_model, model);
+      const open = app.received.find((m) => m.type === 'create_session');
+      assert.equal(open.model, model);
+      assert.equal(open.reasoning_effort, undefined);
+      assert.equal(open.context_tier, undefined);
+    }
+  });
+});
+
 test('create rewrites claude-sonnet-*, auto, and configured blocked_models to the create.json preferred model unless explicitly allowed', async () => {
   const projects = [{ id: 'proj-1', name: 'Shepherd' }];
   await withCopilot({ workspaces: sidebar(), projects }, async ({ d, app, root }) => {

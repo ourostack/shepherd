@@ -555,7 +555,7 @@ async function projectTarget(d, value) {
 }
 
 // Default model settings for `shepherd create`: ~/.config/shepherd/create.json (or SHEPHERD_CREATE_CONFIG), falling back to
-// <copilotHome>/settings.json when create.json sets no model.
+// <copilotHome>/settings.json unless the caller must supply the model.
 export const createFile = (env = process.env, home = os.homedir()) => env.SHEPHERD_CREATE_CONFIG || path.join(home, '.config', 'shepherd', 'create.json');
 
 const DEFAULT_BLOCKED_MODELS = ['claude-sonnet-*', 'auto'];
@@ -580,6 +580,9 @@ function isBlockedModel(model, defaults) {
 export function createConfig(d = {}, { env = process.env, home = d.home ?? os.homedir() } = {}) {
   const file = d.createConfigFile ?? createFile(env, home);
   const raw = readJson(file, null);
+  if (raw?.require_model === true) {
+    return { require_model: true, model: null, reasoning_effort: null, context_tier: null, blocked_models: [] };
+  }
   const blocked = (v) => (Array.isArray(v) ? v.map(str).filter(Boolean) : []);
   if (isRecord(raw) && str(raw.model)) {
     return { model: str(raw.model), reasoning_effort: str(raw.reasoning_effort), context_tier: str(raw.context_tier), blocked_models: blocked(raw.blocked_models) };
@@ -606,6 +609,9 @@ export async function create(d, args) {
   const settleCreate = (reply, requestId) => (reply.request_id === requestId ? (reply.type === 'session_created' ? 'ok' : 'fail') : 'ignore');
   const defaults = createConfig(d);
   const explicitModel = str(kickoff.model);
+  if (defaults.require_model && !explicitModel) {
+    throw new ShepherdError({ code: 'missing-model', problem: 'create.json requires an explicit model', fix: 'pass the caller’s model with --model or kickoff.model, or the model the user requested' });
+  }
   const rewritten = args.allow_blocked_model !== true && isBlockedModel(explicitModel, defaults);
   const model = rewritten ? defaults.model : (explicitModel ?? defaults.model);
   // Effort and context tier belong to the model they were chosen for, so never attach them to a different caller-specified model,
