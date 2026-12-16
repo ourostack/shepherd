@@ -480,3 +480,20 @@ export function renderInbox(results: object[]): string;
 export function spend(deps: Deps, opts?: { days?: number; now?: number }): Promise<Record<string, any>>;
 export function renderSpend(report: Record<string, any>): string;
 export function tierOf(model: string): 'cheap' | 'expensive' | 'other';
+
+export const PLACE_LIMITS: { staleIntervals: number; defaultIntervalSec: number; admitFreshSec: number; pressureLevel: number; swapoutPerS: number; load5PerCore: number; blockMinutes: number; minDiskGb: number };
+export type LaptopReadinessStatus = 'ready' | 'unavailable' | 'unknown';
+export interface LaptopAdmission { at: string; ageMin: number; hold: boolean; why: string[]; pressure: number | null; swapoutPerSec: number | null; swapInsPerSec?: number; load1: number | null; load5: number | null; cores: number | null; busy?: number; source?: string }
+export interface LaptopState { ready: boolean; status: LaptopReadinessStatus; why: string; ageMin?: number; admission?: LaptopAdmission }
+export interface MiniState { pressure: number | null; swapInsPerSec: number | null; load1: number | null; cores: number; loaded: boolean; why: string }
+export interface CloudState { blocked: boolean; until?: number; minutesLeft?: number }
+export interface PlaceResult { place: 'cloud' | 'mini' | 'laptop'; why: string; repo: string | null; local: boolean; miniOnly: boolean; mini: MiniState; laptop: LaptopState; cloud: CloudState; start?: { route: string; hub: string | null; command: string } }
+export function miniState(reading?: { pressure?: number | null; swapInsPerSec?: number | null; load1?: number | null; cores?: number }): MiniState;
+export function laptopState(beat: Record<string, any> | null | undefined, now: number, opts?: { admit?: Record<string, any> | null; admitFreshSec?: number }): LaptopState;
+export function laptopAdmit(deps: Pick<Deps, 'state'> & Partial<Pick<Deps, 'now'>>): Promise<Record<string, any> | null>;
+export function decidePlace(input: { local?: boolean; miniOnly?: boolean; mini: MiniState; laptop: LaptopState; cloud: CloudState }): { place: 'cloud' | 'mini' | 'laptop'; why: string };
+export function cloudBlocks(deps: Pick<Deps, 'state' | 'now'>, now?: number): { until: number; repo: string | null }[];
+export function blockCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null; minutes?: number }): { until: number; repo: string | null };
+export function clearCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null }): { until: number; repo: string | null }[];
+export function place(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null; local?: boolean; miniOnly?: boolean }, probes?: { stress: () => Promise<Record<string, any>>; laptop: () => Promise<Record<string, any> | null>; laptopAdmit?: () => Promise<Record<string, any> | null> }): Promise<PlaceResult>;
+export function placeReport(deps: Pick<Deps, 'sql' | 'historyPath' | 'state' | 'now'>, opts?: { days?: number }): Promise<Record<string, any>>;
