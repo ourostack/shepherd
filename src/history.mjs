@@ -48,9 +48,9 @@ export function derivedFromHistory(d, id, now, kind, derive, valid = null) {
 const MAX_LINE_BYTES = 8 * 1024 * 1024;
 
 // The complete lines of a file from byte `from` on, about `maxBytes` of them at most (the line that crosses it is read
-// whole), and the byte offset they end at. A line over MAX_LINE_BYTES is cut short and its rest is skipped. Missing file:
+// whole), and the byte offset they end at. A line over MAX_LINE_BYTES invokes onSkip and is cut short. Missing file:
 // no lines, offset 0.
-export function readFrom(f, from, maxBytes, chunkBytes = 256 * 1024) {
+export function readFrom(f, from, maxBytes, chunkBytes = 256 * 1024, onSkip = () => {}) {
   let fd;
   try { fd = fs.openSync(f, 'r'); } catch { return { lines: [], offset: 0 }; }
   try {
@@ -74,7 +74,7 @@ export function readFrom(f, from, maxBytes, chunkBytes = 256 * 1024) {
         if (offset - from >= maxBytes) return { lines, offset };
       }
       carry = data.subarray(start);
-      if (carry.length > MAX_LINE_BYTES) { carry = Buffer.alloc(0); offset = pos; }
+      if (carry.length > MAX_LINE_BYTES) { onSkip(); carry = Buffer.alloc(0); offset = pos; }
     }
     return { lines, offset };
   } finally { fs.closeSync(fd); }
