@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { deps } from '../src/index.mjs';
 import { send, deliver, create, RELAYED_LABEL } from '../src/operate.mjs';
-import { relayOutcome, relayArgs, sendAsPeer } from '../src/peer.mjs';
+import { relayOutcome, relayArgs, relayRequest, sendAsPeer } from '../src/peer.mjs';
 import { MAX_HISTORY_BYTES } from '../src/sessions.mjs';
 import { archive } from '../src/socket.mjs';
 import { watchRetire } from '../src/retire.mjs';
@@ -34,6 +34,8 @@ async function withRelay(relay, fn, sendReply = null) {
       if (m.type === 'send_message' && m.session_id === CHAT_SESSION && relay) {
         if (sendReply) return sendReply(m);
         const args = JSON.parse(m.prompt.split('\n').at(-1));
+        append({ type: 'user.message', data: { content: m.prompt } });
+        append({ type: 'assistant.turn_start', data: {} });
         append({ type: 'tool.execution_start', data: { toolCallId: 't1', toolName: 'send_session_message', arguments: relay === 'altered' ? { ...args, message: 'other' } : args } });
         if (relay !== 'altered') append({ type: 'tool.execution_complete', data: { toolCallId: 't1', success: relay !== 'refused', error: relay === 'refused' ? { message: 'session is archived' } : undefined } });
       }
@@ -48,11 +50,11 @@ test('a message to a session is relayed as a peer message from Ouroboros, with p
   await withRelay('ok', async ({ d, app }) => {
     d.state && fs.mkdirSync(d.state, { recursive: true });
     fs.writeFileSync(path.join(d.state, 'identity.json'), JSON.stringify({ session_id: CHAT_SESSION }));
-    const r = await send(d, { session_id: TARGET, message: 'Look in ~/Library/Caches/shepherd and ~/Library/Logs' });
+    const r = await send(d, { session_id: TARGET, message: 'It\u2019s ready in ~/Library/Caches/shepherd and ~/Library/Logs' });
     assert.equal(r.ok, true, r.error);
     assert.equal(r.from, 'Ouroboros');
     assert.equal(r.from_session_id, CHAT_SESSION);
-    assert.equal(r.message, 'Look in `~/Library/Caches/shepherd` and `~/Library/Logs`');
+    assert.equal(r.message, 'It\u2019s ready in `~/Library/Caches/shepherd` and `~/Library/Logs`');
     const toTarget = app.received.filter((m) => m.type === 'send_message' && m.session_id === TARGET);
     assert.equal(toTarget.length, 0, 'nothing goes to the session as a user prompt');
     assert.equal(app.received.filter((m) => m.type === 'send_message' && m.session_id === CHAT_SESSION).length, 1);
@@ -145,12 +147,18 @@ async function withPeer(fn) {
   const start = (toolCallId, args = { session_id: TARGET, message: 'hello' }) => append('tool.execution_start', { toolCallId, toolName: 'send_session_message', arguments: args });
   const end = (toolCallId, result) => append('tool.execution_complete', { toolCallId, success: true, ...(result ? { result } : {}) });
   let sends = 0;
+  let performSend = async () => { sends += 1; return { ok: true }; };
   const operations = {
     rows: async () => [target, { id: CHAT_SESSION, name: 'Ouroboros', state: 'idle' }],
     create: async () => { throw new Error('must not replace the identity'); },
-    deliver: async () => { sends += 1; return { ok: true }; },
+    deliver: async (_d, _id, prompt) => {
+      append('user.message', { content: prompt });
+      append('assistant.turn_start', {});
+      return performSend();
+    },
   };
-  try { await fn({ d, file, append, start, end, operations, sends: () => sends }); }
+  const onSend = (fn) => { performSend = fn; };
+  try { await fn({ d, file, append, start, end, operations, onSend, sends: () => sends }); }
   finally { fs.rmSync(root, { recursive: true, force: true }); }
 }
 
@@ -167,13 +175,13 @@ test('an old identical receipt cannot confirm a new send within the old two-seco
 });
 
 test('a receipt survives more than one tail window after a large existing history', async () => {
-  await withPeer(async ({ d, file, append, start, end, operations }) => {
+  await withPeer(async ({ d, file, append, start, end, operations, onSend }) => {
     fs.truncateSync(file, 331 * 1024 * 1024);
     fs.appendFileSync(file, '\n');
-    operations.deliver = async () => {
+    onSend(async () => {
       start('new');
       return { ok: true };
-    };
+    });
     const sleep = d.sleep;
     d.sleep = async (ms) => {
       append('assistant.message', { content: 'x'.repeat(5 * 1024 * 1024) });
@@ -187,11 +195,11 @@ test('a receipt survives more than one tail window after a large existing histor
 });
 
 test('a partially appended event yields so the writer can finish its receipt', async () => {
-  await withPeer(async ({ d, file, end, operations }) => {
+  await withPeer(async ({ d, file, end, operations, onSend }) => {
     d.now = () => Date.now();
     d.relayWaitMs = 100;
     const line = JSON.stringify({ type: 'tool.execution_start', timestamp: new Date().toISOString(), data: { toolCallId: 'partial', toolName: 'send_session_message', arguments: { session_id: TARGET, message: 'hello' } } });
-    operations.deliver = async () => { fs.appendFileSync(file, line.slice(0, 40)); return { ok: true }; };
+    onSend(async () => { fs.appendFileSync(file, line.slice(0, 40)); return { ok: true }; });
     let sleeps = 0;
     d.sleep = async () => {
       sleeps += 1;
@@ -211,8 +219,8 @@ test('a tool transport success containing a refused send is not a delivery recei
     { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'target is archived' }) }] },
     { structuredContent: { ok: false, error: 'target is archived' } },
   ]) {
-    await withPeer(async ({ d, start, end, operations }) => {
-      operations.deliver = async () => { start('new'); end('new', result); return { ok: true }; };
+    await withPeer(async ({ d, start, end, operations, onSend }) => {
+      onSend(async () => { start('new'); end('new', result); return { ok: true }; });
       const r = await sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
       assert.equal(r.ok, false);
       assert.equal(r.delivery_state, 'unknown');
@@ -248,20 +256,20 @@ test('a second process cannot dispatch through a relay with an unresolved reques
 });
 
 test('concurrent sends cannot share a receipt, and a confirmed receipt releases the relay', async () => {
-  await withPeer(async ({ d, operations, start, end }) => {
+  await withPeer(async ({ d, operations, start, end, onSend }) => {
     let unblock;
     let dispatched;
     const entered = new Promise((resolve) => { dispatched = resolve; });
     const release = new Promise((resolve) => { unblock = resolve; });
     let calls = 0;
-    operations.deliver = async () => {
+    onSend(async () => {
       calls += 1;
       dispatched();
       await release;
       start(`call-${calls}`);
       end(`call-${calls}`);
       return { ok: true };
-    };
+    });
     const first = sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
     await entered;
     const second = await sendAsPeer({ ...d }, TARGET, 'hello', 'immediate', operations);
@@ -345,35 +353,80 @@ test('the identity chat is never archived, and the retire watch leaves it out', 
   });
 });
 
-test('an unresolved request settles itself once its call ends or the relay shut down before it arrived', async () => {
-  for (const how of ['sent', 'refused', 'shutdown']) {
-    await withPeer(async ({ d, start, end, append, operations, sends }) => {
-      const first = await sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
-      assert.equal(first.delivery_state, 'unknown');
-      if (how === 'shutdown') append('session.shutdown', {});
-      else {
-        start('late');
-        if (how === 'sent') end('late');
-        else append('tool.execution_complete', { toolCallId: 'late', success: false, error: { message: 'session is archived' } });
-      }
-      let n = 0;
-      operations.deliver = async () => { n += 1; start(`next-${n}`); end(`next-${n}`); return { ok: true }; };
-      const next = await sendAsPeer({ ...d }, TARGET, 'hello', 'immediate', operations);
-      assert.equal(next.ok, true, `${how}: ${next.error}`);
-      assert.equal(sends(), 1);
-      assert.equal(n, 1);
-    });
-  }
+test('a late exact receipt lets a different request proceed without replaying the original', async () => {
+  await withPeer(async ({ d, start, end, operations, onSend, sends }) => {
+    const first = await sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
+    assert.equal(first.delivery_state, 'unknown');
+    start('late');
+    end('late');
+    let n = 0;
+    onSend(async () => { n += 1; start(`next-${n}`, { session_id: TARGET, message: 'next' }); end(`next-${n}`); return { ok: true }; });
+    const next = await sendAsPeer({ ...d }, TARGET, 'next', 'immediate', operations);
+    assert.equal(next.ok, true, next.error);
+    assert.equal(sends(), 1);
+    assert.equal(n, 1);
+  });
 });
 
-test('a request that reached the relay before it shut down, or is still running, stays unresolved', async () => {
-  for (const how of ['arrived', 'running']) {
+test('relay tool JSON preserves Unicode punctuation, line breaks and literal escapes', () => {
+  const args = { session_id: TARGET, message: 'It\u2019s ready \u{1F680}\n"quoted" \\u2019' };
+  const wire = relayRequest(args).split('\n').at(-1);
+  assert.match(wire, /\\u2019/);
+  assert.doesNotMatch(wire, /[^\x20-\x7e]/);
+  assert.deepEqual(JSON.parse(wire), args);
+});
+
+test('a late exact receipt beyond the old scan window reconciles without dispatching the same payload', async () => {
+  await withPeer(async ({ d, start, end, append, operations, sends }) => {
+    const text = 'It\u2019s ready';
+    assert.equal((await sendAsPeer(d, TARGET, text, 'immediate', operations)).delivery_state, 'unknown');
+    start('late', { session_id: TARGET, message: text });
+    for (let i = 0; i < 9; i++) append('assistant.message', { content: 'x'.repeat(1024 * 1024) });
+    end('late');
+    const result = await sendAsPeer({ ...d }, TARGET, text, 'immediate', operations);
+    assert.equal(result.delivery_state, 'accepted');
+    assert.equal((await sendAsPeer({ ...d }, TARGET, text, 'immediate', operations)).delivery_state, 'accepted');
+    assert.equal(sends(), 1);
+  });
+});
+
+test('an altered successful tool call never clears the guard, even when the relay stops', async () => {
+  await withPeer(async ({ d, start, end, operations, sends }) => {
+    await sendAsPeer(d, TARGET, 'It\u2019s ready', 'immediate', operations);
+    start('altered', { session_id: TARGET, message: "It's ready" });
+    end('altered');
+    const now = d.now;
+    d.now = () => now() + 11 * 60_000;
+    operations.rows = async () => [target, { id: CHAT_SESSION, state: 'idle', isRunning: false }];
+    const result = await sendAsPeer({ ...d }, TARGET, 'another message', 'immediate', operations);
+    assert.equal(result.delivery_state, 'not_sent');
+    assert.equal(sends(), 1);
+  });
+});
+
+test('a receipt from replaced history does not clear an unresolved request', async () => {
+  await withPeer(async ({ d, file, start, end, operations, sends }) => {
+    await sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
+    fs.renameSync(file, `${file}.previous`);
+    start('other-history');
+    end('other-history');
+    const result = await sendAsPeer({ ...d }, TARGET, 'hello', 'immediate', operations);
+    assert.equal(result.delivery_state, 'not_sent');
+    assert.equal(sends(), 1);
+  });
+});
+
+test('an arrived, running or failed request without acceptance stays unresolved', async () => {
+  for (const how of ['arrived', 'running', 'failed']) {
     await withPeer(async ({ d, start, append, operations, sends }) => {
       await sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
       if (how === 'arrived') {
         append('user.message', { content: 'Relay request. Call the send_session_message tool exactly once' });
         append('session.shutdown', {});
-      } else start('late');
+      } else {
+        start('late');
+        if (how === 'failed') append('tool.execution_complete', { toolCallId: 'late', success: false });
+      }
       const next = await sendAsPeer({ ...d }, TARGET, 'hello', 'immediate', operations);
       assert.equal(next.delivery_state, 'not_sent', how);
       assert.match(next.error, /unresolved/);
@@ -382,22 +435,29 @@ test('a request that reached the relay before it shut down, or is still running,
   }
 });
 
-test('a request that never reached a relay whose process stopped is settled after ten minutes, not before, and never while it runs', async () => {
-  for (const [how, row, wait, settles] of [['stopped', 'idle', 11, true], ['too soon', 'idle', 5, false], ['running', 'working', 11, false]]) {
-    await withPeer(async ({ d, start, end, append, operations, sends }) => {
-      const first = await sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
-      assert.equal(first.delivery_state, 'unknown');
-      append('session.resume', {});
-      const base = d.now();
-      d.now = () => base + wait * 60_000;
-      // The shape rows() really gives (src/rows.mjs): isRunning, and state 'working' during a turn.
-      operations.rows = async () => [target, { id: CHAT_SESSION, name: 'Ouroboros', kind: 'workspace', state: row, isRunning: row === 'working' }];
-      let n = 0;
-      operations.deliver = async () => { n += 1; start(`next-${n}`); end(`next-${n}`); return { ok: true }; };
-      const next = await sendAsPeer({ ...d }, TARGET, 'hello', 'immediate', operations);
-      assert.equal(next.ok, settles, `${how}: ${next.error}`);
-      assert.equal(n, settles ? 1 : 0, how);
-      assert.equal(sends(), 1);
-    });
-  }
+test('shutdown and idle time do not confirm cancellation of a queued relay prompt', async () => {
+  await withPeer(async ({ d, append, operations }) => {
+    let dispatches = 0;
+    operations.deliver = async () => { dispatches += 1; return { ok: true }; };
+    assert.equal((await sendAsPeer(d, TARGET, 'hello', 'immediate', operations)).delivery_state, 'unknown');
+    append('session.shutdown', {});
+    const now = d.now;
+    d.now = () => now() + 11 * 60_000;
+    operations.rows = async () => [target, { id: CHAT_SESSION, state: 'idle', isRunning: false }];
+    assert.equal((await sendAsPeer({ ...d }, TARGET, 'hello', 'immediate', operations)).delivery_state, 'not_sent');
+    assert.equal(dispatches, 1);
+  });
+});
+
+test('an identical tool call in an unrelated turn does not confirm the relay', async () => {
+  await withPeer(async ({ d, start, end, append, operations, sends }) => {
+    await sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
+    append('assistant.turn_end', {});
+    append('user.message', { content: 'An unrelated prompt' });
+    append('assistant.turn_start', {});
+    start('unrelated');
+    end('unrelated');
+    assert.equal((await sendAsPeer({ ...d }, TARGET, 'hello', 'immediate', operations)).delivery_state, 'not_sent');
+    assert.equal(sends(), 1);
+  });
 });
