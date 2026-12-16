@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ShepherdError } from './error.mjs';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
-import { allSuccessions, claimants, liveSuccessorOf, mergeSuccessions, refreshSuccessions, succeedsAny } from './handoff.mjs';
+import { allSuccessions, claimants, liveRivalClaimants, liveSuccessorOf, mergeSuccessions, refreshSuccessions, succeedsAny } from './handoff.mjs';
 import { messagesIn, readTail, TAIL_BYTES } from './history.mjs';
 import { restoreHistory } from './compress.mjs';
 import { addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, readProbes, removeProbe } from './store.mjs';
@@ -245,9 +245,31 @@ export function resolveRoleSession(d, listed, role, { write = false } = {}) {
     try { successions = allSuccessions(d, liveIds, { write }); } catch { successions = {}; }
   }
 
+  const liveSet = new Set(liveIds);
+  const ambiguousSuccessorOf = (startId) => {
+    let cur = startId;
+    const seen = new Set([cur]);
+    while (true) {
+      const next = claimants(cur, successions).filter((c) => liveSet.has(c.id) || liveRivalClaimants(cur, '', liveSet, successions).includes(c.id));
+      const liveBranches = [...new Set(next.map((c) => c.id))];
+      if (liveBranches.length > 1) return { from: cur, claimants: liveBranches };
+      if (liveBranches.length === 0 || seen.has(liveBranches[0])) return null;
+      seen.add(liveBranches[0]);
+      cur = liveBranches[0];
+    }
+  };
+
   const followCandidates = (candidates) => {
     const resolved = new Map();
     for (const candidate of candidates) {
+      const conflict = ambiguousSuccessorOf(candidate.id);
+      if (conflict) {
+        const names = conflict.claimants.map((id) => {
+          const r = byId.get(id);
+          return r ? `"${r.name}" (${id.slice(0, 8)})` : id.slice(0, 8);
+        }).join(', ');
+        return { ambiguous: `role "${rawRole}" is ambiguous: predecessor ${conflict.from.slice(0, 8)} has ${conflict.claimants.length} rival live successors (${names})` };
+      }
       const end = liveSuccessorOf(candidate.id, liveIds, successions);
       if (end && byId.has(end)) {
         const target = byId.get(end);
@@ -266,17 +288,21 @@ export function resolveRoleSession(d, listed, role, { write = false } = {}) {
       }
     }
     const ids = new Set(resolved.keys());
-    return [...resolved.values()].filter((entry) => {
-      for (const otherId of ids) {
-        if (otherId === entry.row.id) continue;
-        if (succeedsAny(otherId, new Set([entry.row.id]), successions)) return false;
-      }
-      return true;
-    });
+    return {
+      survivors: [...resolved.values()].filter((entry) => {
+        for (const otherId of ids) {
+          if (otherId === entry.row.id) continue;
+          if (succeedsAny(otherId, new Set([entry.row.id]), successions)) return false;
+        }
+        return true;
+      }),
+    };
   };
 
   const family = all.filter((r) => roleGeneration(normalizeRole(r.name), wanted) !== null);
-  const familySurvivors = followCandidates(family);
+  const familyResult = followCandidates(family);
+  if (familyResult.ambiguous) return { ok: false, code: 'ambiguous-role', reason: familyResult.ambiguous };
+  const familySurvivors = familyResult.survivors;
   if (familySurvivors.length === 1) {
     const hit = familySurvivors[0];
     return { ok: true, row: hit.row, ...(hit.from ? { from: hit.from, note: hit.note } : {}) };
@@ -293,7 +319,9 @@ export function resolveRoleSession(d, listed, role, { write = false } = {}) {
   }
 
   const delimited = all.filter((r) => isDelimitedRoleMatch(normalizeRole(r.name), wanted));
-  const delimitedSurvivors = followCandidates(delimited);
+  const delimitedResult = followCandidates(delimited);
+  if (delimitedResult.ambiguous) return { ok: false, code: 'ambiguous-role', reason: delimitedResult.ambiguous };
+  const delimitedSurvivors = delimitedResult.survivors;
   if (delimitedSurvivors.length === 1) {
     const hit = delimitedSurvivors[0];
     return { ok: true, row: hit.row, ...(hit.from ? { from: hit.from, note: hit.note } : {}) };
