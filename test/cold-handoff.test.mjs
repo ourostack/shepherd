@@ -109,6 +109,25 @@ test('coldHandoff creates a Succeeds successor with checkpoint + automations, re
   fs.rmSync(home, { recursive: true, force: true });
 });
 
+test('coldHandoff keeps the predecessor model even when ordinary new sessions would rewrite it', async (t) => {
+  const home = tmp('cold-model-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const createConfigFile = path.join(home, 'create.json');
+  fs.writeFileSync(createConfigFile, JSON.stringify({ model: 'other-model', blocked_models: ['old-*'], reasoning_effort: 'low' }));
+  for (const model of ['old-model', 'auto', 'claude-sonnet-5.5']) {
+    const requests = [];
+    const d = {
+      ...testDeps(home), createConfigFile,
+      sql: async (q) => q.includes('FROM sessions s') ? [{ id: OLD, session_type: 'general_chat', model, reasoning_effort: 'high' }] : [],
+      exchange: async (frames) => { requests.push(...frames); return []; },
+    };
+    await coldHandoff(d, OLD, { listed: [], archive: false });
+    const request = requests.find((m) => m.type === 'create_session');
+    assert.equal(request.model, model);
+    assert.equal(request.reasoning_effort, 'high');
+  }
+});
+
 test('coldHandoff is idempotent when a live successor already exists, and does not archive if creation fails', async () => {
   const home = tmp('cold-idem-');
   sessionHistory(home, NEXT, `Succeeds: ${OLD}\n\nCarry on.`, { turned: true });

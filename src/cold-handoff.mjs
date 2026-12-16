@@ -240,6 +240,8 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
     }),
     name: nextName,
     as_user: true,
+    // Continuing an existing job must not rewrite its model to a new-session preference.
+    allow_blocked_model: Boolean(meta.model),
     kickoff: {
       prompt,
       mode: meta.mode || 'autopilot',
