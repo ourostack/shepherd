@@ -54,9 +54,14 @@ export function relayOutcome(lines, args, since, calls = new Map(), request = nu
     if (!isRecord(e) || e.agentId !== undefined) continue;
     const data = e.data;
     if (request) {
-      if (e.type === 'user.message') request.phase = data?.content === request.prompt ? 'submitted' : null;
+      if (e.type === 'user.message') {
+        if (data?.content === request.prompt) request.phase = 'submitted';
+        else if (request.phase !== 'running') request.phase = null;
+      }
       if (e.type === 'assistant.turn_start' && request.phase === 'submitted') request.phase = 'running';
-      if (['assistant.turn_end', 'session.shutdown', 'session.resume', 'session.start'].includes(e.type)) request.phase = null;
+      // A prompt queued mid-turn is recorded before the earlier turn ends; only its own turn's end closes it.
+      if (e.type === 'assistant.turn_end' && request.phase === 'running') request.phase = null;
+      if (['session.shutdown', 'session.resume', 'session.start'].includes(e.type)) request.phase = null;
     }
     if (e.type === 'tool.execution_start' && data?.toolName === TOOL && typeof data.toolCallId === 'string'
       && (!request || request.phase === 'running') && Date.parse(e.timestamp) >= since && same(data.arguments, args)) calls.set(data.toolCallId, null);
@@ -89,6 +94,27 @@ function toolFailure(result) {
 }
 
 const SETTLE_SCAN_BYTES = 8 * 1024 * 1024;
+
+// The recovery lock names its process. A lock whose process is gone is abandoned and may be taken; anything else stays held.
+function claimRecovery(lock) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const fd = fs.openSync(lock, 'wx', 0o600);
+      fs.writeSync(fd, String(process.pid));
+      return fd;
+    } catch (error) {
+      if (error.code !== 'EEXIST' || attempt > 0) throw error;
+      const owner = Number(fs.readFileSync(lock, 'utf8'));
+      if (!Number.isSafeInteger(owner) || owner <= 0 || owner === process.pid) throw error;
+      if (processAlive(owner)) throw error;
+      fs.unlinkSync(lock);
+    }
+  }
+}
+
+function processAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
+}
 
 function recoveredOutcome(d, relayId, previous) {
   if (!Number.isSafeInteger(previous.offset) || previous.offset < 0 || !isRecord(previous.args) || typeof previous.requestId !== 'string') return 'pending';
@@ -132,7 +158,7 @@ export async function sendAsPeer(d, id, message, mode, { rows, create, deliver }
   try {
     fs.mkdirSync(path.dirname(pending), { recursive: true });
     // Serialize retiring a recovered guard with claiming the next request.
-    const recoveryFd = fs.openSync(recovery, 'wx', 0o600);
+    const recoveryFd = claimRecovery(recovery);
     try {
       try {
         fd = fs.openSync(pending, 'wx', 0o600);

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { deps } from '../src/index.mjs';
 import { send, deliver, create, RELAYED_LABEL } from '../src/operate.mjs';
 import { relayOutcome, relayArgs, relayRequest, sendAsPeer } from '../src/peer.mjs';
@@ -449,6 +450,52 @@ test('shutdown and idle time do not confirm cancellation of a queued relay promp
   });
 });
 
+test('a relay prompt queued behind a running turn is confirmed by its own later turn', async () => {
+  for (const path of ['live', 'recovered']) {
+    await withPeer(async ({ d, start, end, append, operations, sends }) => {
+      append('user.message', { content: 'An earlier prompt' });
+      append('assistant.turn_start', {});
+      operations.deliver = async (_d, _id, prompt) => { append('user.message', { content: prompt }); return { ok: true }; };
+      const ownTurn = () => {
+        append('assistant.turn_end', {});
+        append('assistant.turn_start', {});
+        start('queued');
+        end('queued');
+        append('assistant.turn_end', {});
+      };
+      if (path === 'live') {
+        const sleep = d.sleep;
+        let once = false;
+        d.sleep = async (ms) => { if (!once) { once = true; ownTurn(); } await sleep(ms); };
+        const r = await sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
+        assert.equal(r.delivery_state, 'accepted', r.error);
+        return;
+      }
+      assert.equal((await sendAsPeer(d, TARGET, 'hello', 'immediate', operations)).delivery_state, 'unknown');
+      ownTurn();
+      let dispatched = 0;
+      operations.deliver = async () => { dispatched += 1; return { ok: true }; };
+      const again = await sendAsPeer({ ...d }, TARGET, 'hello', 'immediate', operations);
+      assert.equal(again.delivery_state, 'accepted', again.error);
+      assert.equal(dispatched, 0, 'the original is never replayed');
+      assert.equal(sends(), 0);
+    });
+  }
+});
+
+test('an exact call in the turn that was running when the prompt was queued does not confirm it', async () => {
+  await withPeer(async ({ d, start, end, append, operations }) => {
+    append('assistant.turn_start', {});
+    operations.deliver = async (_d, _id, prompt) => { append('user.message', { content: prompt }); return { ok: true }; };
+    assert.equal((await sendAsPeer(d, TARGET, 'hello', 'immediate', operations)).delivery_state, 'unknown');
+    start('earlier');
+    end('earlier');
+    append('assistant.turn_end', {});
+    operations.deliver = async () => { throw new Error('must not dispatch'); };
+    assert.equal((await sendAsPeer({ ...d }, TARGET, 'hello', 'immediate', operations)).delivery_state, 'not_sent');
+  });
+});
+
 test('an identical tool call in an unrelated turn does not confirm the relay', async () => {
   await withPeer(async ({ d, start, end, append, operations, sends }) => {
     await sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
@@ -460,4 +507,30 @@ test('an identical tool call in an unrelated turn does not confirm the relay', a
     assert.equal((await sendAsPeer({ ...d }, TARGET, 'hello', 'immediate', operations)).delivery_state, 'not_sent');
     assert.equal(sends(), 1);
   });
+});
+
+test('another prompt queued during the relay turn does not discard its receipt', async () => {
+  await withPeer(async ({ d, start, end, append, operations, onSend }) => {
+    onSend(async () => {
+      append('user.message', { content: 'Another prompt, queued mid-turn' });
+      start('own');
+      end('own');
+      return { ok: true };
+    });
+    const r = await sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
+    assert.equal(r.delivery_state, 'accepted', r.error);
+  });
+});
+
+test('a recovery lock left by a process that died is reclaimed, and a live one still refuses', async () => {
+  const gone = spawnSync(process.execPath, ['-e', '']).pid;
+  for (const [owner, expected] of [[gone, 'accepted'], [process.ppid, 'not_sent'], ['', 'not_sent']]) {
+    await withPeer(async ({ d, start, end, operations, onSend }) => {
+      fs.writeFileSync(path.join(d.state, `relay-${CHAT_SESSION}.json.recovery`), String(owner));
+      onSend(async () => { start('own'); end('own'); return { ok: true }; });
+      const r = await sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
+      assert.equal(r.delivery_state, expected, `owner ${owner || 'unnamed'}`);
+      if (expected === 'not_sent') assert.match(r.error, /recovery lock/);
+    });
+  }
 });
