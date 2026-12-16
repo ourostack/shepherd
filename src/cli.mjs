@@ -214,7 +214,11 @@ export const COMMANDS = [
       const now = d.now();
       if (id === 'poll' && !cfg.enabled) {
         const plans = await planWakes(cfg.runners);
-        const targetOf = (w) => (w.role ? `role:${w.role}` : w.session ?? 'no session');
+        const targetOf = (w) => {
+          const base = w.role ? `role:${w.role}` : w.session ?? 'no session';
+          const cut = w.cutover?.to ?? w.cutovers?.at(-1)?.to;
+          return cut ? `${base} -> cutover ${cut.slice(0, 8)}` : base;
+        };
         return withText({ enabled: false, file, plans }, lines(`wakes are off (${file} does not say "enabled": true): nothing was sent`, plans.map((p) => (p.error ? `wake runner ${p.name}: ${p.error}` : lines(`wake runner ${p.name}: would send ${p.wakes.length} wake(s)`, p.wakes.map((w) => `  ${targetOf(w)}: ${w.message.slice(0, 80)}`))))));
       }
       const states = id === 'poll' ? await runWakeRunners(d.state, cfg.runners, runnerDeps(d, now)) : readWakeStates(d.state);

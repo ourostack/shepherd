@@ -22,7 +22,19 @@ export const readSuccessions = (d) => readJson(statePath(d, 'successions'), { se
 export function mergeSuccessions(lineage, current) {
   const merged = { ...(lineage || {}) };
   for (const [id, entry] of Object.entries(current || {})) {
-    if (entry?.predecessor || !merged[id]?.predecessor) merged[id] = entry;
+    if (entry?.predecessor) {
+      const prev = merged[id];
+      merged[id] = prev?.predecessor === entry.predecessor
+        ? {
+          ...prev,
+          ...entry,
+          ...(prev.marker || entry.marker ? { marker: entry.marker ?? prev.marker } : {}),
+          ...(prev.turned || entry.turned ? { turned: true } : {}),
+        }
+        : entry;
+    } else if (!merged[id]?.predecessor) {
+      merged[id] = entry;
+    }
   }
   return merged;
 }
@@ -105,10 +117,51 @@ export function refreshSuccessions(d, listed, { write = true } = {}) {
     writeJson(statePath(d, 'successions'), { sessions: next });
     // Lineage outlives the sidebar: a session archived after a hand-off is still how its predecessor's id finds the live end.
     const lineage = readLineage(d);
-    for (const [id, entry] of Object.entries(next)) if (entry.predecessor) lineage[id] = { predecessor: entry.predecessor, ...(entry.at ? { at: entry.at } : {}) };
+    for (const [id, entry] of Object.entries(next)) {
+      if (entry.predecessor) {
+        lineage[id] = {
+          predecessor: entry.predecessor,
+          ...(entry.marker ? { marker: entry.marker } : {}),
+          ...(entry.turned ? { turned: true } : {}),
+          ...(entry.at ? { at: entry.at } : {}),
+        };
+      }
+    }
     writeJson(statePath(d, 'lineage'), { sessions: lineage });
   }
   return next;
+}
+
+// Reads one session's history from disk for its succession claim and whether it finished its first turn, without writing state.
+export function readSessionSuccession(d, id) {
+  if (typeof d?.historyPath !== 'function') return null;
+  const ids = historyIds(d);
+  const known = (value) => {
+    const matches = ids.filter((cand) => cand.toLowerCase().startsWith(value));
+    return matches.length === 1 ? matches[0] : null;
+  };
+  let message = null;
+  let turned = false;
+  const read = readFrom(d.historyPath(id), 0, FIRST_MESSAGE_SCAN_BYTES);
+  for (const line of read.lines) {
+    let e;
+    try { e = JSON.parse(line); } catch { continue; }
+    if (!e || typeof e !== 'object' || e.agentId !== undefined) continue;
+    const data = e.data && typeof e.data === 'object' ? e.data : {};
+    if (!message && e.type === 'user.message' && typeof data.content === 'string') {
+      message = { text: data.content, ...(typeof e.timestamp === 'string' ? { at: e.timestamp } : {}) };
+    } else if (message && e.type === 'assistant.turn_end') {
+      turned = true;
+    }
+  }
+  if (!message) return null;
+  const named = namedPredecessor(message.text, id, known);
+  return {
+    predecessor: named?.predecessor ?? null,
+    ...(named?.marker ? { marker: named.marker } : {}),
+    ...(message.at ? { at: message.at } : {}),
+    ...(named?.predecessor && turned ? { turned: true } : {}),
+  };
 }
 
 // Every session that names `of` as its predecessor, newest first.
@@ -116,6 +169,118 @@ export const claimants = (of, successions) => Object.entries(successions)
   .filter(([, entry]) => entry.predecessor === of)
   .map(([id, entry]) => ({ id, at: Date.parse(String(entry.at)) || 0 }))
   .sort((a, b) => b.at - a.at);
+
+function hasLiveDescendant(id, live, successions) {
+  const seen = new Set([id]);
+  const queue = [id];
+  while (queue.length) {
+    const cur = queue.shift();
+    for (const { id: child } of claimants(cur, successions)) {
+      if (seen.has(child)) continue;
+      if (live.has(child)) return true;
+      seen.add(child);
+      queue.push(child);
+    }
+  }
+  return false;
+}
+
+// Rival claimants of `of` (other than `chosen`) that are live or lead to a live descendant.
+export function liveRivalClaimants(of, chosen, liveIds, successions) {
+  const live = liveIds instanceof Set ? liveIds : new Set(liveIds);
+  const rivals = [];
+  for (const { id } of claimants(of, successions)) {
+    if (id === chosen) continue;
+    if (live.has(id) || hasLiveDescendant(id, live, successions)) rivals.push(id);
+  }
+  return rivals;
+}
+
+// Verifies a confirmed succession chain from `from` to `to`:
+// every hop must declare a structured `Succeeds:` marker, have completed its first turn, be acyclic,
+// and have no rival live claimant (or rival branch with a live descendant).
+export function verifySuccessionChain(from, to, successions, { liveIds = [], deps = null } = {}) {
+  const live = liveIds instanceof Set ? liveIds : new Set(liveIds);
+  if (!from || !to || from === to) {
+    return { ok: false, code: 'cutover-stale', reason: 'cutover predecessor and successor resolve to the same session' };
+  }
+  const table = { ...(successions || {}) };
+  const entryOf = (id) => {
+    const existing = table[id];
+    if (existing?.predecessor && existing.turned && existing.marker) return existing;
+    if (deps && typeof deps.historyPath === 'function') {
+      const read = readSessionSuccession(deps, id);
+      if (read?.predecessor) {
+        table[id] = existing?.predecessor === read.predecessor
+          ? {
+            ...existing,
+            ...read,
+            ...(existing.marker || read.marker ? { marker: read.marker ?? existing.marker } : {}),
+            ...(existing.turned || read.turned ? { turned: true } : {}),
+          }
+          : read;
+      }
+    }
+    return table[id] ?? null;
+  };
+
+  const reverse = [to];
+  const seen = new Set([to]);
+  let cur = to;
+  while (cur !== from) {
+    const entry = entryOf(cur);
+    if (!entry?.predecessor) {
+      return { ok: false, code: 'cutover-unverified', reason: `session ${cur.slice(0, 8)} does not confirm Succeeds: for ${from.slice(0, 8)}` };
+    }
+    if (entry.marker === 'free-text') {
+      return { ok: false, code: 'cutover-unverified', reason: `session ${cur.slice(0, 8)} has only an unstructured successor mention, not a structured Succeeds: line` };
+    }
+    if (entry.turned !== true) {
+      return { ok: false, code: 'cutover-unverified', reason: `session ${cur.slice(0, 8)} has not completed its first turn yet` };
+    }
+    const prev = entry.predecessor;
+    if (seen.has(prev)) {
+      return { ok: false, code: 'cutover-cycle', reason: `succession chain between ${from.slice(0, 8)} and ${to.slice(0, 8)} contains a cycle at ${prev.slice(0, 8)}` };
+    }
+    seen.add(prev);
+    reverse.push(prev);
+    cur = prev;
+  }
+
+  const chain = reverse.reverse();
+  const backSeen = new Set([from]);
+  for (let anc = entryOf(from)?.predecessor; anc; anc = entryOf(anc)?.predecessor) {
+    if (chain.includes(anc)) {
+      return { ok: false, code: 'cutover-cycle', reason: `succession chain between ${from.slice(0, 8)} and ${to.slice(0, 8)} is cyclic at ${anc.slice(0, 8)}` };
+    }
+    if (backSeen.has(anc)) break;
+    backSeen.add(anc);
+  }
+
+  // Hydrate archived ancestors of live sessions so an archived rival branch with a live descendant is never missed.
+  if (deps && typeof deps.historyPath === 'function') {
+    const hydrateQueue = [...live];
+    const hydrated = new Set();
+    while (hydrateQueue.length) {
+      const id = hydrateQueue.shift();
+      if (hydrated.has(id)) continue;
+      hydrated.add(id);
+      const entry = entryOf(id);
+      if (entry?.predecessor && !hydrated.has(entry.predecessor)) hydrateQueue.push(entry.predecessor);
+    }
+  }
+
+  for (let i = 0; i < chain.length - 1; i += 1) {
+    const hopFrom = chain[i];
+    const hopTo = chain[i + 1];
+    const rivals = liveRivalClaimants(hopFrom, hopTo, live, table);
+    if (rivals.length > 0) {
+      const names = [hopTo, ...rivals].map((id) => id.slice(0, 8)).join(', ');
+      return { ok: false, code: 'cutover-ambiguous', reason: `predecessor ${hopFrom.slice(0, 8)} has ${rivals.length + 1} live successor claimants (${names})` };
+    }
+  }
+  return { ok: true, chain };
+}
 
 // The newest session that took over `id`'s job, following hand-offs to the live end; null when none did.
 export function successorOf(id, successions) {

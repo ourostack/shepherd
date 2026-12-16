@@ -2,18 +2,21 @@
 // command watches whatever it likes and prints one JSON value:
 //
 //   {
-//     "wakes": [{ "session"?, "role"?, "fallback"?, "fallbackRole"?, "repo"?, "seenAt"?, "message", "done"?, "replaces"? }],
+//     "wakes": [{ "name"?, "session"?, "role"?, "fallback"?, "fallbackRole"?, "cutover"?: { "from", "to", "confirmedAt", "schedule"? }, "repo"?, "seenAt"?, "message", "done"?, "replaces"? }],
 //     "decisions": [{ "repo"?, "decision", "target"?, "role"?, "session"?, "seenAt"?, "sentAt"?, "at"?, "reason"? }],
 //     "status": ["…"]
 //   }
 //
 // Each wake targets a session by id (`session`) or by stable role name (`role`, resolved to the live session at send time,
-// following hand-off chains; optional when the runner names a default). When a wake's target is stopped, archived, or missing
-// and a `fallback` (session id, role name, or `{ session?, role? }`) or `fallbackRole` is set on the wake or runner, delivery
-// falls through immediately with a notice explaining why. `done` is an argv that reports the wake's delivery: it runs after a
-// successful send (including fallback delivery), and with `--error <reason>` added after a failed one, so the command can keep
-// the wake pending until it lands. `status` lines show under `shepherd wakes`, and every wake and runner-reported decision is
-// recorded in `<state>/wake-decisions.jsonl` (bounded) with `seenAt`, `sentAt`, `delaySeconds` and `reason`.
+// following hand-off chains; optional when the runner names a default). Scheduled wakes that carry a confirmed `cutover`
+// (on the wake, or scoped in the runner's `cutovers` list) route across live non-oversize predecessors without requiring
+// archiving once Shepherd verifies the `Succeeds:` + completed-turn chain, live target health, explicit-stop preservation,
+// and unambiguous ownership; unverified, stale, ambiguous, cyclic, or stopped cutovers fail closed (`held`). When a non-cutover
+// wake's target is stopped, archived, or missing and a `fallback` (session id, role name, or `{ session?, role? }`) or `fallbackRole`
+// is set on the wake or runner, delivery falls through immediately with a notice explaining why. `done` is an argv that reports
+// the wake's delivery: it runs after a successful send (including fallback delivery), and with `--error <reason>` added after a
+// failed one, so the command can keep the wake pending until it lands. `status` lines show under `shepherd wakes`, and every wake
+// and runner-reported decision is recorded in `<state>/wake-decisions.jsonl` (bounded) with `seenAt`, `sentAt`, `delaySeconds` and `reason`.
 //
 // A wake is delivered "immediate" by default: the app admits it at the session's next turn boundary. A session that works for
 // hours in one run never goes idle, so a runner can ask for "enqueue" when a wake should never interrupt.
@@ -40,7 +43,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ShepherdError } from './error.mjs';
-import { allSuccessions, successorOf } from './handoff.mjs';
+import { allSuccessions, successorOf, verifySuccessionChain } from './handoff.mjs';
 import { sendTo } from './socket.mjs';
 import { followSession, resolveRoleSession, resolveSession } from './operate.mjs';
 import { lookupSessionIds, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
@@ -104,6 +107,33 @@ function validateTimestamp(raw, label, makeError) {
   return raw.trim();
 }
 
+function validateCutover(raw, label, makeError) {
+  if (raw === undefined) return undefined;
+  if (!isRecord(raw)) throw makeError(`${label} must be an object with { from, to, confirmedAt }`);
+  if (typeof raw.from !== 'string' || !raw.from.trim()) throw makeError(`${label}.from must be a non-empty session id`);
+  if (typeof raw.to !== 'string' || !raw.to.trim()) throw makeError(`${label}.to must be a non-empty session id`);
+  const from = raw.from.trim();
+  const to = raw.to.trim();
+  if (from.toLowerCase() === to.toLowerCase()) throw makeError(`${label}.to must differ from ${label}.from`);
+  const confirmedAt = validateTimestamp(raw.confirmedAt, `${label}.confirmedAt`, makeError);
+  if (!confirmedAt) throw makeError(`${label}.confirmedAt is required and must be a valid ISO timestamp`);
+  if (raw.schedule !== undefined && (typeof raw.schedule !== 'string' || !raw.schedule.trim())) {
+    throw makeError(`${label}.schedule must be a non-empty schedule name`);
+  }
+  return {
+    from,
+    to,
+    confirmedAt,
+    ...(raw.schedule !== undefined ? { schedule: raw.schedule.trim() } : {}),
+  };
+}
+
+function validateCutovers(raw, label, makeError) {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) throw makeError(`${label}.cutovers must be an array`);
+  return raw.map((entry, i) => validateCutover(entry, `${label}.cutovers[${i}]`, makeError));
+}
+
 function normalizeDecisionName(raw, label, makeError) {
   if (typeof raw !== 'string' || !raw.trim()) throw makeError(`${label}.decision must be a non-empty decision name`);
   const key = raw.trim().toLowerCase().replace(/\s+/g, ' ');
@@ -155,6 +185,7 @@ function runnersOf(list, file) {
     if (r.role !== undefined && (typeof r.role !== 'string' || !r.role.trim())) throw bad(`runners[${i}].role must be a non-empty role name`);
     const fallback = validateFallback(r.fallback, `runners[${i}]`, bad);
     if (r.fallbackRole !== undefined && (typeof r.fallbackRole !== 'string' || !r.fallbackRole.trim())) throw bad(`runners[${i}].fallbackRole must be a non-empty role name`);
+    const cutovers = validateCutovers(r.cutovers, `runners[${i}]`, bad);
     if (r.delivery !== undefined && r.delivery !== 'immediate' && r.delivery !== 'enqueue') throw bad(`runners[${i}].delivery must be "immediate" or "enqueue"`);
     const name = r.name.trim();
     if (names.has(name)) throw bad(`runners[${i}].name ${name} is listed twice`);
@@ -168,6 +199,7 @@ function runnersOf(list, file) {
       ...(r.role !== undefined ? { role: r.role.trim() } : {}),
       ...(fallback !== undefined ? { fallback } : {}),
       ...(r.fallbackRole !== undefined ? { fallbackRole: r.fallbackRole.trim() } : {}),
+      ...(cutovers?.length ? { cutovers } : {}),
     };
   });
 }
@@ -186,20 +218,24 @@ export function parseWakeOutput(stdout) {
   const wakes = record.wakes.map((entry, index) => {
     const wake = isRecord(entry) ? entry : {};
     if (typeof wake.message !== 'string' || !wake.message.trim()) throw new Error(`wakes[${index}] has no message`);
+    if (wake.name !== undefined && (typeof wake.name !== 'string' || !wake.name.trim())) throw new Error(`wakes[${index}].name is not a schedule name`);
     if (wake.session !== undefined && (typeof wake.session !== 'string' || !wake.session.trim())) throw new Error(`wakes[${index}].session is not a session id`);
     if (wake.role !== undefined && (typeof wake.role !== 'string' || !wake.role.trim())) throw new Error(`wakes[${index}].role is not a role name`);
     const fallback = validateFallback(wake.fallback, `wakes[${index}]`, err);
     if (wake.fallbackRole !== undefined && (typeof wake.fallbackRole !== 'string' || !wake.fallbackRole.trim())) throw new Error(`wakes[${index}].fallbackRole is not a role name`);
+    const cutover = validateCutover(wake.cutover, `wakes[${index}].cutover`, err);
     if (wake.repo !== undefined && (typeof wake.repo !== 'string' || !wake.repo.trim())) throw new Error(`wakes[${index}].repo is not a repository name`);
     const seenAt = validateTimestamp(wake.seenAt, `wakes[${index}].seenAt`, err);
     if (wake.done !== undefined && (!Array.isArray(wake.done) || wake.done.length === 0 || wake.done.some((part) => typeof part !== 'string'))) throw new Error(`wakes[${index}].done is not an argv`);
     if (wake.replaces !== undefined && (typeof wake.replaces !== 'string' || !wake.replaces.trim())) throw new Error(`wakes[${index}].replaces is not a message prefix`);
     return {
       message: wake.message,
+      ...(wake.name !== undefined ? { name: wake.name.trim() } : {}),
       ...(wake.session !== undefined ? { session: wake.session } : {}),
       ...(wake.role !== undefined ? { role: wake.role.trim() } : {}),
       ...(fallback !== undefined ? { fallback } : {}),
       ...(wake.fallbackRole !== undefined ? { fallbackRole: wake.fallbackRole.trim() } : {}),
+      ...(cutover !== undefined ? { cutover } : {}),
       ...(wake.repo !== undefined ? { repo: cleanLine(wake.repo) } : {}),
       ...(seenAt !== undefined ? { seenAt } : {}),
       ...(wake.done !== undefined ? { done: wake.done } : {}),
@@ -299,14 +335,22 @@ export function wakeDelivered(d, id, text, sinceMs) {
   return logHasMessage(d, id, probe, sinceMs);
 }
 
+// Why a sidebar session was explicitly stopped by a person (or is in stopped state), or null.
+export function explicitStopReason(row) {
+  if (!row) return null;
+  if (row.state === 'stopped') return row.detail && /stop/i.test(row.detail) ? row.detail : 'is stopped';
+  if (row.state === 'idle' && row.detail === 'stopped by the person') return 'was stopped by the person';
+  return null;
+}
+
 // Why a sidebar session cannot receive a wake right now (stopped, archived, loop stopped, interrupted, or oversize while idle),
 // or null when the session is healthy (working, waiting, or idle after a normal turn).
 export function stoppedReason(d, row) {
   if (!row) return 'is archived or missing';
   if (row.archived === true) return 'is archived';
-  if (row.state === 'stopped') return row.detail && /stop/i.test(row.detail) ? row.detail : 'is stopped';
+  const explicit = explicitStopReason(row);
+  if (explicit) return explicit;
   if (row.state === 'stuck') return row.detail || 'loop stopped';
-  if (row.state === 'idle' && row.detail === 'stopped by the person') return 'was stopped by the person';
   if (row.state === 'idle' && row.wasInterrupted === true) return 'was interrupted and has not resumed';
   if (!row.isRunning && d && isOversizeSession(d, row.id)) return 'history is over the 500 MB resume cap';
   return null;
@@ -325,14 +369,25 @@ function normalizeFallbackSpec(fallback, fallbackRole) {
   return spec.role || spec.session || spec.stringTarget ? spec : null;
 }
 
+function matchingRunnerCutovers(wake, runner) {
+  if (!Array.isArray(runner?.cutovers) || runner.cutovers.length === 0) return [];
+  return runner.cutovers.filter((entry) => (entry.schedule !== undefined ? entry.schedule === wake.name : true));
+}
+
 function targetSpecOf(wake, runner) {
-  if (wake.role !== undefined || wake.session !== undefined) {
-    return { ...(wake.role ? { role: wake.role } : {}), ...(wake.session ? { session: wake.session } : {}) };
-  }
-  if (runner.role !== undefined || runner.session !== undefined) {
-    return { ...(runner.role ? { role: runner.role } : {}), ...(runner.session ? { session: runner.session } : {}) };
-  }
-  return null;
+  const base = (wake.role !== undefined || wake.session !== undefined)
+    ? { ...(wake.role ? { role: wake.role } : {}), ...(wake.session ? { session: wake.session } : {}) }
+    : (runner.role !== undefined || runner.session !== undefined)
+      ? { ...(runner.role ? { role: runner.role } : {}), ...(runner.session ? { session: runner.session } : {}) }
+      : null;
+  if (!base) return null;
+  const runnerCutovers = matchingRunnerCutovers(wake, runner);
+  return {
+    ...base,
+    ...(wake.name ? { name: wake.name } : {}),
+    ...(wake.cutover ? { cutover: wake.cutover } : {}),
+    ...(runnerCutovers.length ? { cutovers: runnerCutovers } : {}),
+  };
 }
 
 function fallbackSpecOf(wake, runner) {
@@ -342,11 +397,312 @@ function fallbackSpecOf(wake, runner) {
   return normalizeFallbackSpec(runner.fallback, runner.fallbackRole);
 }
 
-// Resolves a wake target spec ({ role?, session?, stringTarget? }) against the sidebar rows, following hand-off chains and
-// flagging archived or stopped sessions so wakes can fall through immediately to an owner fallback.
-export function resolveWakeTarget(d, listed, spec, { write = false } = {}) {
+function hasCutoverSpec(spec) {
+  return Boolean(spec?.cutover || (Array.isArray(spec?.cutovers) && spec.cutovers.length > 0));
+}
+
+function canonicalizeCutoverId(all, raw) {
+  const wanted = typeof raw === 'string' ? raw.trim() : '';
+  if (!wanted) return { ok: false, code: 'cutover-unverified', reason: 'cutover names an empty session id' };
+  const exact = all.find((r) => rowMatchesId(r, wanted, { exactOnly: true }));
+  if (exact) return { ok: true, id: exact.id, row: exact };
+  if (wanted.length >= 8) {
+    const matches = all.filter((r) => rowMatchesId(r, wanted, { prefixMin: 8 }));
+    if (matches.length === 1) return { ok: true, id: matches[0].id, row: matches[0] };
+    if (matches.length > 1) {
+      return { ok: false, code: 'cutover-ambiguous', reason: `session id '${wanted}' matches ${matches.length} sessions` };
+    }
+  }
+  return { ok: true, id: wanted.toLowerCase(), row: null };
+}
+
+const normalizeRoleKey = (value) => String(value ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+
+function matchesRoleTitle(rowName, role) {
+  const name = normalizeRoleKey(rowName);
+  const wanted = normalizeRoleKey(role);
+  if (!wanted) return false;
+  if (name === wanted) return true;
+  if (!name.startsWith(wanted)) return false;
+  const rest = name.slice(wanted.length);
+  return /^(?:\s*\(\d+\)|\s+#?\d+|\s+v\d+|\s*[-—–:]\s+.+)$/.test(rest);
+}
+
+function resolveCutoverTarget(d, all, live, spec, { write = false, now = d?.now?.() ?? Date.now() } = {}) {
+  const target = spec.session ?? spec.role ?? spec.stringTarget ?? '';
+  const targetKind = spec.session ? 'session' : 'role';
+  const hold = (code, reason, extra = {}) => ({ ok: false, hold: true, code, target, targetKind, reason, ...extra });
+
+  const parseSafe = (raw, label) => {
+    try {
+      return { ok: true, value: validateCutover(raw, label, (msg) => new Error(msg)) };
+    } catch (error) {
+      return { ok: false, reason: error.message };
+    }
+  };
+
+  let wakeCutover = null;
+  if (spec.cutover !== undefined) {
+    const checked = parseSafe(spec.cutover, 'cutover');
+    if (!checked.ok) return hold('cutover-unverified', checked.reason);
+    wakeCutover = checked.value;
+    if (wakeCutover.schedule !== undefined && wakeCutover.schedule !== spec.name) {
+      return hold('cutover-stale', `cutover is scoped to schedule "${wakeCutover.schedule}", not "${spec.name ?? 'unnamed wake'}"`);
+    }
+  }
+
+  const scopedRunnerCutovers = [];
+  const unscopedRunnerCutovers = [];
+  if (Array.isArray(spec.cutovers)) {
+    for (let i = 0; i < spec.cutovers.length; i += 1) {
+      const checked = parseSafe(spec.cutovers[i], `cutovers[${i}]`);
+      if (!checked.ok) return hold('cutover-unverified', checked.reason);
+      if (checked.value.schedule !== undefined) {
+        if (checked.value.schedule === spec.name) scopedRunnerCutovers.push(checked.value);
+      } else {
+        unscopedRunnerCutovers.push(checked.value);
+      }
+    }
+  }
+
+  const canonicalizeEntry = (entry, source) => {
+    const fromRes = canonicalizeCutoverId(all, entry.from);
+    if (!fromRes.ok) return fromRes;
+    const toRes = canonicalizeCutoverId(all, entry.to);
+    if (!toRes.ok) return toRes;
+    if (fromRes.id === toRes.id) {
+      return { ok: false, code: 'cutover-stale', reason: `cutover predecessor and successor both resolve to ${shortId(fromRes.id)}` };
+    }
+    const confirmedMs = Date.parse(entry.confirmedAt);
+    if (Number.isNaN(confirmedMs) || confirmedMs > now + CLOCK_SLACK_MS) {
+      return { ok: false, code: 'cutover-unverified', reason: `cutover confirmedAt (${entry.confirmedAt}) is invalid or in the future` };
+    }
+    return { ok: true, value: { from: fromRes.id, to: toRes.id, confirmedAt: entry.confirmedAt, confirmedMs, source, raw: entry } };
+  };
+
+  const canonicalWake = wakeCutover ? canonicalizeEntry(wakeCutover, 'wake') : null;
+  if (canonicalWake && !canonicalWake.ok) return hold(canonicalWake.code, canonicalWake.reason);
+
+  const canonicalScoped = [];
+  for (const entry of scopedRunnerCutovers) {
+    const c = canonicalizeEntry(entry, 'runner');
+    if (!c.ok) return hold(c.code, c.reason);
+    canonicalScoped.push(c.value);
+  }
+  const canonicalUnscoped = [];
+  for (const entry of unscopedRunnerCutovers) {
+    const c = canonicalizeEntry(entry, 'runner');
+    if (!c.ok) return hold(c.code, c.reason);
+    canonicalUnscoped.push(c.value);
+  }
+
+  let startId;
+  if (spec.session) {
+    const startRes = canonicalizeCutoverId(all, spec.session);
+    if (!startRes.ok) return hold(startRes.code, startRes.reason);
+    startId = startRes.id;
+  } else if (spec.role) {
+    const candidates = all.filter((r) => matchesRoleTitle(r.name, spec.role));
+    const allKnown = [...(canonicalWake ? [canonicalWake.value] : []), ...canonicalScoped, ...canonicalUnscoped];
+    const cutoverIds = new Set(allKnown.flatMap((e) => [e.from, e.to]));
+    const matched = candidates.filter((r) => cutoverIds.has(r.id));
+    const fromMatched = matched.filter((r) => allKnown.some((e) => e.from === r.id));
+    const picked = fromMatched.length ? fromMatched : matched;
+    if (picked.length === 1) {
+      startId = picked[0].id;
+    } else if (picked.length > 1) {
+      const names = picked.map((r) => `"${r.name}" (${shortId(r.id)})`).join(', ');
+      return hold('cutover-ambiguous', `role "${spec.role}" matches multiple cutover sessions (${names})`);
+    } else if (canonicalWake || canonicalScoped.length > 0) {
+      return hold('cutover-stale', `role "${spec.role}" does not match any session in the declared cutover`);
+    } else {
+      return null;
+    }
+  } else {
+    return hold('no-target', 'the wake names no session or role');
+  }
+
+  const explicitEntries = [...canonicalScoped, ...(canonicalWake ? [canonicalWake.value] : [])];
+  let activeEntries;
+  if (explicitEntries.length > 0) {
+    const seeds = new Set([startId, ...explicitEntries.flatMap((e) => [e.from, e.to])]);
+    const connected = new Set(seeds);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const e of canonicalUnscoped) {
+        if ((connected.has(e.from) || connected.has(e.to)) && (!connected.has(e.from) || !connected.has(e.to))) {
+          connected.add(e.from);
+          connected.add(e.to);
+          grew = true;
+        }
+      }
+    }
+    activeEntries = [
+      ...explicitEntries,
+      ...canonicalUnscoped.filter((e) => connected.has(e.from) || connected.has(e.to)),
+    ];
+  } else {
+    // Unscoped runner cutovers apply only to wakes whose addressed session participates in their connected component.
+    const connected = new Set([startId]);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const e of canonicalUnscoped) {
+        if (connected.has(e.from) || connected.has(e.to)) {
+          if (!connected.has(e.from)) { connected.add(e.from); grew = true; }
+          if (!connected.has(e.to)) { connected.add(e.to); grew = true; }
+        }
+      }
+    }
+    activeEntries = canonicalUnscoped.filter((e) => connected.has(e.from) || connected.has(e.to));
+    if (activeEntries.length === 0) return null;
+  }
+
+  const outgoing = new Map();
+  const incoming = new Map();
+  const nodes = new Set();
+  for (const entry of activeEntries) {
+    nodes.add(entry.from);
+    nodes.add(entry.to);
+    const outMap = outgoing.get(entry.from) ?? new Map();
+    const existing = outMap.get(entry.to);
+    if (!existing || entry.confirmedMs >= existing.confirmedMs) outMap.set(entry.to, entry);
+    outgoing.set(entry.from, outMap);
+    const inMap = incoming.get(entry.to) ?? new Map();
+    if (!inMap.has(entry.from) || entry.confirmedMs >= inMap.get(entry.from).confirmedMs) inMap.set(entry.from, entry);
+    incoming.set(entry.to, inMap);
+  }
+
+  for (const [fromId, targets] of outgoing) {
+    if (targets.size > 1) {
+      const list = [...targets.keys()].map(shortId).join(', ');
+      return hold('cutover-ambiguous', `conflicting cutover targets for ${shortId(fromId)} (${list})`);
+    }
+  }
+  for (const [toId, sources] of incoming) {
+    if (sources.size > 1) {
+      const list = [...sources.keys()].map(shortId).join(', ');
+      return hold('cutover-ambiguous', `conflicting cutover predecessors for ${shortId(toId)} (${list})`);
+    }
+  }
+
+  const roots = [...outgoing.keys()].filter((id) => !incoming.has(id));
+  if (roots.length === 0) {
+    return hold('cutover-cycle', `cutover entries for ${shortId(startId)} contain a cycle`);
+  }
+  if (roots.length > 1) {
+    return hold('cutover-stale', `cutover entries are disconnected (${roots.map(shortId).join(', ')})`);
+  }
+
+  const root = roots[0];
+  const hopList = [];
+  const nodeList = [root];
+  const seenNodes = new Set([root]);
+  let cur = root;
+  let prevConfirmedMs = -Infinity;
+  while (outgoing.has(cur)) {
+    const [hop] = outgoing.get(cur).values();
+    if (seenNodes.has(hop.to)) {
+      return hold('cutover-cycle', `cutover chain from ${shortId(root)} contains a cycle at ${shortId(hop.to)}`);
+    }
+    if (hop.confirmedMs < prevConfirmedMs) {
+      return hold('cutover-stale', `cutover hop ${shortId(hop.from)} -> ${shortId(hop.to)} has confirmedAt (${hop.confirmedAt}) earlier than prior hop`);
+    }
+    prevConfirmedMs = hop.confirmedMs;
+    seenNodes.add(hop.to);
+    hopList.push(hop);
+    nodeList.push(hop.to);
+    cur = hop.to;
+  }
+
+  const uniqueEdgeCount = [...outgoing.values()].reduce((n, m) => n + m.size, 0);
+  if (hopList.length !== uniqueEdgeCount) {
+    return hold('cutover-cycle', `cutover entries contain a disconnected cycle`);
+  }
+
+  const tip = nodeList.at(-1);
+  const startIdx = nodeList.indexOf(startId);
+  if (startIdx === -1) {
+    return hold('cutover-stale', `cutover names ${shortId(root)} -> ${shortId(tip)}, which does not match target ${shortId(startId)}`);
+  }
+  if (canonicalWake && canonicalWake.value.to !== tip) {
+    return hold('cutover-stale', `wake cutover targets superseded session ${shortId(canonicalWake.value.to)}; active cutover target is ${shortId(tip)}`);
+  }
+
+  const liveById = new Map(live.map((r) => [r.id, r]));
+  const archivedById = new Map(all.filter((r) => r.archived).map((r) => [r.id, r]));
+  const targetRow = liveById.get(tip);
+  if (!targetRow) {
+    const arch = archivedById.get(tip);
+    if (arch) {
+      return hold('cutover-stopped', `cutover target "${arch.name}" (${shortId(tip)}) is archived`, { session: tip, name: arch.name });
+    }
+    return hold('cutover-unverified', `cutover target ${shortId(tip)} is not live in the sidebar`, { session: tip });
+  }
+  const targetStopped = stoppedReason(d, targetRow);
+  if (targetStopped) {
+    return hold('cutover-stopped', `cutover target "${targetRow.name}" (${shortId(tip)}) ${targetStopped}`, { row: targetRow, session: tip, name: targetRow.name });
+  }
+
+  const liveIds = live.map((r) => r.id);
+  const successions = d ? allSuccessions(d, liveIds, { write }) : {};
+  const fullChain = [root];
+  const redirectChain = [startId];
+  for (let i = 0; i < hopList.length; i += 1) {
+    const hop = hopList[i];
+    const verified = verifySuccessionChain(hop.from, hop.to, successions, { liveIds, deps: d });
+    if (!verified.ok) {
+      return hold(verified.code, verified.reason, { session: tip, name: targetRow.name });
+    }
+    fullChain.push(...verified.chain.slice(1));
+    if (i >= startIdx) redirectChain.push(...verified.chain.slice(1));
+  }
+  if (new Set(fullChain).size !== fullChain.length) {
+    return hold('cutover-cycle', `verified succession chain between ${shortId(root)} and ${shortId(tip)} contains a cycle`);
+  }
+
+  const alreadyAtTarget = startId === tip;
+  if (!alreadyAtTarget) {
+    for (const hopId of redirectChain.slice(0, -1)) {
+      const hopRow = liveById.get(hopId);
+      const stopWhy = explicitStopReason(hopRow);
+      if (stopWhy) {
+        return hold('cutover-stopped', `predecessor "${hopRow.name}" (${shortId(hopId)}) ${stopWhy}; preserving explicit stop`, { row: hopRow, session: hopId, name: hopRow.name });
+      }
+    }
+  }
+
+  const withdrawFrom = alreadyAtTarget ? [] : redirectChain.slice(0, -1);
+  const hopText = fullChain.map(shortId).join(' -> ');
+  const note = alreadyAtTarget
+    ? `confirmed cutover target ${targetRow.name} (${shortId(tip)}) verified (${hopText})`
+    : `confirmed cutover ${hopText}: delivered to ${targetRow.name} (${shortId(tip)})`;
+  return {
+    ok: true,
+    row: targetRow,
+    session: targetRow.id,
+    name: targetRow.name,
+    target,
+    targetKind,
+    cutover: true,
+    hops: fullChain,
+    ...(alreadyAtTarget ? {} : { from: startId, withdrawFrom }),
+    note,
+  };
+}
+
+// Resolves a wake target spec ({ role?, session?, stringTarget?, name?, cutover?, cutovers? }) against the sidebar rows,
+// verifying confirmed scoped cutovers when declared, otherwise following hand-off chains for archived/oversize/drain targets
+// and flagging archived or stopped sessions so non-cutover wakes can fall through immediately to an owner fallback.
+export function resolveWakeTarget(d, listed, spec, { write = false, now = d?.now?.() ?? Date.now() } = {}) {
   const all = Array.isArray(listed) ? listed : [];
   const live = all.filter((r) => !r.archived);
+
+  if (hasCutoverSpec(spec)) {
+    const cutoverResult = resolveCutoverTarget(d, all, live, spec, { write, now });
+    if (cutoverResult !== null) return cutoverResult;
+  }
 
   const checkLiveRow = (row, target, targetKind, extra = {}) => {
     const why = stoppedReason(d, row);
@@ -420,13 +776,13 @@ function isDefiniteSendRefusal(sent) {
 }
 
 // Sends one wake. A wake that names what it replaces takes the older queued ones back first, and still goes out when that fails.
-export const wakeSender = (d) => async (session, message, delivery, replaces) => {
+export const wakeSender = (d) => async (session, message, delivery, replaces, opts = null) => {
   // Resolves Copilot session ids, project-session ids, aliases and hand-off chains to the live Copilot session id;
   // falls back to sending as named when the sidebar has no match (for example in unit tests with an empty fake sidebar).
   let found = null;
   let lookupError = null;
   try {
-    found = await resolveSession(d, session);
+    found = await resolveSession(d, session, { follow: opts?.resolved !== true });
   } catch (error) {
     if (error instanceof ShepherdError && error.code === 'no-session') lookupError = error;
   }
@@ -434,7 +790,10 @@ export const wakeSender = (d) => async (session, message, delivery, replaces) =>
     return { ok: false, error: lookupError.problem, refused: true };
   }
   const target = found?.row?.id ?? session;
-  if (replaces) await withdrawQueued(d, target, replaces).catch(() => 0);
+  if (replaces) {
+    const withdrawIds = new Set([target, ...(Array.isArray(opts?.withdrawFrom) ? opts.withdrawFrom : [])]);
+    for (const wid of withdrawIds) await withdrawQueued(d, wid, replaces).catch(() => 0);
+  }
   const sent = await sendTo(d, target, message, WAKE_SEND_MS, delivery);
   if (sent.ok) return { ok: true, error: null, ...(found?.from ? { note: found.note } : {}) };
   return {
@@ -444,16 +803,44 @@ export const wakeSender = (d) => async (session, message, delivery, replaces) =>
   };
 };
 
+async function enrichIdFromDb(d, listed, raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return raw;
+  const trimmed = raw.trim();
+  if (Array.isArray(listed) && listed.some((r) => rowMatchesId(r, trimmed, { prefixMin: 8 }))) return raw;
+  const dbMatches = await lookupSessionIds(d, trimmed);
+  return dbMatches.length === 1 ? dbMatches[0].sessionId : raw;
+}
+
 // Resolves a wake target with a data.db fallback for aliases or project-session ids not present in the sidebar.
-async function resolveWakeTargetWithDb(d, listed, spec, { write = false } = {}) {
-  const first = resolveWakeTarget(d, listed, spec, { write });
+async function resolveWakeTargetWithDb(d, listed, spec, { write = false, now = d?.now?.() ?? Date.now() } = {}) {
+  if (hasCutoverSpec(spec)) {
+    const enriched = { ...spec };
+    if (spec.session) enriched.session = await enrichIdFromDb(d, listed, spec.session);
+    if (spec.cutover) {
+      enriched.cutover = {
+        ...spec.cutover,
+        from: await enrichIdFromDb(d, listed, spec.cutover.from),
+        to: await enrichIdFromDb(d, listed, spec.cutover.to),
+      };
+    }
+    if (Array.isArray(spec.cutovers)) {
+      enriched.cutovers = await Promise.all(spec.cutovers.map(async (entry) => ({
+        ...entry,
+        from: await enrichIdFromDb(d, listed, entry.from),
+        to: await enrichIdFromDb(d, listed, entry.to),
+      })));
+    }
+    const res = resolveWakeTarget(d, listed, enriched, { write, now });
+    return spec.session ? { ...res, target: spec.session } : res;
+  }
+  const first = resolveWakeTarget(d, listed, spec, { write, now });
   if (first.ok || (first.code !== 'no-session' && first.code !== 'no-role')) return first;
   const rawId = spec.session ?? (!spec.role ? spec.stringTarget : null);
   if (!rawId) return first;
   const dbMatches = await lookupSessionIds(d, rawId);
   if (dbMatches.length !== 1) return first;
   const match = dbMatches[0];
-  const retry = resolveWakeTarget(d, listed, { session: match.sessionId }, { write });
+  const retry = resolveWakeTarget(d, listed, { session: match.sessionId }, { write, now });
   if (retry.ok) return { ...retry, target: rawId };
   if (retry.code === 'stopped' || retry.code === 'archived') return { ...retry, target: rawId };
   const label = match.name ? `"${match.name}" (${match.sessionId})` : match.sessionId;
@@ -471,7 +858,7 @@ export const runnerDeps = (d, now, run = runCommand) => ({
   send: wakeSender(d),
   delivered: (session, message, sinceMs) => wakeDelivered(d, session, message, sinceMs),
   listSessions: () => rowsWithArchivedMeta(d, now).then(({ live, archived }) => [...live, ...archived]),
-  resolveTarget: (listed, spec) => resolveWakeTargetWithDb(d, listed, spec, { write: true }),
+  resolveTarget: (listed, spec) => resolveWakeTargetWithDb(d, listed, spec, { write: true, now }),
   now,
 });
 
@@ -620,12 +1007,19 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     }
   }
   const resolveTarget = (spec) => {
+    const cutoverRequired = hasCutoverSpec(spec);
     if (typeof deps.listSessions === 'function') {
       if (listError) {
+        if (cutoverRequired) {
+          return { ok: false, hold: true, code: 'cutover-unverified', target: spec.session ?? spec.role ?? spec.stringTarget, targetKind: spec.session ? 'session' : 'role', reason: `cannot verify cutover because session listing failed: ${listError}` };
+        }
         if (!spec.role && spec.session) return { ok: true, session: spec.session, target: spec.session, targetKind: 'session' };
         return { ok: false, code: 'sidebar-unlisted', target: spec.role ?? spec.stringTarget ?? spec.session, targetKind: spec.role ? 'role' : 'session', reason: `could not list sessions: ${listError}` };
       }
-      return typeof deps.resolveTarget === 'function' ? deps.resolveTarget(listed, spec) : resolveWakeTarget(null, listed, spec);
+      return typeof deps.resolveTarget === 'function' ? deps.resolveTarget(listed, spec) : resolveWakeTarget(null, listed, spec, { now: deps.now });
+    }
+    if (cutoverRequired) {
+      return { ok: false, hold: true, code: 'cutover-unverified', target: spec.session ?? spec.role ?? spec.stringTarget, targetKind: spec.session ? 'session' : 'role', reason: 'cannot verify cutover: session listing is unavailable' };
     }
     if (spec.role) {
       return { ok: false, code: 'no-sidebar', target: spec.role, targetKind: 'role', reason: `cannot resolve role "${spec.role}": session listing is unavailable` };
@@ -657,6 +1051,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     const primary = await resolveTarget(primarySpec);
     let fallbackReason = null;
     let primaryFailedId = null;
+    let supersededIds = null;
 
     if (primary.ok) {
       // A wake that replaces older ones takes them back from the app's queue and goes out; only a wake that cannot is held behind the last one.
@@ -672,8 +1067,22 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         continue;
       }
 
-      const sent = await deps.send(primary.session, wake.message, runner.delivery ?? 'immediate', wake.replaces).catch((error) => ({ ok: false, error: error.message }));
+      const sendOpts = primary.cutover
+        ? { resolved: true, ...(primary.withdrawFrom?.length ? { withdrawFrom: primary.withdrawFrom } : {}) }
+        : null;
+      const sent = await (sendOpts
+        ? deps.send(primary.session, wake.message, runner.delivery ?? 'immediate', wake.replaces, sendOpts)
+        : deps.send(primary.session, wake.message, runner.delivery ?? 'immediate', wake.replaces)
+      ).catch((error) => ({ ok: false, error: error.message }));
       if (sent.ok) {
+        if (primary.withdrawFrom?.length && state.open) {
+          for (const oldId of primary.withdrawFrom) {
+            const oldOpen = state.open[oldId];
+            if (oldOpen && (oldOpen.message === wake.message || (wake.replaces && oldOpen.message.startsWith(wake.replaces)))) {
+              delete state.open[oldId];
+            }
+          }
+        }
         (state.open ??= {})[primary.session] = { at: nowIso, message: wake.message };
         state.lastDelivered += 1;
         decisions.push(makeDecision({
@@ -690,6 +1099,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         const label = primary.name ? `session "${primary.name}" (${shortId(primary.session)})` : `session ${shortId(primary.session)}`;
         fallbackReason = `${primary.targetKind === 'role' ? `role "${primary.target}" -> ` : ''}${label} refused the wake: ${sendErr}`;
         primaryFailedId = primary.session;
+        if (primary.cutover && primary.withdrawFrom?.length) supersededIds = new Set(primary.withdrawFrom);
       } else {
         decisions.push(makeDecision({
           at: nowIso, runner: runner.name, decision: 'undeliverable', repo: wake.repo,
@@ -699,6 +1109,15 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         await finishWake(wake, sendErr);
         continue;
       }
+    } else if (primary.hold) {
+      const reason = primary.reason?.startsWith('held:') ? primary.reason : `held: ${primary.reason}`;
+      decisions.push(makeDecision({
+        at: nowIso, runner: runner.name, decision: 'held', repo: wake.repo,
+        target: primary.target, targetKind: primary.targetKind, resolvedSession: primary.session, resolvedName: primary.name,
+        seenAt: wake.seenAt, reason,
+      }));
+      await finishWake(wake, reason);
+      continue;
     } else {
       fallbackReason = primary.reason;
       primaryFailedId = primary.session ?? null;
@@ -725,8 +1144,10 @@ export async function runWakeRunner(runner, deps, previous = {}) {
       continue;
     }
 
-    if (primaryFailedId && fb.session === primaryFailedId) {
-      const reason = `${fallbackReason}; fallback resolved to the same session (${shortId(fb.session)})`;
+    if ((primaryFailedId && fb.session === primaryFailedId) || supersededIds?.has(fb.session)) {
+      const reason = supersededIds?.has(fb.session)
+        ? `${fallbackReason}; fallback resolved to superseded predecessor (${shortId(fb.session)})`
+        : `${fallbackReason}; fallback resolved to the same session (${shortId(fb.session)})`;
       decisions.push(makeDecision({
         at: nowIso, runner: runner.name, decision: 'undeliverable', repo: wake.repo,
         target: primary.target, targetKind: primary.targetKind, resolvedSession: fb.session, resolvedName: fb.name, fallbackFrom: primary.target, seenAt: wake.seenAt, reason,
@@ -849,11 +1270,15 @@ export async function planWakes(runners, run = runCommand) {
           const session = wake.session ?? (wake.role ? null : runner.session ?? null);
           const fallback = wake.fallback ?? (wake.fallbackRole ? undefined : runner.fallback);
           const fallbackRole = wake.fallbackRole ?? (wake.fallback ? undefined : runner.fallbackRole);
+          const runnerCutovers = matchingRunnerCutovers(wake, runner);
           return {
             session,
+            ...(wake.name !== undefined ? { name: wake.name } : {}),
             ...(role !== undefined ? { role } : {}),
             ...(fallback !== undefined ? { fallback } : {}),
             ...(fallbackRole !== undefined ? { fallbackRole } : {}),
+            ...(wake.cutover !== undefined ? { cutover: wake.cutover } : {}),
+            ...(runnerCutovers.length ? { cutovers: runnerCutovers } : {}),
             ...(wake.repo !== undefined ? { repo: wake.repo } : {}),
             ...(wake.seenAt !== undefined ? { seenAt: wake.seenAt } : {}),
             message: wake.message,

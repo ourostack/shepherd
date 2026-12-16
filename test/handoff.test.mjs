@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { namedPredecessor, readSuccessions, refreshSuccessions, successorOf } from '../src/handoff.mjs';
+import { namedPredecessor, readLineage, readSuccessions, refreshSuccessions, successorOf, verifySuccessionChain } from '../src/handoff.mjs';
 import { coordinatorOf, handoffSuccessors, reportTargets } from '../src/coordinator.mjs';
 import { row, sessionHistory, testDeps, writeHistory } from './fake-sidebar.mjs';
 
@@ -95,4 +95,56 @@ test('a coordinator that handed off and was archived is found from where its lan
   refreshSuccessions(d2, [OLD, NEW]);
   assert.equal(handoffSuccessors(d2)(OLD), NEW, 'the hand-off on record');
   fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('verifySuccessionChain checks structured Succeeds, completed turns, multi-hop lineage, cycles, and live rivals', (t) => {
+  const home = tmp('handoff-verify-');
+  const state = tmp('handoff-verify-state-');
+  t.after(() => {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(state, { recursive: true, force: true });
+  });
+  const RIVAL = 'eeeeeeee-0000-4000-8000-000000000005';
+  const RIVAL_CHILD = 'ffffffff-0000-4000-8000-000000000006';
+  const d = testDeps(home, { state });
+  sessionHistory(home, A, 'Original.', { turned: true });
+  sessionHistory(home, B, `Succeeds: ${A}`, { turned: true });
+  sessionHistory(home, C, `Succeeds: ${B}`, { turned: true });
+  const succ = refreshSuccessions(d, [A, B, C]);
+  assert.equal(readLineage(d)[B].turned, true, 'lineage preserves turned');
+  assert.equal(readLineage(d)[B].marker, 'structured', 'lineage preserves structured marker');
+
+  // Verified single-hop and multi-hop (even when intermediate B is archived).
+  assert.deepEqual(verifySuccessionChain(A, B, succ, { liveIds: [A, B, C], deps: d }), { ok: true, chain: [A, B] });
+  assert.deepEqual(verifySuccessionChain(A, C, succ, { liveIds: [A, C], deps: d }), { ok: true, chain: [A, B, C] });
+
+  // Unturned successor fails closed.
+  const unturned = { [B]: { predecessor: A, marker: 'structured' } };
+  assert.equal(verifySuccessionChain(A, B, unturned, { liveIds: [A, B] }).code, 'cutover-unverified');
+
+  // Free-text-only mention fails closed.
+  const freeText = { [B]: { predecessor: A, marker: 'free-text', turned: true } };
+  assert.equal(verifySuccessionChain(A, B, freeText, { liveIds: [A, B] }).code, 'cutover-unverified');
+
+  // Cycle (mutual A <-> B) fails closed.
+  const cyclic = {
+    [B]: { predecessor: A, marker: 'structured', turned: true },
+    [A]: { predecessor: B, marker: 'structured', turned: true },
+  };
+  assert.equal(verifySuccessionChain(A, B, cyclic, { liveIds: [A, B] }).code, 'cutover-cycle');
+
+  // Live rival claimant fails closed.
+  const rivalLive = {
+    [B]: { predecessor: A, marker: 'structured', turned: true },
+    [RIVAL]: { predecessor: A, marker: 'structured', turned: true },
+  };
+  assert.equal(verifySuccessionChain(A, B, rivalLive, { liveIds: [A, B, RIVAL] }).code, 'cutover-ambiguous');
+
+  // Archived rival with a live descendant still counts as a live rival branch; archived rival with no live descendants does not.
+  const rivalBranch = {
+    ...rivalLive,
+    [RIVAL_CHILD]: { predecessor: RIVAL, marker: 'structured', turned: true },
+  };
+  assert.equal(verifySuccessionChain(A, B, rivalBranch, { liveIds: [A, B, RIVAL_CHILD] }).code, 'cutover-ambiguous');
+  assert.deepEqual(verifySuccessionChain(A, B, rivalLive, { liveIds: [A, B] }), { ok: true, chain: [A, B] });
 });

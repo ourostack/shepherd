@@ -13,7 +13,8 @@ export { SESSION_STATES, answer, archiveSession, automation, automationOf, creat
 export { retireConfig, retireDeps, retireFile, retireSessions, watchRetire } from './retire.mjs';
 export { SOFT_ROTATE_BYTES, noticeOversizedSessions, softRotateNudge, whereItLeftOff } from './size-watch.mjs';
 export { coldHandoff, coldHandoffPrompt, latestCheckpoint, nextSessionName, predecessorMeta, tailSummary } from './cold-handoff.mjs';
-export { MAX_WAKE_DECISIONS, UNANSWERED, WAKE_DECISIONS, formatFallbackMessage, formatWakeDecision, planWakes, readWakeDecisions, readWakeStates, recordWakeDecisions, resolveWakeTarget, runDueWakes, runWakeRunners, runnerDeps, stoppedReason, unansweredWakes, wakeDecisionsFile, wakeStatusLines, wakesConfig, wakesFile } from './wakes.mjs';
+export { MAX_WAKE_DECISIONS, UNANSWERED, WAKE_DECISIONS, explicitStopReason, formatFallbackMessage, formatWakeDecision, planWakes, readWakeDecisions, readWakeStates, recordWakeDecisions, resolveWakeTarget, runDueWakes, runWakeRunners, runnerDeps, stoppedReason, unansweredWakes, wakeDecisionsFile, wakeStatusLines, wakesConfig, wakesFile } from './wakes.mjs';
+export { verifySuccessionChain } from './handoff.mjs';
 export { resumeStuck, stuckPlan, stuckResumeConfig, stuckResumeFile } from './stuck-resume.mjs';
 export { trustAll, trustConfig, trustFile, untrusted } from './trust.mjs';
 export { TARGETS as RESPONSIVENESS_TARGETS, judge as judgeResponsiveness, percentile, readReadings as readResponsiveness, render as renderResponsiveness, sample as sampleResponsiveness } from './responsiveness.mjs';

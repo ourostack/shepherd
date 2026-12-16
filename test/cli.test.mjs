@@ -305,6 +305,19 @@ test('shepherd wakes shows recent decisions from wake-decisions.jsonl in text an
     const poll = run(['wakes', 'poll', '--copilot-home', home], env);
     assert.equal(poll.status, 0, poll.stderr);
     assert.match(poll.stdout, /role:widget issue drain: Red main/);
+
+    // Confirmed cutover shows in `shepherd wakes poll` plan output when wakes are off.
+    fs.writeFileSync(configFile, JSON.stringify({
+      enabled: false,
+      runners: [{
+        name: 'schedules',
+        command: [process.execPath, '-e', 'process.stdout.write(JSON.stringify({ wakes: [{ name: "epoch watchdog", session: "10000000-0000-4000-8000-000000000001", message: "Watchdog tick" }] }))'],
+        cutovers: [{ schedule: 'epoch watchdog', from: '10000000-0000-4000-8000-000000000001', to: '20000000-0000-4000-8000-000000000002', confirmedAt: '2026-11-22T06:15:34Z' }],
+      }],
+    }));
+    const cutoverPoll = run(['wakes', 'poll', '--copilot-home', home], env);
+    assert.equal(cutoverPoll.status, 0, cutoverPoll.stderr);
+    assert.match(cutoverPoll.stdout, /10000000-0000-4000-8000-000000000001 -> cutover 20000000: Watchdog tick/);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

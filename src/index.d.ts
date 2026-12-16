@@ -332,6 +332,13 @@ export function whereItLeftOff(row: { id: string; branch?: string | null; projec
 export type WakeFallback = string | { session?: string; role?: string };
 export type WakeDecisionKind = 'counted' | 'infra' | 'below_threshold' | 'delivered' | 'fallback' | 'held' | 'undeliverable';
 
+export interface WakeCutover {
+  from: string;
+  to: string;
+  confirmedAt: string;
+  schedule?: string;
+}
+
 export interface WakeDecision {
   at: string;
   runner: string;
@@ -358,6 +365,7 @@ export interface WakeRunner {
   role?: string;
   fallback?: WakeFallback;
   fallbackRole?: string;
+  cutovers?: WakeCutover[];
 }
 
 export interface WakeState {
@@ -375,16 +383,25 @@ export type RoleResolution =
   | { ok: false; code: 'no-role' | 'ambiguous-role' | 'archived-role'; reason: string };
 
 export type WakeTargetResolution =
-  | { ok: true; row: AppSessionRow; session: string; name: string; target: string; targetKind: 'role' | 'session'; from?: string; note?: string }
-  | { ok: false; code: string; row?: AppSessionRow; session?: string; name?: string; target?: string; targetKind?: 'role' | 'session'; reason: string };
+  | { ok: true; row: AppSessionRow; session: string; name: string; target: string; targetKind: 'role' | 'session'; from?: string; note?: string; cutover?: true; hops?: string[]; withdrawFrom?: string[] }
+  | { ok: false; hold?: true; code: string; row?: AppSessionRow; session?: string; name?: string; target?: string; targetKind?: 'role' | 'session'; reason: string };
 
 export const MAX_WAKE_DECISIONS: number;
 export const WAKE_DECISIONS: WakeDecisionKind[];
 
+/** Verifies a confirmed succession chain from predecessor to successor (structured Succeeds:, completed first turn, acyclic, no live rival claimants). */
+export function verifySuccessionChain(
+  from: string,
+  to: string,
+  successions: Record<string, { predecessor?: string | null; marker?: string; turned?: boolean; at?: string }>,
+  opts?: { liveIds?: Iterable<string>; deps?: Deps | null },
+): { ok: true; chain: string[] } | { ok: false; code: string; reason: string };
 /** Resolves a stable role name to a live, non-archived session, following hand-off chains and numbered successor titles. */
 export function resolveRoleSession(deps: Deps | null, listed: AppSessionRow[], role: string, opts?: { write?: boolean }): RoleResolution;
-/** Resolves a wake target spec against listed sidebar sessions and flags archived or stopped sessions. */
-export function resolveWakeTarget(deps: Deps | null, listed: AppSessionRow[], spec: { role?: string; session?: string; stringTarget?: string }, opts?: { write?: boolean }): WakeTargetResolution;
+/** Resolves a wake target spec against listed sidebar sessions, validating confirmed scoped cutovers when declared and flagging archived or stopped sessions. */
+export function resolveWakeTarget(deps: Deps | null, listed: AppSessionRow[], spec: { role?: string; session?: string; stringTarget?: string; name?: string; cutover?: WakeCutover; cutovers?: WakeCutover[] }, opts?: { write?: boolean; now?: number }): WakeTargetResolution;
+/** Returns why a listed session was explicitly stopped by a person (or is in stopped state), or null. */
+export function explicitStopReason(row: AppSessionRow | null | undefined): string | null;
 /** Returns why a listed session cannot accept a wake right now (stopped, archived, loop stopped, interrupted, oversize), or null. */
 export function stoppedReason(deps: Deps | null, row: AppSessionRow | null | undefined): string | null;
 export function formatFallbackMessage(primaryReason: string, message: string): string;
@@ -400,7 +417,7 @@ export function runWakeRunners(stateDir: string, runners: WakeRunner[], runnerDe
 export function runnerDeps(deps: Deps, now: number): object;
 /** Runs the runners that are due (each at its own everySeconds); due remembers the next run between passes. Returns the states of those that ran. */
 export function runDueWakes(deps: Deps, runners: WakeRunner[], due: Map<string, number>, now?: number): Promise<Record<string, WakeState>>;
-export function planWakes(runners: WakeRunner[]): Promise<{ name: string; error: string | null; status: string[]; decisions?: Omit<WakeDecision, 'at' | 'runner'>[]; wakes: { session: string | null; role?: string; fallback?: WakeFallback; fallbackRole?: string; repo?: string; seenAt?: string; message: string; replaces: string | null }[] }[]>;
+export function planWakes(runners: WakeRunner[]): Promise<{ name: string; error: string | null; status: string[]; decisions?: Omit<WakeDecision, 'at' | 'runner'>[]; wakes: { session: string | null; name?: string; role?: string; fallback?: WakeFallback; fallbackRole?: string; cutover?: WakeCutover; cutovers?: WakeCutover[]; repo?: string; seenAt?: string; message: string; replaces: string | null }[] }[]>;
 export function readWakeStates(stateDir: string): Record<string, WakeState>;
 export function wakeStatusLines(runners: WakeRunner[], states: Record<string, WakeState>, now: number, decisions?: WakeDecision[]): string[];
 

@@ -7,8 +7,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { UNANSWERED, UNANSWERED_KEEP_MS, WAKE_HOLD_MS, formatWakeDecision, parseWakeOutput, planWakes, readWakeDecisions, readWakeStates, recordWakeDecisions, resolveWakeTarget, runCommand, runDueWakes, runWakeRunner, runWakeRunners, runnerDeps, stoppedReason, unansweredWakes, wakeDelivered, wakeSender, wakeStatusLines, wakesConfig, withdrawQueued } from '../src/wakes.mjs';
-import { resolveRoleSession } from '../src/operate.mjs';
-import { fakeApp, NOW, row, sessionHistory, testDeps, writeHistory } from './fake-sidebar.mjs';
+import { resolveRoleSession, send as operateSend } from '../src/operate.mjs';
+import { deps as realDeps } from '../src/sessions.mjs';
+import { drainTargets } from '../src/store.mjs';
+import { startFakeApp } from './fake-app.mjs';
+import { fakeApp, NOW, row, sessionHistory, sparseHistory, testDeps, writeHistory } from './fake-sidebar.mjs';
 
 const SESSION = 'aaaaaaaa-0000-4000-8000-0000000000a1';
 const OTHER = 'aaaaaaaa-0000-4000-8000-0000000000a2';
@@ -938,4 +941,562 @@ test('wakeSender and runWakeRunner deliver wakes addressed by project-session id
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+const CUT_A = '10000000-0000-4000-8000-000000000001';
+const CUT_B = '20000000-0000-4000-8000-000000000002';
+const CUT_C = '30000000-0000-4000-8000-000000000003';
+const CUT_D = '40000000-0000-4000-8000-000000000004';
+const CUT_RIVAL = '50000000-0000-4000-8000-000000000005';
+const CUT_RIVAL_CHILD = '60000000-0000-4000-8000-000000000006';
+const CONFIRMED_T1 = new Date(NOW - 30 * 60_000).toISOString();
+const CONFIRMED_T2 = new Date(NOW - 10 * 60_000).toISOString();
+
+test('wakesConfig, parseWakeOutput and planWakes validate wake.name, wake.cutover and runner.cutovers and scope them cleanly', async (t) => {
+  const dir = tmp('wake-cutover-schema-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'wakes.json');
+  fs.writeFileSync(file, JSON.stringify({
+    enabled: true,
+    runners: [{
+      name: 'schedules',
+      command: ['/bin/schedules', 'poll'],
+      cutovers: [{ schedule: 'epoch watchdog', from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 }],
+    }],
+  }));
+  assert.deepEqual(wakesConfig(file), {
+    enabled: true,
+    runners: [{
+      name: 'schedules',
+      command: ['/bin/schedules', 'poll'],
+      everySeconds: 300,
+      delivery: 'immediate',
+      cutovers: [{ schedule: 'epoch watchdog', from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 }],
+    }],
+  });
+
+  for (const badCutovers of [
+    'not-an-array',
+    [null],
+    [{ from: '', to: CUT_B, confirmedAt: CONFIRMED_T1 }],
+    [{ from: CUT_A, to: '', confirmedAt: CONFIRMED_T1 }],
+    [{ from: CUT_A, to: CUT_A, confirmedAt: CONFIRMED_T1 }],
+    [{ from: CUT_A, to: CUT_B }],
+    [{ from: CUT_A, to: CUT_B, confirmedAt: 'not-a-date' }],
+    [{ from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1, schedule: ' ' }],
+  ]) {
+    fs.writeFileSync(file, JSON.stringify({ enabled: true, runners: [{ name: 's', command: ['s'], cutovers: badCutovers }] }));
+    assert.throws(() => wakesConfig(file), (e) => e.code === 'wakes-config', JSON.stringify(badCutovers));
+  }
+
+  const parsed = parseWakeOutput(JSON.stringify({
+    wakes: [{ name: 'epoch watchdog', session: CUT_A, cutover: { from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 }, message: 'Watchdog tick' }],
+  }));
+  assert.deepEqual(parsed.wakes, [{
+    name: 'epoch watchdog',
+    session: CUT_A,
+    cutover: { from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 },
+    message: 'Watchdog tick',
+  }]);
+  for (const badStdout of [
+    '{"wakes":[{"message":"m","name":" "}]}',
+    `{"wakes":[{"message":"m","cutover":{"from":"${CUT_A}","to":"${CUT_A}","confirmedAt":"${CONFIRMED_T1}"}}]}`,
+    `{"wakes":[{"message":"m","cutover":{"from":"${CUT_A}","to":"${CUT_B}"}}]}`,
+  ]) assert.throws(() => parseWakeOutput(badStdout), badStdout);
+
+  const plans = await planWakes([{
+    name: 'schedules',
+    command: ['poll'],
+    cutovers: [{ schedule: 'epoch watchdog', from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 }],
+  }], async () => printed({
+    wakes: [
+      { name: 'epoch watchdog', session: CUT_A, message: 'Watchdog tick' },
+      { name: 'other job', session: CUT_A, message: 'Other tick' },
+    ],
+  }));
+  assert.equal(plans[0].wakes[0].cutovers.length, 1, 'matching schedule carries its cutover');
+  assert.equal(plans[0].wakes[1].cutovers, undefined, 'independent schedule on same predecessor does not inherit cutover');
+});
+
+test('non-cutover wakes stay on a live non-oversize predecessor even when a verified Succeeds successor exists', async (t) => {
+  const home = tmp('wake-no-cutover-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const workspaces = [lane(CUT_A, 'Worker (1)'), lane(CUT_B, 'Worker (2)')];
+  sessionHistory(home, CUT_A, 'Original work.', { turned: true });
+  sessionHistory(home, CUT_B, `Succeeds: ${CUT_A}\n\nTaking over.`, { turned: true });
+  const app = fakeApp({ workspaces });
+  const d = testDeps(home, { app });
+  const runner = { name: 'schedules', command: ['poll'], everySeconds: 60, delivery: 'immediate' };
+  const states = await runWakeRunners(d.state, [runner], runnerDeps(d, NOW, async () => printed({
+    wakes: [{ name: 'epoch watchdog', session: CUT_A, message: 'Watchdog: check lanes', replaces: 'Watchdog:' }],
+  })));
+  assert.equal(states.schedules.lastDelivered, 1);
+  assert.deepEqual(app.sent, [{ id: CUT_A, text: 'Watchdog: check lanes' }], 'unconfirmed successor never redirects session-addressed wake');
+});
+
+test('confirmed scoped cutover routes outstanding, new, and challenge wakes over fake WebSocket app while preserving direct sends, independent jobs, and drains', async (t) => {
+  const home = tmp('wake-cutover-e2e-');
+  const drainsDir = tmp('wake-cutover-drains-');
+  t.after(() => {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(drainsDir, { recursive: true, force: true });
+  });
+  const workspaces = [
+    lane(CUT_A, 'Worker (1)'),
+    lane(CUT_B, 'Worker (2)'),
+    lane(CUT_D, 'Drain (1)'),
+    lane(CUT_C, 'Drain (2)'),
+  ];
+  sessionHistory(home, CUT_A, 'Original work.', { turned: true });
+  sessionHistory(home, CUT_B, `Succeeds: ${CUT_A}\n\nTaking over.`, { turned: true });
+  sessionHistory(home, CUT_D, 'Drain original.', { turned: true });
+  sessionHistory(home, CUT_C, `Succeeds: ${CUT_D}\n\nDrain takeover.`, { turned: true });
+  fs.writeFileSync(path.join(drainsDir, 'config.json'), JSON.stringify({ drains: [{ repo: 'example/widget', session: CUT_D }] }));
+
+  // Queued user messages on predecessor A: one stale watchdog wake matching `replaces`, plus one unrelated user message.
+  const queues = new Map([
+    [CUT_A, [
+      { id: 'q-stale', kind: 'message', source: 'user', display_text: 'Watchdog: check lanes (before cutover)' },
+      { id: 'q-user', kind: 'message', source: 'user', display_text: 'Please review PR #5' },
+    ]],
+    [CUT_B, []],
+  ]);
+  const withdrawn = [];
+  const fakeSocket = await startFakeApp(home, {
+    reply: (m) => {
+      if (m.type === 'list_workspaces') return [{ type: 'workspace_list', request_id: m.request_id, workspaces }];
+      if (m.type === 'list_general_chat_sessions') return [{ type: 'general_chat_sessions_list', request_id: m.request_id, sessions: [] }];
+      if (m.type === 'get_session_queue') return [{ type: 'session_queue', request_id: m.request_id, data: { items: queues.get(m.session_id) ?? [] } }];
+      if (m.type === 'remove_session_queue_item') {
+        withdrawn.push({ session: m.session_id, id: m.id });
+        queues.set(m.session_id, (queues.get(m.session_id) ?? []).filter((item) => item.id !== m.id));
+        return [{ type: 'ok', request_id: m.request_id }];
+      }
+      return null;
+    },
+  });
+  t.after(() => fakeSocket.close());
+
+  const state = path.join(home, 'state');
+  const d = { ...realDeps({ copilotHome: home, state }), now: () => NOW, drainTargets: () => drainTargets(drainsDir) };
+  const reports = [];
+  const runner = {
+    name: 'schedules',
+    command: ['poll'],
+    everySeconds: 60,
+    delivery: 'immediate',
+    cutovers: [{ schedule: 'epoch watchdog', from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 }],
+  };
+
+  // Seed a pre-cutover outstanding wake hold on predecessor A plus an unrelated open hold on A.
+  fs.mkdirSync(state, { recursive: true });
+  fs.writeFileSync(path.join(state, 'wake-runners.json'), JSON.stringify({
+    schedules: {
+      lastRunAt: new Date(NOW - 120_000).toISOString(),
+      open: { [CUT_A]: { at: new Date(NOW - 120_000).toISOString(), message: 'Watchdog: check lanes (before cutover)' } },
+    },
+  }));
+
+  // 1. Outstanding wake retry + independent job on the same predecessor A in the same poll pass.
+  let nextWakes = [
+    { name: 'epoch watchdog', session: CUT_A, message: 'Watchdog: check lanes (outstanding)', replaces: 'Watchdog:', done: ['ack', 'outstanding'] },
+    { name: 'independent job', session: CUT_A, message: 'Independent tick', replaces: 'Independent', done: ['ack', 'independent'] },
+  ];
+  const run = async (argv) => {
+    if (argv[0] === 'poll') return printed({ wakes: nextWakes });
+    reports.push(argv);
+    return { ok: true, stdout: '', error: null };
+  };
+  const pass1 = await runWakeRunners(state, [runner], runnerDeps(d, NOW, run));
+  assert.equal(pass1.schedules.lastDelivered, 2);
+  const sentMessages = () => fakeSocket.received.filter((m) => m.type === 'send_message').map((m) => ({ id: m.session_id, text: m.prompt }));
+  assert.deepEqual(sentMessages(), [
+    { id: CUT_B, text: 'Watchdog: check lanes (outstanding)' },
+    { id: CUT_A, text: 'Independent tick' },
+  ], 'cut-over schedule lands on B while independent schedule stays on A');
+  assert.deepEqual(withdrawn, [{ session: CUT_A, id: 'q-stale' }], 'stale queued wake on predecessor is withdrawn');
+  assert.deepEqual(queues.get(CUT_A).map((q) => q.id), ['q-user'], 'unrelated user queue item on predecessor stays untouched');
+  assert.ok(pass1.schedules.open[CUT_B], 'cut-over delivery opens hold on B');
+  assert.equal(pass1.schedules.open[CUT_A].message, 'Independent tick', 'stale watchdog hold on A was cleared while independent job tracks A');
+
+  // 2. New wake and challenge wake (including per-wake cutover without runner config) both land on B.
+  nextWakes = [
+    { name: 'epoch watchdog', session: CUT_A, message: 'Watchdog: new interval', replaces: 'Watchdog:', done: ['ack', 'new'] },
+    { name: 'challenge check', session: CUT_A, cutover: { from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 }, message: 'Watchdog: challenge verify', replaces: 'Watchdog:', done: ['ack', 'challenge'] },
+  ];
+  const pass2 = await runWakeRunners(state, [runner], runnerDeps(d, NOW + 60_000, run));
+  assert.equal(pass2.schedules.lastDelivered, 2);
+  assert.deepEqual(sentMessages().slice(-2), [
+    { id: CUT_B, text: 'Watchdog: new interval' },
+    { id: CUT_B, text: 'Watchdog: challenge verify' },
+  ]);
+  assert.deepEqual(reports, [['ack', 'outstanding'], ['ack', 'independent'], ['ack', 'new'], ['ack', 'challenge']]);
+
+  // 3. Ordinary direct `shepherd send` to predecessor A still reaches A directly.
+  const direct = await operateSend(d, { session_id: CUT_A, message: 'Direct operator check', as_user: true });
+  assert.equal(direct.ok, true);
+  assert.equal(direct.session_id, CUT_A);
+  assert.equal(direct.followed_from, undefined);
+  assert.equal(sentMessages().at(-1).id, CUT_A);
+
+  // 4. Legitimate issue-drain redirect (without any cutover field) still routes D -> C.
+  const drainRunner = { name: 'drains', command: ['poll'], everySeconds: 60, delivery: 'immediate' };
+  nextWakes = [{ session: CUT_D, message: 'New issue #10', done: ['ack', 'drain'] }];
+  const drainPass = await runWakeRunners(path.join(home, 'state-drain'), [drainRunner], runnerDeps(d, NOW, run));
+  assert.equal(drainPass.drains.lastDelivered, 1);
+  assert.equal(sentMessages().at(-1).id, CUT_C);
+
+  // 5. Oversize (>500 MB) non-cutover redirect still works without regression.
+  const overHome = tmp('wake-oversize-preserve-');
+  t.after(() => fs.rmSync(overHome, { recursive: true, force: true }));
+  const overApp = fakeApp({ workspaces: [lane(CUT_A, 'Giant (1)'), lane(CUT_B, 'Giant (2)')] });
+  const overD = testDeps(overHome, { app: overApp });
+  sparseHistory(overHome, CUT_A, 520 * 1024 * 1024);
+  sessionHistory(overHome, CUT_B, `Succeeds: ${CUT_A}`, { turned: true });
+  const overRunner = { name: 'oversize', command: ['poll'], everySeconds: 60, delivery: 'immediate' };
+  await runWakeRunners(overD.state, [overRunner], runnerDeps(overD, NOW, async () => printed({ wakes: [{ session: CUT_A, message: 'Oversize wake' }] })));
+  assert.equal(overApp.sent[0].id, CUT_B);
+
+  const decisions = readWakeDecisions(state);
+  assert.equal(decisions.filter((x) => x.decision === 'delivered' && x.resolvedSession === CUT_B).length, 3);
+  assert.match(decisions[0].reason, /confirmed cutover 10000000 -> 20000000/);
+});
+
+test('multi-hop confirmed cutover (A -> B -> C) traverses live or archived intermediate hops and holds on broken or cyclic chains', async (t) => {
+  const home = tmp('wake-cutover-multihop-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const workspaces = [lane(CUT_A, 'Worker (1)'), lane(CUT_B, 'Worker (2)'), lane(CUT_C, 'Worker (3)')];
+  sessionHistory(home, CUT_A, 'Origin.', { turned: true });
+  sessionHistory(home, CUT_B, `Succeeds: ${CUT_A}`, { turned: true, at: NOW - 7200_000 });
+  sessionHistory(home, CUT_C, `Succeeds: ${CUT_B}`, { turned: true, at: NOW - 3600_000 });
+  const app = fakeApp({ workspaces });
+  const d = testDeps(home, { app });
+
+  // 1. Chained runner cutovers A -> B -> C with all three live.
+  const chainedRunner = {
+    name: 'schedules',
+    command: ['poll'],
+    everySeconds: 60,
+    delivery: 'immediate',
+    cutovers: [
+      { schedule: 'epoch watchdog', from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 },
+      { schedule: 'epoch watchdog', from: CUT_B, to: CUT_C, confirmedAt: CONFIRMED_T2 },
+    ],
+  };
+  await runWakeRunners(path.join(home, 's1'), [chainedRunner], runnerDeps(d, NOW, async () => printed({
+    wakes: [{ name: 'epoch watchdog', session: CUT_A, message: 'Chained wake' }],
+  })));
+  assert.deepEqual(app.sent, [{ id: CUT_C, text: 'Chained wake' }]);
+
+  // 2. Direct multi-hop cutover { from: A, to: C } when middle hop B is archived.
+  app.sent.length = 0;
+  workspaces.splice(1, 1); // archive B
+  await runWakeRunners(path.join(home, 's2'), [{ name: 'schedules', command: ['poll'], everySeconds: 60, delivery: 'immediate' }], runnerDeps(d, NOW, async () => printed({
+    wakes: [{ name: 'epoch watchdog', session: CUT_A, cutover: { from: CUT_A, to: CUT_C, confirmedAt: CONFIRMED_T2 }, message: 'Direct multi-hop' }],
+  })));
+  assert.deepEqual(app.sent, [{ id: CUT_C, text: 'Direct multi-hop' }]);
+
+  // 3. Unconfirmed extra hop: cutover confirms A -> B only while B is live and C unilaterally claims Succeeds: B -> stays on B.
+  app.sent.length = 0;
+  workspaces.splice(1, 0, lane(CUT_B, 'Worker (2)'));
+  await runWakeRunners(path.join(home, 's3'), [{ name: 'schedules', command: ['poll'], everySeconds: 60, delivery: 'immediate' }], runnerDeps(d, NOW, async () => printed({
+    wakes: [{ name: 'epoch watchdog', session: CUT_A, cutover: { from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 }, message: 'Stops at B' }],
+  })));
+  assert.deepEqual(app.sent, [{ id: CUT_B, text: 'Stops at B' }], 'does not jump past confirmed target B to unconfirmed C');
+
+  // 4. Broken intermediate hop (B does not succeed A) holds closed.
+  const brokenHome = tmp('wake-cutover-broken-');
+  t.after(() => fs.rmSync(brokenHome, { recursive: true, force: true }));
+  sessionHistory(brokenHome, CUT_A, 'Origin.', { turned: true });
+  sessionHistory(brokenHome, CUT_B, 'Unrelated kickoff.', { turned: true });
+  sessionHistory(brokenHome, CUT_C, `Succeeds: ${CUT_B}`, { turned: true });
+  const brokenApp = fakeApp({ workspaces: [lane(CUT_A, 'W1'), lane(CUT_B, 'W2'), lane(CUT_C, 'W3')] });
+  const brokenD = testDeps(brokenHome, { app: brokenApp });
+  const brokenReports = [];
+  const brokenState = await runWakeRunners(brokenD.state, [{ name: 'schedules', command: ['poll'], everySeconds: 60, delivery: 'immediate' }], runnerDeps(brokenD, NOW, async (argv) => {
+    if (argv[0] === 'poll') return printed({ wakes: [{ name: 's', session: CUT_A, cutover: { from: CUT_A, to: CUT_C, confirmedAt: CONFIRMED_T2 }, message: 'Should hold', done: ['ack'] }] });
+    brokenReports.push(argv);
+    return { ok: true, stdout: '', error: null };
+  }));
+  assert.equal(brokenApp.sent.length, 0);
+  assert.equal(brokenState.schedules.lastDelivered, 0);
+  assert.equal(readWakeDecisions(brokenD.state)[0].decision, 'held');
+  assert.match(brokenReports[0][2], /^held: .*does not confirm Succeeds:/);
+
+  // 5. Cyclic cutover hops (A -> B, B -> A) hold closed.
+  const cyclicRes = resolveWakeTarget(d, [row(CUT_A, { name: 'W1' }), row(CUT_B, { name: 'W2' })], {
+    name: 'epoch watchdog',
+    session: CUT_A,
+    cutovers: [
+      { schedule: 'epoch watchdog', from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 },
+      { schedule: 'epoch watchdog', from: CUT_B, to: CUT_A, confirmedAt: CONFIRMED_T2 },
+    ],
+  }, { now: NOW });
+  assert.equal(cyclicRes.ok, false);
+  assert.equal(cyclicRes.hold, true);
+  assert.equal(cyclicRes.code, 'cutover-cycle');
+});
+
+test('confirmed cutover holds on stale ownership, ambiguity, stopped targets, explicit predecessor stop, and unverified claims (never falling back)', async (t) => {
+  const home = tmp('wake-cutover-controls-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const workspaces = [
+    lane(CUT_A, 'Worker (1)'),
+    lane(CUT_B, 'Worker (2)'),
+    lane(CUT_C, 'Worker (3)'),
+    lane(CUT_D, 'Other Worker'),
+    lane(OWNER, 'Owner'),
+  ];
+  sessionHistory(home, CUT_A, 'Origin.', { turned: true });
+  sessionHistory(home, CUT_B, `Succeeds: ${CUT_A}`, { turned: true, at: NOW - 7200_000 });
+  sessionHistory(home, CUT_C, `Succeeds: ${CUT_B}`, { turned: true, at: NOW - 3600_000 });
+  sessionHistory(home, CUT_D, 'Independent.', { turned: true });
+  sessionHistory(home, OWNER, 'Owner.', { turned: true });
+
+  const runHoldCase = async (label, { runner, wake, ws = workspaces, setup = () => {} }) => {
+    const caseHome = tmp('wake-cutover-case-');
+    t.after(() => fs.rmSync(caseHome, { recursive: true, force: true }));
+    sessionHistory(caseHome, CUT_A, 'Origin.', { turned: true });
+    sessionHistory(caseHome, CUT_B, `Succeeds: ${CUT_A}`, { turned: true, at: NOW - 7200_000 });
+    sessionHistory(caseHome, CUT_C, `Succeeds: ${CUT_B}`, { turned: true, at: NOW - 3600_000 });
+    sessionHistory(caseHome, CUT_D, 'Independent.', { turned: true });
+    sessionHistory(caseHome, OWNER, 'Owner.', { turned: true });
+    setup(caseHome);
+    const app = fakeApp({ workspaces: ws });
+    const d = testDeps(caseHome, { app });
+    const reports = [];
+    const states = await runWakeRunners(d.state, [runner], runnerDeps(d, NOW, async (argv) => {
+      if (argv[0] === 'poll') return printed({ wakes: [wake] });
+      reports.push(argv);
+      return { ok: true, stdout: '', error: null };
+    }));
+    assert.equal(app.sent.length, 0, `${label}: must not deliver to predecessor, target, or fallback`);
+    assert.equal(states[runner.name].lastDelivered, 0, label);
+    const decisions = readWakeDecisions(d.state);
+    assert.equal(decisions[0].decision, 'held', label);
+    assert.equal(reports[0][1], '--error', label);
+    assert.match(reports[0][2], /^held:/, label);
+    return { reason: decisions[0].reason, error: reports[0][2] };
+  };
+
+  const baseRunner = { name: 'schedules', command: ['poll'], everySeconds: 60, delivery: 'immediate', fallbackRole: 'owner' };
+
+  // 1. Stale ownership: cutover predecessor does not match wake session.
+  const staleFrom = await runHoldCase('stale from', {
+    runner: baseRunner,
+    wake: { name: 'epoch watchdog', session: CUT_D, cutover: { from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 }, message: 'Watchdog', done: ['ack'] },
+  });
+  assert.match(staleFrom.reason, /does not match target/);
+
+  // 2. Stale ownership: wake cutover pins superseded B while runner moved B -> C.
+  const staleTip = await runHoldCase('superseded wake cutover', {
+    runner: {
+      ...baseRunner,
+      cutovers: [
+        { schedule: 'epoch watchdog', from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 },
+        { schedule: 'epoch watchdog', from: CUT_B, to: CUT_C, confirmedAt: CONFIRMED_T2 },
+      ],
+    },
+    wake: { name: 'epoch watchdog', session: CUT_A, cutover: { from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 }, message: 'Challenge', done: ['ack'] },
+  });
+  assert.match(staleTip.reason, /superseded session/);
+
+  // 3. Stale ownership: out-of-order confirmedAt across hops.
+  const badOrder = await runHoldCase('out-of-order confirmedAt', {
+    runner: {
+      ...baseRunner,
+      cutovers: [
+        { schedule: 'epoch watchdog', from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T2 },
+        { schedule: 'epoch watchdog', from: CUT_B, to: CUT_C, confirmedAt: CONFIRMED_T1 },
+      ],
+    },
+    wake: { name: 'epoch watchdog', session: CUT_A, message: 'Watchdog', done: ['ack'] },
+  });
+  assert.match(badOrder.reason, /earlier than prior hop/);
+
+  // 4. Stale ownership: schedule mismatch on wake.cutover.schedule.
+  const badSchedule = await runHoldCase('schedule mismatch', {
+    runner: baseRunner,
+    wake: { name: 'epoch watchdog', session: CUT_A, cutover: { schedule: 'other schedule', from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 }, message: 'Watchdog', done: ['ack'] },
+  });
+  assert.match(badSchedule.reason, /scoped to schedule "other schedule"/);
+
+  // 5. Unverified: future confirmedAt.
+  const futureConfirm = await runHoldCase('future confirmedAt', {
+    runner: baseRunner,
+    wake: { name: 'epoch watchdog', session: CUT_A, cutover: { from: CUT_A, to: CUT_B, confirmedAt: new Date(NOW + 10 * 60_000).toISOString() }, message: 'Watchdog', done: ['ack'] },
+  });
+  assert.match(futureConfirm.reason, /in the future/);
+
+  // 6. Unverified: successor has Succeeds: A and is still running its first turn (not yet completed).
+  const unturned = await runHoldCase('unturned running successor', {
+    runner: baseRunner,
+    ws: [lane(CUT_A, 'Worker (1)'), lane(CUT_B, 'Worker (2)', { isRunning: true }), lane(OWNER, 'Owner')],
+    wake: { name: 'epoch watchdog', session: CUT_A, cutover: { from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 }, message: 'Watchdog', done: ['ack'] },
+    setup: (h) => sessionHistory(h, CUT_B, `Succeeds: ${CUT_A}`, { turned: false }),
+  });
+  assert.match(unturned.reason, /has not completed its first turn/);
+
+  // 6b. Stuck successor (not running, stopped mid-turn) also holds closed.
+  const stuckTarget = await runHoldCase('stuck successor', {
+    runner: baseRunner,
+    wake: { name: 'epoch watchdog', session: CUT_A, cutover: { from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 }, message: 'Watchdog', done: ['ack'] },
+    setup: (h) => sessionHistory(h, CUT_B, `Succeeds: ${CUT_A}`, { turned: false }),
+  });
+  assert.match(stuckTarget.reason, /loop stopped/);
+
+  // 7. Unverified: successor is not live in the sidebar (archived/missing).
+  const missingTarget = await runHoldCase('archived successor', {
+    runner: baseRunner,
+    ws: [lane(CUT_A, 'Worker (1)'), lane(CUT_B, 'Worker (2)', { archivedAt: new Date(NOW - 60_000).toISOString() }), lane(OWNER, 'Owner')],
+    wake: { name: 'epoch watchdog', session: CUT_A, cutover: { from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 }, message: 'Watchdog', done: ['ack'] },
+  });
+  assert.match(missingTarget.reason, /is archived/);
+
+  // 8. Ambiguous: rival live claimant also claims Succeeds: A.
+  const rivalClaim = await runHoldCase('rival live claimants', {
+    runner: baseRunner,
+    ws: [lane(CUT_A, 'Worker (1)'), lane(CUT_B, 'Worker (2)'), lane(CUT_RIVAL, 'Worker (rival)'), lane(OWNER, 'Owner')],
+    wake: { name: 'epoch watchdog', session: CUT_A, cutover: { from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 }, message: 'Watchdog', done: ['ack'] },
+    setup: (h) => sessionHistory(h, CUT_RIVAL, `Succeeds: ${CUT_A}`, { turned: true }),
+  });
+  assert.match(rivalClaim.reason, /live successor claimants/);
+
+  // 9. Ambiguous: conflicting cutover targets for A.
+  const conflictingTargets = await runHoldCase('conflicting cutover targets', {
+    runner: {
+      ...baseRunner,
+      cutovers: [
+        { schedule: 'epoch watchdog', from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 },
+        { schedule: 'epoch watchdog', from: CUT_A, to: CUT_D, confirmedAt: CONFIRMED_T2 },
+      ],
+    },
+    wake: { name: 'epoch watchdog', session: CUT_A, message: 'Watchdog', done: ['ack'] },
+  });
+  assert.match(conflictingTargets.reason, /conflicting cutover targets/);
+
+  // 10. Stopped successor (stopped by person, stuck, interrupted) holds closed.
+  const stoppedTarget = await runHoldCase('stopped successor', {
+    runner: baseRunner,
+    wake: { name: 'epoch watchdog', session: CUT_A, cutover: { from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 }, message: 'Watchdog', done: ['ack'] },
+    setup: (h) => writeHistory(h, CUT_B, [
+      { type: 'user.message', data: { content: `Succeeds: ${CUT_A}` }, at: NOW - 600_000 },
+      { type: 'assistant.turn_end', at: NOW - 500_000 },
+      { type: 'abort', data: { reason: 'user_initiated' }, at: NOW - 60_000 },
+    ]),
+  });
+  assert.match(stoppedTarget.reason, /stopped by the person/);
+
+  const interruptedTarget = await runHoldCase('interrupted successor', {
+    runner: baseRunner,
+    ws: [lane(CUT_A, 'Worker (1)'), lane(CUT_B, 'Worker (2)', { wasInterrupted: true }), lane(OWNER, 'Owner')],
+    wake: { name: 'epoch watchdog', session: CUT_A, cutover: { from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 }, message: 'Watchdog', done: ['ack'] },
+  });
+  assert.match(interruptedTarget.reason, /interrupted and has not resumed/);
+
+  // 11. Explicit stop on predecessor is preserved (never redirected past an explicit user stop).
+  const explicitStopPred = await runHoldCase('explicit stop on predecessor', {
+    runner: baseRunner,
+    wake: { name: 'epoch watchdog', session: CUT_A, cutover: { from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 }, message: 'Watchdog', done: ['ack'] },
+    setup: (h) => writeHistory(h, CUT_A, [
+      { type: 'user.message', data: { content: 'Origin.' }, at: NOW - 600_000 },
+      { type: 'abort', data: { reason: 'user_initiated' }, at: NOW - 60_000 },
+    ]),
+  });
+  assert.match(explicitStopPred.reason, /preserving explicit stop/);
+
+  // 12. Session listing unavailable when cutover is declared holds closed instead of sending to predecessor.
+  const noListSent = [];
+  const noListDecisions = [];
+  const noListState = await runWakeRunner(
+    { name: 'schedules', command: ['poll'], everySeconds: 60, delivery: 'immediate' },
+    {
+      run: async () => printed({ wakes: [{ name: 'epoch watchdog', session: CUT_A, cutover: { from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 }, message: 'Watchdog' }] }),
+      send: async (...args) => { noListSent.push(args); return { ok: true, error: null }; },
+      delivered: () => false,
+      onDecisions: (entries) => noListDecisions.push(...entries),
+      now: NOW,
+    },
+  );
+  assert.equal(noListSent.length, 0);
+  assert.equal(noListState.lastDelivered, 0);
+  assert.equal(noListDecisions[0].decision, 'held');
+  assert.match(noListDecisions[0].reason, /session listing is unavailable/);
+
+  // 13. Already-migrated wake targeting B with runner cutover A -> B still verifies and delivers cleanly to B.
+  const migHome = tmp('wake-cutover-migrated-');
+  t.after(() => fs.rmSync(migHome, { recursive: true, force: true }));
+  sessionHistory(migHome, CUT_A, 'Origin.', { turned: true });
+  sessionHistory(migHome, CUT_B, `Succeeds: ${CUT_A}`, { turned: true });
+  const migApp = fakeApp({ workspaces: [lane(CUT_A, 'Worker (1)'), lane(CUT_B, 'Worker (2)')] });
+  const migD = testDeps(migHome, { app: migApp });
+  await runWakeRunners(migD.state, [{
+    name: 'schedules', command: ['poll'], everySeconds: 60, delivery: 'immediate',
+    cutovers: [{ schedule: 'epoch watchdog', from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 }],
+  }], runnerDeps(migD, NOW, async () => printed({ wakes: [{ name: 'epoch watchdog', session: CUT_B, message: 'Already on B' }] })));
+  assert.deepEqual(migApp.sent, [{ id: CUT_B, text: 'Already on B' }]);
+
+  // 14. Unscoped runner cutover A -> B redirects A while leaving unrelated session D untouched.
+  const unscopedApp = fakeApp({ workspaces: [lane(CUT_A, 'Worker (1)'), lane(CUT_B, 'Worker (2)'), lane(CUT_D, 'Independent')] });
+  const unscopedD = testDeps(migHome, { app: unscopedApp, state: path.join(migHome, 's-unscoped') });
+  sessionHistory(migHome, CUT_D, 'Independent.', { turned: true });
+  await runWakeRunners(unscopedD.state, [{
+    name: 'schedules', command: ['poll'], everySeconds: 60, delivery: 'immediate',
+    cutovers: [{ from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 }],
+  }], runnerDeps(unscopedD, NOW, async () => printed({
+    wakes: [
+      { session: CUT_A, message: 'On A -> B' },
+      { session: CUT_D, message: 'Stays on D' },
+    ],
+  })));
+  assert.deepEqual(unscopedApp.sent, [
+    { id: CUT_B, text: 'On A -> B' },
+    { id: CUT_D, text: 'Stays on D' },
+  ]);
+
+  // 15. Role-based wake rejects rival live Succeeds claimants as ambiguous-role instead of picking newest.
+  const roleHome = tmp('wake-role-rival-');
+  t.after(() => fs.rmSync(roleHome, { recursive: true, force: true }));
+  sessionHistory(roleHome, CUT_A, 'Origin.', { turned: true });
+  sessionHistory(roleHome, CUT_B, `Succeeds: ${CUT_A}`, { turned: true, at: NOW - 7200_000 });
+  sessionHistory(roleHome, CUT_RIVAL, `Succeeds: ${CUT_A}`, { turned: true, at: NOW - 3600_000 });
+  const roleD = testDeps(roleHome);
+  const ambigRole = resolveRoleSession(roleD, [row(CUT_A, { name: 'Widget Watchdog' }), row(CUT_B, { name: 'Fresh 1' }), row(CUT_RIVAL, { name: 'Fresh 2' })], 'widget watchdog');
+  assert.equal(ambigRole.ok, false);
+  assert.equal(ambigRole.code, 'ambiguous-role');
+
+  // 16. Archived rival with live descendant still holds cutover as ambiguous.
+  const branchHome = tmp('wake-cutover-branch-rival-');
+  t.after(() => fs.rmSync(branchHome, { recursive: true, force: true }));
+  sessionHistory(branchHome, CUT_A, 'Origin.', { turned: true });
+  sessionHistory(branchHome, CUT_B, `Succeeds: ${CUT_A}`, { turned: true });
+  sessionHistory(branchHome, CUT_RIVAL, `Succeeds: ${CUT_A}`, { turned: true });
+  sessionHistory(branchHome, CUT_RIVAL_CHILD, `Succeeds: ${CUT_RIVAL}`, { turned: true });
+  const branchD = testDeps(branchHome);
+  const branchRes = resolveWakeTarget(branchD, [
+    row(CUT_A, { name: 'W1' }),
+    row(CUT_B, { name: 'W2' }),
+    row(CUT_RIVAL, { name: 'Rival archived', archived: true }),
+    row(CUT_RIVAL_CHILD, { name: 'Rival live child' }),
+  ], { session: CUT_A, cutover: { from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 } }, { now: NOW });
+  assert.equal(branchRes.ok, false);
+  assert.equal(branchRes.hold, true);
+  assert.equal(branchRes.code, 'cutover-ambiguous');
+
+  // 17. Role-based wake with confirmed cutover delivers when verified and holds when stale.
+  const roleCutRes = resolveWakeTarget(migD, [
+    row(CUT_A, { name: 'Epoch Watchdog' }),
+    row(CUT_B, { name: 'Epoch Watchdog (2)' }),
+  ], { role: 'epoch watchdog', cutover: { from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 } }, { now: NOW });
+  assert.equal(roleCutRes.ok, true);
+  assert.equal(roleCutRes.session, CUT_B);
+  assert.equal(roleCutRes.cutover, true);
+  const roleStaleRes = resolveWakeTarget(migD, [
+    row(CUT_D, { name: 'Epoch Watchdog' }),
+    row(CUT_B, { name: 'Other' }),
+  ], { role: 'epoch watchdog', cutover: { from: CUT_A, to: CUT_B, confirmedAt: CONFIRMED_T1 } }, { now: NOW });
+  assert.equal(roleStaleRes.ok, false);
+  assert.equal(roleStaleRes.hold, true);
+  assert.equal(roleStaleRes.code, 'cutover-stale');
+});
+
 
