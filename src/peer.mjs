@@ -58,10 +58,11 @@ export function relayOutcome(lines, args, since, calls = new Map(), request = nu
         if (data?.content === request.prompt) request.phase = 'submitted';
         else if (request.phase !== 'running') request.phase = null;
       }
-      if (e.type === 'assistant.turn_start' && request.phase === 'submitted') request.phase = 'running';
       // A prompt queued mid-turn is recorded before the earlier turn ends; only its own turn's end closes it.
+      // A new turn start while it runs means its end went unrecorded, so that closes it too.
+      if (e.type === 'assistant.turn_start') request.phase = request.phase === 'submitted' ? 'running' : null;
       if (e.type === 'assistant.turn_end' && request.phase === 'running') request.phase = null;
-      if (['session.shutdown', 'session.resume', 'session.start'].includes(e.type)) request.phase = null;
+      if (['abort', 'session.shutdown', 'session.resume', 'session.start'].includes(e.type)) request.phase = null;
     }
     if (e.type === 'tool.execution_start' && data?.toolName === TOOL && typeof data.toolCallId === 'string'
       && (!request || request.phase === 'running') && Date.parse(e.timestamp) >= since && same(data.arguments, args)) calls.set(data.toolCallId, null);
@@ -95,25 +96,43 @@ function toolFailure(result) {
 
 const SETTLE_SCAN_BYTES = 8 * 1024 * 1024;
 
-// The recovery lock names its process. A lock whose process is gone is abandoned and may be taken; anything else stays held.
+// The recovery lock names its process. A lock whose process is gone is abandoned; one takeover claim at a time
+// re-checks it under that claim before replacing it. Anything unclear stays held.
 function claimRecovery(lock) {
-  for (let attempt = 0; ; attempt += 1) {
+  try { return createLock(lock); } catch (error) {
+    if (error.code !== 'EEXIST' || !abandoned(lock)) throw error;
+    let takeover;
+    try { takeover = fs.openSync(`${lock}.takeover`, 'wx', 0o600); } catch { throw error; }
     try {
-      const fd = fs.openSync(lock, 'wx', 0o600);
-      fs.writeSync(fd, String(process.pid));
-      return fd;
-    } catch (error) {
-      if (error.code !== 'EEXIST' || attempt > 0) throw error;
-      const owner = Number(fs.readFileSync(lock, 'utf8'));
-      if (!Number.isSafeInteger(owner) || owner <= 0 || owner === process.pid) throw error;
-      if (processAlive(owner)) throw error;
+      if (!abandoned(lock)) throw error;
       fs.unlinkSync(lock);
+      return createLock(lock);
+    } finally {
+      fs.closeSync(takeover);
+      fs.unlinkSync(`${lock}.takeover`);
     }
   }
 }
 
-function processAlive(pid) {
-  try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
+function createLock(lock) {
+  const fd = fs.openSync(lock, 'wx', 0o600);
+  fs.writeSync(fd, String(process.pid));
+  return fd;
+}
+
+function lockOwner(lock) {
+  try { return Number(fs.readFileSync(lock, 'utf8')); } catch { return null; }
+}
+
+function abandoned(lock) {
+  const owner = lockOwner(lock);
+  if (!Number.isSafeInteger(owner) || owner <= 0 || owner === process.pid) return false;
+  try { process.kill(owner, 0); return false; } catch (error) { return error.code === 'ESRCH'; }
+}
+
+function releaseRecovery(lock, fd) {
+  fs.closeSync(fd);
+  if (lockOwner(lock) === process.pid) fs.rmSync(lock, { force: true });
 }
 
 function recoveredOutcome(d, relayId, previous) {
@@ -172,8 +191,7 @@ export async function sendAsPeer(d, id, message, mode, { rows, create, deliver }
         fd = fs.openSync(pending, 'wx', 0o600);
       }
     } finally {
-      fs.closeSync(recoveryFd);
-      fs.unlinkSync(recovery);
+      releaseRecovery(recovery, recoveryFd);
     }
   } catch (error) {
     if (error.code === 'EEXIST') {

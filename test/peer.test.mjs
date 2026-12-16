@@ -534,3 +534,30 @@ test('a recovery lock left by a process that died is reclaimed, and a live one s
     });
   }
 });
+
+test('an aborted relay turn cannot lend its receipt to a later prompt that makes the same call', () => {
+  const args = { session_id: TARGET, message: 'hello' };
+  const prompt = relayRequest(args, 'request-1');
+  const at = new Date().toISOString();
+  const line = (type, data = {}) => JSON.stringify({ type, timestamp: at, data });
+  for (const ending of [line('abort', { reason: 'user_initiated' }), null]) {
+    const lines = [line('user.message', { content: prompt }), line('assistant.turn_start'), ending,
+      line('user.message', { content: 'Please send hello' }), line('assistant.turn_start'),
+      line('tool.execution_start', { toolCallId: 'later', toolName: 'send_session_message', arguments: args }),
+      line('tool.execution_complete', { toolCallId: 'later', success: true })].filter(Boolean);
+    assert.equal(relayOutcome(lines, args, 0, new Map(), { prompt, phase: null }).state, 'pending', ending ? 'abort' : 'unrecorded end');
+  }
+});
+
+test('a stale recovery lock is not taken while another process is taking it over', async () => {
+  const gone = spawnSync(process.execPath, ['-e', '']).pid;
+  await withPeer(async ({ d, operations, sends }) => {
+    const lock = path.join(d.state, `relay-${CHAT_SESSION}.json.recovery`);
+    fs.writeFileSync(lock, String(gone));
+    fs.writeFileSync(`${lock}.takeover`, '');
+    const r = await sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
+    assert.equal(r.delivery_state, 'not_sent');
+    assert.match(r.error, /recovery lock/);
+    assert.equal(sends(), 0);
+  });
+});
