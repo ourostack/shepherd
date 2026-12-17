@@ -16,7 +16,8 @@ import { morning as signinMorning, routeHousesitter, signinConfig, undeliveredMo
 import { listenPrompts } from './prompts.mjs';
 import { approveStalePlans } from './plan-backstop.mjs';
 import { sample as sampleResponsiveness } from './responsiveness.mjs';
-import { startReadServer } from './serve.mjs';
+import { heldExchange, startReadServer } from './serve.mjs';
+import { recoverModels } from './model-fallback.mjs';
 
 // Runs the duties every everyMs until stop() is true. The clock and the sleep are injected, so a test can run it on a fake one.
 // A duty that runs past its limit (`maxMs` on the duty, else DUTY_MAX_MS) is logged and left running in the background, and the pass moves
@@ -107,6 +108,14 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
         for (const err of r.errors) log(`shepherd: retire: ${err}`);
         for (const s of r.unload?.stop ?? []) if (s.done && !quiet) say(`retire: stopped the idle runtime ${s.pid} (${s.sessions} session(s), ${s.footprintMb ?? s.rssMb} MB) under memory pressure; a message to a session loads it again`);
         for (const e of [...r.retire, ...r.size]) if (e.done && e.what !== 'flag' && !quiet) say(`retire: ${actionLine(e)}`);
+      },
+    },
+    {
+      name: 'model fallback',
+      run: async () => {
+        const d = makeDeps({ copilotHome });
+        const exchange = heldExchange(d.copilotHome);
+        try { await recoverModels({ ...d, exchange }, log, quiet); } finally { exchange.close(); }
       },
     },
     {
