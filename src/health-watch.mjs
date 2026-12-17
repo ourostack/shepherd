@@ -186,9 +186,13 @@ export async function pass(opts, deps, say = () => {}) {
   return { action: 'checked', roster: r, acts, counts: counts(r) };
 }
 
-export function counts(r, signin = null) {
+export function counts(r, signin = null, failures = []) {
   const c = { ok: 0, pending: 0, 'asked-again': 0, broken: 0, gone: 0 };
-  for (const s of Object.values(r?.sessions || {})) c[s.status] = (c[s.status] || 0) + 1;
+  const broken = new Set(failures.map((f) => f.id));
+  for (const [id, s] of Object.entries(r?.sessions || {})) {
+    if (!broken.has(id)) c[s.status] = (c[s.status] || 0) + 1;
+  }
+  c.broken += broken.size;
   if (signin?.broken) c.broken += 1;
   return c;
 }
@@ -267,12 +271,14 @@ function formatDuration(ms) {
 export function readWatch(state = stateDir(), { now = Date.now(), signinCfg } = {}) {
   const w = readJson(path.join(state, 'health-watch.json'), {});
   const signin = undeliveredMorning({ state, now: () => now }, signinCfg ?? signinConfig());
-  return { watch: w.roster || null, last_pass: w.last_pass || null, ...(signin ? { signin } : {}) };
+  const models = readJson(path.join(state, 'model-fallback.json'));
+  return { watch: w.roster || null, last_pass: w.last_pass || null, ...(signin ? { signin } : {}),
+    ...(models?.failures?.length || models?.error ? { models } : {}) };
 }
 
 export function watchStatus(state = stateDir(), opts = {}) {
   const r = readWatch(state, opts);
-  return { ...r, counts: r.watch || r.signin ? counts(r.watch, r.signin) : null };
+  return { ...r, counts: r.watch || r.signin || r.models ? counts(r.watch, r.signin, r.models?.failures) : null };
 }
 
 export function renderWatch(r, now = Date.now()) {
@@ -281,7 +287,7 @@ export function renderWatch(r, now = Date.now()) {
   if (!w) {
     L.push('health watch: nothing to follow yet');
   } else {
-    const c = counts(w);
+    const c = counts(w, null, r.models?.failures.filter((f) => w.sessions[f.id]));
     const over = now >= Date.parse(w.until);
     L.push(`health watch: ${Object.keys(w.sessions).length} session(s) resumed after ${w.why} at ${hhmm(w.since)}: ${c.ok} healthy, ${c.pending} waiting, ${c['asked-again']} asked again, ${c.broken} BROKEN${c.gone ? `, ${c.gone} gone` : ''}; ${over ? 'the six hours ended ' : 'following until '}${hhmm(Date.parse(w.until))}`);
     for (const [id, s] of Object.entries(w.sessions)) if (s.status !== 'ok' && s.status !== 'gone') L.push(`  ${s.status} ${short(id)} ${s.title || ''}${s.problem ? `: ${s.problem}` : ''}`);
@@ -289,6 +295,11 @@ export function renderWatch(r, now = Date.now()) {
   if (r.signin?.broken) {
     const s = r.signin;
     L.push(`broken morning sign-ins: ${s.count} item(s) undelivered for ${formatDuration(s.undeliveredMs)} (since ${s.dueAt}); last error: ${s.lastError} (check: shepherd signin preview)`);
+  }
+  if (r.models?.error) L.push(`model fallback skipped: ${r.models.error}`);
+  if (r.models?.failures.length) {
+    L.push(`model fallback: ${r.models.failures.length} BROKEN`);
+    for (const f of r.models.failures) L.push(`  ${f.id} (${f.model}): ${f.reason} (check: shepherd session ${f.id})`);
   }
   return L.join('\n');
 }

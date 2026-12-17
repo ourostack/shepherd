@@ -112,9 +112,9 @@ export const COMMANDS = [
       ...WAIT_FLAGS,
       quiet: { type: 'boolean', description: 'print nothing unless something needs saying' },
       status: { type: 'boolean', description: 'what the health watch is following: healthy, waiting, asked again, broken' },
-      every: { type: 'number', min: 1, placeholder: '<seconds>', description: 'stay resident: each pass runs the health watch, then the quota balancer, the sidebar tidy, and the retire, wake, stuck-resume and trust duties (each only when its config enables it)' },
+      every: { type: 'number', min: 1, placeholder: '<seconds>', description: 'stay resident: follow health, move sessions off retired models (model_fallback in create.json), and run configured duties' },
     },
-    output: 'with a session: a wait (wait/1); --status: { watch, last_pass, counts, signin? }; a pass: { action, counts }',
+    output: 'with a session: a wait (wait/1); --status: { watch, last_pass, counts, signin?, models? }; a pass: { action, counts }',
     exit: () => 'ok',
     text: (r, input) => (r === null ? '' : isWait(r) ? waitText(r) : r.watch !== undefined ? renderWatch(r) : !input.quiet && r.action === 'none' ? 'health watch: nothing to follow yet' : ''),
     async run(input) {
