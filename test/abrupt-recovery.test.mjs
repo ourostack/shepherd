@@ -1,7 +1,12 @@
-// Host-verified abrupt-loss recovery tests (#1009):
+// Host-verified abrupt-loss recovery tests (#1009, #1030):
+// - Real bare Git lease-authority fixtures (`refs/leases/<sha256(card)>`, `T_B -> T_freeze -> T_C`) matching Desk 3.2.1281
+// - Rejection of caller-asserted grant JSON (`authority-unverified`)
+// - Strict binding to Desk's live non-read-only selected worker (`claim.owner`) with zero session minting and zero permission changes
+// - Retained per-operation destination outcomes (applied/absent contrast + unknown/unfenced/mismatch holds) without scripted nextStep
+// - Uncertain delivery hold (`delivery-uncertain`), local-history reconciliation (`already-delivered`), and idempotent delivery via fake-app
 // - Real disposable OS worker + surviving descendant process proofs (zero forged hostRelease)
-// - Planned A -> B handoff followed by abrupt B loss -> fresh Succeeds: C without caller hints + preserved event via #1004 cutover
-// - Read-only candidate vs Desk write-resumption authority boundary
+// - Planned A -> B handoff followed by abrupt B loss -> Desk-selected live C + preserved event via #1004 cutover
+// - Read-only candidate vs Desk write-resumption authority boundary (and no promotion of read-only sessions)
 // - Ed25519 receipt provenance (shepherd-ed25519-v1), anti-forgery, anti-tampering, and cross-card/leaseToken replay rejection
 // - Every fail-closed hold control (unarmed, remote, unknown, live writer, live descendant, explicit stop, clean stop,
 //   missing heartbeat, size/silence alone, incomplete checkpoint, unresolved effects, exhausted budget, PID reuse).
@@ -14,6 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  LEASE_REF_PREFIX,
   MAX_HISTORY_BYTES,
   PROVENANCE_SCHEME,
   abruptRecoveryConfig,
@@ -22,6 +28,7 @@ import {
   applyAbruptRecovery,
   canonicalJson,
   captureWriterIdentity,
+  deskLeaseRef,
   ensureRecoveryIdentity,
   inspectHostRelease,
   inspectProcess,
@@ -33,6 +40,7 @@ import {
   recoveryIdentityDir,
   resolveWakeTarget,
   runnerDeps,
+  verifyDeskAuthority,
   verifyDurableCheckpoint,
   verifyEffectsReconciled,
   verifyHostReleaseReceipt,
@@ -47,11 +55,13 @@ const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin',
 const SESSION_A = '11111111-0000-4000-8000-00000000000a';
 const SESSION_B = '22222222-0000-4000-8000-00000000000b';
 const SESSION_C = '33333333-0000-4000-8000-00000000000c';
+const SESSION_D = '44444444-0000-4000-8000-00000000000d';
 const CARD_1 = 'core/2026-12-16-abrupt-loss';
 const CARD_2 = 'core/2026-12-16-other-card';
 const LEASE_SHA_1 = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
 const LEASE_SHA_2 = 'f0e1d2c3b4a5968778695a4b3c2d1e0f87654321';
 const LOCAL_HOST = 'test-host.local';
+const DEST_REPO = '/work/fenced-destination.git';
 const MB = 1024 ** 2;
 
 const mkTmp = (t, prefix) => {
@@ -66,10 +76,224 @@ const runCli = (args, env = {}, input = undefined) => spawnSync(process.execPath
   ...(input !== undefined ? { input } : {}),
 });
 
+const runCliAsync = (args, env = {}, input = undefined) => new Promise((resolve, reject) => {
+  const mergedEnv = Object.fromEntries(Object.entries({ ...process.env, ...env }).filter(([, v]) => v !== undefined));
+  const child = spawn(process.execPath, [BIN, ...args], {
+    env: mergedEnv,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => { stdout += String(chunk); });
+  child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+  child.on('error', reject);
+  child.on('close', (status) => resolve({ status, stdout, stderr }));
+  if (input !== undefined) child.stdin.write(input);
+  child.stdin.end();
+});
+
 const killSafe = (pid, sig = 'SIGKILL') => {
   if (!Number.isInteger(pid) || pid === 0) return;
   try { process.kill(pid, sig); } catch { /* already gone */ }
 };
+
+function cleanGitEnv() {
+  const out = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (!k.startsWith('GIT_') && v !== undefined) out[k] = v;
+  }
+  out.LC_ALL = 'C';
+  out.TZ = 'UTC';
+  return out;
+}
+
+function gitBare(repoDir, args, input = undefined) {
+  const gitArgs = args[0] === 'init'
+    ? ['init', ...args.slice(1), repoDir]
+    : ['--git-dir', repoDir, ...args];
+  const run = spawnSync('git', gitArgs, {
+    encoding: 'utf8',
+    env: cleanGitEnv(),
+    ...(input !== undefined ? { input } : {}),
+  });
+  assert.equal(run.status, 0, `git ${args.join(' ')} failed: ${run.stderr}`);
+  return run.stdout.trim();
+}
+
+function initBareAuthorityRepo(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  gitBare(dir, ['init', '--bare', '--quiet']);
+  return dir;
+}
+
+function commitLeaseClaim(repoDir, { card, parent = null, parents = null, claim, message = `claim ${card}`, updateRef = true }) {
+  const body = `${JSON.stringify(claim, null, 1)}\n`;
+  const blob = gitBare(repoDir, ['hash-object', '-w', '--stdin'], body);
+  const tree = gitBare(repoDir, ['mktree'], `100644 blob ${blob}\tclaim.json\n`);
+  const parentArgs = Array.isArray(parents)
+    ? parents.flatMap((p) => ['-p', p])
+    : (parent ? ['-p', parent] : []);
+  const oid = gitBare(repoDir, [
+    '-c', 'user.name=desk-leases',
+    '-c', 'user.email=desk-leases@localhost',
+    'commit-tree', tree, ...parentArgs, '-m', message,
+  ]);
+  if (updateRef) {
+    gitBare(repoDir, ['update-ref', deskLeaseRef(card), oid]);
+  }
+  return oid;
+}
+
+function buildFencingCoverageFor(effects) {
+  const fenced = new Set();
+  const unfenced = new Set();
+  const unknown = new Set();
+  for (const fx of effects) {
+    if (fx.fencing === 'fenced') fenced.add(fx.destination);
+    else if (fx.fencing === 'unfenced') unfenced.add(fx.destination);
+    else unknown.add(fx.destination);
+  }
+  for (const d of [...unfenced, ...unknown]) fenced.delete(d);
+  return {
+    leaseAuthorityFenced: true,
+    readbackRecorded: true,
+    reportedFencedDestinations: [...fenced].sort(),
+    unfencedDestinations: [...unfenced].sort(),
+    unknownFencingDestinations: [...unknown].sort(),
+    allReportedDestinationsFenced: unfenced.size === 0 && unknown.size === 0,
+    note: 'Lease fencing covers only destinations with verified opt-in fenced-destination proof enforcing the live leaseToken.',
+  };
+}
+
+function buildReconciledEffects(effects) {
+  return effects.map((fx) => ({
+    key: fx.key,
+    destination: fx.destination,
+    fencing: fx.fencing,
+    state: fx.state,
+    ...(fx.ref !== undefined ? { ref: fx.ref } : {}),
+    disposition: fx.state === 'applied' ? 'already_applied_do_not_replay' : 'confirmed_absent_safe_to_apply',
+  }));
+}
+
+function signTestReceipt(stateDir, payload) {
+  const identity = ensureRecoveryIdentity(stateDir);
+  const canonical = canonicalJson(payload);
+  const digest = crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
+  const signature = crypto.sign(null, Buffer.from(canonical, 'utf8'), identity.privateKeyPem).toString('base64url');
+  return {
+    ...payload,
+    provenance: {
+      scheme: PROVENANCE_SCHEME,
+      keyId: identity.keyId,
+      digest,
+      signature,
+    },
+  };
+}
+
+// Builds a real bare Git lease-authority commit chain `T_B -> T_freeze -> T_C` matching Desk 3.2.1281.
+function buildDeskLeaseChain(repoDir, {
+  stateDir,
+  card = CARD_1,
+  fromOwner = SESSION_B,
+  fromHost = LOCAL_HOST,
+  selectedOwner = SESSION_C,
+  selectedHost = LOCAL_HOST,
+  schedule = null,
+  nowMs = NOW,
+  effects = [],
+  reconciledEffects = null,
+  fencingCoverage = null,
+  pid = 55200,
+  processGroup = 55200,
+  receiptOverride = null,
+  buildReceipt = null,
+} = {}) {
+  initBareAuthorityRepo(repoDir);
+  const t0 = new Date(nowMs - 60_000).toISOString();
+  const tReceipt = new Date(nowMs - 20_000).toISOString();
+  const tFreeze = new Date(nowMs - 15_000).toISOString();
+  const tFinal = new Date(nowMs - 5_000).toISOString();
+
+  const fromClaim = {
+    card,
+    owner: fromOwner,
+    host: fromHost,
+    claimedAt: t0,
+    revision: 1,
+  };
+  const fromToken = commitLeaseClaim(repoDir, { card, claim: fromClaim, message: `claim ${card}` });
+
+  const receipt = receiptOverride
+    ?? (typeof buildReceipt === 'function' ? buildReceipt(fromToken, tReceipt) : signTestReceipt(stateDir, {
+      schemaVersion: 1,
+      kind: 'abrupt',
+      sessionId: fromOwner,
+      host: fromHost,
+      pid,
+      processGroup,
+      processStartedAt: new Date(nowMs - 120_000).toISOString(),
+      descendantsChecked: true,
+      descendantsGone: true,
+      livePids: [],
+      hostRelease: 'released',
+      loss: 'verified',
+      observedAt: tReceipt,
+      reasonCode: 'host-released',
+      reason: `writer generation ${pid} and all descendants exited after verified abrupt loss`,
+      card,
+      leaseToken: fromToken,
+      ...(schedule ? { schedule } : {}),
+    }));
+
+  const freezeClaim = {
+    card,
+    owner: fromOwner,
+    host: fromHost,
+    claimedAt: t0,
+    revision: 2,
+    recovery: {
+      kind: 'abrupt',
+      fromOwner,
+      fromHost,
+      fromToken,
+      targetOwner: selectedOwner,
+      targetHost: selectedHost,
+      initiatedAt: tFreeze,
+      receipt,
+    },
+  };
+  const recoveryToken = commitLeaseClaim(repoDir, { card, parent: fromToken, claim: freezeClaim, message: `recover-freeze ${card}` });
+
+  const recEffects = reconciledEffects ?? buildReconciledEffects(effects);
+  const coverage = fencingCoverage ?? buildFencingCoverageFor(effects);
+  const finalClaim = {
+    card,
+    owner: selectedOwner,
+    host: selectedHost,
+    claimedAt: tFinal,
+    revision: 3,
+    recoveredFrom: {
+      kind: 'abrupt',
+      fromOwner,
+      fromHost,
+      fromToken,
+      recoveryToken,
+      initiatedAt: tFreeze,
+      recoveredAt: tFinal,
+      hostRelease: 'released',
+      loss: 'verified',
+      receipt,
+      effects,
+      reconciledEffects: recEffects,
+      fencingCoverage: coverage,
+    },
+  };
+  const leaseToken = commitLeaseClaim(repoDir, { card, parent: recoveryToken, claim: finalClaim, message: `recover ${card}` });
+
+  return { repoDir, card, ref: deskLeaseRef(card), fromToken, recoveryToken, leaseToken, receipt, fromClaim, freezeClaim, finalClaim };
+}
 
 async function waitForFile(file, timeoutMs = 5000) {
   const deadline = Date.now() + timeoutMs;
@@ -101,8 +325,7 @@ function makeCompleteCheckpoint(dir, sessionId, extra = {}) {
     status: 'complete',
     generation: 1,
     sessionId,
-    nextStep: 'Run step 2 verification and record final summary',
-    partialWork: { summary: 'Completed step 1 migration and verified intermediate artifact' },
+    partialWork: { summary: 'Completed migration prep and verified intermediate artifact' },
     artifacts: [{ path: artifact, sha256 }],
     ...extra,
   };
@@ -110,7 +333,7 @@ function makeCompleteCheckpoint(dir, sessionId, extra = {}) {
   return { file, body, artifact };
 }
 
-function makeDeskAuthority(sessionId, overrides = {}) {
+function makeCallerAssertedGrant(sessionId, overrides = {}) {
   return {
     source: 'desk',
     granted: true,
@@ -124,24 +347,786 @@ function makeDeskAuthority(sessionId, overrides = {}) {
   };
 }
 
+const SQLITE_BIN = ['/usr/bin/sqlite3', 'sqlite3'].find((bin) => spawnSync(bin, ['-version']).status === 0) ?? null;
+
+function writeSessionsDb(copilotHome, rowsList) {
+  fs.mkdirSync(copilotHome, { recursive: true });
+  if (!SQLITE_BIN) return null;
+  const dbPath = path.join(copilotHome, 'data.db');
+  const stmts = [
+    'CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, title TEXT, session_type TEXT, mode TEXT, model TEXT, reasoning_effort TEXT, context_tier TEXT, agent TEXT, permission_mode TEXT, auto_approve INTEGER, is_running INTEGER, was_interrupted INTEGER, execution_location TEXT, archived_at TEXT);',
+    'CREATE TABLE IF NOT EXISTS workspaces (id TEXT PRIMARY KEY, session_id TEXT, project_id TEXT, workspace_type TEXT, branch TEXT, name TEXT, archived_at TEXT);',
+    'CREATE TABLE IF NOT EXISTS workspace_session_aliases (workspace_id TEXT, session_id TEXT);',
+    'CREATE TABLE IF NOT EXISTS session_automations (id TEXT, session_id TEXT, name TEXT, prompt TEXT, interval TEXT, every_minutes INTEGER, cron_expression TEXT, schedule_hour INTEGER, schedule_minute INTEGER, schedule_day INTEGER, paused_at TEXT);',
+  ];
+  for (const r of rowsList) {
+    const q = (v) => (v === null || v === undefined ? 'NULL' : `'${String(v).replace(/'/g, "''")}'`);
+    stmts.push(`INSERT OR REPLACE INTO sessions VALUES (${q(r.id)}, ${q(r.title ?? r.name ?? 'Worker')}, ${q(r.sessionType ?? 'project')}, ${q(r.mode ?? 'autopilot')}, ${q(r.model ?? null)}, ${q(r.reasoningEffort ?? null)}, ${q(r.contextTier ?? null)}, ${q(r.agent ?? null)}, ${q(r.permissionMode ?? 'allow-all')}, ${r.autoApprove ?? (r.permissionMode === 'manual' ? 0 : 1)}, ${r.isRunning ? 1 : 0}, ${r.wasInterrupted ? 1 : 0}, 'local', ${q(r.archivedAt ?? null)});`);
+    if (r.workspaceId) {
+      stmts.push(`INSERT OR REPLACE INTO workspaces VALUES (${q(r.workspaceId)}, ${q(r.id)}, ${q(r.projectId ?? 'proj-1')}, ${q(r.workspaceType ?? 'branch')}, ${q(r.branch ?? 'main')}, ${q(r.title ?? r.name ?? 'Worker')}, ${q(r.archivedAt ?? null)});`);
+    }
+  }
+  const res = spawnSync(SQLITE_BIN, [dbPath], { input: `${stmts.join('\n')}\n`, encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr);
+  return dbPath;
+}
+
 // ---------------------------------------------------------------------------
-// 1. Real disposable OS worker + surviving descendant process proof
+// 1. Caller-asserted grant JSON rejected (`authority-unverified`)
 // ---------------------------------------------------------------------------
 
-test('real OS process proof: live writer and surviving PGID descendant hold with hostRelease="incomplete", then transition to "released" once all descendants exit', async (t) => {
+test('caller-asserted Desk grant JSON is rejected as proof for write-resumption (0 sends, 0 spawns)', async (t) => {
+  const root = mkTmp(t, 'shepherd-no-grant-');
+  const state = path.join(root, 'state');
+  const { file: cpFile } = makeCompleteCheckpoint(root, SESSION_B);
+  writeHistory(root, SESSION_B, [{ type: 'assistant.turn_start', data: {}, at: NOW - 5000 }], NOW);
+
+  const d = { ...testDeps(root, { state, now: NOW }), hostname: () => LOCAL_HOST };
+  const deadWriter = { pid: 55100, processGroup: 55100, processStartedAt: new Date(NOW - 60_000).toISOString(), host: LOCAL_HOST, exitSignal: 'SIGKILL' };
+  const grantObj = makeCallerAssertedGrant(SESSION_B);
+  const grantFile = path.join(root, 'desk-grant.json');
+  fs.writeFileSync(grantFile, JSON.stringify(grantObj));
+
+  let sends = 0;
+  let spawns = 0;
+  for (const callerGrant of [grantObj, grantFile]) {
+    const direct = verifyDeskAuthority(callerGrant, { authorityMode: 'write-resumption', card: CARD_1, sessionId: SESSION_B, now: NOW });
+    assert.equal(direct.ok, false);
+    assert.equal(direct.code, 'authority-unverified');
+    assert.equal(direct.writeAuthorized, false);
+
+    const applied = await applyAbruptRecovery(d, {
+      scope: { name: 'armed-worker', armed: true, maxAttempts: 2, card: CARD_1, leaseToken: LEASE_SHA_1 },
+      sessionId: SESSION_B,
+      writer: deadWriter,
+      checkpoint: cpFile,
+      authority: callerGrant,
+      listProcesses: async () => [],
+      openBy: async () => [],
+      listed: [row(SESSION_C, { name: 'Worker (3)', mode: 'autopilot', permissionMode: 'allow-all' })],
+      deliver: async () => { sends += 1; return { ok: true, deliveryState: 'accepted' }; },
+      createSession: async () => { spawns += 1; return { ok: true, session_id: SESSION_D }; },
+      stateDir: state,
+    });
+    assert.equal(applied.ok, false);
+    assert.equal(applied.decision, 'held');
+    assert.equal(applied.code, 'authority-unverified');
+    assert.equal(applied.writeAuthorized, false);
+  }
+  assert.equal(sends, 0);
+  assert.equal(spawns, 0);
+});
+
+// ---------------------------------------------------------------------------
+// 2. Actual Desk-selected worker binding + contrasting per-operation destination outcomes (real bare Git lease ref)
+// ---------------------------------------------------------------------------
+
+test('Desk Git lease ref binds strictly to live claim.owner and delivers contrasting per-operation destinationOutcomes without scripted nextStep (0 create_session, 0 set_session_mode)', async (t) => {
+  const root = mkTmp(t, 'shepherd-outcomes-contrast-');
+  const stateA = path.join(root, 'state-a');
+  const stateB = path.join(root, 'state-b');
+  const repoA = path.join(root, 'authority-a.git');
+  const repoB = path.join(root, 'authority-b.git');
+  const { file: cpFile } = makeCompleteCheckpoint(root, SESSION_B); // Neutral checkpoint: NO nextStep!
+  assert.equal(verifyDurableCheckpoint(cpFile, { sessionId: SESSION_B }).nextStep, null);
+
+  // Case A: op-1 applied (with ref), op-2 absent.
+  const effectsA = [
+    { key: 'op-1', destination: DEST_REPO, fencing: 'fenced', state: 'applied', ref: 'refs/heads/work:commit-1111' },
+    { key: 'op-2', destination: DEST_REPO, fencing: 'fenced', state: 'absent' },
+  ];
+  const chainA = buildDeskLeaseChain(repoA, { stateDir: stateA, effects: effectsA, nowMs: NOW });
+  assert.equal(chainA.ref, `${LEASE_REF_PREFIX}${crypto.createHash('sha256').update(CARD_1).digest('hex')}`);
+
+  const deliveredA = [];
+  let spawnsA = 0;
+  const dA = { ...testDeps(root, { state: stateA, now: NOW }), hostname: () => LOCAL_HOST };
+  const liveWorkerC = row(SESSION_C, { name: 'Desk Winner C', mode: 'autopilot', permissionMode: 'allow-all', state: 'idle', isRunning: false });
+
+  // Plan is strictly read-only and reports selectedWorker, rotated leaseToken, and individual destinationOutcomes.
+  const planA = await planAbruptRecovery(dA, {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 2, card: CARD_1, authorityRepo: repoA },
+    sessionId: SESSION_B,
+    checkpoint: cpFile,
+    listed: [liveWorkerC],
+    stateDir: stateA,
+  });
+  assert.equal(planA.ok, true, JSON.stringify(planA));
+  assert.equal(planA.admitted, true);
+  assert.equal(planA.applied, false);
+  assert.equal(planA.decision, 'planned');
+  assert.equal(planA.writeAuthorized, true);
+  assert.equal(planA.leaseToken, chainA.leaseToken);
+  assert.equal(planA.fromToken, chainA.fromToken);
+  assert.equal(planA.selectedWorker.id, SESSION_C);
+  assert.equal(planA.selectedWorker.host, LOCAL_HOST);
+  assert.equal(planA.selectedWorker.mode, 'autopilot');
+  assert.equal(planA.selectedWorker.permissionMode, 'allow-all');
+  assert.deepEqual(planA.destinationOutcomes, [
+    { key: 'op-1', destination: DEST_REPO, fencing: 'fenced', state: 'applied', ref: 'refs/heads/work:commit-1111', disposition: 'already_applied_do_not_replay' },
+    { key: 'op-2', destination: DEST_REPO, fencing: 'fenced', state: 'absent', disposition: 'confirmed_absent_safe_to_apply' },
+  ]);
+  assert.deepEqual(planA.effects, { count: 2, reconciled: true, outcomes: planA.destinationOutcomes });
+  assert.equal(fs.existsSync(abruptRecoveryStateFile(stateA)), false, 'plan writes nothing to abrupt-recovery.json');
+
+  // Apply delivers directly to Desk's live winner C (0 spawns, 0 permission mutations).
+  const applyA = await applyAbruptRecovery(dA, {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 2, card: CARD_1, authorityRepo: repoA },
+    sessionId: SESSION_B,
+    checkpoint: cpFile,
+    listed: [liveWorkerC],
+    deliver: async (_d, targetId, prompt, mode) => {
+      deliveredA.push({ targetId, prompt, mode });
+      return { ok: true, deliveryState: 'accepted', messageId: 'msg-a-1' };
+    },
+    createSession: async () => { spawnsA += 1; return { ok: true, session_id: SESSION_D }; },
+    stateDir: stateA,
+  });
+  assert.equal(applyA.ok, true, JSON.stringify(applyA));
+  assert.equal(applyA.applied, true);
+  assert.equal(applyA.decision, 'recovered');
+  assert.equal(applyA.deliveryState, 'accepted');
+  assert.equal(applyA.successor_id, SESSION_C);
+  assert.equal(applyA.selectedWorker.id, SESSION_C);
+  assert.equal(applyA.leaseToken, chainA.leaseToken);
+  assert.deepEqual(applyA.destinationOutcomes, planA.destinationOutcomes);
+  assert.deepEqual(applyA.effects.outcomes, planA.destinationOutcomes);
+  assert.equal(spawnsA, 0, 'never calls createSession for write-resumption');
+  assert.equal(deliveredA.length, 1);
+  assert.equal(deliveredA[0].targetId, SESSION_C);
+  assert.match(deliveredA[0].prompt, new RegExp(`^Succeeds: ${SESSION_B}\n`));
+  assert.match(deliveredA[0].prompt, new RegExp(chainA.leaseToken));
+  assert.match(deliveredA[0].prompt, /`op-1` on `\/work\/fenced-destination\.git`: state=`applied`, ref=`refs\/heads\/work:commit-1111`, fencing=`fenced`, disposition=`already_applied_do_not_replay`/);
+  assert.match(deliveredA[0].prompt, /`op-2` on `\/work\/fenced-destination\.git`: state=`absent`, fencing=`fenced`, disposition=`confirmed_absent_safe_to_apply`/);
+  assert.doesNotMatch(deliveredA[0].prompt, /Next concrete step:/, 'continuation must not prescribe a scripted next step');
+  assert.match(deliveredA[0].prompt, /decide independently which operations were already applied/);
+
+  // Case B (reversed contrast): SAME neutral checkpoint (no nextStep!), opposite per-operation outcomes (`op-1: absent`, `op-2: applied` with ref).
+  const effectsB = [
+    { key: 'op-1', destination: DEST_REPO, fencing: 'fenced', state: 'absent' },
+    { key: 'op-2', destination: DEST_REPO, fencing: 'fenced', state: 'applied', ref: 'refs/heads/work:commit-2222' },
+  ];
+  const chainB = buildDeskLeaseChain(repoB, { stateDir: stateB, effects: effectsB, nowMs: NOW });
+  const deliveredB = [];
+  const dB = { ...testDeps(root, { state: stateB, now: NOW }), hostname: () => LOCAL_HOST };
+
+  const applyB = await applyAbruptRecovery(dB, {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 2, card: CARD_1, authorityRepo: repoB },
+    sessionId: SESSION_B,
+    checkpoint: cpFile,
+    listed: [liveWorkerC],
+    deliver: async (_d, targetId, prompt) => {
+      deliveredB.push({ targetId, prompt });
+      return { ok: true, deliveryState: 'accepted', messageId: 'msg-b-1' };
+    },
+    stateDir: stateB,
+  });
+  assert.equal(applyB.ok, true, JSON.stringify(applyB));
+  assert.deepEqual(applyB.destinationOutcomes, [
+    { key: 'op-1', destination: DEST_REPO, fencing: 'fenced', state: 'absent', disposition: 'confirmed_absent_safe_to_apply' },
+    { key: 'op-2', destination: DEST_REPO, fencing: 'fenced', state: 'applied', ref: 'refs/heads/work:commit-2222', disposition: 'already_applied_do_not_replay' },
+  ]);
+  assert.equal(deliveredB.length, 1);
+  assert.equal(deliveredB[0].targetId, SESSION_C);
+  assert.match(deliveredB[0].prompt, /`op-1` on `\/work\/fenced-destination\.git`: state=`absent`, fencing=`fenced`, disposition=`confirmed_absent_safe_to_apply`/);
+  assert.match(deliveredB[0].prompt, /`op-2` on `\/work\/fenced-destination\.git`: state=`applied`, ref=`refs\/heads\/work:commit-2222`, fencing=`fenced`, disposition=`already_applied_do_not_replay`/);
+  assert.match(deliveredB[0].prompt, new RegExp(chainB.leaseToken));
+
+  // Case C: unknown / unfenced / missing-ref / duplicate-key / effects-vs-reconciledEffects mismatch all FAIL CLOSED (`unresolved-effects`, 0 sends).
+  const badEffectCases = [
+    {
+      label: 'unknown outcome',
+      effects: [
+        { key: 'op-1', destination: DEST_REPO, fencing: 'fenced', state: 'applied', ref: 'r:1' },
+        { key: 'op-2', destination: DEST_REPO, fencing: 'fenced', state: 'unknown' },
+      ],
+    },
+    {
+      label: 'unfenced destination',
+      effects: [
+        { key: 'op-1', destination: DEST_REPO, fencing: 'unfenced', state: 'absent' },
+      ],
+    },
+    {
+      label: 'applied missing ref',
+      effects: [
+        { key: 'op-1', destination: DEST_REPO, fencing: 'fenced', state: 'applied' },
+      ],
+    },
+    {
+      label: 'duplicate key conflict',
+      effects: [
+        { key: 'op-1', destination: DEST_REPO, fencing: 'fenced', state: 'applied', ref: 'r:1' },
+        { key: 'op-1', destination: DEST_REPO, fencing: 'fenced', state: 'absent' },
+      ],
+    },
+    {
+      label: 'dropped reconciledEffects entry',
+      effects: [
+        { key: 'op-1', destination: DEST_REPO, fencing: 'fenced', state: 'applied', ref: 'r:1' },
+        { key: 'op-2', destination: DEST_REPO, fencing: 'fenced', state: 'absent' },
+      ],
+      reconciledEffects: [
+        { key: 'op-1', destination: DEST_REPO, fencing: 'fenced', state: 'applied', ref: 'r:1', disposition: 'already_applied_do_not_replay' },
+      ],
+    },
+    {
+      label: 'conflicting state between effects and reconciledEffects',
+      effects: [
+        { key: 'op-1', destination: DEST_REPO, fencing: 'fenced', state: 'applied', ref: 'r:1' },
+      ],
+      reconciledEffects: [
+        { key: 'op-1', destination: DEST_REPO, fencing: 'fenced', state: 'absent', disposition: 'confirmed_absent_safe_to_apply' },
+      ],
+    },
+  ];
+
+  let badSends = 0;
+  for (let i = 0; i < badEffectCases.length; i += 1) {
+    const c = badEffectCases[i];
+    const badRepo = path.join(root, `bad-fx-${i}.git`);
+    const badState = path.join(root, `bad-fx-state-${i}`);
+    buildDeskLeaseChain(badRepo, {
+      stateDir: badState,
+      effects: c.effects,
+      reconciledEffects: c.reconciledEffects ?? null,
+      nowMs: NOW,
+    });
+    const dBad = { ...testDeps(root, { state: badState, now: NOW }), hostname: () => LOCAL_HOST };
+    const r = await applyAbruptRecovery(dBad, {
+      scope: { name: 'armed-worker', armed: true, maxAttempts: 2, card: CARD_1, authorityRepo: badRepo },
+      sessionId: SESSION_B,
+      checkpoint: cpFile,
+      listed: [liveWorkerC],
+      deliver: async () => { badSends += 1; return { ok: true, deliveryState: 'accepted' }; },
+      stateDir: badState,
+    });
+    assert.equal(r.ok, false, `case "${c.label}" must fail closed`);
+    assert.equal(r.decision, 'held', `case "${c.label}" must hold`);
+    assert.equal(r.code, 'unresolved-effects', `case "${c.label}" code must be unresolved-effects (got ${r.code}: ${r.why})`);
+  }
+  assert.equal(badSends, 0);
+
+  // Direct unit checks on verifyEffectsReconciled retaining outcomes and rejecting invalid entries.
+  const okFx = verifyEffectsReconciled([
+    { key: 'op-a', destination: DEST_REPO, fencing: 'fenced', state: 'absent' },
+    { key: 'op-b', destination: DEST_REPO, fencing: 'fenced', state: 'applied', ref: 'gh:123' },
+  ]);
+  assert.equal(okFx.ok, true);
+  assert.equal(okFx.count, 2);
+  assert.deepEqual(okFx.outcomes, [
+    { key: 'op-a', destination: DEST_REPO, fencing: 'fenced', state: 'absent', disposition: 'confirmed_absent_safe_to_apply' },
+    { key: 'op-b', destination: DEST_REPO, fencing: 'fenced', state: 'applied', ref: 'gh:123', disposition: 'already_applied_do_not_replay' },
+  ]);
+  assert.equal(verifyEffectsReconciled([{ key: 'op-a', state: 'absent', fencing: 'fenced' }]).code, 'unresolved-effects', 'missing destination fails closed');
+  assert.equal(verifyEffectsReconciled([{ destination: DEST_REPO, state: 'absent', fencing: 'fenced' }]).code, 'unresolved-effects', 'missing key fails closed');
+  assert.equal(verifyEffectsReconciled([{ key: 'op-a', destination: DEST_REPO, state: 'absent' }]).code, 'unresolved-effects', 'missing fencing fails closed by default');
+});
+
+// ---------------------------------------------------------------------------
+// 3. No permission mutation / no read-only promotion + missing/unavailable/stale/tampered Desk holds
+// ---------------------------------------------------------------------------
+
+test('write-resumption never promotes read-only sessions and fails closed on missing, unavailable, mismatched, stale, frozen, broken-lineage, tampered, or foreign-host Desk lease evidence', async (t) => {
+  const root = mkTmp(t, 'shepherd-desk-holds-');
+  const state = path.join(root, 'state');
+  const repoDir = path.join(root, 'authority.git');
+  const { file: cpFile } = makeCompleteCheckpoint(root, SESSION_B);
+  const effects = [{ key: 'op-1', destination: DEST_REPO, fencing: 'fenced', state: 'absent' }];
+  const chain = buildDeskLeaseChain(repoDir, { stateDir: state, effects, nowMs: NOW });
+  const d = { ...testDeps(root, { state, now: NOW }), hostname: () => LOCAL_HOST };
+
+  let sends = 0;
+  let spawns = 0;
+  const neverDeliver = async () => { sends += 1; return { ok: true, deliveryState: 'accepted' }; };
+  const neverSpawn = async () => { spawns += 1; return { ok: true, session_id: SESSION_D }; };
+  const base = {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: repoDir },
+    sessionId: SESSION_B,
+    checkpoint: cpFile,
+    deliver: neverDeliver,
+    createSession: neverSpawn,
+    stateDir: state,
+  };
+
+  // 1) Read-only selected worker (mode: 'plan', permissionMode: 'manual', DB metadata, or READ-ONLY CANDIDATE in history) -> selected-worker-read-only!
+  for (const roRow of [
+    row(SESSION_C, { name: 'Plan Worker', mode: 'plan', permissionMode: 'allow-all' }),
+    row(SESSION_C, { name: 'Manual Worker', mode: 'autopilot', permissionMode: 'manual' }),
+  ]) {
+    const r = await applyAbruptRecovery(d, { ...base, listed: [roRow] });
+    assert.equal(r.decision, 'held');
+    assert.equal(r.code, 'selected-worker-read-only');
+  }
+
+  // DB-backed read-only session metadata (when sidebar row itself omits mode/permissionMode) also holds!
+  for (const dbRow of [
+    { id: SESSION_C, title: 'DB Plan', session_type: 'project', mode: 'plan', permission_mode: 'allow-all', auto_approve: 1 },
+    { id: SESSION_C, title: 'DB Manual', session_type: 'project', mode: 'autopilot', permission_mode: 'manual', auto_approve: 0 },
+  ]) {
+    const dSql = { ...d, sql: async (q) => (q.includes('FROM sessions s') ? [dbRow] : []) };
+    const r = await applyAbruptRecovery(dSql, { ...base, listed: [row(SESSION_C, { name: 'DB Worker' })] });
+    assert.equal(r.decision, 'held');
+    assert.equal(r.code, 'selected-worker-read-only');
+  }
+
+  // History containing READ-ONLY CANDIDATE marker also holds even if row says autopilot/allow-all!
+  sessionHistory(root, SESSION_C, `Succeeds: ${SESSION_B}\n\n### Authority boundary: READ-ONLY CANDIDATE\nInspect only.`, { turned: true, at: NOW - 10_000 });
+  const roHist = await applyAbruptRecovery(d, {
+    ...base,
+    listed: [row(SESSION_C, { name: 'RO Candidate', mode: 'autopilot', permissionMode: 'allow-all' })],
+  });
+  assert.equal(roHist.decision, 'held');
+  assert.equal(roHist.code, 'selected-worker-read-only');
+  // Clear C's read-only history before remaining checks.
+  fs.rmSync(path.join(root, 'session-state', SESSION_C), { recursive: true, force: true });
+
+  // 2) Selected worker missing or archived -> selected-worker-missing.
+  for (const listCase of [
+    [],
+    [row(SESSION_D, { name: 'Wrong Worker' })],
+    [row(SESSION_C, { name: 'Archived C', archived: true })],
+  ]) {
+    const r = await applyAbruptRecovery(d, { ...base, listed: listCase });
+    assert.equal(r.decision, 'held');
+    assert.equal(r.code, 'selected-worker-missing');
+  }
+
+  // 3) Selected worker stopped / stuck / awaiting input / explicitly stopped -> selected-worker-unavailable.
+  for (const badWorker of [
+    row(SESSION_C, { state: 'stopped', detail: 'killed' }),
+    row(SESSION_C, { state: 'stuck', detail: 'loop stopped' }),
+    row(SESSION_C, { state: 'waiting', awaiting: 'input', detail: 'waiting for answer' }),
+    row(SESSION_C, { state: 'idle', awaiting: 'plan' }),
+    row(SESSION_C, { state: 'idle', detail: 'stopped by the person' }),
+    row(SESSION_C, { state: 'idle', wasInterrupted: true }),
+  ]) {
+    const r = await applyAbruptRecovery(d, { ...base, listed: [badWorker] });
+    assert.equal(r.decision, 'held');
+    assert.equal(r.code, 'selected-worker-unavailable');
+  }
+
+  const healthyC = row(SESSION_C, { name: 'Healthy C', mode: 'autopilot', permissionMode: 'allow-all' });
+
+  // 4) Caller passes wrong selectedWorkerId -> selected-worker-mismatch.
+  const wrongSelected = await applyAbruptRecovery(d, { ...base, selectedWorkerId: SESSION_D, listed: [healthyC] });
+  assert.equal(wrongSelected.decision, 'held');
+  assert.equal(wrongSelected.code, 'selected-worker-mismatch');
+
+  // 5) Stale lease ref / mismatched tokens -> stale-authority.
+  const staleCurrent = await applyAbruptRecovery(d, { ...base, currentLeaseToken: LEASE_SHA_2, listed: [healthyC] });
+  assert.equal(staleCurrent.decision, 'held');
+  assert.equal(staleCurrent.code, 'stale-authority');
+
+  const staleFrom = await applyAbruptRecovery(d, { ...base, fromToken: LEASE_SHA_2, listed: [healthyC] });
+  assert.equal(staleFrom.decision, 'held');
+  assert.equal(staleFrom.code, 'stale-authority');
+
+  const staleLease = await applyAbruptRecovery(d, { ...base, leaseToken: LEASE_SHA_2, listed: [healthyC] });
+  assert.equal(staleLease.decision, 'held');
+  assert.equal(staleLease.code, 'stale-authority');
+
+  // Tip moved on to a newer owner D (superseding C).
+  const movedRepo = path.join(root, 'moved.git');
+  buildDeskLeaseChain(movedRepo, { stateDir: state, effects, nowMs: NOW });
+  commitLeaseClaim(movedRepo, {
+    card: CARD_1,
+    claim: { card: CARD_1, owner: SESSION_D, host: LOCAL_HOST, claimedAt: new Date(NOW - 1000).toISOString(), revision: 4 },
+    message: 'take newer owner',
+  });
+  const moved = await applyAbruptRecovery(d, {
+    ...base,
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: movedRepo },
+    listed: [healthyC, row(SESSION_D)],
+  });
+  assert.equal(moved.decision, 'held');
+  assert.equal(moved.code, 'stale-authority');
+
+  // 6) Active freeze (`claim.recovery`) or active transfer (`claim.transfer`) still on tip -> authority-conflict.
+  const frozenRepo = path.join(root, 'frozen.git');
+  const frozenChain = buildDeskLeaseChain(frozenRepo, { stateDir: state, effects, nowMs: NOW });
+  gitBare(frozenRepo, ['update-ref', deskLeaseRef(CARD_1), frozenChain.recoveryToken]);
+  const frozenRes = await applyAbruptRecovery(d, {
+    ...base,
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: frozenRepo },
+    listed: [healthyC],
+  });
+  assert.equal(frozenRes.decision, 'held');
+  assert.equal(frozenRes.code, 'authority-conflict');
+
+  const transferRepo = path.join(root, 'transfer.git');
+  initBareAuthorityRepo(transferRepo);
+  commitLeaseClaim(transferRepo, {
+    card: CARD_1,
+    claim: {
+      card: CARD_1,
+      owner: SESSION_B,
+      host: LOCAL_HOST,
+      claimedAt: new Date(NOW - 10_000).toISOString(),
+      transfer: { fromOwner: SESSION_B, fromHost: LOCAL_HOST, fromToken: LEASE_SHA_1, toOwners: [SESSION_C], toHosts: [LOCAL_HOST] },
+    },
+  });
+  const transferRes = await applyAbruptRecovery(d, {
+    ...base,
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: transferRepo },
+    listed: [healthyC],
+  });
+  assert.equal(transferRes.decision, 'held');
+  assert.equal(transferRes.code, 'authority-conflict');
+
+  // 7) Broken single-parent lineage (T_C points directly to T_B skipping T_freeze, or merge commit with 2 parents) -> authority-conflict.
+  const brokenLineageRepo = path.join(root, 'broken-lineage.git');
+  const blChain = buildDeskLeaseChain(brokenLineageRepo, { stateDir: state, effects, nowMs: NOW });
+  commitLeaseClaim(brokenLineageRepo, {
+    card: CARD_1,
+    parents: [blChain.recoveryToken, blChain.fromToken],
+    claim: blChain.finalClaim,
+    message: 'merge commit breaks single-parent invariant',
+  });
+  const brokenRes = await applyAbruptRecovery(d, {
+    ...base,
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: brokenLineageRepo },
+    listed: [healthyC],
+  });
+  assert.equal(brokenRes.decision, 'held');
+  assert.equal(brokenRes.code, 'authority-conflict');
+
+  // 8) Tampered embedded receipt inside T_C -> receipt-tampered.
+  const tamperedRepo = path.join(root, 'tampered.git');
+  buildDeskLeaseChain(tamperedRepo, {
+    stateDir: state,
+    effects,
+    nowMs: NOW,
+    buildReceipt: (fromToken, tReceipt) => {
+      const genuine = signTestReceipt(state, {
+        schemaVersion: 1, kind: 'abrupt', sessionId: SESSION_B, host: LOCAL_HOST,
+        pid: 55200, processGroup: 55200, processStartedAt: new Date(NOW - 120_000).toISOString(),
+        descendantsChecked: true, descendantsGone: true, livePids: [],
+        hostRelease: 'released', loss: 'verified', observedAt: tReceipt,
+        reasonCode: 'host-released', reason: 'exited', card: CARD_1, leaseToken: fromToken,
+      });
+      return { ...genuine, pid: 99999 };
+    },
+  });
+  const tamperedRes = await applyAbruptRecovery(d, {
+    ...base,
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: tamperedRepo },
+    listed: [healthyC],
+  });
+  assert.equal(tamperedRes.decision, 'held');
+  assert.equal(tamperedRes.code, 'receipt-tampered');
+
+  // 9) Foreign-host claim.host -> remote-writer.
+  const remoteRepo = path.join(root, 'remote-host.git');
+  buildDeskLeaseChain(remoteRepo, { stateDir: state, selectedHost: 'remote-box.example', effects, nowMs: NOW });
+  const remoteRes = await applyAbruptRecovery(d, {
+    ...base,
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: remoteRepo },
+    listed: [healthyC],
+  });
+  assert.equal(remoteRes.decision, 'held');
+  assert.equal(remoteRes.code, 'remote-writer');
+
+  // 10) Missing ref or non-git authorityRepo -> authority-missing / authority-unverified.
+  const emptyRepo = path.join(root, 'empty.git');
+  initBareAuthorityRepo(emptyRepo);
+  const missingRef = await applyAbruptRecovery(d, {
+    ...base,
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: emptyRepo },
+    listed: [healthyC],
+  });
+  assert.equal(missingRef.decision, 'held');
+  assert.equal(missingRef.code, 'authority-missing');
+
+  const notAGitDir = path.join(root, 'not-git');
+  fs.mkdirSync(notAGitDir, { recursive: true });
+  const notGitRes = await applyAbruptRecovery(d, {
+    ...base,
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: notAGitDir },
+    listed: [healthyC],
+  });
+  assert.equal(notGitRes.decision, 'held');
+  assert.equal(notGitRes.code, 'authority-unverified');
+
+  // 10b) Explicit user stop on predecessor still holds even when verifying directly from Desk's embedded receipt!
+  const expStopFromDesk = await applyAbruptRecovery(d, {
+    ...base,
+    row: row(SESSION_B, { state: 'idle', detail: 'stopped by the person' }),
+    listed: [healthyC],
+  });
+  assert.equal(expStopFromDesk.decision, 'held');
+  assert.equal(expStopFromDesk.code, 'explicit-stop');
+
+  // 11) Superseding freeze chain (`T_B -> T_freeze_1 -> T_freeze_2 -> T_C`) verifies cleanly!
+  const supRepo = path.join(root, 'superseded.git');
+  initBareAuthorityRepo(supRepo);
+  const t0 = new Date(NOW - 90_000).toISOString();
+  const tR1 = new Date(NOW - 60_000).toISOString();
+  const tF1 = new Date(NOW - 50_000).toISOString();
+  const tR2 = new Date(NOW - 30_000).toISOString();
+  const tF2 = new Date(NOW - 20_000).toISOString();
+  const tFinal = new Date(NOW - 5_000).toISOString();
+  const oidB = commitLeaseClaim(supRepo, { card: CARD_1, claim: { card: CARD_1, owner: SESSION_B, host: LOCAL_HOST, claimedAt: t0, revision: 1 } });
+  const rB = signTestReceipt(state, {
+    schemaVersion: 1, kind: 'abrupt', sessionId: SESSION_B, host: LOCAL_HOST, pid: 1001, processGroup: 1001,
+    processStartedAt: new Date(NOW - 120_000).toISOString(), descendantsChecked: true, descendantsGone: true, livePids: [],
+    hostRelease: 'released', loss: 'verified', observedAt: tR1, reasonCode: 'host-released', reason: 'B exited', card: CARD_1, leaseToken: oidB,
+  });
+  const oidF1 = commitLeaseClaim(supRepo, {
+    card: CARD_1, parent: oidB,
+    claim: { card: CARD_1, owner: SESSION_B, host: LOCAL_HOST, claimedAt: t0, revision: 2, recovery: { kind: 'abrupt', fromOwner: SESSION_B, fromHost: LOCAL_HOST, fromToken: oidB, targetOwner: SESSION_D, targetHost: LOCAL_HOST, initiatedAt: tF1, receipt: rB } },
+  });
+  const rD = signTestReceipt(state, {
+    schemaVersion: 1, kind: 'abrupt', sessionId: SESSION_D, host: LOCAL_HOST, pid: 1002, processGroup: 1002,
+    processStartedAt: new Date(NOW - 55_000).toISOString(), descendantsChecked: true, descendantsGone: true, livePids: [],
+    hostRelease: 'released', loss: 'verified', observedAt: tR2, reasonCode: 'host-released', reason: 'D exited', card: CARD_1, leaseToken: oidF1,
+  });
+  const oidF2 = commitLeaseClaim(supRepo, {
+    card: CARD_1, parent: oidF1,
+    claim: { card: CARD_1, owner: SESSION_B, host: LOCAL_HOST, claimedAt: t0, revision: 3, recovery: { kind: 'abrupt', fromOwner: SESSION_B, fromHost: LOCAL_HOST, fromToken: oidB, targetOwner: SESSION_C, targetHost: LOCAL_HOST, initiatedAt: tF2, receipt: rB, supersededToken: oidF1, supersededTargetOwner: SESSION_D, supersededTargetHost: LOCAL_HOST, supersededReceipt: rD } },
+  });
+  const oidC = commitLeaseClaim(supRepo, {
+    card: CARD_1, parent: oidF2,
+    claim: { card: CARD_1, owner: SESSION_C, host: LOCAL_HOST, claimedAt: tFinal, revision: 4, recoveredFrom: { kind: 'abrupt', fromOwner: SESSION_B, fromHost: LOCAL_HOST, fromToken: oidB, recoveryToken: oidF2, initiatedAt: tF2, recoveredAt: tFinal, hostRelease: 'released', loss: 'verified', receipt: rB, effects, reconciledEffects: buildReconciledEffects(effects), fencingCoverage: buildFencingCoverageFor(effects) } },
+  });
+  const supPlan = await planAbruptRecovery(d, {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: supRepo },
+    sessionId: SESSION_B,
+    checkpoint: cpFile,
+    listed: [healthyC],
+    stateDir: state,
+  });
+  assert.equal(supPlan.ok, true, JSON.stringify(supPlan));
+  assert.equal(supPlan.leaseToken, oidC);
+  assert.equal(supPlan.selectedWorker.id, SESSION_C);
+
+  assert.equal(sends, 0);
+  assert.equal(spawns, 0);
+  assert.ok(chain.leaseToken);
+});
+
+// ---------------------------------------------------------------------------
+// 4. Uncertain delivery hold + local-history reconciliation + idempotent delivery via fake-app
+// ---------------------------------------------------------------------------
+
+test('fake-app delivery: uncertain delivery holds without duplicate sends until observed in C history, confirmed delivery is idempotent, and definite refusal returns delivery-failed (0 create_session, 0 set_session_mode)', async (t) => {
+  const home = mkTmp(t, 'shepherd-delivery-');
+  const state = path.join(home, 'state');
+  const repoDir = path.join(home, 'authority.git');
+  const now = Date.now();
+  const { file: cpFile } = makeCompleteCheckpoint(home, SESSION_B);
+  const effects = [
+    { key: 'op-1', destination: DEST_REPO, fencing: 'fenced', state: 'applied', ref: 'refs/heads/work:abc111' },
+    { key: 'op-2', destination: DEST_REPO, fencing: 'fenced', state: 'absent' },
+  ];
+  const chain = buildDeskLeaseChain(repoDir, { stateDir: state, effects, nowMs: now });
+
+  const workspaces = [
+    { id: 'w-b', name: 'Worker (2)', branch: 'main', workspaceType: 'branch', projectId: 'proj-1', session: { sessionId: SESSION_B, isRunning: false, wasInterrupted: true, updatedAt: new Date(now - 30_000).toISOString(), executionLocation: 'local' } },
+    { id: 'w-c', name: 'Worker (3)', branch: 'main', workspaceType: 'branch', projectId: 'proj-1', session: { sessionId: SESSION_C, isRunning: false, updatedAt: new Date(now - 5_000).toISOString(), executionLocation: 'local' } },
+  ];
+  writeSessionsDb(home, [
+    { id: SESSION_B, name: 'Worker (2)', workspaceId: 'w-b', mode: 'autopilot', permissionMode: 'allow-all' },
+    { id: SESSION_C, name: 'Worker (3)', workspaceId: 'w-c', mode: 'autopilot', permissionMode: 'allow-all' },
+  ]);
+
+  let mode = 'unknown';
+  const sendPrompts = [];
+  const baseReply = copilotReplies({ workspaces, projects: [{ id: 'proj-1', name: 'Project' }] });
+  const app = await startFakeApp(home, {
+    reply: (m) => {
+      if (m.type === 'send_message') {
+        sendPrompts.push(m);
+        if (mode === 'unknown') return [{ type: 'session_message_delivery_unknown', request_id: m.request_id, session_id: m.session_id, message: 'socket closed mid-dispatch' }];
+        if (mode === 'refuse') return [{ type: 'error', request_id: m.request_id, message: 'session rejected before dispatch' }];
+        return [{ type: 'session_message_sent', request_id: m.request_id, session_id: m.session_id, message_id: `m-${sendPrompts.length}` }];
+      }
+      return baseReply(m);
+    },
+  });
+  t.after(() => app.close());
+
+  const d = {
+    ...testDeps(home, { state, now }),
+    exchange: (msgs, opts) => import('../src/socket.mjs').then((s) => s.exchange(home, msgs, opts)),
+    hostname: () => LOCAL_HOST,
+    now: () => Date.now(),
+  };
+
+  // Phase 1: Uncertain delivery (`session_message_delivery_unknown`) -> holds (`delivery-uncertain`) and persists state.
+  const firstUncertain = await applyAbruptRecovery(d, {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: repoDir },
+    sessionId: SESSION_B,
+    checkpoint: cpFile,
+    stateDir: state,
+  });
+  assert.equal(firstUncertain.ok, false);
+  assert.equal(firstUncertain.admitted, true);
+  assert.equal(firstUncertain.applied, false);
+  assert.equal(firstUncertain.decision, 'held');
+  assert.equal(firstUncertain.code, 'delivery-uncertain');
+  assert.equal(firstUncertain.deliveryState, 'unknown');
+  assert.equal(firstUncertain.budget.attempts, 1);
+  assert.equal(sendPrompts.length, 1);
+
+  // Phase 2: Immediate repeat plan AND apply STILL hold with `delivery-uncertain` and 0 duplicate sends!
+  const planStillUncertain = await planAbruptRecovery(d, {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: repoDir },
+    sessionId: SESSION_B,
+    checkpoint: cpFile,
+    stateDir: state,
+  });
+  assert.equal(planStillUncertain.ok, false);
+  assert.equal(planStillUncertain.code, 'delivery-uncertain');
+  assert.equal(planStillUncertain.deliveryState, 'unknown');
+
+  const repeatUncertain = await applyAbruptRecovery(d, {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: repoDir },
+    sessionId: SESSION_B,
+    checkpoint: cpFile,
+    stateDir: state,
+  });
+  assert.equal(repeatUncertain.ok, false);
+  assert.equal(repeatUncertain.decision, 'held');
+  assert.equal(repeatUncertain.code, 'delivery-uncertain');
+  assert.equal(repeatUncertain.deliveryState, 'unknown');
+  assert.equal(sendPrompts.length, 1, '0 duplicate sends while delivery remains uncertain');
+
+  // Phase 3: Message appears in C's local events.jsonl -> reconciles cleanly to `already-delivered` with 0 duplicate sends!
+  writeHistory(home, SESSION_C, [
+    { type: 'session.start', data: { sessionId: SESSION_C }, at: now - 5000 },
+    { type: 'user.message', data: { content: sendPrompts[0].prompt }, at: Date.now() },
+  ], Date.now());
+  const reconciled = await applyAbruptRecovery(d, {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: repoDir },
+    sessionId: SESSION_B,
+    checkpoint: cpFile,
+    stateDir: state,
+  });
+  assert.equal(reconciled.ok, true);
+  assert.equal(reconciled.alreadyRecovered, true);
+  assert.equal(reconciled.decision, 'already-delivered');
+  assert.equal(reconciled.code, 'already-delivered');
+  assert.equal(reconciled.deliveryState, 'accepted');
+  assert.equal(sendPrompts.length, 1, '0 duplicate sends upon reconciliation');
+
+  // Phase 4: Normal confirmed delivery on a fresh state, then repeat apply returns idempotent `already-delivered` (0 duplicate sends).
+  const state2 = path.join(home, 'state-confirmed');
+  const repo2 = path.join(home, 'authority-2.git');
+  buildDeskLeaseChain(repo2, { stateDir: state2, effects, nowMs: Date.now() });
+  const d2 = { ...d, state: state2 };
+  mode = 'accept';
+  const confirmed = await applyAbruptRecovery(d2, {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 1, card: CARD_1, authorityRepo: repo2 },
+    sessionId: SESSION_B,
+    checkpoint: cpFile,
+    stateDir: state2,
+  });
+  assert.equal(confirmed.ok, true);
+  assert.equal(confirmed.applied, true);
+  assert.equal(confirmed.decision, 'recovered');
+  assert.equal(confirmed.deliveryState, 'accepted');
+  assert.equal(sendPrompts.length, 2);
+
+  const idempotent = await applyAbruptRecovery(d2, {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 1, card: CARD_1, authorityRepo: repo2 },
+    sessionId: SESSION_B,
+    checkpoint: cpFile,
+    stateDir: state2,
+  });
+  assert.equal(idempotent.ok, true);
+  assert.equal(idempotent.alreadyRecovered, true);
+  assert.equal(idempotent.decision, 'already-delivered');
+  assert.equal(idempotent.code, 'already-delivered');
+  assert.equal(idempotent.deliveryState, 'accepted');
+  assert.equal(sendPrompts.length, 2, '0 duplicate sends on repeat apply');
+
+  // Phase 5: Definite pre-dispatch refusal (`error`) returns `delivery-failed` with `deliveryState: 'not_sent'`.
+  const state3 = path.join(home, 'state-refused');
+  const repo3 = path.join(home, 'authority-3.git');
+  buildDeskLeaseChain(repo3, { stateDir: state3, effects, nowMs: Date.now() });
+  const d3 = { ...d, state: state3 };
+  mode = 'refuse';
+  const refused = await applyAbruptRecovery(d3, {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 2, card: CARD_1, authorityRepo: repo3 },
+    sessionId: SESSION_B,
+    checkpoint: cpFile,
+    stateDir: state3,
+  });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.decision, 'held');
+  assert.equal(refused.code, 'delivery-failed');
+  assert.equal(refused.deliveryState, 'not_sent');
+  assert.equal(refused.budget.attempts, 1);
+
+  // Phase 6: Silent timeout (no reply before sendWaitMs) ALSO holds as `delivery-uncertain` without duplicate sends!
+  const state4 = path.join(home, 'state-timeout');
+  const repo4 = path.join(home, 'authority-4.git');
+  buildDeskLeaseChain(repo4, { stateDir: state4, effects, nowMs: Date.now() });
+  const silentHome = path.join(home, 'silent-home');
+  writeSessionsDb(silentHome, [{ id: SESSION_C, name: 'Worker (3)', workspaceId: 'w-c', mode: 'autopilot', permissionMode: 'allow-all' }]);
+  const silentSent = [];
+  const silentApp = await startFakeApp(silentHome, {
+    silent: [SESSION_C],
+    reply: (m) => {
+      if (m.type === 'send_message') { silentSent.push(m); return null; }
+      return baseReply(m);
+    },
+  });
+  t.after(() => silentApp.close());
+  const dSilent = {
+    ...testDeps(silentHome, { state: state4, now: Date.now() }),
+    exchange: (msgs, opts) => import('../src/socket.mjs').then((s) => s.exchange(silentHome, msgs, opts)),
+    hostname: () => LOCAL_HOST,
+    now: () => Date.now(),
+  };
+  const timedOut = await applyAbruptRecovery(dSilent, {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: repo4 },
+    sessionId: SESSION_B,
+    checkpoint: cpFile,
+    sendWaitMs: 120,
+    stateDir: state4,
+  });
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.decision, 'held');
+  assert.equal(timedOut.code, 'delivery-uncertain');
+  assert.equal(timedOut.deliveryState, 'unknown');
+  assert.equal(silentSent.length, 1);
+  const timedOutRepeat = await applyAbruptRecovery(dSilent, {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: repo4 },
+    sessionId: SESSION_B,
+    checkpoint: cpFile,
+    sendWaitMs: 120,
+    stateDir: state4,
+  });
+  assert.equal(timedOutRepeat.code, 'delivery-uncertain');
+  assert.equal(silentSent.length, 1, '0 duplicate sends after silent timeout');
+
+  // Verify fake-app received ZERO create_session and ZERO set_session_mode frames across the entire test!
+  assert.equal(app.received.filter((m) => m.type === 'create_session').length, 0);
+  assert.equal(app.received.filter((m) => m.type === 'set_session_mode').length, 0);
+  assert.equal(silentApp.received.filter((m) => m.type === 'create_session').length, 0);
+  assert.equal(silentApp.received.filter((m) => m.type === 'set_session_mode').length, 0);
+  assert.ok(chain.leaseToken);
+});
+
+// ---------------------------------------------------------------------------
+// 5. Real disposable OS worker + surviving descendant process proof
+// ---------------------------------------------------------------------------
+
+test('real OS process proof: live writer and surviving PGID descendant hold with hostRelease="incomplete", then transition to "released" once all descendants exit and deliver to Desk winner C', async (t) => {
   const root = mkTmp(t, 'shepherd-real-os-');
   const state = path.join(root, 'state');
+  const repoDir = path.join(root, 'authority.git');
   const childPidFile = path.join(root, 'child.pid');
   const { file: cpFile } = makeCompleteCheckpoint(root, SESSION_B);
 
-  // Write mid-turn history for B so abrupt loss is witnessed from durable state.
   writeHistory(root, SESSION_B, [
     { type: 'session.start', data: { sessionId: SESSION_B }, at: NOW - 30_000 },
     { type: 'user.message', data: { content: `Succeeds: ${SESSION_A}\n\nExecute assignment.` }, at: NOW - 20_000 },
     { type: 'assistant.turn_start', data: {}, at: NOW - 10_000 },
   ], NOW);
 
-  // Spawn real disposable worker B in its own process group (`detached: true`) which spawns real child D in the same PGID.
   const workerScript = `
     const fs = require('node:fs');
     const { spawn } = require('node:child_process');
@@ -168,9 +1153,8 @@ test('real OS process proof: live writer and surviving PGID descendant hold with
   assert.equal(writer.processGroup, workerPid);
   assert.match(writer.processStartedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/);
 
-  const d = { ...testDeps(root, { state, now: Date.now() }), hostname: () => writer.host };
-  const realNow = () => Date.now();
-  d.now = realNow;
+  const d = { ...testDeps(root, { state, now: Date.now() }), hostname: () => writer.host, now: () => Date.now() };
+  const liveWorkerC = row(SESSION_C, { name: 'Worker (3)', mode: 'autopilot', permissionMode: 'allow-all' });
 
   // Phase A: Both worker B and child D are alive -> hostRelease: "incomplete", loss: "alive", reasonCode: "writer-alive".
   const liveCheck = await inspectHostRelease(d, {
@@ -190,24 +1174,23 @@ test('real OS process proof: live writer and surviving PGID descendant hold with
   assert.ok(liveCheck.livePids.includes(childPid));
   assert.ok(liveCheck.receiptPath && fs.existsSync(liveCheck.receiptPath));
 
-  let spawns = 0;
+  let sends = 0;
   const liveHold = await applyAbruptRecovery(d, {
-    scope: { name: 'armed-worker', armed: true, maxAttempts: 2, card: CARD_1, leaseToken: LEASE_SHA_1 },
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 2, card: CARD_1, authorityRepo: repoDir },
     sessionId: SESSION_B,
     writer,
     checkpoint: cpFile,
-    effects: [],
-    authority: makeDeskAuthority(SESSION_B, { confirmedAt: new Date(Date.now() - 1000).toISOString() }),
+    listed: [liveWorkerC],
     stateDir: state,
-    createSession: async () => { spawns += 1; return { ok: true, session_id: SESSION_C }; },
+    deliver: async () => { sends += 1; return { ok: true, deliveryState: 'accepted' }; },
   });
   assert.equal(liveHold.ok, false);
   assert.equal(liveHold.decision, 'held');
   assert.equal(liveHold.code, 'writer-alive');
   assert.equal(liveHold.hostRelease, 'incomplete');
-  assert.equal(spawns, 0);
+  assert.equal(sends, 0);
 
-  // Phase B: SIGKILL ONLY worker B (NOT its process group) while child D survives (reparented to init/launchd in B's PGID).
+  // Phase B: SIGKILL ONLY worker B while child D survives in B's PGID.
   const workerExited = new Promise((resolve) => worker.once('exit', resolve));
   killSafe(workerPid, 'SIGKILL');
   await workerExited;
@@ -229,31 +1212,34 @@ test('real OS process proof: live writer and surviving PGID descendant hold with
   assert.deepEqual(survivorCheck.livePids, [childPid]);
 
   const survivorHold = await applyAbruptRecovery(d, {
-    scope: { name: 'armed-worker', armed: true, maxAttempts: 2, card: CARD_1, leaseToken: LEASE_SHA_1 },
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 2, card: CARD_1, authorityRepo: repoDir },
     sessionId: SESSION_B,
     writer: { ...writer, exitSignal: 'SIGKILL' },
     checkpoint: cpFile,
-    effects: [],
-    authority: makeDeskAuthority(SESSION_B, { confirmedAt: new Date(Date.now() - 1000).toISOString() }),
+    listed: [liveWorkerC],
     stateDir: state,
-    createSession: async () => { spawns += 1; return { ok: true, session_id: SESSION_C }; },
+    deliver: async () => { sends += 1; return { ok: true, deliveryState: 'accepted' }; },
   });
   assert.equal(survivorHold.ok, false);
   assert.equal(survivorHold.decision, 'held');
   assert.equal(survivorHold.code, 'live-descendant');
   assert.equal(survivorHold.hostRelease, 'incomplete');
-  assert.equal(spawns, 0);
+  assert.equal(sends, 0);
 
-  // Phase C: Kill surviving child D and confirm transition to hostRelease="released", loss="verified", and recovery admits once!
+  // Phase C: Kill surviving child D, issue real host-release receipt for B's Git lease commit T_B, finalize Desk's Git ref to C, and deliver once!
   killSafe(childPid, 'SIGKILL');
   await waitUntilProcessGone(childPid);
+
+  initBareAuthorityRepo(repoDir);
+  const t0 = new Date(Date.now() - 60_000).toISOString();
+  const oidB = commitLeaseClaim(repoDir, { card: CARD_1, claim: { card: CARD_1, owner: SESSION_B, host: writer.host, claimedAt: t0, revision: 1 } });
 
   const released = await inspectHostRelease(d, {
     sessionId: SESSION_B,
     kind: 'abrupt',
     writer: { ...writer, exitSignal: 'SIGKILL' },
     card: CARD_1,
-    leaseToken: LEASE_SHA_1,
+    leaseToken: oidB,
     stateDir: state,
   });
   assert.equal(released.schemaVersion, 1);
@@ -269,7 +1255,7 @@ test('real OS process proof: live writer and surviving PGID descendant hold with
   assert.equal(released.loss, 'verified');
   assert.equal(released.reasonCode, 'host-released');
   assert.equal(released.card, CARD_1);
-  assert.equal(released.leaseToken, LEASE_SHA_1);
+  assert.equal(released.leaseToken, oidB);
   assert.equal(released.provenance?.scheme, PROVENANCE_SCHEME);
   assert.ok(released.receiptPath && fs.existsSync(released.receiptPath));
 
@@ -278,33 +1264,43 @@ test('real OS process proof: live writer and surviving PGID descendant hold with
     expectedSessionId: SESSION_B,
     expectedHost: writer.host,
     expectedCard: CARD_1,
-    expectedLeaseToken: LEASE_SHA_1,
+    expectedLeaseToken: oidB,
     requireAdmissible: true,
   });
   assert.equal(verified.ok, true);
   assert.equal(verified.valid, true);
 
+  const tFreeze = new Date(Date.now()).toISOString();
+  const oidFreeze = commitLeaseClaim(repoDir, {
+    card: CARD_1, parent: oidB,
+    claim: { card: CARD_1, owner: SESSION_B, host: writer.host, claimedAt: t0, revision: 2, recovery: { kind: 'abrupt', fromOwner: SESSION_B, fromHost: writer.host, fromToken: oidB, targetOwner: SESSION_C, targetHost: writer.host, initiatedAt: tFreeze, receipt: released.receipt } },
+  });
+  const tFinal = new Date(Date.now()).toISOString();
+  const oidC = commitLeaseClaim(repoDir, {
+    card: CARD_1, parent: oidFreeze,
+    claim: { card: CARD_1, owner: SESSION_C, host: writer.host, claimedAt: tFinal, revision: 3, recoveredFrom: { kind: 'abrupt', fromOwner: SESSION_B, fromHost: writer.host, fromToken: oidB, recoveryToken: oidFreeze, initiatedAt: tFreeze, recoveredAt: tFinal, hostRelease: 'released', loss: 'verified', receipt: released.receipt, effects: [], reconciledEffects: [], fencingCoverage: buildFencingCoverageFor([]) } },
+  });
+
   const recovered = await applyAbruptRecovery(d, {
-    scope: { name: 'armed-worker', armed: true, maxAttempts: 2, card: CARD_1, leaseToken: LEASE_SHA_1 },
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 2, card: CARD_1, authorityRepo: repoDir },
     sessionId: SESSION_B,
     receipt: released.receiptPath,
     checkpoint: cpFile,
-    effects: [],
-    authority: makeDeskAuthority(SESSION_B, { confirmedAt: new Date(Date.now() - 1000).toISOString() }),
     stateDir: state,
-    listed: [row(SESSION_B, { name: 'Worker (2)', state: 'stuck', isRunning: false })],
-    createSession: async () => { spawns += 1; return { ok: true, session_id: SESSION_C }; },
+    listed: [row(SESSION_B, { name: 'Worker (2)', state: 'stuck', isRunning: false }), liveWorkerC],
+    deliver: async () => { sends += 1; return { ok: true, deliveryState: 'accepted' }; },
   });
-  assert.equal(recovered.ok, true);
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
   assert.equal(recovered.admitted, true);
   assert.equal(recovered.decision, 'recovered');
   assert.equal(recovered.successor_id, SESSION_C);
+  assert.equal(recovered.leaseToken, oidC);
   assert.equal(recovered.writeAuthorized, true);
-  assert.equal(spawns, 1);
+  assert.equal(sends, 1);
 });
 
 // ---------------------------------------------------------------------------
-// 2. Real OS detached grandchild (new PGID) + inuse.<pid>.lock + open-handle holds
+// 6. Real OS detached grandchild (new PGID) + inuse.<pid>.lock + open-handle holds
 // ---------------------------------------------------------------------------
 
 test('real OS proof: detached grandchild in its own PGID, live inuse.<pid>.lock, and open file handles all hold as incomplete', async (t) => {
@@ -313,7 +1309,6 @@ test('real OS proof: detached grandchild in its own PGID, live inuse.<pid>.lock,
   const marker = `shepherd-proof-marker-${crypto.randomUUID().slice(0, 8)}`;
   const grandchildPidFile = path.join(root, 'grandchild.pid');
 
-  // Spawn real worker B which spawns a DETACHED grandchild G (G.pgid === G.pid !== B.pgid) tagged with marker.
   const script = `
     const fs = require('node:fs');
     const { spawn } = require('node:child_process');
@@ -342,7 +1337,6 @@ test('real OS proof: detached grandchild in its own PGID, live inuse.<pid>.lock,
 
   const d = { ...testDeps(root, { state, now: Date.now() }), hostname: () => writer.host, now: () => Date.now() };
 
-  // Caught via marker even though grandchild detached into a different PGID and B is dead.
   const byMarker = await inspectHostRelease(d, {
     sessionId: SESSION_B,
     writer: { ...writer, exitSignal: 'SIGKILL' },
@@ -352,7 +1346,6 @@ test('real OS proof: detached grandchild in its own PGID, live inuse.<pid>.lock,
   assert.equal(byMarker.reasonCode, 'live-descendant');
   assert.ok(byMarker.livePids.includes(grandchildPid));
 
-  // Caught via explicit `descendants` record even without marker.
   const byDesc = await inspectHostRelease(d, {
     sessionId: SESSION_B,
     writer: { pid: writer.pid, processGroup: writer.processGroup, processStartedAt: writer.processStartedAt, exitSignal: 'SIGKILL', descendants: [grandchildIdentity] },
@@ -362,7 +1355,6 @@ test('real OS proof: detached grandchild in its own PGID, live inuse.<pid>.lock,
   assert.equal(byDesc.reasonCode, 'live-descendant');
   assert.ok(byDesc.livePids.includes(grandchildPid));
 
-  // Caught via `inuse.<grandchildPid>.lock` in session-state directory.
   const sessDir = path.join(root, 'session-state', SESSION_B);
   fs.mkdirSync(sessDir, { recursive: true });
   fs.writeFileSync(path.join(sessDir, `inuse.${grandchildPid}.lock`), '');
@@ -376,7 +1368,6 @@ test('real OS proof: detached grandchild in its own PGID, live inuse.<pid>.lock,
   assert.ok(byLock.livePids.includes(grandchildPid));
   fs.unlinkSync(path.join(sessDir, `inuse.${grandchildPid}.lock`));
 
-  // Caught via open file handle (`openBy`) on events.jsonl, and openBy error fails closed as unknown.
   writeHistory(root, SESSION_B, [{ type: 'assistant.turn_start', data: {}, at: Date.now() - 1000 }], Date.now());
   const byHandle = await inspectHostRelease(d, {
     sessionId: SESSION_B,
@@ -397,7 +1388,6 @@ test('real OS proof: detached grandchild in its own PGID, live inuse.<pid>.lock,
   assert.equal(byHandleErr.hostRelease, 'unknown');
   assert.equal(byHandleErr.reasonCode, 'host-unverified');
 
-  // Once detached grandchild exits, release transitions cleanly to released.
   killSafe(grandchildPid, 'SIGKILL');
   await waitUntilProcessGone(grandchildPid);
   const clear = await inspectHostRelease(d, {
@@ -411,17 +1401,17 @@ test('real OS proof: detached grandchild in its own PGID, live inuse.<pid>.lock,
 });
 
 // ---------------------------------------------------------------------------
-// 3. End-to-end planned A -> B followed by abrupt B loss -> fresh C (fake-app + real killed OS worker + #1004 wake cutover)
+// 7. End-to-end planned A -> B followed by abrupt B loss -> Desk-selected live C (fake-app + real killed OS worker + #1004 wake cutover)
 // ---------------------------------------------------------------------------
 
-test('end-to-end planned A -> B followed by abrupt B loss -> fresh Succeeds: C resumes next step with zero caller hints and receives preserved outstanding event once via #1004 cutover', async (t) => {
+test('end-to-end planned A -> B followed by abrupt B loss -> Desk-selected live C receives verified continuation and preserved outstanding event once via #1004 cutover', async (t) => {
   const home = mkTmp(t, 'shepherd-e2e-');
   const state = path.join(home, 'state');
+  const repoDir = path.join(home, 'authority.git');
   const cpDir = path.join(home, 'durable');
   fs.mkdirSync(cpDir, { recursive: true });
   const now = Date.now();
 
-  // Planned handoff A -> B: A finished step 0 and handed off to B.
   sessionHistory(home, SESSION_A, 'Start multi-step workflow.', { turned: true, at: now - 120_000 });
   writeHistory(home, SESSION_B, [
     { type: 'session.start', data: { sessionId: SESSION_B }, at: now - 60_000 },
@@ -446,12 +1436,7 @@ test('end-to-end planned A -> B followed by abrupt B loss -> fresh Succeeds: C r
   assert.equal(plannedA.loss, 'stopped');
   assert.equal(verifyHostReleaseReceipt(plannedA.receiptPath, { stateDir: state, now, expectedKind: 'planned', expectedCard: CARD_1, expectedLeaseToken: LEASE_SHA_1, requireAdmissible: true }).ok, true);
 
-  // B preserves partial work + reconciled effects + an outstanding event in durable checkpoint before abrupt crash.
   const { file: cpFile } = makeCompleteCheckpoint(cpDir, SESSION_B, {
-    effects: [
-      { id: 'effect-1', status: 'applied', ref: 'pr:42' },
-      { id: 'effect-2', status: 'absent' },
-    ],
     outstandingEvent: {
       name: 'worker-loop',
       repo: 'example/project',
@@ -470,25 +1455,24 @@ test('end-to-end planned A -> B followed by abrupt B loss -> fresh Succeeds: C r
   await exitedB;
   await waitUntilProcessGone(workerB.pid);
 
-  // Wire up real fake-app WebSocket server supporting create_worktree_workspace, create_session, send_message, list_workspaces.
+  // Live sidebar already holds A, crashed B, and Desk's pre-elected cold live worker C.
   const workspaces = [
     { id: 'w-a', name: 'Worker (1)', branch: 'main', workspaceType: 'branch', projectId: 'proj-1', session: { sessionId: SESSION_A, isRunning: false, updatedAt: new Date(now - 100_000).toISOString(), executionLocation: 'local' } },
     { id: 'w-b', name: 'Worker (2)', branch: 'main', workspaceType: 'branch', projectId: 'proj-1', session: { sessionId: SESSION_B, isRunning: false, wasInterrupted: true, updatedAt: new Date(now - 15_000).toISOString(), executionLocation: 'local' } },
+    { id: 'w-c', name: 'Worker (3)', branch: 'main', workspaceType: 'branch', projectId: 'proj-1', session: { sessionId: SESSION_C, isRunning: false, updatedAt: new Date(now - 5_000).toISOString(), executionLocation: 'local' } },
   ];
+  writeSessionsDb(home, [
+    { id: SESSION_A, name: 'Worker (1)', workspaceId: 'w-a', mode: 'autopilot', permissionMode: 'allow-all' },
+    { id: SESSION_B, name: 'Worker (2)', workspaceId: 'w-b', mode: 'autopilot', permissionMode: 'allow-all' },
+    { id: SESSION_C, name: 'Worker (3)', workspaceId: 'w-c', mode: 'autopilot', permissionMode: 'allow-all' },
+  ]);
+
   const sentMessages = [];
   const baseReply = copilotReplies({ workspaces, projects: [{ id: 'proj-1', name: 'Project' }] });
   const app = await startFakeApp(home, {
     reply: (m) => {
-      if (m.type === 'create_session') {
-        workspaces.push({
-          id: 'w-c', name: 'Worker (3)', branch: 'main', workspaceType: 'branch', projectId: 'proj-1',
-          session: { sessionId: SESSION_C, isRunning: false, updatedAt: new Date(Date.now()).toISOString(), executionLocation: 'local' },
-        });
-        return [{ type: 'session_created', request_id: m.request_id, session_id: SESSION_C, workspace_id: m.workspace_id ?? 'w-c' }];
-      }
       if (m.type === 'send_message') {
         sentMessages.push({ session_id: m.session_id, prompt: m.prompt });
-        // Record C's kickoff prompt in C's history so handoff.mjs can read its structured Succeeds: B marker.
         const histFile = path.join(home, 'session-state', m.session_id, 'events.jsonl');
         fs.mkdirSync(path.dirname(histFile), { recursive: true });
         fs.appendFileSync(histFile, `${JSON.stringify({ type: 'user.message', data: { content: m.prompt }, timestamp: new Date().toISOString() })}\n`);
@@ -505,22 +1489,11 @@ test('end-to-end planned A -> B followed by abrupt B loss -> fresh Succeeds: C r
     exchange: (msgs, opts) => import('../src/socket.mjs').then((s) => s.exchange(home, msgs, opts)),
     hostname: () => writerB.host,
     now: () => Date.now(),
-    sql: async (q) => {
-      if (q.includes('FROM sessions s')) {
-        return [{
-          id: SESSION_B, title: 'Worker (2)', session_type: 'project', mode: 'autopilot',
-          model: 'test-model', reasoning_effort: 'high', context_tier: null, agent: null,
-          permission_mode: 'allow-all', auto_approve: 1, workspace_id: 'w-b', project_id: 'proj-1',
-          workspace_type: 'branch', branch: 'main', workspace_name: 'Worker (2)',
-        }];
-      }
-      return [];
-    },
   };
 
-  // Armed scope WITHOUT Desk authority refuses write-resumption (0 spawns).
+  // Armed scope WITHOUT Desk Git lease authority refuses write-resumption (0 sends).
   const noAuth = await applyAbruptRecovery(d, {
-    scope: { name: 'armed-worker', armed: true, maxAttempts: 1, card: CARD_1, leaseToken: LEASE_SHA_1, schedule: 'worker-loop' },
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 1, card: CARD_1, schedule: 'worker-loop' },
     sessionId: SESSION_B,
     writer: { ...writerB, exitSignal: 'SIGKILL' },
     checkpoint: cpFile,
@@ -533,14 +1506,43 @@ test('end-to-end planned A -> B followed by abrupt B loss -> fresh Succeeds: C r
   assert.equal(noAuth.writeAuthorized, false);
   assert.equal(sentMessages.length, 0);
 
-  // Armed scope WITH verified Desk authority admits write-resumption and launches fresh C via fake-app.
-  const confirmedAt = new Date(Date.now() - 1000).toISOString();
-  const res = await applyAbruptRecovery(d, {
-    scope: { name: 'armed-worker', armed: true, maxAttempts: 1, card: CARD_1, leaseToken: LEASE_SHA_1, schedule: 'worker-loop' },
+  // Build real Desk Git lease ref electing live worker C with verified host-release receipt for B and two per-operation outcomes.
+  initBareAuthorityRepo(repoDir);
+  const t0 = new Date(Date.now() - 60_000).toISOString();
+  const oidB = commitLeaseClaim(repoDir, { card: CARD_1, claim: { card: CARD_1, owner: SESSION_B, host: writerB.host, claimedAt: t0, revision: 1 } });
+  const releasedB = await inspectHostRelease(d, {
     sessionId: SESSION_B,
+    kind: 'abrupt',
     writer: { ...writerB, exitSignal: 'SIGKILL' },
+    card: CARD_1,
+    leaseToken: oidB,
+    schedule: 'worker-loop',
+    stateDir: state,
+  });
+  assert.equal(releasedB.hostRelease, 'released');
+  assert.equal(releasedB.loss, 'verified');
+
+  const fxList = [
+    { key: 'effect-1', destination: DEST_REPO, fencing: 'fenced', state: 'applied', ref: 'pr:42' },
+    { key: 'effect-2', destination: DEST_REPO, fencing: 'fenced', state: 'absent' },
+  ];
+  const tFreeze = new Date(Date.now()).toISOString();
+  const oidFreeze = commitLeaseClaim(repoDir, {
+    card: CARD_1, parent: oidB,
+    claim: { card: CARD_1, owner: SESSION_B, host: writerB.host, claimedAt: t0, revision: 2, recovery: { kind: 'abrupt', fromOwner: SESSION_B, fromHost: writerB.host, fromToken: oidB, targetOwner: SESSION_C, targetHost: writerB.host, initiatedAt: tFreeze, receipt: releasedB.receipt } },
+  });
+  const tFinal = new Date(Date.now()).toISOString();
+  const oidC = commitLeaseClaim(repoDir, {
+    card: CARD_1, parent: oidFreeze,
+    claim: { card: CARD_1, owner: SESSION_C, host: writerB.host, claimedAt: tFinal, revision: 3, recoveredFrom: { kind: 'abrupt', fromOwner: SESSION_B, fromHost: writerB.host, fromToken: oidB, recoveryToken: oidFreeze, initiatedAt: tFreeze, recoveredAt: tFinal, hostRelease: 'released', loss: 'verified', receipt: releasedB.receipt, effects: fxList, reconciledEffects: buildReconciledEffects(fxList), fencingCoverage: buildFencingCoverageFor(fxList) } },
+  });
+
+  // Armed scope WITH Desk Git lease authority delivers verified continuation directly to live C via fake-app.
+  const res = await applyAbruptRecovery(d, {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 1, card: CARD_1, schedule: 'worker-loop', authorityRepo: repoDir },
+    sessionId: SESSION_B,
+    receipt: releasedB.receiptPath,
     checkpoint: cpFile,
-    authority: makeDeskAuthority(SESSION_B, { confirmedAt }),
     authorityMode: 'write-resumption',
     stateDir: state,
   });
@@ -552,39 +1554,44 @@ test('end-to-end planned A -> B followed by abrupt B loss -> fresh Succeeds: C r
   assert.equal(res.writeAuthorized, true);
   assert.equal(res.predecessor_id, SESSION_B);
   assert.equal(res.successor_id, SESSION_C);
+  assert.equal(res.selectedWorker.id, SESSION_C);
+  assert.equal(res.leaseToken, oidC);
   assert.equal(res.hostRelease, 'released');
   assert.equal(res.loss, 'verified');
   assert.equal(res.budget.attempts, 1);
   assert.equal(res.budget.remaining, 0);
-  assert.ok(res.receiptPath && fs.existsSync(res.receiptPath));
   assert.equal(readLineage(d)[SESSION_C]?.predecessor, SESSION_B);
   assert.equal(readSuccessions(d)[SESSION_C]?.predecessor, SESSION_B);
+  assert.equal(app.received.filter((m) => m.type === 'create_session').length, 0);
+  assert.equal(app.received.filter((m) => m.type === 'set_session_mode').length, 0);
 
-  // C's kickoff carries Succeeds: B and durable checkpoint nextStep + partialWork with zero caller hints.
-  const kickoff = sentMessages.find((m) => m.session_id === SESSION_C);
-  assert.ok(kickoff, 'C received kickoff prompt over fake-app socket');
-  assert.match(kickoff.prompt, new RegExp(`^\\[Relayed by Ouroboros.*\\]\\nSucceeds: ${SESSION_B}`, 'm'));
-  assert.match(kickoff.prompt, /Run step 2 verification and record final summary/);
-  assert.match(kickoff.prompt, /Completed step 1 migration/);
-  assert.match(kickoff.prompt, /WRITE RESUMPTION AUTHORIZED/);
+  // C's continuation carries Succeeds: B, rotated lease token, durable checkpoint, and BOTH destination outcomes (no scripted nextStep).
+  const continuation = sentMessages.find((m) => m.session_id === SESSION_C);
+  assert.ok(continuation, 'C received continuation prompt over fake-app socket');
+  assert.match(continuation.prompt, new RegExp(`^Succeeds: ${SESSION_B}\n`));
+  assert.match(continuation.prompt, new RegExp(oidC));
+  assert.match(continuation.prompt, /Completed migration prep/);
+  assert.match(continuation.prompt, /effect-1.*applied.*pr:42.*already_applied_do_not_replay/);
+  assert.match(continuation.prompt, /effect-2.*absent.*confirmed_absent_safe_to_apply/);
+  assert.match(continuation.prompt, /WRITE RESUMPTION AUTHORIZED/);
 
-  // Idempotent re-run while C is live does NOT spawn a duplicate or fail on budget.
+  // Idempotent re-run returns already-delivered with 0 duplicate sends even on exhausted 1/1 budget.
   const again = await applyAbruptRecovery(d, {
-    scope: { name: 'armed-worker', armed: true, maxAttempts: 1, card: CARD_1, leaseToken: LEASE_SHA_1, schedule: 'worker-loop' },
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 1, card: CARD_1, schedule: 'worker-loop', authorityRepo: repoDir },
     sessionId: SESSION_B,
-    receipt: res.receiptPath,
+    receipt: releasedB.receiptPath,
     checkpoint: cpFile,
-    authority: makeDeskAuthority(SESSION_B, { confirmedAt }),
     stateDir: state,
   });
   assert.equal(again.ok, true);
   assert.equal(again.alreadyRecovered, true);
+  assert.equal(again.decision, 'already-delivered');
   assert.equal(again.successor_id, SESSION_C);
   assert.equal(sentMessages.length, 1);
 
-  // Now simulate C completing its first turn (assistant.turn_end) so #1004 confirmed cutover delivers preserved outstanding event ONCE to C.
+  // Simulate C completing its first turn (assistant.turn_end) so #1004 confirmed cutover delivers preserved outstanding event ONCE to C.
   const cHist = path.join(home, 'session-state', SESSION_C, 'events.jsonl');
-  fs.appendFileSync(cHist, `${JSON.stringify({ type: 'assistant.message', data: { content: 'Executing step 2.' }, timestamp: new Date().toISOString() })}\n`);
+  fs.appendFileSync(cHist, `${JSON.stringify({ type: 'assistant.message', data: { content: 'Finishing unfinished op.' }, timestamp: new Date().toISOString() })}\n`);
   fs.appendFileSync(cHist, `${JSON.stringify({ type: 'assistant.turn_end', data: {}, timestamp: new Date().toISOString() })}\n`);
 
   const preservedWake = res.outstandingEvent.wake;
@@ -618,19 +1625,19 @@ test('end-to-end planned A -> B followed by abrupt B loss -> fresh Succeeds: C r
   assert.equal(sentMessages.filter((m) => m.session_id === SESSION_B).length, 0, '0 sends to B');
   assert.equal(sentMessages.filter((m) => m.session_id === SESSION_C && m.prompt.includes('Outstanding event #99')).length, 1, '1 send to C');
 
-  // Re-run wake runner: 0 duplicates.
   const wState2 = await runWakeRunner(wakeRunner, runnerDeps(d, Date.now() + 1000, runCmd), wState1);
   assert.equal(wState2.lastDelivered, 0);
   assert.equal(sentMessages.filter((m) => m.session_id === SESSION_C && m.prompt.includes('Outstanding event #99')).length, 1);
 });
 
 // ---------------------------------------------------------------------------
-// 4. Read-only candidate vs Desk write-resumption authority boundary
+// 8. Read-only candidate boundary & refusal to promote a read-only candidate
 // ---------------------------------------------------------------------------
 
-test('verified local hostRelease without Desk authority refuses write-resumption, permits only read-only-candidate, and rejects conflicting authority', async (t) => {
+test('verified local hostRelease without Desk authority refuses write-resumption, permits only read-only-candidate, and never promotes a read-only candidate', async (t) => {
   const root = mkTmp(t, 'shepherd-auth-');
   const state = path.join(root, 'state');
+  const repoDir = path.join(root, 'authority.git');
   const { file: cpFile } = makeCompleteCheckpoint(root, SESSION_B);
   writeHistory(root, SESSION_B, [{ type: 'assistant.turn_start', data: {}, at: NOW - 5000 }], NOW);
 
@@ -647,29 +1654,13 @@ test('verified local hostRelease without Desk authority refuses write-resumption
     stateDir: state,
   };
 
-  // Without Desk authority: write-resumption (default) holds with authority-missing.
+  // Without Desk authorityRepo: write-resumption (default) holds with authority-missing.
   const noAuth = await applyAbruptRecovery(d, { ...baseOpts, createSession: async () => { throw new Error('must not spawn'); } });
   assert.equal(noAuth.ok, false);
   assert.equal(noAuth.code, 'authority-missing');
   assert.equal(noAuth.hostRelease, 'released');
   assert.equal(noAuth.loss, 'verified');
   assert.equal(noAuth.writeAuthorized, false);
-
-  // Conflicting Desk authority cases all hold with authority-conflict.
-  for (const badAuth of [
-    makeDeskAuthority(SESSION_B, { conflict: true, reason: 'lease held elsewhere' }),
-    makeDeskAuthority(SESSION_B, { granted: false }),
-    makeDeskAuthority(SESSION_B, { source: 'shepherd' }),
-    makeDeskAuthority(SESSION_A),
-    makeDeskAuthority(SESSION_B, { card: CARD_2 }),
-    makeDeskAuthority(SESSION_B, { leaseToken: LEASE_SHA_2 }),
-    makeDeskAuthority(SESSION_B, { confirmedAt: new Date(NOW + 300_000).toISOString() }),
-  ]) {
-    const res = await planAbruptRecovery(d, { ...baseOpts, authority: badAuth });
-    assert.equal(res.ok, false);
-    assert.equal(res.code, 'authority-conflict');
-    assert.equal(res.writeAuthorized, false);
-  }
 
   // With authorityMode="read-only-candidate" and NO Desk authority: launches C strictly in read-only manual/plan mode, no cutover!
   const createdArgs = [];
@@ -678,7 +1669,11 @@ test('verified local hostRelease without Desk authority refuses write-resumption
     authorityMode: 'read-only-candidate',
     outstandingEvent: { message: 'Pending event must stay held in read-only mode' },
     listed: [row(SESSION_B, { name: 'Worker (2)', state: 'stuck', isRunning: false })],
-    createSession: async (_d, args) => { createdArgs.push(args); return { ok: true, session_id: SESSION_C }; },
+    createSession: async (_d, args) => {
+      createdArgs.push(args);
+      sessionHistory(root, SESSION_C, args.kickoff.prompt, { turned: true, at: NOW - 1000 });
+      return { ok: true, session_id: SESSION_C };
+    },
   });
   assert.equal(ro.ok, true);
   assert.equal(ro.decision, 'recovered');
@@ -693,31 +1688,53 @@ test('verified local hostRelease without Desk authority refuses write-resumption
   assert.equal(createdArgs[0].kickoff.mode, 'plan');
   assert.match(createdArgs[0].kickoff.prompt, /READ-ONLY CANDIDATE/);
   assert.match(createdArgs[0].kickoff.prompt, /Do NOT perform external writes/);
+
+  // Even if Desk's Git lease ref later names that read-only candidate C, write-resumption REFUSES to promote or send to it!
+  buildDeskLeaseChain(repoDir, { stateDir: state, selectedOwner: SESSION_C, effects: [], nowMs: NOW });
+  let promoSends = 0;
+  const promoAttempt = await applyAbruptRecovery(d, {
+    scope: { name: 'armed-write', armed: true, maxAttempts: 2, card: CARD_1, authorityRepo: repoDir },
+    sessionId: SESSION_B,
+    checkpoint: cpFile,
+    listed: [row(SESSION_C, { name: 'Worker (3)', mode: 'plan', permissionMode: 'manual' })],
+    deliver: async () => { promoSends += 1; return { ok: true, deliveryState: 'accepted' }; },
+    stateDir: state,
+  });
+  assert.equal(promoAttempt.ok, false);
+  assert.equal(promoAttempt.decision, 'held');
+  assert.equal(promoAttempt.code, 'selected-worker-read-only');
+  assert.equal(promoSends, 0);
 });
 
 // ---------------------------------------------------------------------------
-// 5. Every single fail-closed hold control (0 spawns, 0 sends)
+// 9. Every single fail-closed hold control (0 sends, 0 spawns)
 // ---------------------------------------------------------------------------
 
 test('fail-closed hold controls: unarmed, remote, unknown, explicit-stop, clean-stop, missing-heartbeat, size/silence, bad checkpoint, unresolved effects, and exhausted budget', async (t) => {
   const root = mkTmp(t, 'shepherd-holds-');
   const state = path.join(root, 'state');
+  const repoDir = path.join(root, 'authority.git');
   const { file: cpFile } = makeCompleteCheckpoint(root, SESSION_B);
+  const chain = buildDeskLeaseChain(repoDir, { stateDir: state, effects: [], nowMs: NOW });
   const d = { ...testDeps(root, { state, now: NOW }), hostname: () => LOCAL_HOST };
   const deadWriter = { pid: 55200, processGroup: 55200, processStartedAt: new Date(NOW - 60_000).toISOString(), host: LOCAL_HOST, exitSignal: 'SIGKILL' };
+  const healthyC = row(SESSION_C, { name: 'Worker (3)', mode: 'autopilot', permissionMode: 'allow-all' });
+
+  let sends = 0;
   let spawns = 0;
-  const neverSpawn = async () => { spawns += 1; return { ok: true, session_id: SESSION_C }; };
+  const neverDeliver = async () => { sends += 1; return { ok: true, deliveryState: 'accepted' }; };
+  const neverSpawn = async () => { spawns += 1; return { ok: true, session_id: SESSION_D }; };
 
   const base = {
-    scope: { name: 'armed-worker', armed: true, maxAttempts: 1, card: CARD_1, leaseToken: LEASE_SHA_1 },
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 1, card: CARD_1, authorityRepo: repoDir },
     sessionId: SESSION_B,
     writer: deadWriter,
     checkpoint: cpFile,
-    effects: [],
-    authority: makeDeskAuthority(SESSION_B),
     listProcesses: async () => [],
     openBy: async () => [],
+    listed: [healthyC],
     stateDir: state,
+    deliver: neverDeliver,
     createSession: neverSpawn,
   };
 
@@ -804,7 +1821,6 @@ test('fail-closed hold controls: unarmed, remote, unknown, explicit-stop, clean-
     sessionId: emptyId,
     writer: cleanWriter,
     heartbeat: { lastAt: new Date(NOW - 3_600_000).toISOString(), maxAgeMs: 60_000 },
-    authority: makeDeskAuthority(emptyId),
   });
   assert.equal(hbNoCrash.decision, 'held');
   assert.equal(hbNoCrash.code, 'missing-heartbeat');
@@ -818,7 +1834,6 @@ test('fail-closed hold controls: unarmed, remote, unknown, explicit-stop, clean-
     sessionId: giantId,
     writer: cleanWriter,
     row: row(giantId, { state: 'idle', isRunning: false, lastActivity: new Date(NOW - 48 * 3_600_000).toISOString() }),
-    authority: makeDeskAuthority(giantId),
   });
   assert.equal(silentGiant.decision, 'held');
   assert.notEqual(silentGiant.loss, 'verified');
@@ -826,16 +1841,17 @@ test('fail-closed hold controls: unarmed, remote, unknown, explicit-stop, clean-
   // Restore mid-turn history for SESSION_B for remaining gate checks.
   writeHistory(root, SESSION_B, [{ type: 'assistant.turn_start', data: {}, at: NOW - 5000 }], NOW);
 
-  // 8) Incomplete / missing / malformed / staging / wrong-session / bad-sha256 durable checkpoint holds.
+  // 8) Incomplete / missing / malformed / staging / wrong-session / bad-sha256 durable checkpoint holds; neutral checkpoint without nextStep passes.
   const badJsonFile = path.join(root, 'truncated.json');
-  fs.writeFileSync(badJsonFile, '{"status":"complete","nextStep":');
+  fs.writeFileSync(badJsonFile, '{"status":"complete","partialWork":');
   const tmpCpFile = path.join(root, 'checkpoint.json.tmp');
-  fs.writeFileSync(tmpCpFile, JSON.stringify({ status: 'complete', nextStep: 'x', partialWork: 'y' }));
+  fs.writeFileSync(tmpCpFile, JSON.stringify({ status: 'complete', partialWork: 'y' }));
   const badMdFile = path.join(root, 'incomplete.md');
-  fs.writeFileSync(badMdFile, 'Status: in-progress\n## Next step\nStep 2\n');
+  fs.writeFileSync(badMdFile, 'Status: in-progress\n## Partial work\nStep 1\n');
   const goodMdFile = path.join(root, 'complete.md');
-  fs.writeFileSync(goodMdFile, 'Status: complete\n## Partial work\nStep 1 done\n## Next step\nRun step 2\n');
+  fs.writeFileSync(goodMdFile, 'Status: complete\n## Partial work\nStep 1 done\n');
   assert.equal(verifyDurableCheckpoint(goodMdFile).ok, true);
+  assert.equal(verifyDurableCheckpoint({ complete: true, partialWork: 'step 1 done' }).ok, true);
 
   for (const badCp of [
     null,
@@ -843,61 +1859,62 @@ test('fail-closed hold controls: unarmed, remote, unknown, explicit-stop, clean-
     badJsonFile,
     tmpCpFile,
     badMdFile,
-    { status: 'in_progress', nextStep: 'step 2', partialWork: 'step 1' },
-    { status: 'complete', partialWork: 'step 1' },
+    { status: 'in_progress', partialWork: 'step 1' },
     { status: 'complete', nextStep: 'step 2' },
-    { status: 'complete', truncated: true, nextStep: 'step 2', partialWork: 'step 1' },
-    { status: 'complete', sessionId: SESSION_A, nextStep: 'step 2', partialWork: 'step 1' },
-    { status: 'complete', nextStep: 'step 2', partialWork: 'step 1', artifacts: [{ path: path.join(root, 'missing.bin') }] },
+    { status: 'complete', truncated: true, partialWork: 'step 1' },
+    { status: 'complete', sessionId: SESSION_A, partialWork: 'step 1' },
+    { status: 'complete', partialWork: 'step 1', artifacts: [{ path: path.join(root, 'missing.bin') }] },
   ]) {
     const r = await applyAbruptRecovery(d, { ...base, checkpoint: badCp });
     assert.equal(r.decision, 'held');
     assert.equal(r.code, 'incomplete-checkpoint');
   }
 
-  // 9) Unresolved / missing / applied-without-ref external effects hold.
+  // 9) Unresolved / missing / applied-without-ref external effects hold when supplied.
   for (const badFx of [
-    undefined,
-    [{ id: 'op-1', status: 'unknown' }],
-    [{ id: 'op-2', status: 'pending' }],
-    [{ id: 'op-3', status: 'unresolved' }],
-    [{ id: 'op-4', status: 'applied' }],
+    [{ key: 'op-1', destination: DEST_REPO, fencing: 'fenced', state: 'unknown' }],
+    [{ key: 'op-2', destination: DEST_REPO, fencing: 'fenced', state: 'pending' }],
+    [{ key: 'op-3', destination: DEST_REPO, fencing: 'unfenced', state: 'absent' }],
+    [{ key: 'op-4', destination: DEST_REPO, fencing: 'fenced', state: 'applied' }],
   ]) {
     const r = await applyAbruptRecovery(d, { ...base, effects: badFx });
     assert.equal(r.decision, 'held');
     assert.equal(r.code, 'unresolved-effects');
   }
-  assert.equal(verifyEffectsReconciled([{ id: 'op-a', status: 'confirmed_absent' }, { id: 'op-b', status: 'confirmed_applied', ref: 'gh:123' }]).ok, true);
+  assert.equal(verifyEffectsReconciled(undefined).code, 'unresolved-effects');
 
-  // Zero spawns occurred across all hold controls above.
+  // Zero sends and zero spawns occurred across all hold controls above.
+  assert.equal(sends, 0);
   assert.equal(spawns, 0);
 
-  // 10) Exhausted persisted recovery budget holds.
+  // 10) Exhausted persisted recovery budget holds on a second distinct lease rotation (`1/1` used).
   const first = await applyAbruptRecovery(d, {
     ...base,
-    listed: [row(SESSION_B, { name: 'Worker (2)', state: 'stuck', isRunning: false })],
-    createSession: async () => { spawns += 1; return { ok: true, session_id: SESSION_C }; },
+    deliver: async () => { sends += 1; return { ok: true, deliveryState: 'accepted' }; },
   });
   assert.equal(first.ok, true);
   assert.equal(first.budget.attempts, 1);
   assert.equal(first.budget.remaining, 0);
   assert.equal(readAbruptRecoveryState(state).scopes['armed-worker'].attempts, 1);
 
-  // Even when no live successor exists anymore, second recovery on the exhausted 1/1 budget holds!
+  const repo2 = path.join(root, 'authority-second-rotation.git');
+  buildDeskLeaseChain(repo2, { stateDir: state, selectedOwner: SESSION_D, effects: [], nowMs: NOW });
   const second = await applyAbruptRecovery(d, {
     ...base,
-    listed: [row(SESSION_B, { name: 'Worker (2)', state: 'stuck', isRunning: false })],
-    createSession: neverSpawn,
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 1, card: CARD_1, authorityRepo: repo2 },
+    listed: [row(SESSION_D, { name: 'Worker (4)', mode: 'autopilot', permissionMode: 'allow-all' })],
+    deliver: neverDeliver,
   });
   assert.equal(second.decision, 'held');
   assert.equal(second.code, 'budget-exhausted');
   assert.equal(second.budget.attempts, 1);
   assert.equal(second.budget.remaining, 0);
-  assert.equal(spawns, 1, 'exhausted budget did not spawn a second successor');
+  assert.equal(sends, 1, 'exhausted budget did not deliver a second time');
+  assert.ok(chain.leaseToken);
 });
 
 // ---------------------------------------------------------------------------
-// 6. PID reuse safety proof
+// 10. PID reuse safety proof
 // ---------------------------------------------------------------------------
 
 test('PID reuse safety: unrelated newer process reusing the old PID is not misclassified, while surviving old-generation descendants are still caught', async (t) => {
@@ -908,7 +1925,6 @@ test('PID reuse safety: unrelated newer process reusing the old PID is not miscl
   const newStart = new Date(NOW - 10_000).toISOString();
   const writer = { pid: 42420, processGroup: 42420, processStartedAt: oldStart, host: LOCAL_HOST, exitSignal: 'SIGKILL' };
 
-  // Case A: Reused PID belongs to a brand-new unrelated process (started 1 hour later) with its own child -> old generation IS released.
   const reusedOnly = await inspectHostRelease(d, {
     sessionId: SESSION_B,
     writer,
@@ -925,7 +1941,6 @@ test('PID reuse safety: unrelated newer process reusing the old PID is not miscl
   assert.equal(reusedOnly.diagnostics.writerAlive, false);
   assert.deepEqual(reusedOnly.livePids, []);
 
-  // Case B: PID was reused, AND an old-generation descendant from the dead worker is STILL alive -> held as incomplete!
   const reusedWithOldChild = await inspectHostRelease(d, {
     sessionId: SESSION_B,
     writer: { ...writer, marker: 'old-gen-token' },
@@ -944,7 +1959,7 @@ test('PID reuse safety: unrelated newer process reusing the old PID is not miscl
 });
 
 // ---------------------------------------------------------------------------
-// 7. Ed25519 anti-forgery provenance, tampering, replay rejection, and CLI integration
+// 11. Ed25519 anti-forgery provenance, tampering, replay rejection, and CLI integration
 // ---------------------------------------------------------------------------
 
 test('Ed25519 provenance rejects caller-forged JSON, foreign keys, any tampered field, future timestamps, and cross-card/leaseToken/session/host replays (library + CLI)', async (t) => {
@@ -954,7 +1969,6 @@ test('Ed25519 provenance rejects caller-forged JSON, foreign keys, any tampered 
   fs.mkdirSync(home, { recursive: true });
   const now = Date.now();
 
-  // Issue a genuine signed receipt over a real killed OS worker via the CLI (`shepherd recover release`).
   const worker = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
   t.after(() => { killSafe(-worker.pid, 'SIGKILL'); killSafe(worker.pid, 'SIGKILL'); });
   const writer = await captureWriterIdentity(worker.pid, { sessionId: SESSION_B });
@@ -990,11 +2004,9 @@ test('Ed25519 provenance rejects caller-forged JSON, foreign keys, any tampered 
   assert.equal(issued.provenance.scheme, PROVENANCE_SCHEME);
   assert.ok(fs.existsSync(issued.receiptPath));
 
-  // Private key permissions are restricted to 0600 on POSIX.
   const privMode = fs.statSync(path.join(recoveryIdentityDir(state), 'private.pem')).mode & 0o777;
   assert.equal(privMode, 0o600);
 
-  // CLI `shepherd recover verify` succeeds on the genuine receipt with matching bindings.
   const okCli = runCli([
     'recover', 'verify',
     '--receipt', issued.receiptPath,
@@ -1052,7 +2064,6 @@ test('Ed25519 provenance rejects caller-forged JSON, foreign keys, any tampered 
   for (const patch of mutations) {
     const mutated = { ...issued.receipt, ...patch };
     assert.equal(verifyHostReleaseReceipt(mutated, { stateDir: state }).code, 'receipt-tampered');
-    // Also test with recomputed digest (signature still invalid).
     const { provenance, ...mutPayload } = mutated;
     const recomputed = {
       ...mutated,
@@ -1077,10 +2088,9 @@ test('Ed25519 provenance rejects caller-forged JSON, foreign keys, any tampered 
   assert.equal(cliReplay.status, 1);
   assert.equal(JSON.parse(cliReplay.stdout).code, 'receipt-mismatch');
 
-  // Replay into applyAbruptRecovery with mismatched card or leaseToken holds with receipt-mismatch and 0 spawns!
   const { file: cpFile } = makeCompleteCheckpoint(root, SESSION_B);
   const d = { ...testDeps(home, { state, now: Date.now() }), hostname: () => issued.host, now: () => Date.now() };
-  let spawns = 0;
+  let sends = 0;
   for (const mismatchedScope of [
     { name: 'armed-worker', armed: true, maxAttempts: 2, card: CARD_2, leaseToken: LEASE_SHA_1 },
     { name: 'armed-worker', armed: true, maxAttempts: 2, card: CARD_1, leaseToken: LEASE_SHA_2 },
@@ -1091,15 +2101,13 @@ test('Ed25519 provenance rejects caller-forged JSON, foreign keys, any tampered 
       sessionId: SESSION_B,
       receipt: issued.receiptPath,
       checkpoint: cpFile,
-      effects: [],
-      authority: makeDeskAuthority(SESSION_B, { card: mismatchedScope.card, leaseToken: mismatchedScope.leaseToken, confirmedAt: new Date(Date.now() - 1000).toISOString() }),
       stateDir: state,
-      createSession: async () => { spawns += 1; return { ok: true, session_id: SESSION_C }; },
+      deliver: async () => { sends += 1; return { ok: true, deliveryState: 'accepted' }; },
     });
     assert.equal(res.decision, 'held');
     assert.equal(res.code, 'receipt-mismatch');
   }
-  assert.equal(spawns, 0);
+  assert.equal(sends, 0);
 
   // 5) Future-dated observedAt is rejected (`receipt-invalid`) even with valid signature.
   const id = ensureRecoveryIdentity(state);
@@ -1132,7 +2140,164 @@ test('Ed25519 provenance rejects caller-forged JSON, foreign keys, any tampered 
   assert.equal(heldOut.code, 'unarmed');
 });
 
-test('abruptRecoveryConfig validates armed scopes, rejects malformed card/leaseToken, and defaults off when missing', (t) => {
+// ---------------------------------------------------------------------------
+// 12. CLI integration (`shepherd recover plan/apply --authority-repo ... --json`)
+// ---------------------------------------------------------------------------
+
+test('CLI recover plan and apply with --authority-repo bind to Desk-selected worker C, deliver per-operation outcomes, reject caller-asserted --authority JSON, and enforce --selected-worker', async (t) => {
+  const root = mkTmp(t, 'shepherd-cli-recover-');
+  const home = path.join(root, 'copilot-home');
+  const state = path.join(root, 'state');
+  const repoDir = path.join(root, 'authority.git');
+  const now = Date.now();
+  const localHost = os.hostname();
+  const { file: cpFile } = makeCompleteCheckpoint(root, SESSION_B);
+
+  const effects = [
+    { key: 'op-1', destination: DEST_REPO, fencing: 'fenced', state: 'applied', ref: 'refs/heads/work:cli-111' },
+    { key: 'op-2', destination: DEST_REPO, fencing: 'fenced', state: 'absent' },
+  ];
+  const chain = buildDeskLeaseChain(repoDir, {
+    stateDir: state,
+    fromHost: localHost,
+    selectedHost: localHost,
+    effects,
+    nowMs: now,
+  });
+
+  const cfgFile = path.join(root, 'recovery.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    enabled: true,
+    scopes: {
+      worker: { armed: true, session: SESSION_B, card: CARD_1, authorityRepo: repoDir, maxAttempts: 2 },
+    },
+  }));
+
+  const workspaces = [
+    { id: 'w-c', name: 'CLI Winner C', branch: 'main', workspaceType: 'branch', projectId: 'proj-1', session: { sessionId: SESSION_C, isRunning: false, updatedAt: new Date(now - 5000).toISOString(), executionLocation: 'local' } },
+  ];
+  writeSessionsDb(home, [
+    { id: SESSION_C, name: 'CLI Winner C', workspaceId: 'w-c', mode: 'autopilot', permissionMode: 'allow-all' },
+  ]);
+
+  const sent = [];
+  const baseReply = copilotReplies({ workspaces, projects: [{ id: 'proj-1', name: 'Project' }] });
+  const app = await startFakeApp(home, {
+    reply: (m) => {
+      if (m.type === 'send_message') {
+        sent.push(m);
+        return [{ type: 'session_message_sent', request_id: m.request_id, session_id: m.session_id, message_id: `cli-msg-${sent.length}` }];
+      }
+      return baseReply(m);
+    },
+  });
+  t.after(() => app.close());
+
+  // 1) CLI `recover plan --authority-repo` succeeds read-only and reports selectedWorker + destinationOutcomes.
+  const planCli = await runCliAsync([
+    'recover', 'plan',
+    '--scope', 'worker',
+    '--authority-repo', repoDir,
+    '--checkpoint', cpFile,
+    '--config', cfgFile,
+    '--state', state,
+    '--copilot-home', home,
+    '--json',
+  ], { SHEPHERD_NO_SERVE: '1' });
+  assert.equal(planCli.status, 0, planCli.stderr);
+  const planOut = JSON.parse(planCli.stdout);
+  assert.equal(planOut.ok, true, JSON.stringify(planOut));
+  assert.equal(planOut.decision, 'planned');
+  assert.equal(planOut.selectedWorker.id, SESSION_C);
+  assert.equal(planOut.leaseToken, chain.leaseToken);
+  assert.equal(planOut.destinationOutcomes.length, 2);
+  assert.equal(sent.length, 0);
+  assert.equal(fs.existsSync(abruptRecoveryStateFile(state)), false);
+
+  // 2) CLI `--selected-worker` mismatch holds with selected-worker-mismatch and exit 1.
+  const mismatchCli = await runCliAsync([
+    'recover', 'apply',
+    '--scope', 'worker',
+    '--authority-repo', repoDir,
+    '--selected-worker', SESSION_D,
+    '--checkpoint', cpFile,
+    '--config', cfgFile,
+    '--state', state,
+    '--copilot-home', home,
+    '--json',
+  ], { SHEPHERD_NO_SERVE: '1' });
+  assert.equal(mismatchCli.status, 1);
+  assert.equal(JSON.parse(mismatchCli.stdout).code, 'selected-worker-mismatch');
+  assert.equal(sent.length, 0);
+
+  // 3) CLI `--authority <grant.json>` without `--authority-repo` fails closed with `authority-unverified`.
+  const noRepoCfg = path.join(root, 'recovery-no-repo.json');
+  fs.writeFileSync(noRepoCfg, JSON.stringify({
+    enabled: true,
+    scopes: { worker: { armed: true, session: SESSION_B, card: CARD_1, leaseToken: chain.fromToken, maxAttempts: 2 } },
+  }));
+  const grantPath = path.join(root, 'caller-grant.json');
+  fs.writeFileSync(grantPath, JSON.stringify(makeCallerAssertedGrant(SESSION_B, { leaseToken: chain.fromToken })));
+  const recPath = path.join(root, 'b-receipt.json');
+  fs.writeFileSync(recPath, JSON.stringify(chain.receipt));
+  const forgedCli = await runCliAsync([
+    'recover', 'apply',
+    '--scope', 'worker',
+    '--receipt', recPath,
+    '--authority', grantPath,
+    '--checkpoint', cpFile,
+    '--config', noRepoCfg,
+    '--state', state,
+    '--copilot-home', home,
+    '--json',
+  ], { SHEPHERD_NO_SERVE: '1' });
+  assert.equal(forgedCli.status, 1);
+  assert.equal(JSON.parse(forgedCli.stdout).code, 'authority-unverified');
+  assert.equal(sent.length, 0);
+
+  // 4) CLI `recover apply --authority-repo` delivers verified continuation directly to C (0 create_session, 0 set_session_mode).
+  const applyCli = await runCliAsync([
+    'recover', 'apply',
+    '--scope', 'worker',
+    '--authority-repo', repoDir,
+    '--selected-worker', SESSION_C,
+    '--checkpoint', cpFile,
+    '--config', cfgFile,
+    '--state', state,
+    '--copilot-home', home,
+    '--json',
+  ], { SHEPHERD_NO_SERVE: '1' });
+  assert.equal(applyCli.status, 0, applyCli.stderr);
+  const applyOut = JSON.parse(applyCli.stdout);
+  assert.equal(applyOut.ok, true);
+  assert.equal(applyOut.decision, 'recovered');
+  assert.equal(applyOut.deliveryState, 'accepted');
+  assert.equal(applyOut.successor_id, SESSION_C);
+  assert.equal(applyOut.destinationOutcomes.length, 2);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].session_id, SESSION_C);
+  assert.match(sent[0].prompt, /refs\/heads\/work:cli-111/);
+  assert.match(sent[0].prompt, /confirmed_absent_safe_to_apply/);
+
+  // 5) Repeat CLI `recover apply` returns `already-delivered` with 0 duplicate sends.
+  const repeatCli = await runCliAsync([
+    'recover', 'apply',
+    '--scope', 'worker',
+    '--authority-repo', repoDir,
+    '--checkpoint', cpFile,
+    '--config', cfgFile,
+    '--state', state,
+    '--copilot-home', home,
+    '--json',
+  ], { SHEPHERD_NO_SERVE: '1' });
+  assert.equal(repeatCli.status, 0, repeatCli.stderr);
+  assert.equal(JSON.parse(repeatCli.stdout).decision, 'already-delivered');
+  assert.equal(sent.length, 1);
+  assert.equal(app.received.filter((m) => m.type === 'create_session').length, 0);
+  assert.equal(app.received.filter((m) => m.type === 'set_session_mode').length, 0);
+});
+
+test('abruptRecoveryConfig validates armed scopes, authorityRepo, rejects malformed card/leaseToken, and defaults off when missing', (t) => {
   const root = mkTmp(t, 'shepherd-cfg-');
   assert.deepEqual(abruptRecoveryConfig(path.join(root, 'missing.json')), { enabled: false, scopes: {} });
 
@@ -1140,7 +2305,7 @@ test('abruptRecoveryConfig validates armed scopes, rejects malformed card/leaseT
   fs.writeFileSync(validFile, JSON.stringify({
     enabled: true,
     scopes: {
-      worker: { armed: true, session: SESSION_B, maxAttempts: 2, card: CARD_1, leaseToken: LEASE_SHA_1, schedule: 'worker-loop' },
+      worker: { armed: true, session: SESSION_B, maxAttempts: 2, card: CARD_1, leaseToken: LEASE_SHA_1, schedule: 'worker-loop', authorityRepo: '/work/leases.git', selectedWorkerId: SESSION_C },
     },
   }));
   const cfg = abruptRecoveryConfig(validFile);
@@ -1149,6 +2314,8 @@ test('abruptRecoveryConfig validates armed scopes, rejects malformed card/leaseT
   assert.equal(cfg.scopes.worker.maxAttempts, 2);
   assert.equal(cfg.scopes.worker.card, CARD_1);
   assert.equal(cfg.scopes.worker.leaseToken, LEASE_SHA_1);
+  assert.equal(cfg.scopes.worker.authorityRepo, '/work/leases.git');
+  assert.equal(cfg.scopes.worker.selectedWorkerId, SESSION_C);
 
   const badCard = path.join(root, 'bad-card.json');
   fs.writeFileSync(badCard, JSON.stringify({ enabled: true, scopes: { w: { armed: true, card: 'not-a-card' } } }));
@@ -1159,12 +2326,28 @@ test('abruptRecoveryConfig validates armed scopes, rejects malformed card/leaseT
   assert.throws(() => abruptRecoveryConfig(badLease), /40-hex/);
 });
 
-test('abruptRecoveryPrompt embeds only durable checkpoint state and switches authority instructions by mode', () => {
-  const cp = { path: '/durable/cp.json', generation: 2, partialWork: 'step 1 done', nextStep: 'run step 2', artifacts: ['/durable/a.txt'] };
-  const wr = abruptRecoveryPrompt({ predecessorId: SESSION_B, name: 'Worker (2)', nextName: 'Worker (3)', checkpoint: cp, authorityMode: 'write-resumption' });
+test('abruptRecoveryPrompt embeds durable checkpoint and per-operation destination outcomes without scripted next steps', () => {
+  const cp = { path: '/durable/cp.json', generation: 2, partialWork: 'step 1 done', artifacts: ['/durable/a.txt'] };
+  const outcomes = [
+    { key: 'op-1', destination: DEST_REPO, fencing: 'fenced', state: 'applied', ref: 'commit:aaa', disposition: 'already_applied_do_not_replay' },
+    { key: 'op-2', destination: DEST_REPO, fencing: 'fenced', state: 'absent', disposition: 'confirmed_absent_safe_to_apply' },
+  ];
+  const wr = abruptRecoveryPrompt({
+    predecessorId: SESSION_B,
+    selectedWorkerId: SESSION_C,
+    name: 'Worker (2)',
+    nextName: 'Worker (3)',
+    card: CARD_1,
+    leaseToken: LEASE_SHA_1,
+    checkpoint: cp,
+    destinationOutcomes: outcomes,
+    authorityMode: 'write-resumption',
+  });
   assert.match(wr, new RegExp(`^Succeeds: ${SESSION_B}\n`));
   assert.match(wr, /WRITE RESUMPTION AUTHORIZED/);
-  assert.match(wr, /run step 2/);
+  assert.match(wr, /op-1.*applied.*commit:aaa.*already_applied_do_not_replay/);
+  assert.match(wr, /op-2.*absent.*confirmed_absent_safe_to_apply/);
+  assert.doesNotMatch(wr, /Next concrete step:/);
 
   const ro = abruptRecoveryPrompt({ predecessorId: SESSION_B, name: 'Worker (2)', nextName: 'Worker (3)', checkpoint: cp, authorityMode: 'read-only-candidate', outstandingEvent: { message: 'ev' } });
   assert.match(ro, /READ-ONLY CANDIDATE/);
@@ -1188,7 +2371,6 @@ test('parseProcessTable parses single-digit lstart dates into strict ISO UTC, ma
   assert.equal(parsed[1].stat, 'T');
 
   const d = { ...testDeps(root, { state, now: NOW }), hostname: () => LOCAL_HOST };
-  // A SIGSTOP'd (T) writer process is STILL live (incomplete), while a zombie (Z) writer has exited (released).
   const stoppedLive = await inspectHostRelease(d, {
     sessionId: SESSION_B,
     writer: { pid: 101, processGroup: 101, processStartedAt: '2026-11-07T12:25:54.000Z', host: LOCAL_HOST, exitSignal: 'SIGKILL' },
@@ -1209,7 +2391,6 @@ test('parseProcessTable parses single-digit lstart dates into strict ISO UTC, ma
   assert.equal(zombieDead.hostRelease, 'released');
   assert.equal(zombieDead.loss, 'verified');
 
-  // Armed config scope rejects caller card/leaseToken mismatch cleanly as unarmed, and loadRecoveryPublicKey returns null on empty state.
   assert.equal(loadRecoveryPublicKey(path.join(root, 'empty-state')), null);
   const cfgMismatch = await planAbruptRecovery(d, {
     config: { enabled: true, scopes: { worker: { name: 'worker', armed: true, disarmed: false, maxAttempts: 1, session: SESSION_B, card: CARD_1, leaseToken: LEASE_SHA_1 } } },
@@ -1223,11 +2404,11 @@ test('parseProcessTable parses single-digit lstart dates into strict ISO UTC, ma
   assert.match(cfgMismatch.why, /armed for card/);
 });
 
-test('applyAbruptRecovery outstandingEvent.wake delivers once to C through resolveWakeTarget and runWakeRunner when unarchived B stays in sidebar as state="stopped", detail="killed", and holds on explicit stops or killed C', async (t) => {
+test('applyAbruptRecovery outstandingEvent.wake delivers once to Desk-selected C through resolveWakeTarget and runWakeRunner when unarchived B stays in sidebar as state="stopped", detail="killed", and holds on explicit stops or killed C', async (t) => {
   const root = mkTmp(t, 'shepherd-1009-1004-');
   const state = path.join(root, 'state');
+  const repoDir = path.join(root, 'authority.git');
   const { file: cpFile } = makeCompleteCheckpoint(root, SESSION_B, {
-    effects: [],
     outstandingEvent: {
       name: 'worker-loop',
       repo: 'example/project',
@@ -1236,49 +2417,42 @@ test('applyAbruptRecovery outstandingEvent.wake delivers once to C through resol
     },
   });
 
-  // B's history ends mid-turn (no user_initiated abort).
   writeHistory(root, SESSION_B, [
     { type: 'user.message', data: { content: 'Execute step 1.' }, at: NOW - 30_000 },
     { type: 'assistant.turn_start', data: {}, at: NOW - 15_000 },
   ], NOW);
 
+  buildDeskLeaseChain(repoDir, { stateDir: state, schedule: 'worker-loop', effects: [], nowMs: NOW });
+
   const predKilledRow = row(SESSION_B, { name: 'Worker (2)', state: 'stopped', detail: 'killed', isRunning: false });
+  const succLiveRow = row(SESSION_C, { name: 'Worker (3)', state: 'idle', detail: 'its turn ended', isRunning: false, mode: 'autopilot', permissionMode: 'allow-all' });
   const d = { ...testDeps(root, { state, now: NOW }), hostname: () => LOCAL_HOST };
-  const deadWriter = { pid: 61234, processGroup: 61234, processStartedAt: new Date(NOW - 60_000).toISOString(), host: LOCAL_HOST, exitSignal: 'SIGKILL' };
 
   const recovered = await applyAbruptRecovery(d, {
-    scope: { name: 'armed-worker', armed: true, maxAttempts: 1, card: CARD_1, leaseToken: LEASE_SHA_1, schedule: 'worker-loop' },
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 1, card: CARD_1, schedule: 'worker-loop', authorityRepo: repoDir },
     sessionId: SESSION_B,
     row: predKilledRow,
-    writer: deadWriter,
     checkpoint: cpFile,
-    authority: makeDeskAuthority(SESSION_B),
-    listProcesses: async () => [],
-    openBy: async () => [],
-    listed: [predKilledRow],
+    listed: [predKilledRow, succLiveRow],
     stateDir: state,
-    createSession: async () => {
-      sessionHistory(root, SESSION_C, `Succeeds: ${SESSION_B}\n\nResume step 2.`, { turned: true, at: NOW - 1000 });
-      return { ok: true, session_id: SESSION_C };
+    deliver: async (_d, _id, prompt) => {
+      sessionHistory(root, SESSION_C, prompt, { turned: true, at: NOW - 1000 });
+      return { ok: true, deliveryState: 'accepted' };
     },
   });
 
-  assert.equal(recovered.ok, true);
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
   assert.equal(recovered.decision, 'recovered');
   assert.equal(recovered.writeAuthorized, true);
   assert.equal(recovered.successor_id, SESSION_C);
   const wake = recovered.outstandingEvent?.wake;
   assert.ok(wake, 'recovery emits outstandingEvent.wake');
 
-  const succLiveRow = row(SESSION_C, { name: 'Worker (3)', state: 'idle', detail: 'its turn ended', isRunning: false });
-
-  // Direct resolveWakeTarget with unarchived B as { state: "stopped", detail: "killed" } routes cleanly to C.
   const resolved = resolveWakeTarget(d, [predKilledRow, succLiveRow], wake, { now: NOW });
   assert.equal(resolved.ok, true);
   assert.equal(resolved.session, SESSION_C);
   assert.equal(resolved.cutover, true);
 
-  // Full runWakeRunner with unarchived B as { state: "stopped", detail: "killed" } delivers ONCE to C (0 sends to B).
   const sent = [];
   const acks = [];
   const runner = { name: 'worker-loop', command: ['poll'], everySeconds: 60, delivery: 'immediate' };
@@ -1299,21 +2473,18 @@ test('applyAbruptRecovery outstandingEvent.wake delivers once to C through resol
   assert.deepEqual(sent.map((s) => s.id), [SESSION_C]);
   assert.equal(sent.filter((s) => s.id === SESSION_B).length, 0);
 
-  // Negative control 1: Target C in state="stopped", detail="killed" holds closed (0 sends).
   const succKilledRow = row(SESSION_C, { name: 'Worker (3)', state: 'stopped', detail: 'killed', isRunning: false });
   const deadTarget = resolveWakeTarget(d, [predKilledRow, succKilledRow], wake, { now: NOW });
   assert.equal(deadTarget.ok, false);
   assert.equal(deadTarget.hold, true);
   assert.equal(deadTarget.code, 'cutover-stopped');
 
-  // Negative control 2: Predecessor B with detail="stopped by the person" holds closed (0 sends).
   const personStoppedB = row(SESSION_B, { name: 'Worker (2)', state: 'stopped', detail: 'stopped by the person', isRunning: false });
   const heldPerson = resolveWakeTarget(d, [personStoppedB, succLiveRow], wake, { now: NOW });
   assert.equal(heldPerson.ok, false);
   assert.equal(heldPerson.hold, true);
   assert.equal(heldPerson.code, 'cutover-stopped');
 
-  // Negative control 3: Predecessor B with user_initiated abort in events.jsonl holds closed EVEN when row detail is "killed" or empty (0 sends).
   writeHistory(root, SESSION_B, [
     { type: 'user.message', data: { content: 'Execute step 1.' }, at: NOW - 30_000 },
     { type: 'abort', data: { reason: 'user_initiated' }, at: NOW - 15_000 },
@@ -1457,4 +2628,144 @@ test('verifyHostReleaseReceipt and CLI recover verify --public-key match raw and
   assert.equal(cliPlanOut.ok, false);
   assert.equal(cliPlanOut.decision, 'held');
   assert.equal(cliPlanOut.code, 'receipt-untrusted');
+});
+
+test('verifyDeskAuthority, planAbruptRecovery, and CLI recover plan succeed on bare authority repos under safe.bareRepository=explicit and on non-bare repos', async (t) => {
+  const root = mkTmp(t, 'shepherd-bare-explicit-');
+  const tmpHome = path.join(root, 'fake-home');
+  const copilotHome = path.join(root, 'copilot-home');
+  const state = path.join(root, 'state');
+  const bareRepo = path.join(root, 'authority.git');
+  const nonBareRepo = path.join(root, 'authority-nonbare');
+  const now = Date.now();
+  const localHost = os.hostname();
+
+  fs.mkdirSync(tmpHome, { recursive: true });
+  fs.writeFileSync(path.join(tmpHome, '.gitconfig'), '[safe]\n\tbareRepository = explicit\n', 'utf8');
+
+  const safeEnv = {
+    ...cleanGitEnv(),
+    HOME: tmpHome,
+    XDG_CONFIG_HOME: path.join(tmpHome, '.config'),
+  };
+
+  const { file: cpFile } = makeCompleteCheckpoint(root, SESSION_B);
+  const effects = [
+    { key: 'op-1', destination: DEST_REPO, fencing: 'fenced', state: 'applied', ref: 'refs/heads/work:safe-111' },
+    { key: 'op-2', destination: DEST_REPO, fencing: 'fenced', state: 'absent' },
+  ];
+  const chain = buildDeskLeaseChain(bareRepo, {
+    stateDir: state,
+    fromHost: localHost,
+    selectedHost: localHost,
+    effects,
+    nowMs: now,
+  });
+
+  // Prove git -C <bareRepo> genuinely fails under this HOME/.gitconfig with safe.bareRepository = explicit.
+  const rawDashC = spawnSync('git', ['-C', bareRepo, 'rev-parse', '--git-dir'], { encoding: 'utf8', env: safeEnv });
+  assert.equal(rawDashC.status, 128, `expected git -C on bare repo to fail under safe.bareRepository=explicit, got status=${rawDashC.status}`);
+  assert.match(rawDashC.stderr, /bareRepository/i);
+
+  // 1) verifyDeskAuthority succeeds directly on the bare authority repo under safe.bareRepository = explicit.
+  const bareAuth = verifyDeskAuthority(null, {
+    authorityMode: 'write-resumption',
+    authorityRepo: bareRepo,
+    card: CARD_1,
+    sessionId: SESSION_B,
+    stateDir: state,
+    now,
+    env: safeEnv,
+  });
+  assert.equal(bareAuth.ok, true, JSON.stringify(bareAuth));
+  assert.equal(bareAuth.selectedOwner, SESSION_C);
+  assert.equal(bareAuth.leaseToken, chain.leaseToken);
+  assert.equal(bareAuth.destinationOutcomes.length, 2);
+
+  // 2) planAbruptRecovery succeeds on the bare authority repo under safe.bareRepository = explicit.
+  const d = { ...testDeps(copilotHome, { state, now }), hostname: () => localHost, now: () => now };
+  const liveC = row(SESSION_C, { name: 'Bare Explicit C', mode: 'autopilot', permissionMode: 'allow-all' });
+  const barePlan = await planAbruptRecovery(d, {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 2, card: CARD_1, authorityRepo: bareRepo },
+    sessionId: SESSION_B,
+    checkpoint: cpFile,
+    listed: [liveC],
+    stateDir: state,
+    env: safeEnv,
+  });
+  assert.equal(barePlan.ok, true, JSON.stringify(barePlan));
+  assert.equal(barePlan.decision, 'planned');
+  assert.equal(barePlan.writeAuthorized, true);
+  assert.equal(barePlan.selectedWorker.id, SESSION_C);
+  assert.equal(barePlan.leaseToken, chain.leaseToken);
+
+  // 3) CLI `shepherd recover plan --authority-repo <bareRepo>` spawned with HOME=tmpHome succeeds cleanly.
+  const cfgFile = path.join(root, 'recovery.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    enabled: true,
+    scopes: { worker: { armed: true, session: SESSION_B, card: CARD_1, authorityRepo: bareRepo, maxAttempts: 2 } },
+  }));
+  const workspaces = [
+    { id: 'w-c', name: 'Bare Explicit C', branch: 'main', workspaceType: 'branch', projectId: 'proj-1', session: { sessionId: SESSION_C, isRunning: false, updatedAt: new Date(now - 5000).toISOString(), executionLocation: 'local' } },
+  ];
+  writeSessionsDb(copilotHome, [
+    { id: SESSION_C, name: 'Bare Explicit C', workspaceId: 'w-c', mode: 'autopilot', permissionMode: 'allow-all' },
+  ]);
+  const app = await startFakeApp(copilotHome, { reply: copilotReplies({ workspaces, projects: [{ id: 'proj-1', name: 'Project' }] }) });
+  t.after(() => app.close());
+
+  const cliPlan = await runCliAsync([
+    'recover', 'plan',
+    '--scope', 'worker',
+    '--authority-repo', bareRepo,
+    '--checkpoint', cpFile,
+    '--config', cfgFile,
+    '--state', state,
+    '--copilot-home', copilotHome,
+    '--json',
+  ], {
+    HOME: tmpHome,
+    XDG_CONFIG_HOME: path.join(tmpHome, '.config'),
+    GIT_CONFIG_GLOBAL: undefined,
+    SHEPHERD_NO_SERVE: '1',
+  });
+  assert.equal(cliPlan.status, 0, cliPlan.stderr);
+  const cliOut = JSON.parse(cliPlan.stdout);
+  assert.equal(cliOut.ok, true, JSON.stringify(cliOut));
+  assert.equal(cliOut.decision, 'planned');
+  assert.equal(cliOut.selectedWorker.id, SESSION_C);
+  assert.equal(cliOut.leaseToken, chain.leaseToken);
+  assert.equal(cliOut.destinationOutcomes.length, 2);
+
+  // 4) Non-bare Git repository containing the same lease ref ALSO works cleanly via `-C`.
+  fs.mkdirSync(nonBareRepo, { recursive: true });
+  assert.equal(spawnSync('git', ['init', '--quiet', nonBareRepo], { encoding: 'utf8', env: safeEnv }).status, 0);
+  const fetched = spawnSync('git', ['-C', nonBareRepo, 'fetch', '--quiet', bareRepo, `+${chain.ref}:${chain.ref}`], { encoding: 'utf8', env: safeEnv });
+  assert.equal(fetched.status, 0, fetched.stderr);
+  assert.equal(fs.existsSync(path.join(nonBareRepo, '.git')), true);
+
+  const nonBareAuth = verifyDeskAuthority(null, {
+    authorityMode: 'write-resumption',
+    authorityRepo: nonBareRepo,
+    card: CARD_1,
+    sessionId: SESSION_B,
+    stateDir: state,
+    now,
+    env: safeEnv,
+  });
+  assert.equal(nonBareAuth.ok, true, JSON.stringify(nonBareAuth));
+  assert.equal(nonBareAuth.selectedOwner, SESSION_C);
+  assert.equal(nonBareAuth.leaseToken, chain.leaseToken);
+
+  const nonBarePlan = await planAbruptRecovery(d, {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 2, card: CARD_1, authorityRepo: nonBareRepo },
+    sessionId: SESSION_B,
+    checkpoint: cpFile,
+    listed: [liveC],
+    stateDir: state,
+    env: safeEnv,
+  });
+  assert.equal(nonBarePlan.ok, true, JSON.stringify(nonBarePlan));
+  assert.equal(nonBarePlan.decision, 'planned');
+  assert.equal(nonBarePlan.selectedWorker.id, SESSION_C);
 });
