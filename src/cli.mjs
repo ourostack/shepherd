@@ -11,7 +11,7 @@ import { BASE_EXIT_CODES, defineExitCodes } from '../lib/ouro-ui/registry/ouro/a
 import { runCli } from '../lib/ouro-ui/registry/ouro/ax/cli.ts';
 import { AxError } from '../lib/ouro-ui/registry/ouro/ax/problem.ts';
 import { outcome } from '../lib/ouro-ui/registry/ouro/ax/outcome.ts';
-import { ShepherdError, deps, inboxConfig, inboxFile, inboxStatus, pollInboxes, renderInbox, planWakes, quotaConfig, quotaRead, quotaStatus, quotaTick, readWakeDecisions, readWakeStates, rows, restoreHistory, runWakeRunners, runnerDeps, sidebarConfig, sidebarFile, sidebarTidy, renderSidebar, snapshot, stateDir, stuckPlan, stuckResumeConfig, stuckResumeFile, trustAll, trustConfig, trustFile, untrusted, wakeStatusLines, wakesConfig, wakesFile } from './index.mjs';
+import { ShepherdError, abruptRecoveryConfig, abruptRecoveryFile, applyAbruptRecovery, deps, inboxConfig, inboxFile, inboxStatus, inspectHostRelease, pollInboxes, renderAbruptRecovery, renderInbox, planAbruptRecovery, planWakes, quotaConfig, quotaRead, quotaStatus, quotaTick, readWakeDecisions, readWakeStates, rows, restoreHistory, runWakeRunners, runnerDeps, sidebarConfig, sidebarFile, sidebarTidy, renderSidebar, snapshot, stateDir, stuckPlan, stuckResumeConfig, stuckResumeFile, trustAll, trustConfig, trustFile, untrusted, verifyHostReleaseReceipt, wakeStatusLines, wakesConfig, wakesFile } from './index.mjs';
 import { judge as judgeResponsiveness, readReadings as readResponsiveness, render as renderResponsiveness, sample as sampleResponsiveness } from './responsiveness.mjs';
 import { renderRetire, retireConfig, retireDeps, retireFile, watchRetire } from './retire.mjs';
 import { healthDeps, pass, renderWatch, watchStatus } from './health-watch.mjs';
@@ -46,7 +46,8 @@ const lines = (...parts) => parts.flat().filter((l) => l !== null && l !== undef
 
 // The text of a result that is not just the data: set where the data is made, read by the command's `text`.
 const shown = new WeakMap();
-const withText = (data, text) => { shown.set(data, text); return data; };
+const failedExit = new WeakSet();
+const withText = (data, text, { fail = false } = {}) => { shown.set(data, text); if (fail) failedExit.add(data); return data; };
 const textOf = (r) => shown.get(r) ?? JSON.stringify(r, null, 2);
 
 const sub = (name, values, fallback) => ({ name: 'action', description: `${values.join(', ')}${fallback ? `; ${fallback} by default` : ''}`, required: false, values });
@@ -239,6 +240,145 @@ export const COMMANDS = [
       const d = deps({ copilotHome: copilotHome(input) });
       const sessions = stuckPlan(await rows(d), d);
       return withText({ enabled, file, sessions }, lines(!enabled ? `stuck resume is off: ${file} does not say "enabled": true` : null, !sessions.length ? 'no stuck sessions' : null, sessions.map((s) => `${s.resume ? 'would resume' : 'would leave'}  ${s.id.slice(0, 8)}  ${s.name}  (${s.why})`)));
+    },
+  }),
+  command({
+    name: 'recover', summary: 'host-verified abrupt-loss release receipts, verification and armed recovery', effect: 'private',
+    args: [sub('recover', ['plan', 'apply', 'release', 'verify'], 'plan')],
+    flags: {
+      session: { type: 'string', placeholder: '<id>', description: 'predecessor session id' },
+      scope: { type: 'string', placeholder: '<name>', description: 'armed recovery scope name' },
+      kind: { type: 'enum', values: ['abrupt', 'planned'], description: 'receipt kind (abrupt by default)' },
+      pid: { type: 'number', min: 1, placeholder: '<pid>', description: 'recorded writer OS process id' },
+      'started-at': { type: 'string', placeholder: '<iso>', description: 'recorded writer OS start time (ISO-8601 UTC or ps lstart)' },
+      pgid: { type: 'number', min: 1, placeholder: '<pgid>', description: 'recorded writer OS process group id' },
+      host: { type: 'string', placeholder: '<host>', description: 'writer host (local by default)' },
+      remote: { type: 'boolean', description: 'mark writer as remote (fails closed as unknown)' },
+      'exit-signal': { type: 'string', placeholder: '<signal>', description: 'recorded abnormal termination signal (such as SIGKILL)' },
+      'exit-code': { type: 'number', placeholder: '<n>', description: 'recorded process exit code' },
+      card: { type: 'string', placeholder: '<track/task>', description: 'bound card id (<track>/<task>)' },
+      'lease-token': { type: 'string', placeholder: '<sha40>', description: 'bound 40-hex commit SHA lease token' },
+      schedule: { type: 'string', placeholder: '<name>', description: 'optional armed schedule name' },
+      checkpoint: { type: 'string', placeholder: '<path>', description: 'durable checkpoint file path' },
+      effects: { type: 'string', placeholder: '<path>', description: 'external effects reconciliation JSON file path' },
+      authority: { type: 'string', placeholder: '<path>', description: 'Desk exclusive authority JSON file path' },
+      'authority-mode': { type: 'enum', values: ['write-resumption', 'read-only-candidate'], description: 'write-resumption (default, needs Desk authority) or read-only-candidate' },
+      receipt: { type: 'string', placeholder: '<path>', description: 'receipt JSON path (output for release; input for verify, plan or apply)' },
+      'public-key': { type: 'string', placeholder: '<path>', description: 'verify: Ed25519 public.pem path (default <state>/recovery-identity/public.pem)' },
+      state: { type: 'string', placeholder: '<dir>', description: 'Shepherd state folder for recovery identity, receipts and budget' },
+      config: { type: 'string', placeholder: '<path>', description: 'armed recovery config file (recovery.json by default)' },
+      input: { type: 'string', stdin: true, placeholder: '<json>', description: 'one JSON object with recovery inputs; flags override it' },
+    },
+    output: 'release: signed HostReleaseReceipt + receiptPath; verify: { ok, valid, code, receipt }; plan/apply: structured recovery decision receipt',
+    exit: (r) => (failedExit.has(r) ? 'error' : 'ok'),
+    text: (r) => textOf(r),
+    async run(input, ctx) {
+      takes('recover', ['plan', 'apply', 'release', 'verify'], input.action, 'shepherd recover plan');
+      const id = input.action ?? 'plan';
+      let payload = {};
+      if (input.input !== undefined) {
+        try { payload = JSON.parse(input.input); } catch { throw usage('recover', '--input needs one valid JSON object', 'shepherd recover --help'); }
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw usage('recover', '--input needs one JSON object', 'shepherd recover --help');
+      }
+      const effectiveState = input.state ?? payload.stateDir ?? payload.state ?? stateDir();
+      const d = deps({ copilotHome: copilotHome(input), state: effectiveState });
+
+      if (id === 'verify') {
+        const receiptArg = input.receipt ?? payload.receiptPath ?? payload.receipt;
+        if (!receiptArg) throw usage('recover', 'verify needs --receipt <path>', 'shepherd recover verify --receipt <path> --state <dir> --json');
+        let publicKeyPem = payload.publicKeyPem;
+        if (input['public-key']) {
+          try { publicKeyPem = fs.readFileSync(path.resolve(input['public-key']), 'utf8'); } catch (error) {
+            const failRes = { ok: false, valid: false, code: 'receipt-untrusted', error: `public key ${input['public-key']} could not be read (${error.message})` };
+            if (!ctx.json) throw new AxError({ code: failRes.code, exit: 1, thing: 'recover', problem: failRes.error, fix: 'pass a readable Ed25519 public.pem with --public-key or --state <dir>' });
+            return withText(failRes, renderAbruptRecovery(failRes), { fail: true });
+          }
+        }
+        const res = verifyHostReleaseReceipt(receiptArg, {
+          stateDir: effectiveState,
+          ...(publicKeyPem !== undefined ? { publicKeyPem } : {}),
+          ...(input.kind !== undefined || payload.kind !== undefined ? { expectedKind: input.kind ?? payload.kind } : {}),
+          ...(input.session !== undefined || payload.sessionId !== undefined || payload.session !== undefined ? { expectedSessionId: input.session ?? payload.sessionId ?? payload.session } : {}),
+          ...(input.host !== undefined || payload.host !== undefined ? { expectedHost: input.host ?? payload.host } : {}),
+          ...(input.pid !== undefined || payload.pid !== undefined ? { expectedPid: input.pid ?? payload.pid } : {}),
+          ...(input['started-at'] !== undefined || payload.processStartedAt !== undefined ? { expectedProcessStartedAt: input['started-at'] ?? payload.processStartedAt } : {}),
+          ...(input.card !== undefined || payload.card !== undefined ? { expectedCard: input.card ?? payload.card } : {}),
+          ...(input['lease-token'] !== undefined || payload.leaseToken !== undefined ? { expectedLeaseToken: input['lease-token'] ?? payload.leaseToken } : {}),
+          ...(input.schedule !== undefined || payload.schedule !== undefined ? { expectedSchedule: input.schedule ?? payload.schedule } : {}),
+        });
+        if (!res.ok && !ctx.json) throw new AxError({ code: res.code, exit: 1, thing: 'recover', problem: res.error, fix: 'run shepherd recover release to issue a fresh signed receipt, or verify the bound card, lease token, session and host' });
+        return withText(res, renderAbruptRecovery(res), { fail: !res.ok });
+      }
+
+      const mergedWriter = {
+        ...(payload.writer && typeof payload.writer === 'object' ? payload.writer : {}),
+        ...(input.pid !== undefined ? { pid: input.pid } : {}),
+        ...(input['started-at'] !== undefined ? { processStartedAt: input['started-at'] } : {}),
+        ...(input.pgid !== undefined ? { processGroup: input.pgid } : {}),
+        ...(input.host !== undefined ? { host: input.host } : {}),
+        ...(input.remote === true ? { remote: true } : {}),
+        ...(input['exit-signal'] !== undefined ? { exitSignal: input['exit-signal'] } : {}),
+        ...(input['exit-code'] !== undefined ? { exitCode: input['exit-code'] } : {}),
+      };
+
+      if (id === 'release') {
+        const sessionId = input.session ?? payload.sessionId ?? payload.session;
+        if (!sessionId) throw usage('recover', 'release needs --session <id>', 'shepherd recover release --session <id> --pid <pid> --started-at <iso> --json');
+        const res = await inspectHostRelease(d, {
+          ...payload,
+          sessionId,
+          kind: input.kind ?? payload.kind ?? 'abrupt',
+          writer: mergedWriter,
+          ...(input.remote === true ? { remote: true } : {}),
+          ...(input.host !== undefined ? { host: input.host } : {}),
+          ...(input.card !== undefined ? { card: input.card } : {}),
+          ...(input['lease-token'] !== undefined ? { leaseToken: input['lease-token'] } : {}),
+          ...(input.schedule !== undefined ? { schedule: input.schedule } : {}),
+          ...(input.receipt !== undefined ? { receiptPath: input.receipt } : {}),
+          stateDir: effectiveState,
+          persist: true,
+        });
+        return withText(res, renderAbruptRecovery(res));
+      }
+
+      const cfgFile = input.config ?? abruptRecoveryFile();
+      const cfg = abruptRecoveryConfig(cfgFile);
+      const hasTarget = Boolean(input.session || input.scope || input.input !== undefined || input.receipt);
+      if (!hasTarget) {
+        if (id === 'apply') throw usage('recover', 'apply needs --session <id> or --scope <name>', 'shepherd recover plan --scope <name> --session <id> --json');
+        const summary = { enabled: cfg.enabled, file: cfgFile, scopes: Object.keys(cfg.scopes), results: [] };
+        return withText(summary, !cfg.enabled
+          ? `abrupt recovery is off: ${cfgFile} does not say "enabled": true`
+          : `armed scopes in ${cfgFile}: ${Object.keys(cfg.scopes).join(', ') || 'none'}; pass --scope <name> --session <id>`);
+      }
+
+      let publicKeyPem = payload.publicKeyPem;
+      if (input['public-key']) publicKeyPem = fs.readFileSync(path.resolve(input['public-key']), 'utf8');
+      const opts = {
+        ...payload,
+        config: payload.config ?? cfg,
+        stateDir: effectiveState,
+        ...(input.session !== undefined ? { sessionId: input.session } : {}),
+        ...(input.scope !== undefined ? { scopeName: input.scope } : {}),
+        ...(input.kind !== undefined ? { kind: input.kind } : {}),
+        ...(Object.keys(mergedWriter).length ? { writer: mergedWriter } : {}),
+        ...(input.remote === true ? { remote: true } : {}),
+        ...(input.host !== undefined ? { host: input.host } : {}),
+        ...(input.card !== undefined ? { card: input.card } : {}),
+        ...(input['lease-token'] !== undefined ? { leaseToken: input['lease-token'] } : {}),
+        ...(input.schedule !== undefined ? { schedule: input.schedule } : {}),
+        ...(input.checkpoint !== undefined ? { checkpoint: input.checkpoint } : {}),
+        ...(input.effects !== undefined ? { effects: input.effects } : {}),
+        ...(input.authority !== undefined ? { authority: input.authority } : {}),
+        ...(input['authority-mode'] !== undefined ? { authorityMode: input['authority-mode'] } : {}),
+        ...(input.receipt !== undefined ? { receipt: input.receipt } : {}),
+        ...(publicKeyPem !== undefined ? { publicKeyPem } : {}),
+      };
+      const res = id === 'apply' ? await applyAbruptRecovery(d, opts) : await planAbruptRecovery(d, opts);
+      if (id === 'apply' && !res.ok && !ctx.json) {
+        throw new AxError({ code: res.code || 'recovery-held', exit: 1, thing: 'recover', problem: res.why || res.error || 'abrupt recovery was held', fix: 'inspect the hold with shepherd recover plan --json and resolve every gate before retrying' });
+      }
+      return withText(res, renderAbruptRecovery(res), { fail: id === 'apply' && !res.ok });
     },
   }),
   command({

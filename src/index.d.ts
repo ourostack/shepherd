@@ -400,8 +400,8 @@ export function verifySuccessionChain(
 export function resolveRoleSession(deps: Deps | null, listed: AppSessionRow[], role: string, opts?: { write?: boolean }): RoleResolution;
 /** Resolves a wake target spec against listed sidebar sessions, validating confirmed scoped cutovers when declared and flagging archived or stopped sessions. */
 export function resolveWakeTarget(deps: Deps | null, listed: AppSessionRow[], spec: { role?: string; session?: string; stringTarget?: string; name?: string; cutover?: WakeCutover; cutovers?: WakeCutover[] }, opts?: { write?: boolean; now?: number }): WakeTargetResolution;
-/** Returns why a listed session was explicitly stopped by a person (or is in stopped state), or null. */
-export function explicitStopReason(row: AppSessionRow | null | undefined): string | null;
+/** Returns why a listed session was explicitly stopped by a person (or is in an ambiguous stopped state), or null. */
+export function explicitStopReason(row: AppSessionRow | null | undefined, deps?: Partial<Deps> | null): string | null;
 /** Returns why a listed session cannot accept a wake right now (stopped, archived, loop stopped, interrupted, oversize), or null. */
 export function stoppedReason(deps: Deps | null, row: AppSessionRow | null | undefined): string | null;
 export function formatFallbackMessage(primaryReason: string, message: string): string;
@@ -514,3 +514,109 @@ export function blockCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: st
 export function clearCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null }): { until: number; repo: string | null }[];
 export function place(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null; local?: boolean; miniOnly?: boolean }, probes?: { stress: () => Promise<Record<string, any>>; laptop: () => Promise<Record<string, any> | null>; laptopAdmit?: () => Promise<Record<string, any> | null> }): Promise<PlaceResult>;
 export function placeReport(deps: Pick<Deps, 'sql' | 'historyPath' | 'state' | 'now'>, opts?: { days?: number }): Promise<Record<string, any>>;
+
+export type HostReleaseState = 'released' | 'incomplete' | 'unknown';
+export type LossClassification = 'verified' | 'alive' | 'explicit-stop' | 'stopped' | 'missing-heartbeat' | 'unknown';
+export type RecoveryAuthorityMode = 'write-resumption' | 'read-only-candidate';
+export type ReceiptKind = 'abrupt' | 'planned';
+
+export const RECEIPT_SCHEMA_VERSION: 1;
+export const PROVENANCE_SCHEME: 'shepherd-ed25519-v1';
+export const HOST_RELEASE_VALUES: HostReleaseState[];
+export const LOSS_STATES: LossClassification[];
+export const AUTHORITY_MODES: RecoveryAuthorityMode[];
+export const RECEIPT_KINDS: ReceiptKind[];
+export const DEFAULT_MAX_RECOVERY_ATTEMPTS: number;
+
+export interface ReceiptProvenance {
+  scheme: 'shepherd-ed25519-v1';
+  keyId: string;
+  digest: string;
+  signature: string;
+}
+
+export interface HostReleaseReceipt {
+  schemaVersion: 1;
+  kind: ReceiptKind;
+  sessionId: string;
+  host: string;
+  pid: number | null;
+  processGroup: number | null;
+  processStartedAt: string | null;
+  processStartRaw?: string;
+  descendantsChecked: boolean;
+  descendantsGone: boolean;
+  livePids: number[];
+  hostRelease: HostReleaseState;
+  loss: LossClassification;
+  observedAt: string;
+  reasonCode: string;
+  reason: string;
+  card?: string;
+  leaseToken?: string;
+  schedule?: string;
+  provenance?: ReceiptProvenance;
+}
+
+export interface ProcessEntry {
+  pid: number;
+  ppid: number;
+  pgid: number;
+  stat: string;
+  zombie: boolean;
+  processStartedAt: string | null;
+  processStartRaw: string;
+  startMs: number | null;
+  command: string;
+}
+
+export interface WriterIdentity {
+  pid?: number | null;
+  processGroup?: number | null;
+  pgid?: number | null;
+  processStartedAt?: string | null;
+  processStartRaw?: string | null;
+  host?: string | null;
+  remote?: boolean;
+  exitCode?: number | null;
+  exitSignal?: string | null;
+  descendants?: Array<{ pid: number; processStartedAt?: string; processGroup?: number; pgid?: number }>;
+  descendantPids?: number[];
+  marker?: string;
+}
+
+export interface RecoveryScopeConfig {
+  name: string;
+  armed: boolean;
+  disarmed: boolean;
+  maxAttempts: number;
+  session?: string;
+  card?: string;
+  leaseToken?: string;
+  schedule?: string;
+  authorityMode?: RecoveryAuthorityMode;
+}
+
+export function abruptRecoveryFile(env?: Record<string, string | undefined>, home?: string): string;
+export function abruptRecoveryConfig(file?: string): { enabled: boolean; scopes: Record<string, RecoveryScopeConfig> };
+export function abruptRecoveryStateFile(stateDir: string): string;
+export function recoveryIdentityDir(stateDir: string): string;
+export function recoveryReceiptsDir(stateDir: string): string;
+export function readAbruptRecoveryState(stateDir: string): { scopes: Record<string, any> };
+export function canonicalJson(value: unknown): string;
+export function parseProcessStart(value: string): { ms: number | null; iso: string | null; raw: string | null };
+export function ensureRecoveryIdentity(stateDir: string): { dir: string; privateKeyPath: string; publicKeyPath: string; privateKeyPem: string; publicKeyPem: string; keyId: string; created: boolean };
+export function loadRecoveryPublicKey(stateDir: string): { publicKeyPath: string; publicKeyPem: string; keyId: string } | null;
+export function parseProcessTable(stdout: string): ProcessEntry[];
+export function listHostProcesses(opts?: { psPath?: string; timeoutMs?: number }): Promise<ProcessEntry[]>;
+export function inspectProcess(pid: number, opts?: { listProcesses?: () => Promise<ProcessEntry[]> }): Promise<(Omit<ProcessEntry, 'zombie'> & { processGroup: number | null }) | null>;
+export function captureWriterIdentity(pid: number, opts?: { host?: string | null; sessionId?: string | null; marker?: string | null; listProcesses?: () => Promise<ProcessEntry[]>; hostname?: () => string }): Promise<{ pid: number; processGroup: number | null; processStartedAt: string | null; processStartRaw?: string; host: string; sessionId?: string; marker?: string } | null>;
+export function inspectHostRelease(deps: Partial<Deps> | null, opts?: Record<string, any>): Promise<HostReleaseReceipt & { ok: true; receipt: HostReleaseReceipt; receiptPath: string | null; diagnostics: Record<string, any> }>;
+export function verifyHostReleaseReceipt(receiptOrPath: HostReleaseReceipt | string, opts?: { stateDir?: string | null; state?: string | null; publicKeyPem?: string | null; now?: number; expectedKind?: ReceiptKind; expectedSessionId?: string | null; expectedHost?: string | null; expectedPid?: number | null; expectedProcessStartedAt?: string | null; expectedCard?: string | null; expectedLeaseToken?: string | null; expectedSchedule?: string | null; strictBindings?: boolean; requireAdmissible?: boolean }): { ok: true; valid: true; code: 'receipt-valid'; receipt: HostReleaseReceipt; receiptPath?: string } | { ok: false; valid: false; code: 'receipt-invalid' | 'receipt-untrusted' | 'receipt-tampered' | 'receipt-mismatch' | 'receipt-not-admissible'; error: string; receiptPath?: string };
+export function verifyDurableCheckpoint(checkpoint: unknown, opts?: { sessionId?: string | null; verifyFiles?: boolean }): { ok: true; path: string | null; generation: number | null; nextStep: string; partialWork: string; artifacts: string[]; effects?: unknown; outstandingEvent: Record<string, any> | null } | { ok: false; code: 'incomplete-checkpoint'; reason: string };
+export function verifyEffectsReconciled(effects: unknown): { ok: true; count: number; reconciled: true } | { ok: false; code: 'unresolved-effects'; reason: string; unresolved: any[] };
+export function verifyDeskAuthority(authority: unknown, opts?: { authorityMode?: RecoveryAuthorityMode; sessionId?: string | null; scope?: string | null; card?: string | null; leaseToken?: string | null; existingSuccessorId?: string | null; now?: number }): { ok: true; writeAuthorized: boolean; authorityMode: RecoveryAuthorityMode; authority: Record<string, any> | null } | { ok: false; code: 'authority-missing' | 'authority-conflict'; reason: string; writeAuthorized: false };
+export function abruptRecoveryPrompt(opts: { predecessorId: string; name?: string | null; nextName: string; checkpoint: { path?: string | null; generation?: number | null; nextStep: string; partialWork: string; artifacts?: string[] }; authorityMode?: RecoveryAuthorityMode; outstandingEvent?: Record<string, any> | null; where?: string | null }): string;
+export function planAbruptRecovery(deps: Partial<Deps>, opts?: Record<string, any>): Promise<Record<string, any>>;
+export function applyAbruptRecovery(deps: Partial<Deps>, opts?: Record<string, any>): Promise<Record<string, any>>;
+export function renderAbruptRecovery(result: Record<string, any>): string;
