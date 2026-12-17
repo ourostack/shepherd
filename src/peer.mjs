@@ -16,6 +16,9 @@ export const IDENTITY_MODEL = 'claude-haiku-4.5';
 export const IDENTITY_PROJECT = 'ourostack/shepherd';
 export const identityProject = (env = process.env) => env.SHEPHERD_IDENTITY_PROJECT || IDENTITY_PROJECT;
 export const RELAY_WAIT_MS = 120000;
+// How long an unconfirmed relay request must be old before Shepherd checks whether it was lost.
+export const LOST_REQUEST_MS = 10 * 60_000;
+const PROBE_WAIT_MS = 10000;
 const POLL_MS = 1000;
 const TOOL = 'send_session_message';
 const identityFile = (d) => statePath(d, 'identity');
@@ -135,8 +138,10 @@ function releaseRecovery(lock, fd) {
   if (lockOwner(lock) === process.pid) fs.rmSync(lock, { force: true });
 }
 
+// 'sent' on an exact receipt; 'absent' when every byte after the record's offset was read and none names its request ID;
+// otherwise 'pending'.
 function recoveredOutcome(d, relayId, previous) {
-  if (!Number.isSafeInteger(previous.offset) || previous.offset < 0 || !isRecord(previous.args) || typeof previous.requestId !== 'string') return 'pending';
+  if (!Number.isSafeInteger(previous.offset) || previous.offset < 0 || !isRecord(previous.args) || typeof previous.requestId !== 'string' || !previous.requestId) return 'pending';
   const file = d.historyPath(relayId);
   const history = fs.statSync(file, { throwIfNoEntry: false });
   if (previous.history && previous.history !== fileIdentity(history)) return 'pending';
@@ -146,18 +151,50 @@ function recoveredOutcome(d, relayId, previous) {
   const request = { prompt: relayRequest(previous.args, previous.requestId), phase: null };
   let offset = previous.offset;
   let outcome = { state: 'pending' };
+  let named = false;
   while (offset < size) {
     let skipped = false;
     const read = readFrom(file, offset, Math.min(SETTLE_SCAN_BYTES, size - offset), undefined, () => { skipped = true; });
     if (read.offset <= offset) return 'pending';
     if (skipped) return 'pending';
     offset = read.offset;
+    named ||= read.lines.some((line) => line.includes(previous.requestId));
     outcome = relayOutcome(read.lines, previous.args, 0, calls, request);
     if (outcome.state === 'sent') break;
   }
   const after = fs.statSync(file, { throwIfNoEntry: false });
   if (history && (fileIdentity(after) !== fileIdentity(history) || after.size < offset)) return 'pending';
-  return outcome.state === 'sent' ? 'sent' : 'pending';
+  if (outcome.state === 'sent') return 'sent';
+  return !named && offset === size && (after?.size ?? 0) === size ? 'absent' : 'pending';
+}
+
+// One request on the app's socket and its own reply, or null when the app gave none.
+async function probe(d, frame) {
+  const request_id = randomUUID();
+  const mine = (j) => j.request_id === request_id || j.type === 'socket_error';
+  try {
+    const got = await d.exchange([{ ...frame, request_id }], { keep: mine, done: mine, waitMs: PROBE_WAIT_MS });
+    const last = got.at(-1);
+    return last?.request_id === request_id ? last : null;
+  } catch { return null; }
+}
+
+// A request the relay never recorded is lost once nothing in the app can still run it: the relay has no runtime and the app
+// holds no queue for it, or a queue without anything that could be the request (a truncated copy counts). Any unclear probe
+// keeps it pending.
+async function lostRequest(d, relayId, previous) {
+  const since = Date.parse(previous.since);
+  if (!Number.isFinite(since) || d.now() - since < LOST_REQUEST_MS) return false;
+  if (typeof d.exchange !== 'function') return false;
+  const live = await probe(d, { type: 'probe_session_liveness', session_id: relayId });
+  if (live?.type !== 'session_liveness_result' || live.status !== 'idle_without_runtime' || live.is_running === true || live.error) return false;
+  const queue = await probe(d, { type: 'get_session_queue', session_id: relayId });
+  if (queue?.type === 'command_result' && queue.error_code === 'session_not_attached') return true;
+  if (queue?.type !== 'session_queue' || queue.error || !Array.isArray(queue.data?.items)) return false;
+  return !queue.data.items.some((item) => {
+    const text = JSON.stringify(item) ?? '';
+    return text.includes(previous.requestId) || text.includes('Relay request.');
+  });
 }
 
 // Sends `message` to session `id` as a peer message from Ouroboros. Resolves { ok, from, from_session_id, message, error }.
@@ -185,8 +222,12 @@ export async function sendAsPeer(d, id, message, mode, { rows, create, deliver }
         if (error.code !== 'EEXIST') throw error;
         const previous = readJson(pending, {});
         if (previous.recoverable !== true) throw error;
-        if (recoveredOutcome(d, from.id, previous) !== 'sent') throw error;
-        if (same(previous.args, args)) return { ok: true, ...base, delivery_state: 'accepted', error: null };
+        const outcome = recoveredOutcome(d, from.id, previous);
+        if (outcome === 'sent' && same(previous.args, args)) return { ok: true, ...base, delivery_state: 'accepted', error: null };
+        if (outcome === 'absent') {
+          if (!await lostRequest(d, from.id, previous) || recoveredOutcome(d, from.id, previous) !== 'absent') throw error;
+          (d.log ?? console.error)(`relay ${from.id}: cleared lost request ${previous.requestId} for ${previous.target ?? 'an unknown target'} (since ${previous.since}; not in history, no runtime, not queued)`);
+        } else if (outcome !== 'sent') throw error;
         fs.unlinkSync(pending);
         fd = fs.openSync(pending, 'wx', 0o600);
       }
