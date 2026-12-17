@@ -4,7 +4,7 @@
 // For each resumed session it asks four plain questions of the session's own history and the app's database:
 //   did it take a turn since the app came back?         not within 5 min → send the resume once more
 //   is it erroring (a session error after its last turn, or still flagged interrupted with no turn since)? → same
-//   is it stuck busy (working, and no step in its history for 90 min)?                                        → same
+//   is it waiting on a dead shell, or otherwise busy with no step for 90 min?                                 → same
 //   is it still broken 10 min after that second message?  → it is reported, by name, through the agent, once
 // What is healthy is never reported. `shepherd watch --status` shows the watch: how many are healthy, waiting, asked
 // again, or broken.
@@ -13,10 +13,11 @@
 // it starts a new six hours.
 
 import { execFileGroup as execFile } from './group-exec.mjs';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { tookTurnSince } from './history.mjs';
+import { loopDetails, tookTurnSince } from './history.mjs';
 import { MAX_HISTORY_BYTES, deps, snapshot, stateDir } from './sessions.mjs';
 import { sendTo } from './socket.mjs';
 import { hhmm, resumeText, short } from './resume.mjs';
@@ -53,8 +54,30 @@ export function erroredSince(lines, since) {
   return err && !(turn && turn > err.at) ? err : null;
 }
 
-// What is wrong with one session now, or null. `x`: { since, now, lines, mtime, row, working, asked }.
-export function diagnose({ since, now, lines, mtime, row, working, t = HW }) {
+function processList() {
+  if (process.platform !== 'darwin' && process.platform !== 'linux') return null;
+  const ps = spawnSync('/bin/ps', ['-axo', 'pid,command'], { encoding: 'utf8', timeout: 3000, maxBuffer: 16 * 1024 * 1024 });
+  return ps.status === 0 && !ps.error ? ps.stdout : null;
+}
+
+// A quiet shell writes no steps. Only call it gone if every outstanding job was checkable.
+function backgroundWait(owed, processes) {
+  if (!owed) return null;
+  let commands, unknown = false;
+  for (const { name, command } of owed) {
+    const lines = typeof command === 'string' ? command.split('\n').map((s) => s.trim()) : [];
+    const needle = lines.filter((s) => s.length >= 16 && !/^(#|set\s|sleep\s|while true; do$)/.test(s))
+      .sort((a, b) => b.length - a.length)[0];
+    if (!needle) { unknown = true; continue; }
+    commands ??= processes()?.split('\n').filter((s) => /^\s*\d+\s+\S/.test(s));
+    if (!commands?.length) return null;
+    if (commands.some((s) => s.includes(needle))) return { kind: 'waiting', why: `waiting on ${name}` };
+  }
+  return unknown ? null : { kind: 'stuck', why: `waiting on ${owed[0].name}, whose process is gone` };
+}
+
+// What is wrong with one session now, or null.
+export function diagnose({ since, now, lines, mtime, row, working, processes = processList, t = HW }) {
   if (!row) return { kind: 'gone' };
   const turned = tookTurnSince(lines, since);
   const err = erroredSince(lines, since);
@@ -63,7 +86,10 @@ export function diagnose({ since, now, lines, mtime, row, working, t = HW }) {
     if (now - since < t.turn) return { kind: 'waiting', why: 'has not yet had time to take a turn' };
     return { kind: 'silent', why: row.interrupted ? `no turn since the app came back, and the app still flags it interrupted` : 'no turn since the app came back' };
   }
-  if (working && mtime && now - mtime > t.stuck) return { kind: 'stuck', why: `busy, with no step in its history for ${Math.round((now - mtime) / 60000)} min` };
+  if (!working) return null;
+  const wait = backgroundWait(loopDetails(lines).owed, processes);
+  if (wait) return wait;
+  if (mtime && now - mtime > t.stuck) return { kind: 'stuck', why: `busy, with no step in its history for ${Math.round((now - mtime) / 60000)} min` };
   return null;
 }
 
@@ -108,6 +134,11 @@ export async function pass(opts, deps, say = () => {}) {
   const rows = new Map((await deps.rows(Object.keys(r.sessions))).map((x) => [x.id, x]));
   const snap = new Map((await snapshot(deps, now, skip)).map((x) => [x.id, x]));
   const acts = [];
+  let ps;
+  const processes = () => {
+    if (ps === undefined) ps = (deps.processes ?? processList)();
+    return ps;
+  };
   for (const [id, s] of Object.entries(r.sessions)) {
     if (skip.some((p) => id.startsWith(p)) || s.status === 'gone') continue;
     // Archived (the app no longer lists it) or already handed off: nothing left to watch, and nothing to tell.
@@ -117,12 +148,12 @@ export async function pass(opts, deps, say = () => {}) {
     if (big) { if (s.status !== 'oversize') out(`${short(id)} ${s.title || ''}: its history is over the ${MAX_HISTORY_BYTES / 1048576} MB resume cap; not resending`); s.status = 'oversize'; continue; }
     const h = deps.history(id);
     const sn = snap.get(id);
-    const dx = diagnose({ since: r.since, now, lines: h.lines, mtime: h.mtime, row: rows.get(id), working: sn?.state === 'busy', t });
+    const dx = diagnose({ since: r.since, now, lines: h.lines, mtime: h.mtime, row: rows.get(id), working: sn?.state === 'busy', processes, t });
     s.checked = iso(now);
     if (!s.title && sn?.title) s.title = sn.title;
     if (!dx) { if (s.status !== 'ok') out(`${short(id)} ${s.title || ''}: healthy${s.resent ? ' after the second resume' : ''}`); s.status = 'ok'; delete s.problem; continue; }
     if (dx.kind === 'gone') { s.status = 'gone'; continue; }
-    if (dx.kind === 'waiting') continue;
+    if (dx.kind === 'waiting') { s.status = 'pending'; s.problem = dx.why; continue; }
     s.problem = `${dx.kind}: ${dx.why}`;
     if (!s.resent) {
       if (opts.dry_run) { acts.push({ id, would: 'resend', problem: s.problem }); continue; }
