@@ -10,7 +10,7 @@ export { lookupSessionIds, rowIds, rowMatchesId, rows, rowsWithArchivedMeta } fr
 export { SERVED_VERBS, heldExchange, readViaWatch, servePath, startReadServer } from './serve.mjs';
 export { applyFrame, listenPrompts } from './prompts.mjs';
 export { SESSION_STATES, answer, archiveSession, automation, automationOf, create, createConfig, createFile, deliver, findSession, followSession, messages, plan, readMessages, resolveRoleSession, resolveSession, runOperation, runWorkflow, send, session, sessions, show, workflows } from './operate.mjs';
-export { retireConfig, retireDeps, retireFile, retireSessions, watchRetire } from './retire.mjs';
+export { clearAutomationSupersession, readAutomationSupersessions, retireConfig, retireDeps, retireFile, retireSessions, retireSupersessionsFile, supersedeAutomation, watchRetire } from './retire.mjs';
 export { SOFT_ROTATE_BYTES, noticeOversizedSessions, softRotateNudge, whereItLeftOff } from './size-watch.mjs';
 export { coldHandoff, coldHandoffPrompt, latestCheckpoint, nextSessionName, predecessorMeta, tailSummary } from './cold-handoff.mjs';
 export { MAX_WAKE_DECISIONS, UNANSWERED, WAKE_DECISIONS, explicitStopReason, formatFallbackMessage, formatWakeDecision, planWakes, readWakeDecisions, readWakeStates, recordWakeDecisions, resolveWakeTarget, runDueWakes, runWakeRunners, runnerDeps, stoppedReason, unansweredWakes, wakeDecisionsFile, wakeStatusLines, wakesConfig, wakesFile } from './wakes.mjs';

@@ -2,7 +2,9 @@
 // the app's archive (reversible, worktree kept), logged in the state folder:
 //
 // - Handed off: a session whose job has a newer owner, a later session's first message says `Succeeds: <its id>` (handoff.mjs).
-//   It goes once that successor has finished its first turn and it has itself been idle for HANDOFF_QUIET_MS.
+//   It goes once that successor is live, healthy and has finished its first turn, and the predecessor has been idle for
+//   HANDOFF_QUIET_MS without an explicit person stop. A predecessor carrying an ongoing automation is held unless its
+//   automation is cleared or explicitly superseded for that exact verified (predecessor, successor) pair.
 // - Finished: an idle session whose coordinator is archived or gone, with no open pull request and no automation, and no turn
 //   for FINISHED_IDLE_MS.
 //
@@ -22,15 +24,16 @@ import path from 'node:path';
 import { ShepherdError } from './error.mjs';
 import { tellAgent } from './health-watch.mjs';
 import { coordinatorOf } from './coordinator.mjs';
-import { liveSuccessorOf, mergeSuccessions, readLineage, refreshSuccessions, succeedsAny, successorOf } from './handoff.mjs';
+import { liveSuccessorOf, mergeSuccessions, readLineage, refreshSuccessions, succeedsAny, successorOf, verifySuccessionChain } from './handoff.mjs';
 import { plain } from './notice.mjs';
 import { archivedIds, rows } from './rows.mjs';
-import { DELIVER_MS, archiveRow, drainTargets, drainsDir, identityId, isOversizeSession } from './store.mjs';
+import { DELIVER_MS, archiveRow, drainTargets, drainsDir, identityId, isOversizeSession, readJson, statePath, writeJson } from './store.mjs';
 import { deps } from './sessions.mjs';
 import { sendTo } from './socket.mjs';
 import { landedGate } from './landed.mjs';
 import { readStress, realProbes } from './responsiveness.mjs';
 import { COORDINATOR_RECENT_MS, COORDINATOR_ROLE, realKill, realRuntimes, unloadIdle } from './unload.mjs';
+import { explicitStopReason, stoppedReason } from './wakes.mjs';
 
 export { COORDINATOR_RECENT_MS, drainTargets, drainsDir };
 
@@ -57,8 +60,140 @@ const settledRemote = (row) => row.remote && !row.isRunning && row.state === 'id
 const recordedCoordinator = (row) => row.coordinatingCreatorSessionId ?? row.parentSessionId;
 const short = (id) => id.slice(0, 8);
 
+const SESSION_ID = /^[A-Za-z0-9-]+$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isRecord = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const canonicalId = (value) => {
+  const s = typeof value === 'string' ? value.trim() : '';
+  if (!s || !SESSION_ID.test(s)) return null;
+  return UUID.test(s) ? s.toLowerCase() : s;
+};
+const sameId = (a, b) => {
+  const ca = canonicalId(a);
+  const cb = canonicalId(b);
+  return Boolean(ca && cb && ca.toLowerCase() === cb.toLowerCase());
+};
+
+function validSupersession(entry, expectedKey = null) {
+  if (!isRecord(entry)) return null;
+  const predecessor = canonicalId(entry.predecessor);
+  const successor = canonicalId(entry.successor);
+  const why = typeof entry.why === 'string' ? plain(entry.why, 240).trim() : '';
+  if (!predecessor || !successor || sameId(predecessor, successor) || !why) return null;
+  if (expectedKey !== null && !sameId(expectedKey, predecessor)) return null;
+  const at = typeof entry.at === 'string' && entry.at.trim() ? entry.at.trim() : null;
+  return { predecessor, successor, why, ...(at ? { at } : {}) };
+}
+
+export const retireSupersessionsFile = (d) => statePath(d, 'retireSupersessions');
+
+// Durable explicit automation supersessions persisted in <state>/retire-supersessions.json. Invalid or malformed entries are ignored (fail closed).
+export function readAutomationSupersessions(d) {
+  if (!d?.state) return {};
+  const raw = readJson(statePath(d, 'retireSupersessions'), { sessions: {} })?.sessions;
+  if (!isRecord(raw)) return {};
+  const out = {};
+  for (const [key, entry] of Object.entries(raw)) {
+    const valid = validSupersession(entry, key);
+    if (valid) out[valid.predecessor] = valid;
+  }
+  return out;
+}
+
+// Record an explicit automation supersession bound to one exact (predecessor, successor) pair with a non-empty reason.
+export function supersedeAutomation(d, { predecessor, successor, why } = {}) {
+  if (!d?.state) {
+    throw new ShepherdError({ code: 'retire-supersede', problem: 'no Shepherd state folder is configured', fix: 'pass deps with a state folder or run shepherd retire supersede' });
+  }
+  const pred = canonicalId(predecessor);
+  if (!pred) {
+    throw new ShepherdError({ code: 'retire-supersede', problem: `predecessor session id "${predecessor ?? ''}" is not valid`, fix: 'pass the full predecessor session id (letters, digits and hyphens only)' });
+  }
+  const succ = canonicalId(successor);
+  if (!succ) {
+    throw new ShepherdError({ code: 'retire-supersede', problem: `successor session id "${successor ?? ''}" is not valid`, fix: 'pass the full successor session id with --to <successor-id>' });
+  }
+  if (sameId(pred, succ)) {
+    throw new ShepherdError({ code: 'retire-supersede', problem: `predecessor and successor must be different sessions (both are ${pred})`, fix: 'pass the live successor session id with --to <successor-id>' });
+  }
+  const cleanWhy = typeof why === 'string' ? plain(why, 240).trim() : '';
+  if (!cleanWhy) {
+    throw new ShepherdError({ code: 'retire-supersede', problem: 'a non-empty reason is required to supersede an ongoing automation', fix: `run shepherd retire supersede ${pred} --to ${succ} --why "<how the automation moved or retired>"` });
+  }
+  const at = new Date(typeof d.now === 'function' ? d.now() : Date.now()).toISOString();
+  const record = { predecessor: pred, successor: succ, why: cleanWhy, at };
+  const sessions = readAutomationSupersessions(d);
+  for (const key of Object.keys(sessions)) {
+    if (sameId(key, pred)) delete sessions[key];
+  }
+  sessions[pred] = record;
+  try {
+    writeJson(statePath(d, 'retireSupersessions'), { sessions }, { strict: true });
+  } catch (error) {
+    throw new ShepherdError({ code: 'retire-supersede', problem: `could not write ${statePath(d, 'retireSupersessions')} (${error.message})`, fix: 'check permissions on the Shepherd state folder and try again' });
+  }
+  return record;
+}
+
+// Remove a previously recorded automation supersession for `predecessor`.
+export function clearAutomationSupersession(d, predecessor) {
+  if (!d?.state) {
+    throw new ShepherdError({ code: 'retire-supersede', problem: 'no Shepherd state folder is configured', fix: 'pass deps with a state folder or run shepherd retire clear-supersede' });
+  }
+  const pred = canonicalId(predecessor);
+  if (!pred) {
+    throw new ShepherdError({ code: 'retire-supersede', problem: `predecessor session id "${predecessor ?? ''}" is not valid`, fix: 'pass the full predecessor session id' });
+  }
+  const sessions = readAutomationSupersessions(d);
+  let cleared = false;
+  for (const key of Object.keys(sessions)) {
+    if (sameId(key, pred)) {
+      delete sessions[key];
+      cleared = true;
+    }
+  }
+  if (cleared) {
+    try {
+      writeJson(statePath(d, 'retireSupersessions'), { sessions }, { strict: true });
+    } catch (error) {
+      throw new ShepherdError({ code: 'retire-supersede', problem: `could not write ${statePath(d, 'retireSupersessions')} (${error.message})`, fix: 'check permissions on the Shepherd state folder and try again' });
+    }
+  }
+  return { predecessor: pred, cleared };
+}
+
+function normalizeSuperseded(d, superseded) {
+  if (superseded == null) return readAutomationSupersessions(d);
+  const out = {};
+  if (Array.isArray(superseded)) {
+    for (const item of superseded) {
+      const valid = validSupersession(item);
+      if (valid) out[valid.predecessor] = valid;
+    }
+    return out;
+  }
+  if (isRecord(superseded)) {
+    const source = isRecord(superseded.sessions) ? superseded.sessions : superseded;
+    for (const [key, item] of Object.entries(source)) {
+      const valid = validSupersession(item, key);
+      if (valid) out[valid.predecessor] = valid;
+    }
+  }
+  return out;
+}
+
+function findSupersession(map, predecessorId) {
+  const want = canonicalId(predecessorId);
+  if (!want) return null;
+  if (map[want]) return map[want];
+  for (const entry of Object.values(map)) {
+    if (sameId(entry.predecessor, want)) return entry;
+  }
+  return null;
+}
+
 export function childrenNote(predecessor, children) {
-  const list = children.map((child) => `"${plain(child.name, 60)}" (${child.id})`).join(', ');
+  const list = children.map((child) => `"${plain(child.name, 60)}" (${child.id}${child.automation ? ', still has an active automation' : ''})`).join(', ');
   return `I archived "${plain(predecessor.name, 60)}" (${predecessor.id}), the session you succeed, now that you have taken over and it is idle. It coordinated ${list}. They are idle and can no longer report to it; message them by id if their work continues. The archive is reversible from the app.`;
 }
 
@@ -105,10 +240,11 @@ const doArchive = async (d, row, reason, note) => {
 
 // Archives the handed-off and the finished sessions among `listed`. Returns one entry per decision: { what: 'archive' |
 // 'hold', id, name, reason, why, done }. apply: false decides the same and changes nothing.
-export async function retireSessions(listed, d, { apply = false, idleLanded = false, stress = null } = {}) {
+export async function retireSessions(listed, d, { apply = false, idleLanded = false, stress = null, superseded = null } = {}) {
   const pressure = Boolean(stress?.stressed);
   const now = d.now();
   const successions = refreshSuccessions(d, listed.map((row) => row.id), { write: apply });
+  const supersessions = normalizeSuperseded(d, superseded);
   const byId = new Map(listed.map((row) => [row.id, row]));
   const childrenOf = (id) => listed.filter((row) => recordedCoordinator(row) === id);
   const busyChildren = (id, except) => childrenOf(id).filter((child) => child.id !== except && !(settled(child) || (child.remote && !child.isRunning)));
@@ -130,18 +266,65 @@ export async function retireSessions(listed, d, { apply = false, idleLanded = fa
     const direct = Object.entries(successions).find(([, entry]) => entry.predecessor === row.id && entry.turned)?.[0];
     if (!direct) continue;
     const successor = successorOf(row.id, successions);
-    if (!successor) continue;
+    if (!successor || !successions[successor]?.turned) continue;
+
+    // Preserve intentional person stops: never archive a person-stopped session through hand-off retirement,
+    // even if a successor turned or an explicit automation supersession exists.
+    const predStop = explicitStopReason(row, d);
+    if (predStop) {
+      gated.add(row.id);
+      entries.push({ what: 'hold', id: row.id, name: row.name, reason: 'stopped', done: false, why: `held: predecessor ${predStop}; intentional stops are never archived by hand-off` });
+      continue;
+    }
+
+    const heir = byId.get(successor);
+    const heirStop = stoppedReason(d, heir);
+    if (heirStop) {
+      gated.add(row.id);
+      entries.push({ what: 'hold', id: row.id, name: row.name, reason: 'successor-stopped', done: false, why: `held: successor ${heir ? `"${plain(heir.name, 60)}" ` : ''}(${short(successor)}) ${heirStop}` });
+      continue;
+    }
+
+    // Archiving a session irreversibly deletes its app-level automation. A successor turn (or even an unconfirmed
+    // automation flag on the successor) does not prove trigger transfer: hold unless explicitly superseded for this
+    // exact verified (predecessor, successor) pair.
+    let matchedSupersession = null;
+    if (row.automation) {
+      const sup = findSupersession(supersessions, row.id);
+      if (!sup) {
+        gated.add(row.id);
+        entries.push({ what: 'hold', id: row.id, name: row.name, reason: 'automation', done: false, why: `held: carries an ongoing automation and a successor turn does not prove transfer; clear its automation or run \`shepherd retire supersede ${row.id} --to ${successor} --why "<how the duty moved or retired>"\`` });
+        continue;
+      }
+      if (!sameId(sup.successor, successor)) {
+        gated.add(row.id);
+        entries.push({ what: 'hold', id: row.id, name: row.name, reason: 'automation', done: false, why: `held: carries an ongoing automation; recorded supersession targets ${short(sup.successor)}, not live successor ${short(successor)}; update it with \`shepherd retire supersede ${row.id} --to ${successor} --why "<how the duty moved or retired>"\`` });
+        continue;
+      }
+      const verified = verifySuccessionChain(row.id, successor, fullSuccessions, { liveIds, deps: d });
+      if (!verified.ok) {
+        gated.add(row.id);
+        entries.push({ what: 'hold', id: row.id, name: row.name, reason: 'automation', done: false, why: `held: carries an ongoing automation; succession chain to ${short(successor)} is not verified (${verified.reason})` });
+        continue;
+      }
+      matchedSupersession = sup;
+    }
+
     const busy = busyChildren(row.id, direct);
     if (busy.length) {
+      gated.add(row.id);
       entries.push({ what: 'hold', id: row.id, name: row.name, reason: 'handed-off', done: false, why: `held while sessions it coordinates still work: ${busy.map((c) => short(c.id)).join(', ')}` });
       continue;
     }
     const gate = await landedGate(row, d, apply, 'handed-off');
     if (gate) { entries.push(gate); gated.add(row.id); continue; }
-    const heir = byId.get(successor);
-    // The app deletes an archived session's automation, and restoring it does not bring it back.
-    const why = `succeeded by ${heir ? `"${plain(heir.name, 60)}" ` : ''}(${short(successor)}); ${whereItLeftOff(row, d)}${row.automation ? '; its automation was removed with it' : ''}`;
+    const why = matchedSupersession
+      ? `succeeded by "${plain(heir.name, 60)}" (${short(successor)}); automation superseded (${plain(matchedSupersession.why, 160)}); ${whereItLeftOff(row, d)}`
+      : `succeeded by "${plain(heir.name, 60)}" (${short(successor)}); ${whereItLeftOff(row, d)}`;
     if (apply && !(await doArchive(d, row, 'handed-off', why))) continue;
+    if (apply && matchedSupersession && d?.state) {
+      try { clearAutomationSupersession(d, row.id); } catch { /* best effort cleanup */ }
+    }
     gone.add(row.id);
     entries.push({ what: 'archive', id: row.id, name: row.name, reason: 'handed-off', done: apply, why });
     const orphans = childrenOf(row.id).filter((child) => child.id !== direct && child.id !== successor);

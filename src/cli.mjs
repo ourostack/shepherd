@@ -13,7 +13,7 @@ import { AxError } from '../lib/ouro-ui/registry/ouro/ax/problem.ts';
 import { outcome } from '../lib/ouro-ui/registry/ouro/ax/outcome.ts';
 import { ShepherdError, abruptRecoveryConfig, abruptRecoveryFile, applyAbruptRecovery, deps, inboxConfig, inboxFile, inboxStatus, inspectHostRelease, pollInboxes, renderAbruptRecovery, renderInbox, planAbruptRecovery, planWakes, quotaConfig, quotaRead, quotaStatus, quotaTick, readWakeDecisions, readWakeStates, rows, restoreHistory, runWakeRunners, runnerDeps, sidebarConfig, sidebarFile, sidebarTidy, renderSidebar, snapshot, stateDir, stuckPlan, stuckResumeConfig, stuckResumeFile, trustAll, trustConfig, trustFile, untrusted, verifyHostReleaseReceipt, wakeStatusLines, wakesConfig, wakesFile } from './index.mjs';
 import { judge as judgeResponsiveness, readReadings as readResponsiveness, render as renderResponsiveness, sample as sampleResponsiveness } from './responsiveness.mjs';
-import { renderRetire, retireConfig, retireDeps, retireFile, watchRetire } from './retire.mjs';
+import { clearAutomationSupersession, renderRetire, retireConfig, retireDeps, retireFile, supersedeAutomation, watchRetire } from './retire.mjs';
 import { healthDeps, pass, renderWatch, watchStatus } from './health-watch.mjs';
 import * as signin from './signin.mjs';
 import { install, installCli, renderCliInstall } from './install.mjs';
@@ -180,14 +180,39 @@ export const COMMANDS = [
     },
   }),
   command({
-    name: 'retire', summary: 'hand-off retirement and the size watch: plan changes nothing; apply archives, flags and asks, only when retire.json enables it', effect: 'private',
-    args: [sub('retire', ['plan', 'apply'], 'plan')],
-    output: 'the retirement: what it did or would do, and errors',
-    exit: (r) => (r.errors.length ? 'error' : 'ok'),
-    text: (r) => renderRetire(r),
+    name: 'retire', summary: 'hand-off retirement and the size watch: plan changes nothing; apply archives when retire.json enables it; supersede and clear-supersede manage automation hand-offs', effect: 'private',
+    args: [
+      sub('retire', ['plan', 'apply', 'supersede', 'clear-supersede'], 'plan'),
+      { name: 'id', description: 'supersede and clear-supersede: predecessor session id', required: false },
+    ],
+    flags: {
+      to: { type: 'string', placeholder: '<id>', description: 'supersede: live successor session id that took over or retired the automation' },
+      why: { type: 'string', placeholder: '<reason>', description: 'supersede: how the ongoing automation moved or retired' },
+    },
+    output: 'plan/apply: the retirement result and errors; supersede: { predecessor, successor, why, at }; clear-supersede: { predecessor, cleared }',
+    exit: (r) => (r.errors?.length ? 'error' : 'ok'),
+    text: (r) => shown.get(r) ?? renderRetire(r),
     async run(input) {
-      takes('retire', ['plan', 'apply'], input.action, 'shepherd retire plan');
-      const apply = input.action === 'apply';
+      takes('retire', ['plan', 'apply', 'supersede', 'clear-supersede'], input.action, 'shepherd retire plan');
+      const action = input.action ?? 'plan';
+      if (action === 'supersede') {
+        if (!input.id) throw usage('retire', 'supersede needs a predecessor session id', 'shepherd retire supersede <predecessor-id> --to <successor-id> --why "<how the automation moved or retired>"');
+        if (!input.to) throw usage('retire', 'supersede needs --to <successor-id>', `shepherd retire supersede ${input.id} --to <successor-id> --why "<how the automation moved or retired>"`);
+        if (!input.why?.trim()) throw usage('retire', 'supersede needs --why "<reason>"', `shepherd retire supersede ${input.id} --to ${input.to} --why "<how the automation moved or retired>"`);
+        if (input.id.trim().toLowerCase() === input.to.trim().toLowerCase()) throw usage('retire', 'predecessor and successor must be different sessions', 'shepherd retire supersede <predecessor-id> --to <successor-id> --why "<how the automation moved or retired>"');
+        const rec = supersedeAutomation(deps({ copilotHome: copilotHome(input) }), { predecessor: input.id, successor: input.to, why: input.why });
+        return withText(rec, `recorded automation supersession for ${rec.predecessor.slice(0, 8)} -> ${rec.successor.slice(0, 8)}: ${rec.why}`);
+      }
+      if (action === 'clear-supersede') {
+        if (!input.id) throw usage('retire', 'clear-supersede needs a predecessor session id', 'shepherd retire clear-supersede <predecessor-id>');
+        if (input.to !== undefined || input.why !== undefined) throw usage('retire', 'clear-supersede does not take --to or --why', `shepherd retire clear-supersede ${input.id}`);
+        const res = clearAutomationSupersession(deps({ copilotHome: copilotHome(input) }), input.id);
+        return withText(res, res.cleared ? `cleared automation supersession for ${res.predecessor.slice(0, 8)}` : `no automation supersession was recorded for ${res.predecessor.slice(0, 8)}`);
+      }
+      if (input.id !== undefined || input.to !== undefined || input.why !== undefined) {
+        throw usage('retire', `${action} does not take a session id, --to or --why`, `shepherd retire ${action}`);
+      }
+      const apply = action === 'apply';
       const file = retireFile();
       const cfg = retireConfig(file);
       if (apply && !cfg.enabled && !cfg.sizeWatch) throw usage('retire', `apply is off, because ${file} does not say "enabled": true`, `set "enabled": true (or "sizeWatch": true) in ${file}, or run shepherd retire plan`);

@@ -1,15 +1,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { stateDir } from '../src/index.mjs';
+import { startFakeApp } from './fake-app.mjs';
+import { copilotReplies } from './fake-copilot.mjs';
 
 const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'shepherd.mjs');
 const run = (args, env = {}) => spawnSync(process.execPath, [bin, ...args], { encoding: 'utf8', env: { ...process.env, ...env } });
+const runAsync = (args, env = {}) => new Promise((resolve) => execFile(process.execPath, [bin, ...args], { encoding: 'utf8', env: { ...process.env, ...env } }, (err, stdout, stderr) => resolve({ status: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout, stderr })));
 
 test('shepherd help prints the two verbs and exits 0; an unknown verb or flag is a usage error with the fix', () => {
   const help = run(['help']);
@@ -261,6 +264,85 @@ test('shepherd retire: apply is refused while retire.json is off, a bad subcomma
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('shepherd retire supersede, plan --json, and clear-supersede gate automated hand-offs end to end', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-retire-sup-cli-'));
+  const appHome = path.join(home, '.copilot');
+  fs.mkdirSync(appHome, { recursive: true });
+  const P = 'aaaaaaaa-0000-4000-8000-000000000011';
+  const S = 'bbbbbbbb-0000-4000-8000-000000000012';
+  const oldIso = new Date(Date.now() - 10 * 60_000).toISOString();
+  const nowIso = new Date(Date.now() - 1000).toISOString();
+  const writeHist = (id, events) => {
+    const dir = path.join(appHome, 'session-state', id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'events.jsonl'), `${events.map((e) => JSON.stringify(e)).join('\n')}\n`);
+  };
+  writeHist(P, [
+    { type: 'user.message', data: { content: 'Original.' }, timestamp: oldIso },
+    { type: 'assistant.message', data: { content: 'Done.' }, timestamp: oldIso },
+    { type: 'assistant.turn_end', data: {}, timestamp: oldIso },
+  ]);
+  writeHist(S, [
+    { type: 'user.message', data: { content: `Succeeds: ${P}\n\nTake over.` }, timestamp: nowIso },
+    { type: 'assistant.message', data: { content: 'On it.' }, timestamp: nowIso },
+    { type: 'assistant.turn_end', data: {}, timestamp: nowIso },
+  ]);
+  const app = await startFakeApp(appHome, {
+    reply: copilotReplies({
+      chats: [
+        { id: P, title: 'Automated parent', isRunning: false, updatedAt: oldIso, sessionAutomation: { id: 'a1' } },
+        { id: S, title: 'Live successor', isRunning: true, updatedAt: nowIso },
+      ],
+    }),
+  });
+  t.after(async () => {
+    await app.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  const env = { HOME: home, SHEPHERD_RETIRE_CONFIG: path.join(home, 'retire.json') };
+
+  // Usage checks.
+  assert.equal((await runAsync(['retire', 'supersede', '--copilot-home', appHome], env)).status, 2);
+  assert.equal((await runAsync(['retire', 'supersede', P, '--copilot-home', appHome], env)).status, 2);
+  assert.equal((await runAsync(['retire', 'supersede', P, '--to', S, '--copilot-home', appHome], env)).status, 2);
+  assert.equal((await runAsync(['retire', 'supersede', P, '--to', P, '--why', 'same', '--copilot-home', appHome], env)).status, 2);
+  assert.equal((await runAsync(['retire', 'clear-supersede', '--copilot-home', appHome], env)).status, 2);
+  assert.equal((await runAsync(['retire', 'plan', '--to', S, '--copilot-home', appHome], env)).status, 2);
+
+  // Plan holds the automated handed-off parent before supersession.
+  const held = await runAsync(['retire', 'plan', '--json', '--copilot-home', appHome], env);
+  assert.equal(held.status, 0, held.stderr);
+  const heldData = JSON.parse(held.stdout);
+  assert.deepEqual(heldData.retire.map((e) => [e.what, e.id, e.reason, e.done]), [['hold', P, 'automation', false]]);
+
+  // Record explicit supersession.
+  const sup = await runAsync(['retire', 'supersede', P, '--to', S, '--why', 'schedule moved to successor', '--json', '--copilot-home', appHome], env);
+  assert.equal(sup.status, 0, sup.stderr);
+  const supData = JSON.parse(sup.stdout);
+  assert.equal(supData.predecessor, P);
+  assert.equal(supData.successor, S);
+  assert.equal(supData.why, 'schedule moved to successor');
+
+  // Plan now shows archive (read-only) with the supersession rationale.
+  const planned = await runAsync(['retire', 'plan', '--json', '--copilot-home', appHome], env);
+  assert.equal(planned.status, 0, planned.stderr);
+  const plannedData = JSON.parse(planned.stdout);
+  assert.deepEqual(plannedData.retire.map((e) => [e.what, e.id, e.reason, e.done]), [['archive', P, 'handed-off', false]]);
+  assert.match(plannedData.retire[0].why, /automation superseded \(schedule moved to successor\)/);
+
+  // Clear supersession returns cleared: true, then false on repeat, and plan holds again.
+  const cleared = await runAsync(['retire', 'clear-supersede', P, '--json', '--copilot-home', appHome], env);
+  assert.equal(cleared.status, 0, cleared.stderr);
+  assert.deepEqual(JSON.parse(cleared.stdout), { predecessor: P, cleared: true });
+  const clearedAgain = await runAsync(['retire', 'clear-supersede', P, '--json', '--copilot-home', appHome], env);
+  assert.equal(clearedAgain.status, 0, clearedAgain.stderr);
+  assert.deepEqual(JSON.parse(clearedAgain.stdout), { predecessor: P, cleared: false });
+
+  const heldAgain = await runAsync(['retire', 'plan', '--json', '--copilot-home', appHome], env);
+  assert.equal(heldAgain.status, 0, heldAgain.stderr);
+  assert.deepEqual(JSON.parse(heldAgain.stdout).retire.map((e) => [e.what, e.id, e.reason]), [['hold', P, 'automation']]);
 });
 
 test('shepherd wakes shows recent decisions from wake-decisions.jsonl in text and --json, and plans role targets when off', () => {
