@@ -561,3 +561,84 @@ test('a stale recovery lock is not taken while another process is taking it over
     assert.equal(sends(), 0);
   });
 });
+
+// A relay request that never reached the relay: its first send records it, then the app answers the lost-request probes.
+async function withLostRequest(answers, fn, { minutes = 11, arrived = false } = {}) {
+  await withPeer(async ({ d, start, end, append, operations, onSend }) => {
+    const deliver = operations.deliver;
+    operations.deliver = async (_d, _id, prompt) => {
+      if (arrived) append('user.message', { content: prompt });
+      return { ok: true };
+    };
+    assert.equal((await sendAsPeer(d, TARGET, 'hello', 'immediate', operations)).delivery_state, 'unknown');
+    const record = path.join(d.state, `relay-${CHAT_SESSION}.json`);
+    const { requestId } = JSON.parse(fs.readFileSync(record, 'utf8'));
+    operations.deliver = deliver;
+    let sends = 0;
+    onSend(async () => { sends += 1; start('next', { session_id: TARGET, message: 'next' }); end('next'); return { ok: true }; });
+    const now = d.now;
+    d.now = () => now() + minutes * 60_000;
+    const asked = [];
+    d.exchange = async ([frame]) => {
+      asked.push(frame.type);
+      const answer = answers[frame.type];
+      if (answer instanceof Error) throw answer;
+      return answer ? [{ request_id: frame.request_id, session_id: frame.session_id, ...answer(requestId) }] : [{ type: 'socket_error' }];
+    };
+    const logged = [];
+    d.log = (line) => logged.push(line);
+    const result = await sendAsPeer({ ...d }, TARGET, 'next', 'immediate', operations);
+    await fn({ result, asked, logged, requestId, record, sends: () => sends });
+  });
+}
+
+const idle = () => ({ type: 'session_liveness_result', status: 'idle_without_runtime', is_running: false });
+const notAttached = () => ({ type: 'command_result', error_code: 'session_not_attached', error: 'not found: live session' });
+
+test('a relay request lost with the runtime is cleared after ten minutes and the next send goes out', async () => {
+  const queues = [notAttached, () => ({ type: 'session_queue', data: { items: [{ id: 'q1', kind: 'message', display_text: 'unrelated' }] } })];
+  for (const queue of queues) {
+    await withLostRequest({ probe_session_liveness: idle, get_session_queue: queue }, async ({ result, asked, logged, requestId, record, sends }) => {
+      assert.equal(result.delivery_state, 'accepted', result.error);
+      assert.equal(sends(), 1, 'the new request is dispatched once');
+      assert.deepEqual(asked, ['probe_session_liveness', 'get_session_queue']);
+      assert.equal(logged.length, 1);
+      assert.match(logged[0], new RegExp(`cleared lost request ${requestId} for ${TARGET}`));
+      assert.equal(fs.existsSync(record), false);
+    });
+  }
+});
+
+test('a relay request that may still run stays pending', async () => {
+  const queued = (requestId) => ({ type: 'session_queue', data: { items: [{ id: 'q1', kind: 'message', text: `Relay request. …\nRequest ID (not a tool argument): ${requestId}` }] } });
+  const truncated = () => ({ type: 'session_queue', data: { items: [{ id: 'q1', kind: 'message', display_text: 'Relay request. Call the send_…' }] } });
+  const cases = [
+    ['a responsive runtime', { probe_session_liveness: () => ({ type: 'session_liveness_result', status: 'responsive', is_running: false }), get_session_queue: notAttached }],
+    ['a queue holding the request', { probe_session_liveness: idle, get_session_queue: queued }],
+    ['a queue holding a truncated relay request', { probe_session_liveness: idle, get_session_queue: truncated }],
+    ['a failed liveness probe', { get_session_queue: notAttached }],
+    ['a thrown liveness probe', { probe_session_liveness: new Error('socket closed'), get_session_queue: notAttached }],
+    ['an unknown liveness', { probe_session_liveness: () => ({ type: 'session_liveness_result', status: 'unknown' }), get_session_queue: notAttached }],
+    ['a failed queue probe', { probe_session_liveness: idle }],
+    ['another queue error', { probe_session_liveness: idle, get_session_queue: () => ({ type: 'command_result', error_code: 'internal', error: 'boom' }) }],
+  ];
+  for (const [name, answers] of cases) {
+    await withLostRequest(answers, async ({ result, logged, record, sends }) => {
+      assert.equal(result.delivery_state, 'not_sent', name);
+      assert.match(result.error, /unresolved/, name);
+      assert.equal(sends(), 0, name);
+      assert.deepEqual(logged, [], name);
+      assert.equal(fs.existsSync(record), true, name);
+    });
+  }
+});
+
+test('a relay request under ten minutes old, or one the relay recorded, is never probed', async () => {
+  for (const [name, options] of [['under ten minutes', { minutes: 9 }], ['recorded by the relay', { arrived: true }]]) {
+    await withLostRequest({ probe_session_liveness: idle, get_session_queue: notAttached }, async ({ result, asked, sends }) => {
+      assert.equal(result.delivery_state, 'not_sent', name);
+      assert.deepEqual(asked, [], name);
+      assert.equal(sends(), 0, name);
+    }, options);
+  }
+});
