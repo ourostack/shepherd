@@ -378,7 +378,14 @@ export const COMMANDS = [
       }
 
       let publicKeyPem = payload.publicKeyPem;
-      if (input['public-key']) publicKeyPem = fs.readFileSync(path.resolve(input['public-key']), 'utf8');
+      if (input['public-key']) {
+        try { publicKeyPem = fs.readFileSync(path.resolve(input['public-key']), 'utf8'); } catch (error) {
+          const why = `public key ${input['public-key']} could not be read (${error.message})`;
+          const failRes = { ok: false, admitted: false, applied: false, decision: 'held', code: 'receipt-untrusted', why, hostRelease: 'unknown', loss: 'unknown' };
+          if (!ctx.json) throw new AxError({ code: failRes.code, exit: 1, thing: 'recover', problem: why, fix: 'pass a readable Ed25519 public.pem with --public-key or --state <dir>' });
+          return withText(failRes, renderAbruptRecovery(failRes), { fail: true });
+        }
+      }
       const opts = {
         ...payload,
         config: payload.config ?? cfg,

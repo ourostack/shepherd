@@ -1334,3 +1334,127 @@ test('applyAbruptRecovery outstandingEvent.wake delivers once to C through resol
   assert.equal(heldDecisions[0]?.decision, 'held');
   assert.match(heldDecisions[0]?.reason ?? '', /preserving explicit stop/);
 });
+
+test('verifyHostReleaseReceipt and CLI recover verify --public-key match raw and trimmed Ed25519 PEM bytes while failing closed on foreign, empty or unreadable keys', async (t) => {
+  const root = mkTmp(t, 'shepherd-1009-pubkey-');
+  const state = path.join(root, 'issuer-state');
+  const otherState = path.join(root, 'empty-verifier-state');
+  const now = Date.now();
+  const d = { ...testDeps(root, { state, now }), hostname: () => LOCAL_HOST };
+
+  const issued = await inspectHostRelease(d, {
+    sessionId: SESSION_B,
+    writer: { pid: 62345, processGroup: 62345, processStartedAt: new Date(now - 60_000).toISOString(), host: LOCAL_HOST, exitSignal: 'SIGKILL' },
+    card: CARD_1,
+    leaseToken: LEASE_SHA_1,
+    schedule: 'worker-loop',
+    listProcesses: async () => [],
+    openBy: async () => [],
+    stateDir: state,
+    persist: true,
+    now,
+  });
+  assert.equal(issued.hostRelease, 'released');
+  assert.equal(issued.loss, 'verified');
+  assert.ok(issued.receiptPath && fs.existsSync(issued.receiptPath));
+
+  const publicKeyPath = path.join(recoveryIdentityDir(state), 'public.pem');
+  const rawPublicPem = fs.readFileSync(publicKeyPath, 'utf8');
+  assert.ok(rawPublicPem.endsWith('\n'), 'generated public.pem includes trailing newline');
+  const trimmedPublicPem = rawPublicPem.trim();
+
+  // 1) Library verify with exact untrimmed public.pem bytes (no stateDir) succeeds.
+  const vRaw = verifyHostReleaseReceipt(issued.receiptPath, { publicKeyPem: rawPublicPem, now });
+  assert.equal(vRaw.ok, true);
+  assert.equal(vRaw.valid, true);
+  assert.equal(vRaw.code, 'receipt-valid');
+
+  // 2) Library verify with trimmed PEM string for the same Ed25519 key (no stateDir) succeeds.
+  const vTrimmed = verifyHostReleaseReceipt(issued.receiptPath, { publicKeyPem: trimmedPublicPem, now });
+  assert.equal(vTrimmed.ok, true);
+  assert.equal(vTrimmed.valid, true);
+  assert.equal(vTrimmed.code, 'receipt-valid');
+
+  // 3) Library verify with a foreign Ed25519 key (raw or trimmed) fails closed with receipt-untrusted.
+  const foreign = crypto.generateKeyPairSync('ed25519', {
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const foreignRaw = verifyHostReleaseReceipt(issued.receiptPath, { publicKeyPem: foreign.publicKey, now });
+  assert.equal(foreignRaw.ok, false);
+  assert.equal(foreignRaw.valid, false);
+  assert.equal(foreignRaw.code, 'receipt-untrusted');
+  const foreignTrimmed = verifyHostReleaseReceipt(issued.receiptPath, { publicKeyPem: foreign.publicKey.trim(), now });
+  assert.equal(foreignTrimmed.ok, false);
+  assert.equal(foreignTrimmed.valid, false);
+  assert.equal(foreignTrimmed.code, 'receipt-untrusted');
+
+  // 4) Explicit empty publicKeyPem fails closed even when stateDir holds the issuer key.
+  const emptyKeyRes = verifyHostReleaseReceipt(issued.receiptPath, { stateDir: state, publicKeyPem: '', now });
+  assert.equal(emptyKeyRes.ok, false);
+  assert.equal(emptyKeyRes.valid, false);
+  assert.equal(emptyKeyRes.code, 'receipt-untrusted');
+
+  // 5) CLI `shepherd recover verify --public-key <public.pem>` succeeds with a separate empty --state dir.
+  const cliOk = runCli([
+    'recover', 'verify',
+    '--receipt', issued.receiptPath,
+    '--public-key', publicKeyPath,
+    '--state', otherState,
+    '--json',
+  ]);
+  assert.equal(cliOk.status, 0, cliOk.stderr);
+  const cliOkOut = JSON.parse(cliOk.stdout);
+  assert.equal(cliOkOut.ok, true);
+  assert.equal(cliOkOut.valid, true);
+  assert.equal(fs.existsSync(otherState), false, 'verify with --public-key writes nothing to empty --state');
+
+  // 6) CLI `shepherd recover verify --public-key <foreign-public.pem>` exits 1 with receipt-untrusted.
+  const foreignKeyPath = path.join(root, 'foreign-public.pem');
+  fs.writeFileSync(foreignKeyPath, foreign.publicKey, 'utf8');
+  const cliForeign = runCli([
+    'recover', 'verify',
+    '--receipt', issued.receiptPath,
+    '--public-key', foreignKeyPath,
+    '--state', otherState,
+    '--json',
+  ]);
+  assert.equal(cliForeign.status, 1);
+  const cliForeignOut = JSON.parse(cliForeign.stdout);
+  assert.equal(cliForeignOut.ok, false);
+  assert.equal(cliForeignOut.valid, false);
+  assert.equal(cliForeignOut.code, 'receipt-untrusted');
+
+  // 7) CLI `shepherd recover verify` with empty --public-key file fails closed instead of falling back to --state.
+  const emptyKeyPath = path.join(root, 'empty-public.pem');
+  fs.writeFileSync(emptyKeyPath, '', 'utf8');
+  const cliEmpty = runCli([
+    'recover', 'verify',
+    '--receipt', issued.receiptPath,
+    '--public-key', emptyKeyPath,
+    '--state', state,
+    '--json',
+  ]);
+  assert.equal(cliEmpty.status, 1);
+  const cliEmptyOut = JSON.parse(cliEmpty.stdout);
+  assert.equal(cliEmptyOut.ok, false);
+  assert.equal(cliEmptyOut.valid, false);
+  assert.equal(cliEmptyOut.code, 'receipt-untrusted');
+
+  // 8) CLI `shepherd recover plan` with unreadable --public-key fails closed cleanly with receipt-untrusted.
+  const missingKeyPath = path.join(root, 'missing-public.pem');
+  const cliPlanMissing = runCli([
+    'recover', 'plan',
+    '--receipt', issued.receiptPath,
+    '--public-key', missingKeyPath,
+    '--session', SESSION_B,
+    '--state', otherState,
+    '--config', path.join(root, 'no-recovery.json'),
+    '--json',
+  ]);
+  assert.equal(cliPlanMissing.status, 1);
+  const cliPlanOut = JSON.parse(cliPlanMissing.stdout);
+  assert.equal(cliPlanOut.ok, false);
+  assert.equal(cliPlanOut.decision, 'held');
+  assert.equal(cliPlanOut.code, 'receipt-untrusted');
+});

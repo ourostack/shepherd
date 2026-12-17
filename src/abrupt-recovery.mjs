@@ -1092,13 +1092,22 @@ export function verifyHostReleaseReceipt(receiptOrPath, opts = {}) {
     return fail('receipt-untrusted', `receipt lacks valid ${PROVENANCE_SCHEME} provenance; unsigned or forged receipts are rejected`);
   }
 
-  let publicKeyPem = str(opts.publicKeyPem);
-  let trustedKeyId = null;
-  if (publicKeyPem) {
+  const hasExplicitPublicKey = opts.publicKeyPem !== undefined && opts.publicKeyPem !== null;
+  const rawPublicKeyPem = typeof opts.publicKeyPem === 'string' && opts.publicKeyPem.trim().length > 0 ? opts.publicKeyPem : null;
+  let publicKeyPem = null;
+  let trustedKeyIds = [];
+  if (hasExplicitPublicKey) {
+    if (!rawPublicKeyPem) {
+      return fail('receipt-untrusted', 'trusted public key is invalid (empty or non-string PEM)');
+    }
     try {
-      const pub = crypto.createPublicKey(publicKeyPem);
+      const pub = crypto.createPublicKey(rawPublicKeyPem);
       if (pub.asymmetricKeyType !== 'ed25519') return fail('receipt-untrusted', 'trusted public key is not Ed25519');
-      trustedKeyId = sha256Hex(publicKeyPem);
+      const canonicalPem = pub.export({ type: 'spki', format: 'pem' }).toString();
+      const rawKeyId = sha256Hex(rawPublicKeyPem);
+      const canonicalKeyId = sha256Hex(canonicalPem);
+      publicKeyPem = canonicalPem;
+      trustedKeyIds = canonicalKeyId === rawKeyId ? [rawKeyId] : [rawKeyId, canonicalKeyId];
     } catch (error) {
       return fail('receipt-untrusted', `trusted public key is invalid (${error.message})`);
     }
@@ -1109,10 +1118,14 @@ export function verifyHostReleaseReceipt(receiptOrPath, opts = {}) {
       return fail('receipt-untrusted', `no trusted Shepherd recovery public key found${sd ? ` in ${recoveryIdentityDir(sd)}` : ''}`);
     }
     publicKeyPem = loaded.publicKeyPem;
-    trustedKeyId = loaded.keyId;
+    trustedKeyIds = [loaded.keyId];
   }
 
-  if (!timingSafeHexEqual(prov.keyId, trustedKeyId)) {
+  let keyIdMatch = false;
+  for (const id of trustedKeyIds) {
+    if (timingSafeHexEqual(prov.keyId, id)) keyIdMatch = true;
+  }
+  if (!keyIdMatch) {
     return fail('receipt-untrusted', `receipt provenance keyId (${prov.keyId.slice(0, 12)}) does not match trusted host recovery key`);
   }
 
