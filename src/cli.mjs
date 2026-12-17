@@ -286,8 +286,10 @@ export const COMMANDS = [
       schedule: { type: 'string', placeholder: '<name>', description: 'optional armed schedule name' },
       checkpoint: { type: 'string', placeholder: '<path>', description: 'durable checkpoint file path' },
       effects: { type: 'string', placeholder: '<path>', description: 'external effects reconciliation JSON file path' },
-      authority: { type: 'string', placeholder: '<path>', description: 'Desk exclusive authority JSON file path' },
-      'authority-mode': { type: 'enum', values: ['write-resumption', 'read-only-candidate'], description: 'write-resumption (default, needs Desk authority) or read-only-candidate' },
+      'authority-repo': { type: 'string', placeholder: '<dir>', description: 'Desk bare/local Git lease authority repo containing refs/leases/<sha256(card)>' },
+      'selected-worker': { type: 'string', placeholder: '<id>', description: 'expected Desk-selected live worker session id (verified against claim.owner)' },
+      authority: { type: 'string', placeholder: '<path>', description: 'rejected as proof for write-resumption; pass --authority-repo instead' },
+      'authority-mode': { type: 'enum', values: ['write-resumption', 'read-only-candidate'], description: 'write-resumption (default, requires --authority-repo) or read-only-candidate' },
       receipt: { type: 'string', placeholder: '<path>', description: 'receipt JSON path (output for release; input for verify, plan or apply)' },
       'public-key': { type: 'string', placeholder: '<path>', description: 'verify: Ed25519 public.pem path (default <state>/recovery-identity/public.pem)' },
       state: { type: 'string', placeholder: '<dir>', description: 'Shepherd state folder for recovery identity, receipts and budget' },
@@ -368,13 +370,13 @@ export const COMMANDS = [
 
       const cfgFile = input.config ?? abruptRecoveryFile();
       const cfg = abruptRecoveryConfig(cfgFile);
-      const hasTarget = Boolean(input.session || input.scope || input.input !== undefined || input.receipt);
+      const hasTarget = Boolean(input.session || input.scope || input.input !== undefined || input.receipt || input['authority-repo']);
       if (!hasTarget) {
-        if (id === 'apply') throw usage('recover', 'apply needs --session <id> or --scope <name>', 'shepherd recover plan --scope <name> --session <id> --json');
+        if (id === 'apply') throw usage('recover', 'apply needs --session <id>, --scope <name> or --authority-repo <dir>', 'shepherd recover plan --scope <name> --authority-repo <dir> --card <track/task> --json');
         const summary = { enabled: cfg.enabled, file: cfgFile, scopes: Object.keys(cfg.scopes), results: [] };
         return withText(summary, !cfg.enabled
           ? `abrupt recovery is off: ${cfgFile} does not say "enabled": true`
-          : `armed scopes in ${cfgFile}: ${Object.keys(cfg.scopes).join(', ') || 'none'}; pass --scope <name> --session <id>`);
+          : `armed scopes in ${cfgFile}: ${Object.keys(cfg.scopes).join(', ') || 'none'}; pass --scope <name> --authority-repo <dir> --card <track/task>`);
       }
 
       let publicKeyPem = payload.publicKeyPem;
@@ -401,6 +403,8 @@ export const COMMANDS = [
         ...(input.schedule !== undefined ? { schedule: input.schedule } : {}),
         ...(input.checkpoint !== undefined ? { checkpoint: input.checkpoint } : {}),
         ...(input.effects !== undefined ? { effects: input.effects } : {}),
+        ...(input['authority-repo'] !== undefined ? { authorityRepo: input['authority-repo'] } : {}),
+        ...(input['selected-worker'] !== undefined ? { selectedWorkerId: input['selected-worker'] } : {}),
         ...(input.authority !== undefined ? { authority: input.authority } : {}),
         ...(input['authority-mode'] !== undefined ? { authorityMode: input['authority-mode'] } : {}),
         ...(input.receipt !== undefined ? { receipt: input.receipt } : {}),

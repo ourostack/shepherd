@@ -4,29 +4,34 @@
 // - Shepherd verifies local OS process release (recorded writer generation + all descendants, locks, and open handles),
 //   classifies loss without inferring death from history size or silence, signs durable host-release receipts with an
 //   isolated per-state Ed25519 keypair (`shepherd-ed25519-v1`), checks durable checkpoint completeness, external effect
-//   reconciliation, and bounded recovery budgets, and launches fresh `Succeeds: <B>` successors via Shepherd's existing
-//   session creation and lineage primitives.
-// - Desk remains the sole exclusive lease-transfer and write-resumption authority. Verified local host release alone
-//   never authorizes write resumption (`write-resumption` requires verified Desk authority; without it only
-//   `read-only-candidate` launch is permitted when explicitly requested on an armed scope).
-// - Unarmed scopes stay held (zero automatic respawn, no second daemon).
+//   reconciliation, and bounded recovery budgets.
+// - Desk remains the sole exclusive lease-transfer and write-resumption authority through its durable Git lease ref
+//   (`refs/leases/<sha256(card)>`). For `write-resumption`, Shepherd reads and verifies that Git lease ref directly
+//   (rejecting caller-asserted grant JSON), binds strictly to the live non-read-only session matching Desk's `claim.owner`
+//   without minting a mismatched session ID or mutating permissions, and delivers individual per-operation destination
+//   outcomes without prescribing a scripted next step.
+// - Verified local host release alone never authorizes write resumption (`read-only-candidate` stays read-only and is
+//   never promoted). Unarmed scopes stay held (zero automatic respawn, no second daemon).
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileGroup as execFile } from './group-exec.mjs';
 import { nextSessionName, predecessorMeta } from './cold-handoff.mjs';
+import { restoreHistory } from './compress.mjs';
 import { ShepherdError } from './error.mjs';
 import { allSuccessions, liveSuccessorOf, readLineage, readSuccessions } from './handoff.mjs';
-import { loopState, readTail } from './history.mjs';
+import { loopState, readFrom, readTail } from './history.mjs';
 import { plain } from './notice.mjs';
 import { create } from './operate.mjs';
 import { rowMatchesId, rows } from './rows.mjs';
 import { readJson, statePath, writeJson } from './store.mjs';
-import { explicitStopReason, isCrashStopDetail } from './wakes.mjs';
+import { explicitStopReason, isCrashStopDetail, stoppedReason } from './wakes.mjs';
 
 export const RECEIPT_SCHEMA_VERSION = 1;
 export const PROVENANCE_SCHEME = 'shepherd-ed25519-v1';
+export const LEASE_REF_PREFIX = 'refs/leases/';
 export const HOST_RELEASE_VALUES = ['released', 'incomplete', 'unknown'];
 export const LOSS_STATES = ['verified', 'alive', 'explicit-stop', 'stopped', 'missing-heartbeat', 'unknown'];
 export const AUTHORITY_MODES = ['write-resumption', 'read-only-candidate'];
@@ -42,16 +47,26 @@ const START_TIME_TOLERANCE_MS = 2000;
 const CLOCK_SLACK_MS = 60_000;
 const PS_TIMEOUT_MS = 15_000;
 const LSOF_TIMEOUT_MS = 15_000;
+const GIT_TIMEOUT_MS = 15_000;
+const DELIVERY_WAIT_MS = 120_000;
 const MAX_PS_BUFFER = 64 << 20;
+const MAX_GIT_BUFFER = 16 << 20;
 const MAX_CHECKPOINT_SUMMARY_CHARS = 3000;
 const MAX_NEXT_STEP_CHARS = 1000;
+const READ_ONLY_SCAN_BYTES = 65_536;
+const READ_ONLY_MARKER = 'READ-ONLY CANDIDATE';
 const PARTIAL_SUFFIX = /\.(?:tmp|part|partial|inprogress|incomplete|staging)$/i;
 
 const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const str = (v) => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : null);
+const isExactTrimmed = (v) => typeof v === 'string' && v.length > 0 && v.trim() === v;
 const isPositiveInt = (v) => Number.isInteger(v) && v > 0;
 const isZombieStat = (stat) => typeof stat === 'string' && /^z/i.test(stat.trim());
 const sha256Hex = (data) => crypto.createHash('sha256').update(data, 'utf8').digest('hex');
+const squash = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+
+// Deterministic Git lease ref for one card on Desk's shared lease authority (`refs/leases/<sha256(card)>`).
+export const deskLeaseRef = (card) => `${LEASE_REF_PREFIX}${sha256Hex(String(card))}`;
 
 export const abruptRecoveryFile = (env = process.env, home = os.homedir()) =>
   env.SHEPHERD_RECOVERY_CONFIG || path.join(home, '.config', 'shepherd', 'recovery.json');
@@ -269,6 +284,13 @@ export function abruptRecoveryConfig(file = abruptRecoveryFile()) {
       if (entry.authorityMode !== undefined && !AUTHORITY_MODES.includes(entry.authorityMode)) {
         throw bad(`scopes.${name}.authorityMode must be one of ${AUTHORITY_MODES.join(', ')}`);
       }
+      if (entry.authorityRepo !== undefined && !str(entry.authorityRepo)) {
+        throw bad(`scopes.${name}.authorityRepo must be a non-empty Git repository path`);
+      }
+      const selectedWorker = entry.selectedWorkerId ?? entry.selectedWorker;
+      if (selectedWorker !== undefined && !str(selectedWorker)) {
+        throw bad(`scopes.${name}.selectedWorkerId must be a non-empty session id`);
+      }
       scopes[name.trim()] = {
         name: name.trim(),
         armed: entry.armed === true && entry.disarmed !== true,
@@ -279,6 +301,8 @@ export function abruptRecoveryConfig(file = abruptRecoveryFile()) {
         ...(leaseToken.value ? { leaseToken: leaseToken.value } : {}),
         ...(schedule.value ? { schedule: schedule.value } : {}),
         ...(entry.authorityMode ? { authorityMode: entry.authorityMode } : {}),
+        ...(entry.authorityRepo ? { authorityRepo: entry.authorityRepo.trim() } : {}),
+        ...(selectedWorker ? { selectedWorkerId: selectedWorker.trim() } : {}),
       };
     }
   }
@@ -1238,7 +1262,7 @@ function extractMarkdownSection(text, headingRe) {
 }
 
 // Verifies a durable checkpoint (JSON object, JSON file, or Markdown file) is complete, non-truncated,
-// and carries preserved partial work + next concrete step.
+// and carries preserved partial work (and optional nextStep) plus SHA-256-verified artifacts.
 export function verifyDurableCheckpoint(checkpointInput, { sessionId = null, verifyFiles = true } = {}) {
   const bad = (reason) => ({ ok: false, code: 'incomplete-checkpoint', reason });
   if (checkpointInput === undefined || checkpointInput === null || checkpointInput === '') {
@@ -1266,13 +1290,12 @@ export function verifyDurableCheckpoint(checkpointInput, { sessionId = null, ver
       }
       const nextStep = str(/^next[_ ]step:\s*(.+)$/im.exec(content)?.[1]) ?? extractMarkdownSection(content, /^##\s+next\s+step\s*$/im);
       const partialWork = str(/^(?:partial|preserved)[_ ]work:\s*(.+)$/im.exec(content)?.[1]) ?? extractMarkdownSection(content, /^##\s+(?:partial|preserved)\s+work\s*$/im);
-      if (!nextStep) return bad('markdown checkpoint does not state the next concrete step');
       if (!partialWork) return bad('markdown checkpoint does not record preserved partial work');
       return {
         ok: true,
         path: resolvedPath,
         generation: null,
-        nextStep: nextStep.slice(0, MAX_NEXT_STEP_CHARS),
+        nextStep: nextStep ? nextStep.slice(0, MAX_NEXT_STEP_CHARS) : null,
         partialWork: partialWork.slice(0, MAX_CHECKPOINT_SUMMARY_CHARS),
         artifacts: [],
         effects: undefined,
@@ -1303,7 +1326,6 @@ export function verifyDurableCheckpoint(checkpointInput, { sessionId = null, ver
     return bad(`checkpoint belongs to session ${str(obj.sessionId)}, not ${sessionId}`);
   }
   const nextStep = str(obj.nextStep ?? obj.next_step);
-  if (!nextStep) return bad('checkpoint does not specify nextStep');
 
   const rawPartial = obj.partialWork ?? obj.partial_work ?? obj.preservedWork ?? obj.summary;
   let partialWorkText = null;
@@ -1339,7 +1361,7 @@ export function verifyDurableCheckpoint(checkpointInput, { sessionId = null, ver
     ok: true,
     path: resolvedPath,
     generation: Number.isInteger(obj.generation) ? obj.generation : null,
-    nextStep: nextStep.slice(0, MAX_NEXT_STEP_CHARS),
+    nextStep: nextStep ? nextStep.slice(0, MAX_NEXT_STEP_CHARS) : null,
     partialWork: partialWorkText.slice(0, MAX_CHECKPOINT_SUMMARY_CHARS),
     artifacts,
     effects: obj.effects,
@@ -1349,9 +1371,15 @@ export function verifyDurableCheckpoint(checkpointInput, { sessionId = null, ver
 
 // ---------- External effects reconciliation gate ----------
 
-// Every recorded external effect must be explicitly reconciled as `absent`/`confirmed_absent` or
-// `applied`/`confirmed_applied` with a non-empty destination readback `ref`. Missing reconciliation fails closed.
-export function verifyEffectsReconciled(effectsInput) {
+const DISPOSITION_BY_STATE = {
+  applied: 'already_applied_do_not_replay',
+  absent: 'confirmed_absent_safe_to_apply',
+};
+
+// Every recorded external effect must be explicitly reconciled as `absent` or `applied` with a non-empty destination
+// readback `ref`, non-empty `key` and `destination`, no duplicate keys, and `fencing: "fenced"` (when `requireFenced`
+// is true, the default). Retains and returns all per-operation destination outcomes.
+export function verifyEffectsReconciled(effectsInput, { requireFenced = true, requireDisposition = false, strictDeskShape = false } = {}) {
   const bad = (reason, unresolved = []) => ({ ok: false, code: 'unresolved-effects', reason, unresolved });
   if (effectsInput === undefined || effectsInput === null) {
     return bad('external effect reconciliation was not supplied; supply verified effects list (empty array when none)');
@@ -1361,164 +1389,937 @@ export function verifyEffectsReconciled(effectsInput) {
     const file = path.resolve(effectsInput);
     try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (error) { return bad(`effects file ${file} could not be read (${error.message})`); }
   }
-  const list = Array.isArray(raw) ? raw : (isRecord(raw) && Array.isArray(raw.effects) ? raw.effects : null);
-  if (!list) return bad('effects reconciliation must be an array (or { effects: [...] })');
+  const list = Array.isArray(raw)
+    ? raw
+    : (isRecord(raw) && Array.isArray(raw.reconciledEffects)
+      ? raw.reconciledEffects
+      : (isRecord(raw) && Array.isArray(raw.effects) ? raw.effects : null));
+  if (!list) return bad('effects reconciliation must be an array (or { effects: [...] } / { reconciledEffects: [...] })');
 
+  const seenKeys = new Set();
+  const outcomes = [];
   const unresolved = [];
+
   for (let i = 0; i < list.length; i += 1) {
     const item = list[i];
     if (!isRecord(item)) {
       unresolved.push({ index: i, reason: 'effect entry is not an object' });
       continue;
     }
-    const id = str(item.id ?? item.operationId ?? item.key) ?? `effects[${i}]`;
-    const status = typeof (item.status ?? item.reconciliation ?? item.state) === 'string'
-      ? String(item.status ?? item.reconciliation ?? item.state).trim().toLowerCase()
-      : 'unknown';
-    if (status === 'absent' || status === 'confirmed_absent') continue;
-    if (status === 'applied' || status === 'confirmed_applied') {
-      const ref = str(item.ref ?? item.receipt ?? item.resultRef ?? item.destinationRef);
-      if (!ref) unresolved.push({ id, status, reason: `applied effect "${id}" lacks destination readback ref` });
+
+    const key = strictDeskShape
+      ? (isExactTrimmed(item.key) ? item.key : null)
+      : (item.key !== undefined ? str(item.key) : str(item.id ?? item.operationId));
+    if (!key) {
+      unresolved.push({ index: i, reason: `effects[${i}] is missing a non-empty key` });
       continue;
     }
-    unresolved.push({ id, status, reason: `effect "${id}" is "${status}" and must be reconciled before recovery` });
+    if (seenKeys.has(key)) {
+      unresolved.push({ key, reason: `duplicate effect key "${key}"` });
+      continue;
+    }
+    seenKeys.add(key);
+
+    const destination = strictDeskShape
+      ? (isExactTrimmed(item.destination) ? item.destination : null)
+      : str(item.destination);
+    if (!destination) {
+      unresolved.push({ key, reason: `effect "${key}" is missing a non-empty destination` });
+      continue;
+    }
+
+    const rawFencing = item.fencing === undefined || item.fencing === null
+      ? null
+      : (typeof item.fencing === 'string' ? item.fencing.trim().toLowerCase() : String(item.fencing));
+    if (requireFenced) {
+      if (rawFencing !== 'fenced') {
+        unresolved.push({ key, destination, fencing: rawFencing ?? 'missing', reason: `effect "${key}" on "${destination}" has fencing "${rawFencing ?? 'missing'}", not "fenced"` });
+        continue;
+      }
+    } else if (rawFencing !== null && rawFencing !== 'fenced') {
+      unresolved.push({ key, destination, fencing: rawFencing, reason: `effect "${key}" on "${destination}" has fencing "${rawFencing}", not "fenced"` });
+      continue;
+    }
+
+    const rawState = strictDeskShape
+      ? item.state
+      : (item.state ?? item.status ?? item.reconciliation);
+    const normalizedRaw = typeof rawState === 'string' ? rawState.trim().toLowerCase() : 'unknown';
+    let state = null;
+    if (strictDeskShape) {
+      if (rawState === 'applied' || rawState === 'absent') state = rawState;
+    } else if (normalizedRaw === 'applied' || normalizedRaw === 'confirmed_applied') {
+      state = 'applied';
+    } else if (normalizedRaw === 'absent' || normalizedRaw === 'confirmed_absent') {
+      state = 'absent';
+    }
+    if (!state) {
+      unresolved.push({ key, destination, state: String(rawState ?? 'unknown'), reason: `effect "${key}" on "${destination}" is "${String(rawState ?? 'unknown')}" and must be reconciled before recovery` });
+      continue;
+    }
+
+    let ref = null;
+    if (state === 'applied') {
+      ref = strictDeskShape
+        ? (isExactTrimmed(item.ref) ? item.ref : null)
+        : str(item.ref ?? item.destinationRef ?? item.resultRef ?? item.receipt);
+      if (!ref) {
+        unresolved.push({ key, destination, state, reason: `applied effect "${key}" on "${destination}" lacks destination readback ref` });
+        continue;
+      }
+    } else if (item.ref !== undefined && item.ref !== null) {
+      ref = strictDeskShape ? (isExactTrimmed(item.ref) ? item.ref : null) : str(item.ref);
+      if (!ref) {
+        unresolved.push({ key, destination, state, reason: `absent effect "${key}" on "${destination}" carries an empty ref` });
+        continue;
+      }
+    }
+
+    const expectedDisposition = DISPOSITION_BY_STATE[state];
+    if (item.disposition !== undefined && item.disposition !== expectedDisposition) {
+      unresolved.push({ key, destination, state, disposition: item.disposition, reason: `effect "${key}" disposition "${String(item.disposition)}" disagrees with state "${state}"` });
+      continue;
+    }
+    if (requireDisposition && item.disposition !== expectedDisposition) {
+      unresolved.push({ key, destination, state, reason: `effect "${key}" is missing required disposition "${expectedDisposition}"` });
+      continue;
+    }
+
+    outcomes.push({
+      key,
+      destination,
+      fencing: rawFencing ?? 'fenced',
+      state,
+      ...(ref ? { ref } : {}),
+      disposition: expectedDisposition,
+    });
   }
 
   if (unresolved.length > 0) {
     return bad(unresolved[0].reason, unresolved);
   }
-  return { ok: true, count: list.length, reconciled: true };
+  return { ok: true, count: outcomes.length, reconciled: true, outcomes };
 }
 
-// ---------- Desk exclusive lease/transfer authority gate ----------
-
-export function verifyDeskAuthority(authorityInput, { authorityMode = 'write-resumption', sessionId = null, scope = null, card = null, leaseToken = null, existingSuccessorId = null, now = Date.now() } = {}) {
-  if (!AUTHORITY_MODES.includes(authorityMode)) {
-    return { ok: false, code: 'authority-conflict', reason: `invalid authorityMode "${String(authorityMode)}"`, writeAuthorized: false };
+function crossCheckDeskEffects(rawEffects, rawReconciled, rawCoverage) {
+  const bad = (reason, unresolved = []) => ({ ok: false, code: 'unresolved-effects', reason, unresolved });
+  if (!Array.isArray(rawEffects) || !Array.isArray(rawReconciled)) {
+    return bad('Desk recoveredFrom must include both effects and reconciledEffects arrays');
   }
+  const fxCheck = verifyEffectsReconciled(rawEffects, { requireFenced: true, strictDeskShape: true });
+  if (!fxCheck.ok) return fxCheck;
+  const recCheck = verifyEffectsReconciled(rawReconciled, { requireFenced: true, requireDisposition: true, strictDeskShape: true });
+  if (!recCheck.ok) return recCheck;
 
-  let auth = authorityInput;
-  if (typeof authorityInput === 'string') {
-    const file = path.resolve(authorityInput);
-    try { auth = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (error) {
-      return { ok: false, code: 'authority-conflict', reason: `Desk authority file ${file} could not be read (${error.message})`, writeAuthorized: false };
+  if (fxCheck.outcomes.length !== recCheck.outcomes.length) {
+    return bad(`Desk recoveredFrom.effects (${fxCheck.outcomes.length}) and reconciledEffects (${recCheck.outcomes.length}) counts disagree`);
+  }
+  const recByKey = new Map(recCheck.outcomes.map((o) => [o.key, o]));
+  for (const fx of fxCheck.outcomes) {
+    const rec = recByKey.get(fx.key);
+    if (!rec) return bad(`Desk recoveredFrom.reconciledEffects dropped effect "${fx.key}"`);
+    if (rec.destination !== fx.destination || rec.fencing !== fx.fencing || rec.state !== fx.state || (rec.ref ?? null) !== (fx.ref ?? null) || rec.disposition !== fx.disposition) {
+      return bad(`Desk recoveredFrom.reconciledEffects disagrees with effects for "${fx.key}"`);
     }
   }
 
+  if (!isRecord(rawCoverage)) {
+    return bad('Desk recoveredFrom is missing fencingCoverage');
+  }
+  if (rawCoverage.leaseAuthorityFenced !== true || rawCoverage.readbackRecorded !== true || rawCoverage.allReportedDestinationsFenced !== true) {
+    return bad('Desk recoveredFrom.fencingCoverage does not confirm fenced readback for all reported destinations');
+  }
+  if (!Array.isArray(rawCoverage.unfencedDestinations) || rawCoverage.unfencedDestinations.length > 0) {
+    return bad('Desk recoveredFrom.fencingCoverage reports unfenced destination(s)');
+  }
+  if (!Array.isArray(rawCoverage.unknownFencingDestinations) || rawCoverage.unknownFencingDestinations.length > 0) {
+    return bad('Desk recoveredFrom.fencingCoverage reports unknown-fencing destination(s)');
+  }
+  if (!Array.isArray(rawCoverage.reportedFencedDestinations)) {
+    return bad('Desk recoveredFrom.fencingCoverage is missing reportedFencedDestinations');
+  }
+  const fencedSet = new Set(rawCoverage.reportedFencedDestinations);
+  for (const outcome of recCheck.outcomes) {
+    if (!fencedSet.has(outcome.destination)) {
+      return bad(`Desk recoveredFrom.fencingCoverage omits fenced destination "${outcome.destination}" for effect "${outcome.key}"`);
+    }
+  }
+
+  return { ok: true, count: recCheck.outcomes.length, reconciled: true, outcomes: recCheck.outcomes, fencingCoverage: rawCoverage };
+}
+
+function outcomesMatchExactly(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  const byKey = new Map(b.map((o) => [o.key, o]));
+  for (const item of a) {
+    const other = byKey.get(item.key);
+    if (!other) return false;
+    if (other.destination !== item.destination || other.fencing !== item.fencing || other.state !== item.state || (other.ref ?? null) !== (item.ref ?? null) || other.disposition !== item.disposition) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// ---------- Desk exclusive Git lease authority verification ----------
+
+function cleanGitEnv(baseEnv = process.env) {
+  const out = {};
+  for (const [k, v] of Object.entries(baseEnv || {})) {
+    if (k.startsWith('GIT_')) continue;
+    if (v !== undefined) out[k] = v;
+  }
+  out.LC_ALL = 'C';
+  out.TZ = 'UTC';
+  return out;
+}
+
+function runReadOnlyGit(repoDir, args, { git = null, env = process.env } = {}) {
+  if (typeof git === 'function') {
+    const res = git(repoDir, args);
+    return {
+      status: res?.status ?? 1,
+      stdout: String(res?.stdout ?? ''),
+      stderr: String(res?.stderr ?? ''),
+      error: res?.error ?? null,
+    };
+  }
+  const run = spawnSync('git', ['-C', repoDir, ...args], {
+    encoding: 'utf8',
+    env: cleanGitEnv(env),
+    timeout: GIT_TIMEOUT_MS,
+    maxBuffer: MAX_GIT_BUFFER,
+    windowsHide: true,
+  });
+  return {
+    status: run.status,
+    stdout: String(run.stdout ?? ''),
+    stderr: String(run.stderr ?? ''),
+    error: run.error ?? null,
+  };
+}
+
+function singleParentOf(repoDir, oid, gitOpts) {
+  const run = runReadOnlyGit(repoDir, ['rev-list', '--parents', '-n', '1', oid], gitOpts);
+  if (run.status !== 0) return null;
+  const parts = run.stdout.trim().split(/\s+/);
+  return parts.length === 2 && parts[0] === oid && LEASE_TOKEN_RE.test(parts[1]) ? parts[1] : null;
+}
+
+function readGitClaimAt(repoDir, oid, expectedCard, gitOpts) {
+  const cat = runReadOnlyGit(repoDir, ['cat-file', '-p', `${oid}:claim.json`], gitOpts);
+  if (cat.status !== 0) return { ok: false, detail: `commit ${oid.slice(0, 12)} has no readable claim.json` };
+  let parsed;
+  try { parsed = JSON.parse(cat.stdout); } catch (error) {
+    return { ok: false, detail: `commit ${oid.slice(0, 12)} claim.json is not valid JSON (${error.message})` };
+  }
+  if (!isRecord(parsed) || !isExactTrimmed(parsed.card) || !isExactTrimmed(parsed.owner) || !isExactTrimmed(parsed.host)) {
+    return { ok: false, detail: `commit ${oid.slice(0, 12)} claim.json is missing required card, owner, or host` };
+  }
+  if (expectedCard !== null && parsed.card !== expectedCard) {
+    return { ok: false, detail: `commit ${oid.slice(0, 12)} claim.json card "${parsed.card}" does not match "${expectedCard}"` };
+  }
+  if (parsed.revision !== undefined && (!Number.isInteger(parsed.revision) || parsed.revision < 0)) {
+    return { ok: false, detail: `commit ${oid.slice(0, 12)} claim.json revision is invalid` };
+  }
+  if (parsed.transfer !== undefined && parsed.recovery !== undefined) {
+    return { ok: false, detail: `commit ${oid.slice(0, 12)} claim.json cannot carry both transfer and recovery` };
+  }
+  const claimedMs = validateStrictIsoUtc(parsed.claimedAt);
+  if (claimedMs === null) {
+    return { ok: false, detail: `commit ${oid.slice(0, 12)} claim.json claimedAt is not a strict ISO-8601 UTC timestamp` };
+  }
+  return { ok: true, claim: parsed, claimedMs };
+}
+
+function walkDeskRecoveryFreezeChain({
+  repoDir,
+  card,
+  freezeOid,
+  freezeClaim,
+  expectedFromOwner,
+  expectedFromHost,
+  expectedFromToken,
+  expectedReceipt,
+  expectedSchedule,
+  stateDir,
+  publicKeyPem,
+  now,
+  gitOpts,
+}) {
+  const expectedReceiptCanonical = canonicalJson(expectedReceipt);
+  const visited = new Set();
+  const freezeClaims = [];
+  let curOid = freezeOid;
+  let curClaim = freezeClaim;
+
+  while (true) {
+    if (visited.has(curOid)) {
+      return { ok: false, code: 'authority-conflict', reason: `recovery freeze chain on ${card} contains a cycle at ${curOid.slice(0, 12)}` };
+    }
+    visited.add(curOid);
+
+    const r = curClaim.recovery;
+    if (!isRecord(r) || r.kind !== 'abrupt') {
+      return { ok: false, code: 'authority-conflict', reason: `recovery freeze commit ${curOid.slice(0, 12)} is missing valid abrupt recovery metadata` };
+    }
+    const curInitMs = validateStrictIsoUtc(r.initiatedAt);
+    if (curInitMs === null || curInitMs > now) {
+      return { ok: false, code: 'authority-conflict', reason: `recovery freeze commit ${curOid.slice(0, 12)} initiatedAt is invalid or in the future` };
+    }
+    if (
+      curClaim.owner !== expectedFromOwner
+      || curClaim.host !== expectedFromHost
+      || r.fromOwner !== expectedFromOwner
+      || r.fromHost !== expectedFromHost
+      || r.fromToken !== expectedFromToken
+      || !isExactTrimmed(r.targetOwner)
+      || r.targetOwner === expectedFromOwner
+      || !isExactTrimmed(r.targetHost)
+      || !isRecord(r.receipt)
+      || canonicalJson(r.receipt) !== expectedReceiptCanonical
+    ) {
+      return { ok: false, code: 'authority-conflict', reason: `recovery freeze commit ${curOid.slice(0, 12)} for ${card} disagrees with recovery metadata or receipt` };
+    }
+    freezeClaims.push(curClaim);
+
+    const parentOid = singleParentOf(repoDir, curOid, gitOpts);
+    if (!parentOid) {
+      return { ok: false, code: 'authority-conflict', reason: `recovery freeze commit ${curOid.slice(0, 12)} for ${card} must have strictly one parent` };
+    }
+
+    const hasSup = r.supersededToken !== undefined
+      || r.supersededTargetOwner !== undefined
+      || r.supersededTargetHost !== undefined
+      || r.supersededReceipt !== undefined;
+
+    if (hasSup) {
+      if (
+        !LEASE_TOKEN_RE.test(String(r.supersededToken ?? ''))
+        || parentOid !== r.supersededToken
+        || !isExactTrimmed(r.supersededTargetOwner)
+        || r.supersededTargetOwner === r.targetOwner
+        || !isExactTrimmed(r.supersededTargetHost)
+        || !isRecord(r.supersededReceipt)
+      ) {
+        return { ok: false, code: 'authority-conflict', reason: `superseding recovery freeze ${curOid.slice(0, 12)} parent or supersession metadata is invalid` };
+      }
+      const prevRead = readGitClaimAt(repoDir, parentOid, card, gitOpts);
+      if (!prevRead.ok || !isRecord(prevRead.claim.recovery)) {
+        return { ok: false, code: 'authority-conflict', reason: `superseded freeze commit ${parentOid.slice(0, 12)} for ${card} is missing or invalid` };
+      }
+      const prevR = prevRead.claim.recovery;
+      if (prevR.targetOwner !== r.supersededTargetOwner || prevR.targetHost !== r.supersededTargetHost) {
+        return { ok: false, code: 'authority-conflict', reason: `superseding freeze ${curOid.slice(0, 12)} disagrees with superseded target identity` };
+      }
+      const prevInitMs = validateStrictIsoUtc(prevR.initiatedAt);
+      if (prevInitMs === null || curInitMs < prevInitMs) {
+        return { ok: false, code: 'authority-conflict', reason: `superseding recovery freeze ${curOid.slice(0, 12)} predates prior freeze` };
+      }
+      const supCheck = verifyHostReleaseReceipt(r.supersededReceipt, {
+        stateDir,
+        publicKeyPem,
+        now,
+        expectedKind: 'abrupt',
+        expectedCard: card,
+        expectedLeaseToken: parentOid,
+        expectedSessionId: r.supersededTargetOwner,
+        expectedHost: r.supersededTargetHost,
+        ...(expectedSchedule && str(r.supersededReceipt.schedule) ? { expectedSchedule } : {}),
+        strictBindings: true,
+        requireAdmissible: true,
+      });
+      if (!supCheck.ok) {
+        return { ok: false, code: supCheck.code, reason: `superseding freeze receipt invalid: ${supCheck.error}` };
+      }
+      const supObservedMs = validateStrictIsoUtc(r.supersededReceipt.observedAt);
+      if (supObservedMs === null || supObservedMs < prevInitMs || supObservedMs > curInitMs) {
+        return { ok: false, code: 'receipt-invalid', reason: `superseding receipt observedAt on ${card} falls outside [${prevR.initiatedAt}, ${r.initiatedAt}]` };
+      }
+      curOid = parentOid;
+      curClaim = prevRead.claim;
+      continue;
+    }
+
+    if (parentOid !== expectedFromToken) {
+      return { ok: false, code: 'authority-conflict', reason: `recovery freeze parent ${parentOid.slice(0, 12)} for ${card} does not match fromToken ${expectedFromToken.slice(0, 12)}` };
+    }
+    const fromRead = readGitClaimAt(repoDir, expectedFromToken, card, gitOpts);
+    if (!fromRead.ok) {
+      return { ok: false, code: 'authority-conflict', reason: `predecessor lease commit ${expectedFromToken.slice(0, 12)} for ${card} is invalid (${fromRead.detail})` };
+    }
+    const fromClaim = fromRead.claim;
+    if (fromClaim.owner !== expectedFromOwner || fromClaim.host !== expectedFromHost || fromClaim.transfer !== undefined || fromClaim.recovery !== undefined) {
+      return { ok: false, code: 'authority-conflict', reason: `predecessor lease commit ${expectedFromToken.slice(0, 12)} for ${card} does not prove prior exclusive ownership` };
+    }
+    if (fromRead.claimedMs > now) {
+      return { ok: false, code: 'authority-conflict', reason: `predecessor lease commit ${expectedFromToken.slice(0, 12)} claimedAt is in the future` };
+    }
+    if (freezeClaims.some((fc) => fc.claimedAt !== fromClaim.claimedAt)) {
+      return { ok: false, code: 'authority-conflict', reason: `recovery freeze claimedAt for ${card} disagrees with predecessor lease commit` };
+    }
+    if (curInitMs < fromRead.claimedMs) {
+      return { ok: false, code: 'authority-conflict', reason: `recovery freeze initiatedAt (${r.initiatedAt}) predates predecessor claimedAt (${fromClaim.claimedAt})` };
+    }
+    return { ok: true, fromClaim, fromClaimMs: fromRead.claimedMs, baseInitMs: curInitMs };
+  }
+}
+
+function readOptionalConflictInput(authorityInput) {
+  if (authorityInput === undefined || authorityInput === null) return null;
+  if (isRecord(authorityInput)) return authorityInput;
+  if (typeof authorityInput === 'string' && authorityInput.trim()) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.resolve(authorityInput), 'utf8'));
+      return isRecord(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+// Verifies Desk exclusive lease authority directly from Desk's durable Git lease ref (`refs/leases/<sha256(card)>`).
+// Rejects caller-asserted JSON grants as proof for `write-resumption`.
+export function verifyDeskAuthority(authorityInput, {
+  authorityMode = 'write-resumption',
+  authorityRepo = null,
+  sessionId = null,
+  card = null,
+  leaseToken = null,
+  fromToken = null,
+  currentLeaseToken = null,
+  selectedWorkerId = null,
+  schedule = null,
+  stateDir = null,
+  publicKeyPem = undefined,
+  now = Date.now(),
+  git = null,
+  env = process.env,
+} = {}) {
+  const fail = (code, reason, extra = {}) => ({ ok: false, code, reason, writeAuthorized: false, ...extra });
+
+  if (!AUTHORITY_MODES.includes(authorityMode)) {
+    return fail('authority-conflict', `invalid authorityMode "${String(authorityMode)}"`);
+  }
+
   if (authorityMode === 'read-only-candidate') {
-    if (isRecord(auth) && (auth.conflict === true || auth.denied === true)) {
-      return { ok: false, code: 'authority-conflict', reason: str(auth.reason) ?? 'Desk reported an authority conflict for this scope', writeAuthorized: false };
+    const raw = readOptionalConflictInput(authorityInput);
+    if (raw && (raw.conflict === true || raw.denied === true)) {
+      return fail('authority-conflict', str(raw.reason) ?? 'Desk reported an authority conflict for this scope');
     }
     return { ok: true, writeAuthorized: false, authorityMode: 'read-only-candidate', authority: null };
   }
 
-  // `write-resumption` REQUIRES explicit, verified Desk exclusive authority.
-  if (auth === undefined || auth === null) {
-    return {
-      ok: false,
-      code: 'authority-missing',
-      reason: 'Desk exclusive lease-transfer authority is required for write-resumption; verified host release alone permits only read-only-candidate',
-      writeAuthorized: false,
-    };
+  // `write-resumption` REQUIRES direct read-only verification of Desk's durable Git lease ref (`authorityRepo`).
+  // Plain caller-authored JSON grants (`{ source: "desk", granted: true, ... }`) are NEVER accepted as proof.
+  const repoInput = str(authorityRepo);
+  if (!repoInput) {
+    if (authorityInput !== undefined && authorityInput !== null) {
+      return fail(
+        'authority-unverified',
+        'caller-asserted Desk authority JSON is rejected as proof for write-resumption; pass --authority-repo <dir> (authorityRepo) pointing to Desk\'s Git lease authority',
+      );
+    }
+    return fail(
+      'authority-missing',
+      'Desk Git lease authority (--authority-repo <dir>) is required for write-resumption; verified host release alone permits only read-only-candidate',
+    );
   }
-  if (!isRecord(auth)) {
-    return { ok: false, code: 'authority-conflict', reason: 'Desk authority payload must be a JSON object', writeAuthorized: false };
+
+  const rawHint = readOptionalConflictInput(authorityInput);
+  if (rawHint && (rawHint.conflict === true || rawHint.denied === true)) {
+    return fail('authority-conflict', str(rawHint.reason) ?? 'Desk authority conflict prevents write resumption');
   }
-  if (auth.conflict === true || auth.denied === true) {
-    return { ok: false, code: 'authority-conflict', reason: str(auth.reason) ?? 'Desk authority conflict prevents write resumption', writeAuthorized: false };
+
+  const cardCheck = validateCard(card, 'card');
+  if (!cardCheck.ok || !cardCheck.value) {
+    return fail('authority-missing', cardCheck.ok ? 'card (<track>/<task>) is required to inspect Desk\'s Git lease ref' : cardCheck.error);
   }
-  if (str(auth.source)?.toLowerCase() !== 'desk') {
-    return { ok: false, code: 'authority-conflict', reason: `write-resumption authority must come from source "desk", got "${String(auth.source ?? 'missing')}"`, writeAuthorized: false };
+  const cleanCard = cardCheck.value;
+  const resolvedRepo = path.resolve(repoInput);
+
+  if (typeof git !== 'function') {
+    let stat;
+    try { stat = fs.statSync(resolvedRepo); } catch { stat = null; }
+    if (!stat || !stat.isDirectory()) {
+      return fail('authority-unverified', `Desk lease authority repo "${resolvedRepo}" does not exist or is not a directory`);
+    }
   }
-  if (auth.granted !== true) {
-    return { ok: false, code: 'authority-conflict', reason: 'Desk authority has not granted exclusive transfer (granted !== true)', writeAuthorized: false };
+
+  const gitOpts = { git, env };
+  const gitCheck = runReadOnlyGit(resolvedRepo, ['rev-parse', '--git-dir'], gitOpts);
+  if (gitCheck.status !== 0 || !gitCheck.stdout.trim()) {
+    return fail('authority-unverified', `Desk lease authority path "${resolvedRepo}" is not a readable Git repository`);
   }
-  if (str(auth.mode) && str(auth.mode) !== 'write-resumption') {
-    return { ok: false, code: 'authority-conflict', reason: `Desk authority mode is "${str(auth.mode)}", not "write-resumption"`, writeAuthorized: false };
+
+  const ref = deskLeaseRef(cleanCard);
+  const tipRun = runReadOnlyGit(resolvedRepo, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], gitOpts);
+  if (tipRun.status !== 0) {
+    return fail('authority-missing', `Desk lease ref ${ref} for card "${cleanCard}" does not exist in ${resolvedRepo}`);
   }
-  const confirmedAt = str(auth.confirmedAt);
-  const confirmedMs = confirmedAt ? Date.parse(confirmedAt) : NaN;
-  if (!confirmedAt || Number.isNaN(confirmedMs) || confirmedMs > now + CLOCK_SLACK_MS) {
-    return { ok: false, code: 'authority-conflict', reason: 'Desk authority confirmedAt is missing, invalid, or in the future', writeAuthorized: false };
+  const tipOid = tipRun.stdout.trim();
+  if (!LEASE_TOKEN_RE.test(tipOid)) {
+    return fail('authority-unverified', `Desk lease ref ${ref} did not resolve to a 40-hex commit SHA`);
   }
-  const from = str(auth.from ?? auth.predecessor);
-  if (!from || (sessionId && from !== sessionId)) {
-    return { ok: false, code: 'authority-conflict', reason: `Desk authority predecessor (${from ?? 'missing'}) does not match session ${sessionId ?? '?'}`, writeAuthorized: false };
+
+  const tipRead = readGitClaimAt(resolvedRepo, tipOid, cleanCard, gitOpts);
+  if (!tipRead.ok) {
+    return fail('authority-unverified', `Desk lease ref ${ref} has invalid claim record (${tipRead.detail})`);
   }
-  const authScope = str(auth.scope);
-  if (scope && authScope && authScope !== scope) {
-    return { ok: false, code: 'authority-conflict', reason: `Desk authority scope "${authScope}" does not match armed scope "${scope}"`, writeAuthorized: false };
+  const claim = tipRead.claim;
+  if (tipRead.claimedMs > now) {
+    return fail('authority-conflict', `Desk lease tip ${tipOid.slice(0, 12)} claimedAt (${claim.claimedAt}) is in the future`);
   }
-  const authCard = str(auth.card);
-  if (card && authCard !== card) {
-    return { ok: false, code: 'authority-conflict', reason: `Desk authority card (${authCard ?? 'missing'}) does not match scope card "${card}"`, writeAuthorized: false };
+  if (claim.transfer !== undefined) {
+    return fail('authority-conflict', `Desk lease for ${cleanCard} has an active planned transfer; abrupt recovery is held`);
   }
-  if (!card && authCard) {
-    const c = validateCard(authCard, 'authority.card');
-    if (!c.ok) return { ok: false, code: 'authority-conflict', reason: c.error, writeAuthorized: false };
+  if (claim.recovery !== undefined) {
+    return fail('authority-conflict', `Desk lease for ${cleanCard} is still frozen in recovery_held at ${tipOid.slice(0, 12)}; finalize Desk recovery first`);
   }
-  const authLease = str(auth.leaseToken ?? auth.transferId ?? auth.ref);
-  if (!authLease) {
-    return { ok: false, code: 'authority-conflict', reason: 'Desk authority must include a non-empty leaseToken (or transferId)', writeAuthorized: false };
+  if (claim.transferredFrom !== undefined && claim.recoveredFrom !== undefined) {
+    return fail('authority-conflict', `Desk lease for ${cleanCard} carries both transferredFrom and recoveredFrom`);
   }
-  if (leaseToken && authLease !== leaseToken) {
-    return { ok: false, code: 'authority-conflict', reason: `Desk authority leaseToken (${authLease}) does not match scope leaseToken (${leaseToken})`, writeAuthorized: false };
+
+  const expectedCurrent = str(currentLeaseToken);
+  if (expectedCurrent && tipOid !== expectedCurrent) {
+    return fail('stale-authority', `Desk lease tip ${tipOid.slice(0, 12)} does not match expected currentLeaseToken ${expectedCurrent.slice(0, 12)}`);
   }
-  const authTo = str(auth.to);
-  if (existingSuccessorId && authTo && authTo !== existingSuccessorId) {
-    return { ok: false, code: 'authority-conflict', reason: `Desk authority names successor ${authTo}, conflicting with existing live successor ${existingSuccessorId}`, writeAuthorized: false };
+
+  const expectedPred = str(sessionId);
+  if (!isRecord(claim.recoveredFrom)) {
+    if (expectedPred && claim.owner !== expectedPred) {
+      return fail('stale-authority', `Desk lease for ${cleanCard} is now owned by ${claim.owner} without finalized abrupt recovery from ${expectedPred}`);
+    }
+    return fail('authority-missing', `Desk lease for ${cleanCard} at ${tipOid.slice(0, 12)} (owner ${claim.owner}) has no finalized abrupt recovery record`);
+  }
+
+  const rf = claim.recoveredFrom;
+  if (
+    rf.kind !== 'abrupt'
+    || 'recoveredFrom' in rf
+    || 'transferredFrom' in rf
+    || !isExactTrimmed(rf.fromOwner)
+    || !isExactTrimmed(rf.fromHost)
+    || !LEASE_TOKEN_RE.test(String(rf.fromToken ?? ''))
+    || !LEASE_TOKEN_RE.test(String(rf.recoveryToken ?? ''))
+    || rf.hostRelease !== 'released'
+    || rf.loss !== 'verified'
+    || !isRecord(rf.receipt)
+  ) {
+    return fail('authority-conflict', `Desk recoveredFrom record on ${cleanCard} is malformed or lacks verified abrupt host release`);
+  }
+  if (rf.fromOwner === claim.owner) {
+    return fail('authority-conflict', `Desk lease for ${cleanCard} names dead predecessor ${claim.owner} as its own recovery winner`);
+  }
+
+  const initMs = validateStrictIsoUtc(rf.initiatedAt);
+  const recMs = validateStrictIsoUtc(rf.recoveredAt);
+  if (initMs === null || recMs === null || initMs > now || recMs > now || recMs < initMs || claim.claimedAt !== rf.recoveredAt) {
+    return fail('authority-conflict', `Desk recoveredFrom timestamps on ${cleanCard} are invalid, out of order, or in the future`);
+  }
+
+  if (expectedPred && rf.fromOwner !== expectedPred) {
+    return fail('stale-authority', `Desk lease for ${cleanCard} recovered from ${rf.fromOwner} to ${claim.owner}, not from expected predecessor ${expectedPred}`);
+  }
+  const expectedFrom = str(fromToken);
+  if (expectedFrom && rf.fromToken !== expectedFrom) {
+    return fail('stale-authority', `Desk lease fromToken ${rf.fromToken.slice(0, 12)} does not match expected predecessor token ${expectedFrom.slice(0, 12)}`);
+  }
+  const expectedToken = str(leaseToken);
+  if (expectedToken && expectedToken !== tipOid && expectedToken !== rf.fromToken) {
+    return fail('stale-authority', `Desk lease for ${cleanCard} (tip ${tipOid.slice(0, 12)}, fromToken ${rf.fromToken.slice(0, 12)}) does not match expected leaseToken ${expectedToken.slice(0, 12)}`);
+  }
+  const expectedSelected = str(selectedWorkerId);
+  if (expectedSelected && claim.owner !== expectedSelected) {
+    return fail('selected-worker-mismatch', `caller selectedWorkerId "${expectedSelected}" does not match Desk-elected worker "${claim.owner}" on ${ref}`);
+  }
+
+  // Verify strictly single-parent lineage: T_C -> T_freeze_k -> ... -> T_freeze_0 -> T_B.
+  const tipParent = singleParentOf(resolvedRepo, tipOid, gitOpts);
+  if (tipParent !== rf.recoveryToken) {
+    return fail('authority-conflict', `Desk lease commit ${tipOid.slice(0, 12)} single parent does not match recoveredFrom.recoveryToken ${rf.recoveryToken.slice(0, 12)}`);
+  }
+  const freezeRead = readGitClaimAt(resolvedRepo, rf.recoveryToken, cleanCard, gitOpts);
+  if (!freezeRead.ok || !isRecord(freezeRead.claim.recovery)) {
+    return fail('authority-conflict', `Desk recovery freeze commit ${rf.recoveryToken.slice(0, 12)} for ${cleanCard} is missing or not a recovery freeze`);
+  }
+  const pr = freezeRead.claim.recovery;
+  if (pr.targetOwner !== claim.owner || pr.targetHost !== claim.host || pr.initiatedAt !== rf.initiatedAt) {
+    return fail('authority-conflict', `Desk recovery freeze commit ${rf.recoveryToken.slice(0, 12)} disagrees with final claim owner, host, or initiatedAt`);
+  }
+
+  const chainCheck = walkDeskRecoveryFreezeChain({
+    repoDir: resolvedRepo,
+    card: cleanCard,
+    freezeOid: rf.recoveryToken,
+    freezeClaim: freezeRead.claim,
+    expectedFromOwner: rf.fromOwner,
+    expectedFromHost: rf.fromHost,
+    expectedFromToken: rf.fromToken,
+    expectedReceipt: rf.receipt,
+    expectedSchedule: str(schedule),
+    stateDir,
+    publicKeyPem,
+    now,
+    gitOpts,
+  });
+  if (!chainCheck.ok) {
+    return fail(chainCheck.code, chainCheck.reason);
+  }
+  if (initMs < chainCheck.baseInitMs) {
+    return fail('authority-conflict', `Desk recoveredFrom.initiatedAt (${rf.initiatedAt}) predates base recovery freeze`);
+  }
+
+  // Verify embedded Shepherd Ed25519 host-release receipt against Shepherd's trusted public key.
+  const receiptCheck = verifyHostReleaseReceipt(rf.receipt, {
+    stateDir,
+    publicKeyPem,
+    now,
+    expectedKind: 'abrupt',
+    expectedCard: cleanCard,
+    expectedLeaseToken: rf.fromToken,
+    expectedSessionId: rf.fromOwner,
+    expectedHost: rf.fromHost,
+    ...(str(schedule) ? { expectedSchedule: str(schedule) } : {}),
+    strictBindings: true,
+    requireAdmissible: true,
+  });
+  if (!receiptCheck.ok) {
+    return fail(receiptCheck.code, `Desk embedded host-release receipt failed verification: ${receiptCheck.error}`);
+  }
+  const receiptObservedMs = validateStrictIsoUtc(rf.receipt.observedAt);
+  if (receiptObservedMs === null || receiptObservedMs < chainCheck.fromClaimMs || receiptObservedMs > recMs) {
+    return fail('receipt-invalid', `Desk embedded receipt observedAt (${rf.receipt.observedAt}) falls outside [${chainCheck.fromClaim.claimedAt}, ${rf.recoveredAt}]`);
+  }
+
+  // Verify fenced destination readbacks and exact 1-to-1 match between effects and reconciledEffects.
+  const fxCheck = crossCheckDeskEffects(rf.effects, rf.reconciledEffects, rf.fencingCoverage);
+  if (!fxCheck.ok) {
+    return fail('unresolved-effects', fxCheck.reason, { unresolvedEffects: fxCheck.unresolved });
   }
 
   return {
     ok: true,
     writeAuthorized: true,
     authorityMode: 'write-resumption',
+    ref,
+    card: cleanCard,
+    leaseToken: tipOid,
+    fromToken: rf.fromToken,
+    recoveryToken: rf.recoveryToken,
+    fromOwner: rf.fromOwner,
+    fromHost: rf.fromHost,
+    selectedOwner: claim.owner,
+    selectedHost: claim.host,
+    initiatedAt: rf.initiatedAt,
+    recoveredAt: rf.recoveredAt,
+    claimedAt: claim.claimedAt,
+    receipt: receiptCheck.receipt,
+    destinationOutcomes: fxCheck.outcomes,
+    fencingCoverage: fxCheck.fencingCoverage,
     authority: {
-      source: 'desk',
-      granted: true,
-      from,
-      ...(authTo ? { to: authTo } : {}),
-      ...(authScope ? { scope: authScope } : {}),
-      ...(authCard ? { card: authCard } : {}),
-      leaseToken: authLease,
-      confirmedAt,
+      source: 'desk-git-lease',
+      repo: resolvedRepo,
+      ref,
+      card: cleanCard,
+      from: rf.fromOwner,
+      fromHost: rf.fromHost,
+      fromToken: rf.fromToken,
+      recoveryToken: rf.recoveryToken,
+      to: claim.owner,
+      toHost: claim.host,
+      leaseToken: tipOid,
+      initiatedAt: rf.initiatedAt,
+      confirmedAt: rf.recoveredAt,
+      claimedAt: claim.claimedAt,
     },
   };
 }
 
-// ---------- Kickoff prompt & lineage recording ----------
+// ---------- Selected worker inspection & direct continuation delivery ----------
 
-// Builds the fresh successor C's kickoff prompt solely from durable state (zero caller hints).
-export function abruptRecoveryPrompt({ predecessorId, name, nextName, checkpoint, authorityMode = 'write-resumption', outstandingEvent = null, where = null }) {
-  const lines = [
-    `Succeeds: ${predecessorId}`,
-    '',
-    `You are "${nextName}", the bounded recovery successor to "${plain(name || predecessorId, 80)}" (\`${predecessorId}\`) after verified abrupt local loss.`,
-  ];
+function readSessionHistoryLines(d, id) {
+  const collected = [];
+  if (typeof d?.historyPath === 'function') {
+    const file = d.historyPath(id);
+    try {
+      const head = readFrom(file, 0, READ_ONLY_SCAN_BYTES);
+      if (Array.isArray(head?.lines)) collected.push(...head.lines);
+    } catch { /* missing history */ }
+    try {
+      const tail = readTail(file);
+      if (Array.isArray(tail)) collected.push(...tail);
+    } catch { /* missing history */ }
+  }
+  if (collected.length === 0 && typeof d?.history === 'function') {
+    try {
+      const h = d.history(id);
+      if (Array.isArray(h?.lines)) collected.push(...h.lines);
+    } catch { /* unavailable */ }
+  }
+  return collected;
+}
+
+function hasReadOnlyMarkerInHistory(d, id) {
+  const lines = readSessionHistoryLines(d, id);
+  for (const line of lines) {
+    if (!line || !line.startsWith('{')) continue;
+    let event;
+    try { event = JSON.parse(line); } catch { continue; }
+    if (!isRecord(event) || event.agentId !== undefined) continue;
+    if (event.type !== 'user.message') continue;
+    const content = typeof event.data?.content === 'string' ? event.data.content : '';
+    if (content.toUpperCase().includes(READ_ONLY_MARKER)) return true;
+  }
+  return false;
+}
+
+function hasObservedContinuation(d, id, entry) {
+  const probe = squash(entry?.probe ?? '');
+  if (!probe) return false;
+  const sinceMs = Number.isFinite(entry?.sentAtMs) ? entry.sentAtMs : Date.parse(String(entry?.sentAt ?? ''));
+  const lines = readSessionHistoryLines(d, id);
+  for (const line of lines) {
+    if (!line || !line.startsWith('{')) continue;
+    let event;
+    try { event = JSON.parse(line); } catch { continue; }
+    if (!isRecord(event) || event.type !== 'user.message') continue;
+    const content = isRecord(event.data) && typeof event.data.content === 'string' ? event.data.content : '';
+    if (!squash(content).includes(probe)) continue;
+    if (!Number.isFinite(sinceMs)) return true;
+    const ts = Date.parse(String(event.timestamp ?? ''));
+    if (Number.isFinite(ts) && ts >= sinceMs - CLOCK_SLACK_MS) return true;
+  }
+  return false;
+}
+
+async function verifySelectedWorker(d, { selectedOwner, selectedHost, localHostName, predecessorId, listed }) {
+  if (selectedOwner === predecessorId) {
+    return { ok: false, code: 'authority-conflict', reason: `Desk-selected worker ${selectedOwner} matches dead predecessor ${predecessorId}` };
+  }
+  if (selectedHost !== localHostName) {
+    return { ok: false, code: 'remote-writer', reason: `Desk-selected worker ${selectedOwner} runs on remote host "${selectedHost}", not local host "${localHostName}"` };
+  }
+
+  let liveRows = Array.isArray(listed) ? listed : null;
+  if (!liveRows && typeof d?.exchange === 'function') {
+    try { liveRows = await rows(d); } catch { liveRows = null; }
+  }
+  if (!Array.isArray(liveRows)) {
+    return { ok: false, code: 'selected-worker-missing', reason: `live sidebar is unavailable to locate Desk-selected worker ${selectedOwner}` };
+  }
+
+  const selectedRow = liveRows.find((r) => r.id === selectedOwner)
+    ?? liveRows.find((r) => rowMatchesId(r, selectedOwner, { exactOnly: true }))
+    ?? null;
+  if (!selectedRow || selectedRow.archived === true) {
+    return { ok: false, code: 'selected-worker-missing', reason: `Desk-selected worker ${selectedOwner} is missing or archived in the live sidebar; Shepherd will not mint a mismatched session` };
+  }
+  if (selectedRow.remote === true) {
+    return { ok: false, code: 'remote-writer', reason: `Desk-selected worker ${selectedOwner} is marked remote; local Shepherd cannot deliver across hosts` };
+  }
+
+  const explicitStop = explicitStopReason(selectedRow, d);
+  if (explicitStop) {
+    return { ok: false, code: 'selected-worker-unavailable', reason: `Desk-selected worker ${selectedOwner} ${explicitStop}` };
+  }
+  const stopped = stoppedReason(d, selectedRow);
+  if (stopped) {
+    return { ok: false, code: 'selected-worker-unavailable', reason: `Desk-selected worker ${selectedOwner} ${stopped}` };
+  }
+  if (selectedRow.awaiting) {
+    return { ok: false, code: 'selected-worker-unavailable', reason: `Desk-selected worker ${selectedOwner} is blocked awaiting ${selectedRow.awaiting}` };
+  }
+  if (selectedRow.state === 'waiting') {
+    return { ok: false, code: 'selected-worker-unavailable', reason: `Desk-selected worker ${selectedOwner} is waiting and unavailable for immediate continuation` };
+  }
+
+  const meta = await predecessorMeta(d, selectedRow.id, selectedRow);
+  const rowMode = str(selectedRow.mode);
+  const metaMode = str(meta.mode);
+  const effectiveMode = rowMode ?? metaMode ?? 'autopilot';
+  const rowPerm = str(selectedRow.permissionMode ?? selectedRow.permission_mode);
+  const metaPerm = str(meta.permissionMode);
+  const effectivePermissionMode = rowPerm ?? metaPerm ?? 'allow-all';
+  const isReadOnly = effectiveMode.toLowerCase() === 'plan'
+    || (metaMode && metaMode.toLowerCase() === 'plan')
+    || (rowPerm && rowPerm.toLowerCase() === 'manual')
+    || (metaPerm && metaPerm.toLowerCase() === 'manual')
+    || hasReadOnlyMarkerInHistory(d, selectedRow.id);
+
+  if (isReadOnly) {
+    return {
+      ok: false,
+      code: 'selected-worker-read-only',
+      reason: `Desk-selected worker ${selectedOwner} is read-only (mode=${effectiveMode}, permissionMode=${effectivePermissionMode}); Shepherd never promotes a read-only session or widens permissions`,
+    };
+  }
+
+  return {
+    ok: true,
+    row: selectedRow,
+    meta,
+    selectedWorker: {
+      id: selectedRow.id,
+      name: str(selectedRow.name) ?? meta.name ?? null,
+      host: selectedHost,
+      mode: effectiveMode,
+      permissionMode: effectivePermissionMode,
+    },
+  };
+}
+
+function classifyDeliveryReply(got, requestId, dispatchMayHaveStarted) {
+  const last = Array.isArray(got) ? got.at(-1) : null;
+  if (!last) {
+    return { ok: false, deliveryState: 'unknown', messageId: null, error: 'the app did not answer in time; delivery is unknown' };
+  }
+  const type = String(last.type ?? '');
+  if (/^session_message_(sent|queued)$/.test(type)) {
+    return { ok: true, deliveryState: 'accepted', messageId: str(last.message_id), error: null };
+  }
+  const errCode = [last.code, last.reason, last.error?.code, last.error].find((v) => typeof v === 'string' && v.trim()) ?? null;
+  const errText = [last.message, last.error?.message, last.error, last.detail, last.reason].find((v) => typeof v === 'string' && v.trim()) ?? type;
+  if (
+    type === 'socket_error'
+    || type === 'session_message_delivery_unknown'
+    || type === 'session_dispatch_state'
+    || dispatchMayHaveStarted
+    || errCode === 'history_preserved'
+    || /history_preserved|delivery may have started|delivery is unknown/i.test(String(errText))
+  ) {
+    return { ok: false, deliveryState: 'unknown', messageId: null, error: `${errText}; delivery is unknown` };
+  }
+  if (type === 'error' || type === 'session_resume_failed') {
+    return { ok: false, deliveryState: 'not_sent', messageId: null, error: String(errText) };
+  }
+  if (last.request_id && last.request_id !== requestId) {
+    return { ok: false, deliveryState: 'unknown', messageId: null, error: 'unexpected reply from app; delivery is unknown' };
+  }
+  return { ok: false, deliveryState: 'unknown', messageId: null, error: `${errText}; delivery is unknown` };
+}
+
+async function deliverContinuation(d, targetId, prompt, deliveryMode, { deliver = null, waitMs = null } = {}) {
+  if (typeof deliver === 'function') {
+    try {
+      const res = await deliver(d, targetId, prompt, deliveryMode);
+      const rawState = str(res?.deliveryState ?? res?.delivery_state)?.toLowerCase() ?? null;
+      if (rawState === 'accepted' || (rawState === null && res?.ok === true)) {
+        return { ok: true, deliveryState: 'accepted', messageId: str(res?.messageId ?? res?.message_id), error: null };
+      }
+      if (rawState === 'not_sent') {
+        return { ok: false, deliveryState: 'not_sent', messageId: null, error: str(res?.error) ?? 'delivery refused before dispatch' };
+      }
+      return { ok: false, deliveryState: 'unknown', messageId: null, error: str(res?.error) ?? 'delivery state is unknown' };
+    } catch (error) {
+      return { ok: false, deliveryState: 'unknown', messageId: null, error: error?.message || String(error) };
+    }
+  }
+
+  if (typeof d?.exchange !== 'function') {
+    return { ok: false, deliveryState: 'not_sent', messageId: null, error: 'no app socket exchange is available to deliver continuation' };
+  }
+
+  if (typeof d.historyPath === 'function') {
+    await restoreHistory(d, targetId).catch(() => undefined);
+  }
+  const requestId = crypto.randomUUID();
+  let dispatchMayHaveStarted = false;
+  const effectiveWait = Number.isFinite(waitMs) ? waitMs : (Number.isFinite(d.sendWaitMs) ? d.sendWaitMs : DELIVERY_WAIT_MS);
+  try {
+    const got = await d.exchange(
+      [{ type: 'send_message', session_id: targetId, prompt, delivery_mode: deliveryMode, request_id: requestId }],
+      {
+        keep: (reply) => {
+          if (reply.type === 'socket_error') return true;
+          if (reply.request_id === requestId) return true;
+          return !reply.request_id && reply.session_id === targetId && /^session_(message_sent|message_queued|message_delivery_unknown|resume_failed)$/.test(String(reply.type));
+        },
+        done: (reply) => {
+          if (reply.type === 'session_dispatch_state' && reply.request_id === requestId) {
+            if (reply.dispatch_may_have_started === true) dispatchMayHaveStarted = true;
+            return false;
+          }
+          if (reply.type === 'socket_error') return true;
+          if (reply.request_id === requestId) return true;
+          return !reply.request_id && reply.session_id === targetId && /^session_(message_sent|message_queued|message_delivery_unknown|resume_failed)$/.test(String(reply.type));
+        },
+        waitMs: effectiveWait,
+      },
+    );
+    return classifyDeliveryReply(got, requestId, dispatchMayHaveStarted);
+  } catch (error) {
+    return { ok: false, deliveryState: 'unknown', messageId: null, error: error?.message || String(error) };
+  }
+}
+
+// ---------- Continuation / kickoff prompt & lineage recording ----------
+
+// Builds the verified continuation message (for Desk's selected live worker in `write-resumption`) or read-only
+// candidate prompt solely from durable state + individual per-operation destination outcomes (never scripting next steps).
+export function abruptRecoveryPrompt({
+  predecessorId,
+  selectedWorkerId = null,
+  name = null,
+  nextName = null,
+  card = null,
+  leaseToken = null,
+  fromToken = null,
+  checkpoint,
+  destinationOutcomes = [],
+  authorityMode = 'write-resumption',
+  outstandingEvent = null,
+  cutover = null,
+  where = null,
+  deliveryProbe = null,
+}) {
+  const outcomes = Array.isArray(destinationOutcomes) ? destinationOutcomes : [];
+  const label = plain(nextName || selectedWorkerId || 'worker', 80);
+  const predLabel = plain(name || predecessorId, 80);
+  const lines = [`Succeeds: ${predecessorId}`, ''];
 
   if (authorityMode === 'read-only-candidate') {
     lines.push(
+      `You are "${label}", a read-only recovery candidate for "${predLabel}" (\`${predecessorId}\`) after verified abrupt local loss.`,
       '',
-      '### Authority boundary: READ-ONLY CANDIDATE',
-      '- Desk has NOT granted exclusive write-resumption lease authority yet.',
-      '- Inspect durable state and prepare only. Do NOT perform external writes, git pushes, PR mutations, or other mutating side effects until Desk grants exclusive lease authority.',
+      `### Authority boundary: ${READ_ONLY_MARKER}`,
+      '- Desk has NOT granted exclusive write-resumption lease authority.',
+      '- Inspect durable state only. Do NOT perform external writes, git pushes, PR mutations, or other mutating side effects.',
     );
   } else {
     lines.push(
+      `Verified abrupt-loss continuation for Desk-selected worker "${label}"${selectedWorkerId ? ` (\`${selectedWorkerId}\`)` : ''}, succeeding "${predLabel}" (\`${predecessorId}\`).`,
       '',
       '### Authority boundary: WRITE RESUMPTION AUTHORIZED',
-      '- Host release of the prior writer generation and all descendants is verified, and Desk exclusive lease-transfer authority is confirmed for this scope.',
+      '- Verified directly against Desk\'s durable Git lease ref and Shepherd\'s signed host-release receipt.',
     );
+    if (card) lines.push(`- Card: \`${card}\``);
+    if (leaseToken) lines.push(`- Rotated lease token: \`${leaseToken}\``);
+    if (fromToken) lines.push(`- Prior lease token: \`${fromToken}\``);
+    if (deliveryProbe) lines.push(`- Delivery probe: \`${deliveryProbe}\``);
   }
 
   lines.push('', '### Durable checkpoint (authoritative state)');
-  if (checkpoint.path) lines.push(`- Checkpoint file: \`${checkpoint.path}\``);
-  if (checkpoint.generation !== null && checkpoint.generation !== undefined) lines.push(`- Generation: ${checkpoint.generation}`);
+  if (checkpoint?.path) lines.push(`- Checkpoint file: \`${checkpoint.path}\``);
+  if (checkpoint?.generation !== null && checkpoint?.generation !== undefined) lines.push(`- Generation: ${checkpoint.generation}`);
   if (where) lines.push(`- Workspace context: ${where}`);
-  lines.push(`- Preserved partial work: ${checkpoint.partialWork}`);
-  lines.push(`- Next concrete step: ${checkpoint.nextStep}`);
-  if (Array.isArray(checkpoint.artifacts) && checkpoint.artifacts.length > 0) {
+  lines.push(`- Preserved partial work: ${checkpoint?.partialWork ?? ''}`);
+  if (Array.isArray(checkpoint?.artifacts) && checkpoint.artifacts.length > 0) {
     lines.push(`- Preserved artifacts: ${checkpoint.artifacts.map((a) => `\`${a}\``).join(', ')}`);
+  }
+
+  if (authorityMode === 'write-resumption' || outcomes.length > 0) {
+    lines.push('', '### Destination outcomes (fenced readback)');
+    if (outcomes.length === 0) {
+      lines.push('- No prior external destination operations were recorded.');
+    } else {
+      for (const o of outcomes) {
+        const refPart = o.ref ? `, ref=\`${o.ref}\`` : '';
+        lines.push(`- \`${o.key}\` on \`${o.destination}\`: state=\`${o.state}\`${refPart}, fencing=\`${o.fencing}\`, disposition=\`${o.disposition}\``);
+      }
+      lines.push('', '```json', JSON.stringify(outcomes, null, 2), '```');
+    }
   }
 
   if (outstandingEvent && str(outstandingEvent.message)) {
@@ -1526,7 +2327,8 @@ export function abruptRecoveryPrompt({ predecessorId, name, nextName, checkpoint
     if (authorityMode === 'read-only-candidate') {
       lines.push('- An outstanding event was preserved across the crash and remains held until Desk grants write-resumption authority.');
     } else {
-      lines.push('- An outstanding event was preserved across the crash and will route to you through confirmed wake cutover once your first turn completes.');
+      lines.push(`- Preserved event: ${plain(outstandingEvent.message, 400)}`);
+      if (cutover) lines.push(`- Verified wake cutover: \`${JSON.stringify(cutover)}\``);
     }
   }
 
@@ -1534,20 +2336,29 @@ export function abruptRecoveryPrompt({ predecessorId, name, nextName, checkpoint
     '',
     authorityMode === 'read-only-candidate'
       ? 'Verify the durable checkpoint above in read-only mode and report readiness without mutating external state.'
-      : 'Resume directly at the next concrete step above from the durable checkpoint without redoing completed work.',
+      : 'Inspect the per-operation destination outcomes and preserved durable checkpoint above to decide independently which operations were already applied (do not replay) and what unfinished work remains safe to perform under the rotated lease token.',
   );
   return lines.join('\n');
 }
 
-function recordRecoveryLineage(d, predecessorId, successorId) {
-  if (!d?.state) return;
-  const at = new Date(d.now()).toISOString();
-  const lineage = readLineage(d);
-  lineage[successorId] = { predecessor: predecessorId, at };
-  writeJson(statePath(d, 'lineage'), { sessions: lineage });
-  const successions = readSuccessions(d);
-  successions[successorId] = { predecessor: predecessorId, marker: 'structured', offset: 0, at };
-  writeJson(statePath(d, 'successions'), { sessions: successions });
+function recordRecoveryLineage(d, stateDir, predecessorId, successorId) {
+  const effectiveState = stateDir ?? d?.state;
+  if (!effectiveState) return;
+  const ctx = { ...d, state: effectiveState };
+  const at = new Date((d?.now?.() ?? Date.now())).toISOString();
+  const lineage = readLineage(ctx);
+  lineage[successorId] = { predecessor: predecessorId, marker: 'structured', at };
+  writeJson(statePath(ctx, 'lineage'), { sessions: lineage });
+  const successions = readSuccessions(ctx);
+  const prev = successions[successorId];
+  successions[successorId] = {
+    predecessor: predecessorId,
+    marker: 'structured',
+    offset: Number.isInteger(prev?.offset) ? prev.offset : 0,
+    ...(prev?.turned ? { turned: true } : {}),
+    at,
+  };
+  writeJson(statePath(ctx, 'successions'), { sessions: successions });
 }
 
 // ---------- Core admission & execution (`planAbruptRecovery` / `applyAbruptRecovery`) ----------
@@ -1583,6 +2394,9 @@ function resolveScopeSettings(opts) {
     } else if (boundScope.schedule && str(opts.schedule) && str(opts.schedule) !== boundScope.schedule) {
       armed = false;
       disarmReason = `scope "${scopeKey}" is armed for schedule "${boundScope.schedule}", not "${str(opts.schedule)}"`;
+    } else if (boundScope.authorityRepo && str(opts.authorityRepo) && path.resolve(boundScope.authorityRepo) !== path.resolve(str(opts.authorityRepo))) {
+      armed = false;
+      disarmReason = `scope "${scopeKey}" is armed for authorityRepo "${boundScope.authorityRepo}", not "${str(opts.authorityRepo)}"`;
     }
   }
 
@@ -1590,22 +2404,39 @@ function resolveScopeSettings(opts) {
   const leaseToken = str(opts.leaseToken ?? inlineScope?.leaseToken ?? cfgScope?.leaseToken);
   const schedule = str(opts.schedule ?? inlineScope?.schedule ?? cfgScope?.schedule);
   const authorityMode = opts.authorityMode ?? inlineScope?.authorityMode ?? cfgScope?.authorityMode ?? 'write-resumption';
+  const authorityRepo = str(opts.authorityRepo ?? inlineScope?.authorityRepo ?? cfgScope?.authorityRepo);
+  const selectedWorkerId = str(opts.selectedWorkerId ?? opts.selectedWorker ?? inlineScope?.selectedWorkerId ?? cfgScope?.selectedWorkerId);
 
-  return { scopeKey, sessionId, armed, disarmed, disarmReason, maxAttempts, card, leaseToken, schedule, authorityMode };
+  return { scopeKey, sessionId, armed, disarmed, disarmReason, maxAttempts, card, leaseToken, schedule, authorityMode, authorityRepo, selectedWorkerId };
+}
+
+const deliveryStateKey = (card, leaseToken, selectedWorkerId) => `${card}|${leaseToken}|${selectedWorkerId}`;
+
+function buildCheckpointSummary(cp) {
+  return {
+    path: cp.path,
+    generation: cp.generation,
+    ...(cp.nextStep ? { nextStep: cp.nextStep } : {}),
+    partialWork: cp.partialWork,
+    artifacts: cp.artifacts,
+  };
 }
 
 async function evaluateAndMaybeApply(d, opts, apply) {
   const nowMs = opts.now ?? d?.now?.() ?? Date.now();
   const stateDir = opts.stateDir ?? opts.state ?? d?.state ?? null;
   const scope = resolveScopeSettings(opts);
-  const { scopeKey, sessionId, armed, disarmed, disarmReason, maxAttempts, card, leaseToken, schedule, authorityMode } = scope;
+  const { scopeKey, sessionId, armed, disarmed, disarmReason, maxAttempts, card, leaseToken, schedule, authorityMode, authorityRepo, selectedWorkerId } = scope;
 
   const cardCheck = validateCard(card);
   const leaseCheck = validateLeaseToken(leaseToken);
+  const fromTokenCheck = validateLeaseToken(opts.fromToken, 'fromToken');
+  const currentLeaseCheck = validateLeaseToken(opts.currentLeaseToken, 'currentLeaseToken');
   const scheduleCheck = validateSchedule(schedule);
 
   const recoveryState = readAbruptRecoveryState(stateDir);
-  const prevScopeState = isRecord(recoveryState.scopes[scopeKey]) ? recoveryState.scopes[scopeKey] : { attempts: 0, records: [] };
+  const prevScopeState = isRecord(recoveryState.scopes[scopeKey]) ? recoveryState.scopes[scopeKey] : { attempts: 0, records: [], deliveries: {} };
+  const prevDeliveries = isRecord(prevScopeState.deliveries) ? prevScopeState.deliveries : {};
   const attempts = Number.isInteger(prevScopeState.attempts) ? prevScopeState.attempts : 0;
   const budget = { attempts, maxAttempts, remaining: Math.max(0, maxAttempts - attempts) };
 
@@ -1619,8 +2450,8 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     authorityMode,
     writeAuthorized: false,
     scope: scopeKey,
-    predecessor_id: sessionId || null,
-    successor_id: null,
+    predecessor_id: extra.predecessor_id ?? (sessionId || null),
+    successor_id: extra.successor_id ?? null,
     hostRelease: extra.receipt?.hostRelease ?? 'unknown',
     loss: extra.receipt?.loss ?? 'unknown',
     receiptPath: extra.receiptPath ?? null,
@@ -1632,12 +2463,14 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   // Gate 0: Validate scoped identifiers if supplied.
   if (!cardCheck.ok) return held('invalid-card', cardCheck.error);
   if (!leaseCheck.ok) return held('invalid-lease-token', leaseCheck.error);
+  if (!fromTokenCheck.ok) return held('invalid-lease-token', fromTokenCheck.error);
+  if (!currentLeaseCheck.ok) return held('invalid-lease-token', currentLeaseCheck.error);
   if (!scheduleCheck.ok) return held('invalid-schedule', scheduleCheck.error);
   if (!AUTHORITY_MODES.includes(authorityMode)) {
     return held('authority-conflict', `authorityMode must be "write-resumption" or "read-only-candidate", got "${String(authorityMode)}"`);
   }
 
-  // Gate 1: Explicitly armed, bounded scope only (unarmed stays held, zero automatic respawn).
+  // Gate 1: Explicitly armed, bounded scope only (unarmed stays held, zero automatic respawn/delivery).
   if (!armed) {
     return held(
       'unarmed',
@@ -1647,93 +2480,506 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     );
   }
 
-  if (!sessionId) {
-    return held('unknown-writer', 'no predecessor session id was supplied for recovery');
-  }
+  const localHostName = str(opts.localHost ?? d?.hostname?.() ?? os.hostname()) ?? 'local';
+  const expectedHost = str(opts.expectedHost ?? (opts.writer?.host && opts.writer.host !== 'local' ? opts.writer.host : null) ?? localHostName);
+  const hasExplicitReceipt = opts.receipt !== undefined && opts.receipt !== null;
+  const hasWriterInput = opts.writer !== undefined && opts.writer !== null;
+  const canResolveReceiptFromDesk = authorityMode === 'write-resumption' && Boolean(authorityRepo) && !hasWriterInput && !hasExplicitReceipt;
 
-  // Gate 2: Host-confirmed writer-generation & all-descendants release + loss classification.
-  let receipt;
+  // Gate 2: Local host release & loss verification (when writer/receipt is supplied or Desk repo isn't providing the receipt).
+  let receipt = null;
   let receiptPath = null;
   let diagnostics = null;
-  const expectedHost = str(opts.expectedHost ?? (opts.writer?.host && opts.writer.host !== 'local' ? opts.writer.host : null) ?? opts.localHost ?? d?.hostname?.() ?? os.hostname());
+  let effectiveSessionId = sessionId;
 
-  if (opts.receipt !== undefined && opts.receipt !== null) {
-    const verified = verifyHostReleaseReceipt(opts.receipt, {
+  if (!canResolveReceiptFromDesk) {
+    if (!effectiveSessionId) {
+      return held('unknown-writer', 'no predecessor session id was supplied for recovery');
+    }
+    if (hasExplicitReceipt && !hasWriterInput) {
+      // When authorityRepo is also given, validate receipt against fromToken after reading Desk's lease ref if leaseToken is T_C.
+      const receiptLeaseExpectation = fromTokenCheck.value ?? (authorityRepo ? undefined : leaseCheck.value);
+      const verified = verifyHostReleaseReceipt(opts.receipt, {
+        stateDir,
+        publicKeyPem: opts.publicKeyPem,
+        now: nowMs,
+        expectedKind: opts.kind ?? 'abrupt',
+        expectedSessionId: effectiveSessionId,
+        expectedHost: opts.expectedHost !== undefined ? opts.expectedHost : (opts.remote ? undefined : expectedHost),
+        expectedPid: isPositiveInt(opts.writer?.pid) ? opts.writer.pid : undefined,
+        expectedProcessStartedAt: str(opts.writer?.processStartedAt) ?? undefined,
+        expectedCard: cardCheck.value,
+        ...(receiptLeaseExpectation !== undefined ? { expectedLeaseToken: receiptLeaseExpectation } : {}),
+        expectedSchedule: scheduleCheck.value ?? undefined,
+        strictBindings: !authorityRepo,
+      });
+      if (!verified.ok) {
+        return held(verified.code, verified.error, { receiptPath: verified.receiptPath ?? null });
+      }
+      receipt = verified.receipt;
+      receiptPath = verified.receiptPath ?? null;
+    } else {
+      const inspected = await inspectHostRelease(d, {
+        sessionId: effectiveSessionId,
+        kind: opts.kind ?? 'abrupt',
+        writer: opts.writer,
+        row: opts.row,
+        historyLines: opts.historyLines,
+        heartbeat: opts.heartbeat,
+        stopSignal: opts.stopSignal,
+        explicitStop: opts.explicitStop,
+        assignment: opts.assignment,
+        remote: opts.remote,
+        host: opts.host,
+        localHost: opts.localHost,
+        card: cardCheck.value,
+        leaseToken: fromTokenCheck.value ?? leaseCheck.value,
+        schedule: scheduleCheck.value,
+        stateDir,
+        persist: apply && opts.persist !== false,
+        receiptPath: opts.receiptPath,
+        listProcesses: opts.listProcesses,
+        openBy: opts.openBy,
+        selfPid: opts.selfPid,
+        now: nowMs,
+      });
+      receipt = inspected.receipt;
+      receiptPath = inspected.receiptPath;
+      diagnostics = inspected.diagnostics;
+    }
+
+    if (receipt.hostRelease !== 'released') {
+      return held(receipt.reasonCode, receipt.reason, { receipt, receiptPath, ...(diagnostics ? { diagnostics } : {}) });
+    }
+    if (receipt.loss !== 'verified') {
+      const code = receipt.loss === 'explicit-stop'
+        ? 'explicit-stop'
+        : receipt.loss === 'stopped'
+          ? 'session-stopped'
+          : receipt.loss === 'missing-heartbeat'
+            ? 'missing-heartbeat'
+            : receipt.reasonCode || 'loss-unverified';
+      return held(code, receipt.reason, { receipt, receiptPath, ...(diagnostics ? { diagnostics } : {}) });
+    }
+  }
+
+  // ---------- WRITE-RESUMPTION PATH (binds strictly to Desk's Git lease winner) ----------
+  if (authorityMode === 'write-resumption') {
+    // Gate 3 (before Desk or alongside): Verify Desk's durable Git lease ref directly (rejects caller-asserted JSON grants!).
+    const auth = verifyDeskAuthority(opts.authority, {
+      authorityMode: 'write-resumption',
+      authorityRepo,
+      sessionId: effectiveSessionId || null,
+      card: cardCheck.value,
+      leaseToken: leaseCheck.value,
+      fromToken: fromTokenCheck.value,
+      currentLeaseToken: currentLeaseCheck.value,
+      selectedWorkerId,
+      schedule: scheduleCheck.value,
       stateDir,
       publicKeyPem: opts.publicKeyPem,
       now: nowMs,
-      expectedKind: opts.kind ?? 'abrupt',
-      expectedSessionId: sessionId,
-      expectedHost: opts.expectedHost !== undefined ? opts.expectedHost : (opts.remote ? undefined : expectedHost),
-      expectedPid: isPositiveInt(opts.writer?.pid) ? opts.writer.pid : undefined,
-      expectedProcessStartedAt: str(opts.writer?.processStartedAt) ?? undefined,
-      expectedCard: cardCheck.value,
-      expectedLeaseToken: leaseCheck.value,
-      expectedSchedule: scheduleCheck.value ?? undefined,
-      strictBindings: true,
+      git: opts.git,
     });
-    if (!verified.ok) {
-      return held(verified.code, verified.error, { receiptPath: verified.receiptPath ?? null });
+    if (!auth.ok) {
+      return held(auth.code, auth.reason, {
+        ...(receipt ? { receipt, receiptPath } : {}),
+        ...(auth.unresolvedEffects ? { unresolvedEffects: auth.unresolvedEffects } : {}),
+        ...(diagnostics ? { diagnostics } : {}),
+      });
     }
-    receipt = verified.receipt;
-    receiptPath = verified.receiptPath ?? null;
-  } else {
-    const inspected = await inspectHostRelease(d, {
-      sessionId,
-      kind: opts.kind ?? 'abrupt',
-      writer: opts.writer,
-      row: opts.row,
-      historyLines: opts.historyLines,
-      heartbeat: opts.heartbeat,
-      stopSignal: opts.stopSignal,
-      explicitStop: opts.explicitStop,
-      assignment: opts.assignment,
-      remote: opts.remote,
-      host: opts.host,
-      localHost: opts.localHost,
-      card: cardCheck.value,
-      leaseToken: leaseCheck.value,
-      schedule: scheduleCheck.value,
-      stateDir,
-      persist: apply && opts.persist !== false,
-      receiptPath: opts.receiptPath,
-      listProcesses: opts.listProcesses,
-      openBy: opts.openBy,
-      selfPid: opts.selfPid,
-      now: nowMs,
+
+    if (!effectiveSessionId) effectiveSessionId = auth.fromOwner;
+    if (!receipt) receipt = auth.receipt;
+
+    // Even when verifying directly from Desk's embedded receipt, never bypass an explicit user stop on the predecessor.
+    if (canResolveReceiptFromDesk) {
+      const predLines = Array.isArray(opts.historyLines)
+        ? opts.historyLines
+        : (typeof d?.historyPath === 'function' ? readTail(d.historyPath(effectiveSessionId)) : []);
+      const explicitWhy = hasExplicitStopEvidence({
+        row: opts.row,
+        d,
+        historySignals: classifyHistorySignals(predLines),
+        stopSignal: opts.stopSignal,
+        explicitStop: opts.explicitStop,
+        assignment: opts.assignment,
+      });
+      if (explicitWhy) {
+        return held('explicit-stop', `${explicitWhy}; preserving explicit user stop`, {
+          receipt,
+          receiptPath,
+          predecessor_id: effectiveSessionId,
+          loss: 'explicit-stop',
+          ...(diagnostics ? { diagnostics } : {}),
+        });
+      }
+    }
+
+    // Cross-check caller-supplied receipt against Desk's verified fromToken, fromOwner, and fromHost.
+    if (hasExplicitReceipt) {
+      const boundCheck = verifyHostReleaseReceipt(opts.receipt, {
+        stateDir,
+        publicKeyPem: opts.publicKeyPem,
+        now: nowMs,
+        expectedKind: 'abrupt',
+        expectedSessionId: auth.fromOwner,
+        expectedHost: auth.fromHost,
+        expectedCard: auth.card,
+        expectedLeaseToken: auth.fromToken,
+        expectedSchedule: scheduleCheck.value ?? undefined,
+        strictBindings: true,
+        requireAdmissible: true,
+      });
+      if (!boundCheck.ok) {
+        return held(boundCheck.code, boundCheck.error, { receipt, receiptPath, predecessor_id: effectiveSessionId, ...(diagnostics ? { diagnostics } : {}) });
+      }
+    } else if (hasWriterInput && (receipt.sessionId !== auth.fromOwner || receipt.host !== auth.fromHost)) {
+      return held(
+        'receipt-mismatch',
+        `local host release for ${receipt.sessionId} on ${receipt.host} does not match Desk lease predecessor ${auth.fromOwner} on ${auth.fromHost}`,
+        { receipt, receiptPath, predecessor_id: effectiveSessionId, ...(diagnostics ? { diagnostics } : {}) },
+      );
+    }
+
+    // Gate 4: Complete durable checkpoint (nextStep is optional; partialWork + SHA-256 artifacts verified).
+    const cp = verifyDurableCheckpoint(opts.checkpoint, { sessionId: effectiveSessionId, verifyFiles: opts.verifyCheckpointFiles !== false });
+    if (!cp.ok) {
+      return held(cp.code, cp.reason, { receipt, receiptPath, predecessor_id: effectiveSessionId, ...(diagnostics ? { diagnostics } : {}) });
+    }
+
+    // Gate 5: Verify optional caller-supplied effects do not contradict Desk's verified fenced reconciledEffects.
+    if (opts.effects !== undefined) {
+      const callerFx = verifyEffectsReconciled(opts.effects, { requireFenced: true });
+      if (!callerFx.ok) {
+        return held(callerFx.code, callerFx.reason, {
+          receipt,
+          receiptPath,
+          predecessor_id: effectiveSessionId,
+          unresolvedEffects: callerFx.unresolved,
+          ...(diagnostics ? { diagnostics } : {}),
+        });
+      }
+      if (!outcomesMatchExactly(callerFx.outcomes, auth.destinationOutcomes)) {
+        return held(
+          'unresolved-effects',
+          'caller-supplied effects disagree with Desk\'s verified fenced reconciledEffects on the Git lease ref',
+          { receipt, receiptPath, predecessor_id: effectiveSessionId, ...(diagnostics ? { diagnostics } : {}) },
+        );
+      }
+    }
+
+    const destinationOutcomes = auth.destinationOutcomes;
+    const effectsSummary = { count: destinationOutcomes.length, reconciled: true, outcomes: destinationOutcomes };
+
+    // Gate 6: Bind ONLY to the actual current Desk-selected live non-read-only worker (`claim.owner`).
+    const workerCheck = await verifySelectedWorker(d, {
+      selectedOwner: auth.selectedOwner,
+      selectedHost: auth.selectedHost,
+      localHostName,
+      predecessorId: effectiveSessionId,
+      listed: opts.listed,
     });
-    receipt = inspected.receipt;
-    receiptPath = inspected.receiptPath;
-    diagnostics = inspected.diagnostics;
+    if (!workerCheck.ok) {
+      return held(workerCheck.code, workerCheck.reason, {
+        receipt,
+        receiptPath,
+        predecessor_id: effectiveSessionId,
+        card: auth.card,
+        leaseToken: auth.leaseToken,
+        fromToken: auth.fromToken,
+        recoveryToken: auth.recoveryToken,
+        effects: effectsSummary,
+        destinationOutcomes,
+        ...(diagnostics ? { diagnostics } : {}),
+      });
+    }
+
+    const { row: selectedRow, meta: selectedMeta, selectedWorker } = workerCheck;
+    const outstandingEvent = isRecord(opts.outstandingEvent) ? opts.outstandingEvent : cp.outstandingEvent;
+    const cutover = {
+      from: effectiveSessionId,
+      to: selectedWorker.id,
+      confirmedAt: auth.claimedAt,
+      ...(scheduleCheck.value ? { schedule: scheduleCheck.value } : {}),
+    };
+    const dKey = deliveryStateKey(auth.card, auth.leaseToken, selectedWorker.id);
+    const prevDelivery = isRecord(prevDeliveries[dKey]) ? prevDeliveries[dKey] : null;
+
+    const writeResult = (over) => ({
+      authorityMode: 'write-resumption',
+      writeAuthorized: true,
+      scope: scopeKey,
+      card: auth.card,
+      leaseToken: auth.leaseToken,
+      fromToken: auth.fromToken,
+      recoveryToken: auth.recoveryToken,
+      predecessor_id: effectiveSessionId,
+      successor_id: selectedWorker.id,
+      selectedWorker,
+      name: selectedWorker.name,
+      hostRelease: receipt.hostRelease,
+      loss: receipt.loss,
+      receiptPath,
+      receipt,
+      budget,
+      checkpoint: buildCheckpointSummary(cp),
+      effects: effectsSummary,
+      destinationOutcomes,
+      authority: auth.authority,
+      cutover,
+      outstandingEvent: outstandingEvent ? buildOutstandingEventOutcome(outstandingEvent, effectiveSessionId, cutover, true) : null,
+      ...(diagnostics ? { diagnostics } : {}),
+      ...over,
+    });
+
+    // Gate 7: Check persisted delivery / uncertain-delivery state BEFORE budget or sending (zero duplicates!).
+    if (prevDelivery?.outcome === 'delivered') {
+      return writeResult({
+        ok: true,
+        admitted: true,
+        applied: false,
+        alreadyRecovered: true,
+        decision: 'already-delivered',
+        code: 'already-delivered',
+        why: `verified continuation for ${auth.card} (${auth.leaseToken.slice(0, 12)}) was already delivered to Desk-selected worker ${selectedWorker.id.slice(0, 8)}`,
+        deliveryState: 'accepted',
+      });
+    }
+
+    if (prevDelivery?.outcome === 'uncertain') {
+      const observed = hasObservedContinuation(d, selectedWorker.id, prevDelivery);
+      if (observed) {
+        if (apply && stateDir) {
+          const reconciledAt = new Date(nowMs).toISOString();
+          const nextRecords = [...(Array.isArray(prevScopeState.records) ? prevScopeState.records : []), {
+            at: reconciledAt,
+            predecessorId: effectiveSessionId,
+            successorId: selectedWorker.id,
+            selectedWorkerId: selectedWorker.id,
+            outcome: 'reconciled-delivered',
+            deliveryState: 'accepted',
+            authorityMode: 'write-resumption',
+            writeAuthorized: true,
+            card: auth.card,
+            leaseToken: auth.leaseToken,
+            fromToken: auth.fromToken,
+          }].slice(-25);
+          recoveryState.scopes[scopeKey] = {
+            ...prevScopeState,
+            attempts,
+            maxAttempts,
+            deliveries: { ...prevDeliveries, [dKey]: { ...prevDelivery, outcome: 'delivered', deliveryState: 'accepted', reconciledAt } },
+            records: nextRecords,
+          };
+          writeAbruptRecoveryState(stateDir, recoveryState);
+          recordRecoveryLineage(d, stateDir, effectiveSessionId, selectedWorker.id);
+        }
+        return writeResult({
+          ok: true,
+          admitted: true,
+          applied: false,
+          alreadyRecovered: true,
+          decision: 'already-delivered',
+          code: 'already-delivered',
+          why: `prior uncertain continuation for ${auth.card} (${auth.leaseToken.slice(0, 12)}) was observed in ${selectedWorker.id.slice(0, 8)}'s local history`,
+          deliveryState: 'accepted',
+        });
+      }
+      return writeResult({
+        ok: false,
+        admitted: true,
+        applied: false,
+        alreadyRecovered: false,
+        decision: 'held',
+        code: 'delivery-uncertain',
+        why: `prior continuation delivery to ${selectedWorker.id.slice(0, 8)} at ${prevDelivery.sentAt} was unconfirmed and has not appeared in its local history; holding to prevent duplicate work`,
+        deliveryState: 'unknown',
+      });
+    }
+
+    // Gate 8: Persisted bounded recovery budget.
+    if (attempts >= maxAttempts) {
+      return held(
+        'budget-exhausted',
+        `recovery budget exhausted (${attempts}/${maxAttempts} attempt(s) used for scope "${scopeKey}")`,
+        {
+          receipt,
+          receiptPath,
+          predecessor_id: effectiveSessionId,
+          successor_id: selectedWorker.id,
+          selectedWorker,
+          card: auth.card,
+          leaseToken: auth.leaseToken,
+          fromToken: auth.fromToken,
+          recoveryToken: auth.recoveryToken,
+          effects: effectsSummary,
+          destinationOutcomes,
+          ...(diagnostics ? { diagnostics } : {}),
+        },
+      );
+    }
+
+    // Plan mode: strictly read-only (0 sends, 0 spawns, 0 file writes).
+    if (!apply) {
+      return writeResult({
+        ok: true,
+        admitted: true,
+        applied: false,
+        alreadyRecovered: false,
+        decision: 'planned',
+        code: 'admitted',
+        why: `all gates clear to deliver verified continuation to Desk-selected worker ${selectedWorker.id.slice(0, 8)}`,
+      });
+    }
+
+    // Apply mode: deliver verified continuation DIRECTLY to Desk's live non-read-only selected worker (`claim.owner`).
+    // NEVER calls `createSession` and NEVER calls `set_session_mode` or alters permissions.
+    const oldRow = opts.row ?? (Array.isArray(opts.listed) ? opts.listed.find((r) => rowMatchesId(r, effectiveSessionId)) : null) ?? null;
+    const oldName = str(opts.name) ?? str(oldRow?.name) ?? effectiveSessionId;
+    const where = selectedRow.branch
+      ? `branch ${selectedRow.branch}${selectedRow.projectRepo ? ` (${selectedRow.projectRepo})` : ''}`
+      : (selectedMeta.branch ? `branch ${selectedMeta.branch}${selectedMeta.projectRepo ? ` (${selectedMeta.projectRepo})` : ''}` : null);
+    const deliveryProbe = `shepherd-recovery:${auth.card}:${auth.leaseToken.slice(0, 12)}:${selectedWorker.id.slice(0, 8)}`;
+    const prompt = abruptRecoveryPrompt({
+      predecessorId: effectiveSessionId,
+      selectedWorkerId: selectedWorker.id,
+      name: oldName,
+      nextName: selectedWorker.name ?? selectedWorker.id,
+      card: auth.card,
+      leaseToken: auth.leaseToken,
+      fromToken: auth.fromToken,
+      checkpoint: cp,
+      destinationOutcomes,
+      authorityMode: 'write-resumption',
+      outstandingEvent,
+      cutover,
+      where,
+      deliveryProbe,
+    });
+    const messageDigest = sha256Hex(prompt);
+    const deliveryMode = opts.deliveryMode === 'enqueue' ? 'enqueue' : 'immediate';
+    const sentAtMs = nowMs;
+    const sentAt = new Date(sentAtMs).toISOString();
+
+    const sent = await deliverContinuation(d, selectedWorker.id, prompt, deliveryMode, {
+      deliver: opts.deliver,
+      waitMs: opts.sendWaitMs,
+    });
+
+    const nextAttempts = attempts + 1;
+    const updatedBudget = { attempts: nextAttempts, maxAttempts, remaining: Math.max(0, maxAttempts - nextAttempts) };
+    const persistDelivery = (outcome, extraEntry = {}, extraRecord = {}) => {
+      const deliveryEntry = {
+        card: auth.card,
+        leaseToken: auth.leaseToken,
+        fromToken: auth.fromToken,
+        predecessorId: effectiveSessionId,
+        selectedWorkerId: selectedWorker.id,
+        outcome,
+        deliveryState: sent.deliveryState,
+        sentAt,
+        sentAtMs,
+        messageDigest,
+        probe: deliveryProbe,
+        ...extraEntry,
+      };
+      const nextRecords = [...(Array.isArray(prevScopeState.records) ? prevScopeState.records : []), {
+        at: sentAt,
+        predecessorId: effectiveSessionId,
+        successorId: selectedWorker.id,
+        selectedWorkerId: selectedWorker.id,
+        outcome,
+        deliveryState: sent.deliveryState,
+        authorityMode: 'write-resumption',
+        writeAuthorized: true,
+        receiptPath,
+        card: auth.card,
+        leaseToken: auth.leaseToken,
+        fromToken: auth.fromToken,
+        ...extraRecord,
+      }].slice(-25);
+      recoveryState.scopes[scopeKey] = {
+        attempts: nextAttempts,
+        maxAttempts,
+        lastAttemptAt: sentAt,
+        deliveries: { ...prevDeliveries, [dKey]: deliveryEntry },
+        records: nextRecords,
+      };
+      writeAbruptRecoveryState(stateDir, recoveryState);
+    };
+
+    if (sent.deliveryState === 'accepted') {
+      recordRecoveryLineage(d, stateDir, effectiveSessionId, selectedWorker.id);
+      persistDelivery(
+        'delivered',
+        sent.messageId ? { messageId: sent.messageId } : {},
+        { hostRelease: receipt.hostRelease, loss: receipt.loss, checkpointGeneration: cp.generation },
+      );
+      return writeResult({
+        ok: true,
+        admitted: true,
+        applied: true,
+        alreadyRecovered: false,
+        decision: 'recovered',
+        code: 'recovered',
+        why: `delivered verified continuation to Desk-selected worker "${selectedWorker.name ?? selectedWorker.id}" (${selectedWorker.id.slice(0, 8)})`,
+        deliveryState: 'accepted',
+        ...(sent.messageId ? { messageId: sent.messageId } : {}),
+        budget: updatedBudget,
+      });
+    }
+
+    if (sent.deliveryState === 'unknown') {
+      persistDelivery('uncertain', { error: sent.error }, { error: sent.error });
+      return writeResult({
+        ok: false,
+        admitted: true,
+        applied: false,
+        alreadyRecovered: false,
+        decision: 'held',
+        code: 'delivery-uncertain',
+        why: sent.error || `continuation delivery to ${selectedWorker.id.slice(0, 8)} is unconfirmed; holding without duplicate send`,
+        deliveryState: 'unknown',
+        budget: updatedBudget,
+        error: sent.error,
+      });
+    }
+
+    // Definite pre-dispatch refusal (`deliveryState === 'not_sent'`).
+    persistDelivery('failed', { error: sent.error }, { error: sent.error });
+    return writeResult({
+      ok: false,
+      admitted: true,
+      applied: false,
+      alreadyRecovered: false,
+      decision: 'held',
+      code: 'delivery-failed',
+      why: sent.error || `continuation delivery to ${selectedWorker.id.slice(0, 8)} was refused before dispatch`,
+      deliveryState: 'not_sent',
+      budget: updatedBudget,
+      error: sent.error,
+    });
   }
 
-  if (receipt.hostRelease !== 'released') {
-    return held(receipt.reasonCode, receipt.reason, { receipt, receiptPath, ...(diagnostics ? { diagnostics } : {}) });
-  }
-  if (receipt.loss !== 'verified') {
-    const code = receipt.loss === 'explicit-stop'
-      ? 'explicit-stop'
-      : receipt.loss === 'stopped'
-        ? 'session-stopped'
-        : receipt.loss === 'missing-heartbeat'
-          ? 'missing-heartbeat'
-          : receipt.reasonCode || 'loss-unverified';
-    return held(code, receipt.reason, { receipt, receiptPath, ...(diagnostics ? { diagnostics } : {}) });
-  }
-
-  // Gate 3: Complete durable checkpoint (partial work + next concrete step).
-  const cp = verifyDurableCheckpoint(opts.checkpoint, { sessionId, verifyFiles: opts.verifyCheckpointFiles !== false });
+  // ---------- READ-ONLY CANDIDATE PATH (strictly read-only, never promoted) ----------
+  const cp = verifyDurableCheckpoint(opts.checkpoint, { sessionId: effectiveSessionId, verifyFiles: opts.verifyCheckpointFiles !== false });
   if (!cp.ok) {
     return held(cp.code, cp.reason, { receipt, receiptPath, ...(diagnostics ? { diagnostics } : {}) });
   }
 
-  // Gate 4: Reconciled external effects (every recorded effect absent or applied with ref).
   const fx = verifyEffectsReconciled(opts.effects !== undefined ? opts.effects : cp.effects);
   if (!fx.ok) {
     return held(fx.code, fx.reason, { receipt, receiptPath, unresolvedEffects: fx.unresolved, ...(diagnostics ? { diagnostics } : {}) });
   }
+  const destinationOutcomes = fx.outcomes;
+  const effectsSummary = { count: fx.count, reconciled: true, outcomes: destinationOutcomes };
 
-  // Check for an already-live successor of `sessionId` (idempotency before spending budget or spawning duplicates).
+  const roAuth = verifyDeskAuthority(opts.authority, { authorityMode: 'read-only-candidate', now: nowMs });
+  if (!roAuth.ok) {
+    return held(roAuth.code, roAuth.reason, { receipt, receiptPath, ...(diagnostics ? { diagnostics } : {}) });
+  }
+
   let liveRows = opts.listed ?? null;
   if (!liveRows && apply && typeof d?.exchange === 'function') {
     try { liveRows = await rows(d); } catch { liveRows = null; }
@@ -1743,31 +2989,13 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   if (liveRows) {
     const liveIds = liveRows.map((r) => r.id);
     const successions = allSuccessions(d, liveIds, { write: false });
-    existingSuccessorId = liveSuccessorOf(sessionId, liveIds, successions);
+    existingSuccessorId = liveSuccessorOf(effectiveSessionId, liveIds, successions);
     if (existingSuccessorId) existingSuccessorRow = liveRows.find((r) => r.id === existingSuccessorId) ?? null;
-  }
-
-  // Gate 5: Desk exclusive lease-transfer authority prerequisite.
-  const auth = verifyDeskAuthority(opts.authority, {
-    authorityMode,
-    sessionId,
-    scope: scopeKey,
-    card: cardCheck.value,
-    leaseToken: leaseCheck.value,
-    existingSuccessorId,
-    now: nowMs,
-  });
-  if (!auth.ok) {
-    return held(auth.code, auth.reason, { receipt, receiptPath, ...(diagnostics ? { diagnostics } : {}) });
   }
 
   const outstandingEvent = isRecord(opts.outstandingEvent) ? opts.outstandingEvent : cp.outstandingEvent;
 
-  // Idempotent return when a live successor for this predecessor already exists.
   if (existingSuccessorId) {
-    const cutover = auth.writeAuthorized
-      ? { from: sessionId, to: existingSuccessorId, confirmedAt: auth.authority.confirmedAt, ...(scheduleCheck.value ? { schedule: scheduleCheck.value } : {}) }
-      : null;
     return {
       ok: true,
       admitted: true,
@@ -1775,11 +3003,11 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       alreadyRecovered: true,
       decision: 'already-recovered',
       code: 'already-recovered',
-      why: `live successor ${existingSuccessorId.slice(0, 8)} already exists for ${sessionId.slice(0, 8)}`,
-      authorityMode,
-      writeAuthorized: auth.writeAuthorized,
+      why: `live read-only candidate ${existingSuccessorId.slice(0, 8)} already exists for ${effectiveSessionId.slice(0, 8)}`,
+      authorityMode: 'read-only-candidate',
+      writeAuthorized: false,
       scope: scopeKey,
-      predecessor_id: sessionId,
+      predecessor_id: effectiveSessionId,
       successor_id: existingSuccessorId,
       name: existingSuccessorRow?.name ?? null,
       hostRelease: receipt.hostRelease,
@@ -1787,15 +3015,15 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       receiptPath,
       receipt,
       budget,
-      checkpoint: { path: cp.path, generation: cp.generation, nextStep: cp.nextStep, partialWork: cp.partialWork },
-      effects: { count: fx.count, reconciled: true },
-      cutover,
-      outstandingEvent: outstandingEvent ? buildOutstandingEventOutcome(outstandingEvent, sessionId, cutover, auth.writeAuthorized) : null,
+      checkpoint: buildCheckpointSummary(cp),
+      effects: effectsSummary,
+      destinationOutcomes,
+      cutover: null,
+      outstandingEvent: outstandingEvent ? buildOutstandingEventOutcome(outstandingEvent, effectiveSessionId, null, false) : null,
       ...(diagnostics ? { diagnostics } : {}),
     };
   }
 
-  // Gate 6: Persisted bounded recovery budget.
   if (attempts >= maxAttempts) {
     return held(
       'budget-exhausted',
@@ -1804,7 +3032,6 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     );
   }
 
-  // Plan mode: read-only, zero spawns, zero budget writes.
   if (!apply) {
     return {
       ok: true,
@@ -1813,46 +3040,43 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       alreadyRecovered: false,
       decision: 'planned',
       code: 'admitted',
-      why: auth.writeAuthorized
-        ? `all gates clear for write-resumption recovery of ${sessionId.slice(0, 8)}`
-        : `all host gates clear for read-only-candidate launch of ${sessionId.slice(0, 8)} (write resumption remains held without Desk authority)`,
-      authorityMode,
-      writeAuthorized: auth.writeAuthorized,
+      why: `all host gates clear for read-only-candidate launch of ${effectiveSessionId.slice(0, 8)} (write resumption remains held without Desk authority)`,
+      authorityMode: 'read-only-candidate',
+      writeAuthorized: false,
       scope: scopeKey,
-      predecessor_id: sessionId,
+      predecessor_id: effectiveSessionId,
       successor_id: null,
       hostRelease: receipt.hostRelease,
       loss: receipt.loss,
       receiptPath,
       receipt,
       budget,
-      checkpoint: { path: cp.path, generation: cp.generation, nextStep: cp.nextStep, partialWork: cp.partialWork },
-      effects: { count: fx.count, reconciled: true },
+      checkpoint: buildCheckpointSummary(cp),
+      effects: effectsSummary,
+      destinationOutcomes,
       cutover: null,
       outstandingEvent: outstandingEvent ? { preserved: true, delivered: false } : null,
       ...(diagnostics ? { diagnostics } : {}),
     };
   }
 
-  // Apply mode: create fresh `Succeeds: <B>` successor C solely from durable state (zero caller hints).
-  const targetRow = opts.row ?? liveRows?.find((r) => rowMatchesId(r, sessionId)) ?? null;
-  const meta = await predecessorMeta(d, sessionId, targetRow);
-  const oldName = str(opts.name) ?? meta.name ?? sessionId;
+  const targetRow = opts.row ?? liveRows?.find((r) => rowMatchesId(r, effectiveSessionId)) ?? null;
+  const meta = await predecessorMeta(d, effectiveSessionId, targetRow);
+  const oldName = str(opts.name) ?? meta.name ?? effectiveSessionId;
   const nextName = nextSessionName(oldName);
   const where = meta.branch ? `branch ${meta.branch}${meta.projectRepo ? ` (${meta.projectRepo})` : ''}` : null;
   const prompt = abruptRecoveryPrompt({
-    predecessorId: sessionId,
+    predecessorId: effectiveSessionId,
     name: oldName,
     nextName,
     checkpoint: cp,
-    authorityMode,
+    destinationOutcomes,
+    authorityMode: 'read-only-candidate',
     outstandingEvent,
     where,
   });
 
   const isChat = meta.sessionType === 'general_chat' || !meta.projectId;
-  const permissionMode = auth.writeAuthorized ? (meta.permissionMode || 'allow-all') : 'manual';
-  const kickoffMode = auth.writeAuthorized ? (meta.mode || 'autopilot') : 'plan';
   const createArgs = {
     ...(isChat ? { session_kind: 'chat' } : {
       project_id: meta.projectId,
@@ -1864,12 +3088,12 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     allow_blocked_model: Boolean(meta.model),
     kickoff: {
       prompt,
-      mode: kickoffMode,
+      mode: 'plan',
       ...(meta.model ? { model: meta.model } : {}),
       ...(meta.agent ? { agent: meta.agent } : {}),
       ...(meta.reasoningEffort ? { reasoning_effort: meta.reasoningEffort } : {}),
       ...(meta.contextTier ? { context_tier: meta.contextTier } : {}),
-      permission_mode: permissionMode,
+      permission_mode: 'manual',
     },
   };
 
@@ -1886,19 +3110,24 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   const attemptAt = new Date(nowMs).toISOString();
 
   if (!created?.ok || !created?.session_id) {
-    // Persisting failed launch attempt prevents infinite crash-loop retries.
     const nextRecords = [...(Array.isArray(prevScopeState.records) ? prevScopeState.records : []), {
       at: attemptAt,
-      predecessorId: sessionId,
+      predecessorId: effectiveSessionId,
       successorId: created?.session_id ?? null,
       outcome: 'failed',
-      error: created?.error ?? 'could not create successor session',
-      authorityMode,
+      error: created?.error ?? 'could not create read-only candidate session',
+      authorityMode: 'read-only-candidate',
       receiptPath,
       ...(cardCheck.value ? { card: cardCheck.value } : {}),
       ...(leaseCheck.value ? { leaseToken: leaseCheck.value } : {}),
     }].slice(-25);
-    recoveryState.scopes[scopeKey] = { attempts: nextAttempts, maxAttempts, lastAttemptAt: attemptAt, records: nextRecords };
+    recoveryState.scopes[scopeKey] = {
+      attempts: nextAttempts,
+      maxAttempts,
+      lastAttemptAt: attemptAt,
+      deliveries: prevDeliveries,
+      records: nextRecords,
+    };
     writeAbruptRecoveryState(stateDir, recoveryState);
     return {
       ok: false,
@@ -1907,31 +3136,31 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       alreadyRecovered: false,
       decision: 'failed',
       code: 'spawn-failed',
-      why: created?.error || 'could not create successor session',
-      authorityMode,
-      writeAuthorized: auth.writeAuthorized,
+      why: created?.error || 'could not create read-only candidate session',
+      authorityMode: 'read-only-candidate',
+      writeAuthorized: false,
       scope: scopeKey,
-      predecessor_id: sessionId,
+      predecessor_id: effectiveSessionId,
       successor_id: created?.session_id ?? null,
       hostRelease: receipt.hostRelease,
       loss: receipt.loss,
       receiptPath,
       receipt,
       budget: updatedBudget,
-      error: created?.error || 'could not create successor session',
+      error: created?.error || 'could not create read-only candidate session',
     };
   }
 
   const successorId = created.session_id;
-  recordRecoveryLineage(d, sessionId, successorId);
+  recordRecoveryLineage(d, stateDir, effectiveSessionId, successorId);
 
   const nextRecords = [...(Array.isArray(prevScopeState.records) ? prevScopeState.records : []), {
     at: attemptAt,
-    predecessorId: sessionId,
+    predecessorId: effectiveSessionId,
     successorId,
     outcome: 'recovered',
-    authorityMode,
-    writeAuthorized: auth.writeAuthorized,
+    authorityMode: 'read-only-candidate',
+    writeAuthorized: false,
     hostRelease: receipt.hostRelease,
     loss: receipt.loss,
     receiptPath,
@@ -1939,12 +3168,14 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     ...(cardCheck.value ? { card: cardCheck.value } : {}),
     ...(leaseCheck.value ? { leaseToken: leaseCheck.value } : {}),
   }].slice(-25);
-  recoveryState.scopes[scopeKey] = { attempts: nextAttempts, maxAttempts, lastAttemptAt: attemptAt, records: nextRecords };
+  recoveryState.scopes[scopeKey] = {
+    attempts: nextAttempts,
+    maxAttempts,
+    lastAttemptAt: attemptAt,
+    deliveries: prevDeliveries,
+    records: nextRecords,
+  };
   writeAbruptRecoveryState(stateDir, recoveryState);
-
-  const cutover = auth.writeAuthorized
-    ? { from: sessionId, to: successorId, confirmedAt: auth.authority.confirmedAt, ...(scheduleCheck.value ? { schedule: scheduleCheck.value } : {}) }
-    : null;
 
   return {
     ok: true,
@@ -1953,13 +3184,11 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     alreadyRecovered: false,
     decision: 'recovered',
     code: 'recovered',
-    why: auth.writeAuthorized
-      ? `launched fresh successor "${nextName}" (${successorId.slice(0, 8)}) with write-resumption authority`
-      : `launched read-only candidate "${nextName}" (${successorId.slice(0, 8)}); writes remain held until Desk grants authority`,
-    authorityMode,
-    writeAuthorized: auth.writeAuthorized,
+    why: `launched read-only candidate "${nextName}" (${successorId.slice(0, 8)}); writes remain held until Desk grants authority`,
+    authorityMode: 'read-only-candidate',
+    writeAuthorized: false,
     scope: scopeKey,
-    predecessor_id: sessionId,
+    predecessor_id: effectiveSessionId,
     successor_id: successorId,
     name: nextName,
     hostRelease: receipt.hostRelease,
@@ -1967,10 +3196,11 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     receiptPath,
     receipt,
     budget: updatedBudget,
-    checkpoint: { path: cp.path, generation: cp.generation, nextStep: cp.nextStep, partialWork: cp.partialWork },
-    effects: { count: fx.count, reconciled: true },
-    cutover,
-    outstandingEvent: outstandingEvent ? buildOutstandingEventOutcome(outstandingEvent, sessionId, cutover, auth.writeAuthorized) : null,
+    checkpoint: buildCheckpointSummary(cp),
+    effects: effectsSummary,
+    destinationOutcomes,
+    cutover: null,
+    outstandingEvent: outstandingEvent ? buildOutstandingEventOutcome(outstandingEvent, effectiveSessionId, null, false) : null,
     ...(diagnostics ? { diagnostics } : {}),
   };
 }
@@ -2016,15 +3246,25 @@ export function renderAbruptRecovery(result) {
     return `${result.sessionId}  kind=${result.kind}  hostRelease=${result.hostRelease}  loss=${result.loss}  code=${result.reasonCode}${result.receiptPath ? `  receipt=${result.receiptPath}` : ''}  (${result.reason})`;
   }
   if (result.decision === 'held') {
-    return `held (${result.code}): ${result.why} [hostRelease=${result.hostRelease}, loss=${result.loss}]`;
+    const del = result.deliveryState ? `, deliveryState=${result.deliveryState}` : '';
+    return `held (${result.code}): ${result.why} [hostRelease=${result.hostRelease}, loss=${result.loss}${del}]`;
+  }
+  if (result.decision === 'already-delivered') {
+    return `already delivered ${result.predecessor_id} -> ${result.successor_id} (${result.authorityMode}${result.leaseToken ? `, leaseToken=${result.leaseToken.slice(0, 12)}` : ''})`;
   }
   if (result.decision === 'planned') {
+    if (result.selectedWorker?.id) {
+      return `would deliver continuation ${result.predecessor_id} -> ${result.selectedWorker.id} (${result.authorityMode}, leaseToken=${result.leaseToken?.slice(0, 12) ?? 'none'}, outcomes=${result.destinationOutcomes?.length ?? 0}): ${result.why}`;
+    }
     return `would recover ${result.predecessor_id} (${result.authorityMode}): ${result.why}`;
   }
   if (result.decision === 'already-recovered') {
     return `already recovered ${result.predecessor_id} -> ${result.successor_id} (${result.authorityMode})`;
   }
   if (result.decision === 'recovered') {
+    if (result.selectedWorker?.id) {
+      return `delivered continuation ${result.predecessor_id} -> ${result.successor_id} (${result.authorityMode}, leaseToken=${result.leaseToken?.slice(0, 12) ?? 'none'}, outcomes=${result.destinationOutcomes?.length ?? 0}): ${result.why}`;
+    }
     return `recovered ${result.predecessor_id} -> ${result.successor_id} (${result.authorityMode}): ${result.why}`;
   }
   return `failed (${result.code ?? 'error'}): ${result.why ?? result.error ?? 'unknown error'}`;
