@@ -6,8 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { archiveRow, statePath } from '../src/store.mjs';
-import { COORDINATOR_RECENT_MS, FINISHED_IDLE_MS, PRESSURE_MAIN_MS, HANDOFF_QUIET_MS, IDLE_LANDED_MS, IDLE_LANDED_PER_PASS, census, childrenNote, drainTargets, retireConfig, retireSessions, watchRetire } from '../src/retire.mjs';
-import { fakeApp, iso, NOW, row, sessionHistory, sparseHistory, testDeps, working } from './fake-sidebar.mjs';
+import { COORDINATOR_RECENT_MS, FINISHED_IDLE_MS, PRESSURE_MAIN_MS, HANDOFF_QUIET_MS, IDLE_LANDED_MS, IDLE_LANDED_PER_PASS, census, childrenNote, clearAutomationSupersession, drainTargets, readAutomationSupersessions, retireConfig, retireSessions, retireSupersessionsFile, supersedeAutomation, watchRetire } from '../src/retire.mjs';
+import { fakeApp, iso, NOW, row, sessionHistory, sparseHistory, testDeps, working, writeHistory } from './fake-sidebar.mjs';
 
 const P = 'aaaaaaaa-0000-4000-8000-000000000001';
 const S = 'bbbbbbbb-0000-4000-8000-000000000002';
@@ -459,4 +459,210 @@ test('retire retires an oversize handed-off drain target while protecting its li
   assert.deepEqual(app.archived, ['w-aaaa']);
   fs.rmSync(home, { recursive: true, force: true });
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------- issue #1015: handed-off automation guard, explicit supersession, and intentional stop preservation ----------
+
+const RIVAL = '99999999-0000-4000-8000-000000000009';
+
+test('handed-off predecessor carrying an ongoing automation is held even after successor turns (with or without successor automation) and never triggers land or orphan notes', async (t) => {
+  const home = tmp('retire-auto-hold-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  handedOff(home);
+  let landedChecked = 0;
+  for (const heirAuto of [false, true]) {
+    const app = fakeApp();
+    const d = {
+      ...testDeps(home, { app }),
+      checkLanded: async () => { landedChecked += 1; return { outcome: 'clean' }; },
+    };
+    const listed = [
+      row(P, { name: 'Automated parent', ...quiet, automation: true }),
+      row(S, { ...working, name: 'Turned successor', ...(heirAuto ? { automation: true } : {}) }),
+      row(CHILD, { ...quiet, name: 'Automated child', coordinatingCreatorSessionId: P, automation: true }),
+    ];
+    const out = await retireSessions(listed, d, { apply: true, idleLanded: true });
+    assert.deepEqual(out.map((e) => [e.what, e.id, e.reason, e.done]), [['hold', P, 'automation', false]], `heirAuto=${heirAuto}`);
+    assert.match(out[0].why, /ongoing automation/);
+    assert.match(out[0].why, new RegExp(`shepherd retire supersede ${P} --to ${S}`));
+    assert.deepEqual(app.archived, [], `nothing archived when heirAuto=${heirAuto}`);
+    assert.deepEqual(app.sent, [], `no orphan notes sent when heirAuto=${heirAuto}`);
+  }
+  assert.equal(landedChecked, 0, 'held automated predecessor must not run landedGate');
+});
+
+test('explicit automation supersession bound to (predecessor, successor, why) plans cleanly, archives on apply, consumes state, and notes active child automations', async (t) => {
+  const home = tmp('retire-auto-sup-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  handedOff(home);
+  const app = fakeApp();
+  const d = testDeps(home, { app });
+
+  const recorded = supersedeAutomation(d, { predecessor: P, successor: S, why: 'moved hourly schedule to successor' });
+  assert.deepEqual(recorded, { predecessor: P, successor: S, why: 'moved hourly schedule to successor', at: new Date(NOW).toISOString() });
+  assert.deepEqual(readAutomationSupersessions(d), { [P]: recorded });
+  assert.equal(fs.existsSync(retireSupersessionsFile(d)), true);
+
+  const listed = [
+    row(P, { name: 'Automated parent', ...quiet, automation: true }),
+    row(S, { ...working, name: 'New owner' }),
+    row(CHILD, { ...quiet, name: 'Scheduled lane', coordinatingCreatorSessionId: P, automation: true }),
+  ];
+
+  // Plan shows the supersession rationale and leaves state untouched.
+  const planned = await retireSessions(listed, d, { apply: false });
+  assert.deepEqual(planned.map((e) => [e.what, e.id, e.reason, e.done]), [['archive', P, 'handed-off', false]]);
+  assert.match(planned[0].why, /automation superseded \(moved hourly schedule to successor\)/);
+  assert.doesNotMatch(planned[0].why, /its automation was removed with it/);
+  assert.deepEqual(app.archived, []);
+  assert.deepEqual(readAutomationSupersessions(d), { [P]: recorded }, 'plan never consumes supersession');
+
+  // Apply archives the predecessor, consumes the supersession, logs why, and notes the child's active automation.
+  const applied = await retireSessions(listed, d, { apply: true });
+  assert.deepEqual(applied.map((e) => [e.what, e.id, e.reason, e.done]), [['archive', P, 'handed-off', true]]);
+  assert.deepEqual(app.archived, ['w-aaaa']);
+  assert.deepEqual(readAutomationSupersessions(d), {}, 'supersession consumed on successful archive');
+  const log = fs.readFileSync(path.join(d.state, 'retire-log.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.match(log[0].note, /automation superseded \(moved hourly schedule to successor\)/);
+  assert.equal(app.sent.length, 1);
+  assert.equal(app.sent[0].id, S);
+  assert.match(app.sent[0].text, /"Scheduled lane" \(cccccccc-0000-4000-8000-000000000003, still has an active automation\)/);
+});
+
+test('in-memory superseded option works without disk state, and clearing automation retires normally without supersession', async (t) => {
+  const home = tmp('retire-auto-mem-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  handedOff(home);
+  const app = fakeApp();
+  const d = testDeps(home, { app });
+  const listed = [row(P, { name: 'Automated parent', ...quiet, automation: true }), row(S, { ...working, name: 'Successor' })];
+
+  const mem = await retireSessions(listed, d, { apply: false, superseded: [{ predecessor: P, successor: S, why: 'retired old trigger' }] });
+  assert.deepEqual(mem.map((e) => [e.what, e.id, e.done]), [['archive', P, false]]);
+  assert.match(mem[0].why, /automation superseded \(retired old trigger\)/);
+
+  // Without automation, normal handoff retires with no supersession needed.
+  const cleared = await retireSessions([row(P, { name: 'Cleared parent', ...quiet }), row(S, { ...working, name: 'Successor' })], d, { apply: true });
+  assert.deepEqual(cleared.map((e) => [e.what, e.id, e.done]), [['archive', P, true]]);
+  assert.deepEqual(app.archived, ['w-aaaa']);
+});
+
+test('stale, mismatched, invalid, or rival-claimant supersessions fail closed and hold', async (t) => {
+  const home = tmp('retire-auto-stale-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  handedOff(home);
+  const app = fakeApp();
+  const d = testDeps(home, { app });
+
+  // Validation rejects missing why, bad ids, and self-supersession.
+  assert.throws(() => supersedeAutomation(d, { predecessor: P, successor: P, why: 'same' }), (e) => e.code === 'retire-supersede');
+  assert.throws(() => supersedeAutomation(d, { predecessor: P, successor: S, why: '   ' }), (e) => e.code === 'retire-supersede');
+  assert.throws(() => supersedeAutomation(d, { predecessor: 'bad id!', successor: S, why: 'x' }), (e) => e.code === 'retire-supersede');
+
+  const listed = [row(P, { name: 'Automated parent', ...quiet, automation: true }), row(S, { ...working, name: 'Live successor' })];
+
+  // Supersession bound to a different successor holds.
+  supersedeAutomation(d, { predecessor: P, successor: RIVAL, why: 'old successor' });
+  const mismatch = await retireSessions(listed, d, { apply: true });
+  assert.deepEqual(mismatch.map((e) => [e.what, e.id, e.reason, e.done]), [['hold', P, 'automation', false]]);
+  assert.match(mismatch[0].why, /targets 99999999, not live successor bbbbbbbb/);
+
+  // Clear supersession returns cleared: true once, then false.
+  assert.deepEqual(clearAutomationSupersession(d, P), { predecessor: P, cleared: true });
+  assert.deepEqual(clearAutomationSupersession(d, P), { predecessor: P, cleared: false });
+
+  // Corrupt / missing-why persisted entry is ignored (fails closed).
+  fs.mkdirSync(d.state, { recursive: true });
+  fs.writeFileSync(retireSupersessionsFile(d), JSON.stringify({ sessions: { [P]: { predecessor: P, successor: S, why: '' } } }));
+  assert.deepEqual(readAutomationSupersessions(d), {});
+  const badDisk = await retireSessions(listed, d, { apply: true });
+  assert.deepEqual(badDisk.map((e) => [e.what, e.id, e.reason]), [['hold', P, 'automation']]);
+
+  // Supersession for a different predecessor does not unlock P.
+  supersedeAutomation(d, { predecessor: ORPHAN, successor: S, why: 'other predecessor' });
+  const wrongPred = await retireSessions(listed, d, { apply: true });
+  assert.deepEqual(wrongPred.map((e) => [e.what, e.id, e.reason]), [['hold', P, 'automation']]);
+
+  // Rival live claimant alongside the superseded successor fails closed via verifySuccessionChain.
+  sessionHistory(home, RIVAL, `Succeeds: ${P}\n\nEarlier rival.`, { turned: true, at: NOW - 4000_000 });
+  supersedeAutomation(d, { predecessor: P, successor: S, why: 'intended successor' });
+  const rivalOut = await retireSessions([...listed, row(RIVAL, { ...working, name: 'Rival claimant' })], d, { apply: true });
+  assert.deepEqual(rivalOut.map((e) => [e.what, e.id, e.reason, e.done]), [['hold', P, 'automation', false]]);
+  assert.match(rivalOut[0].why, /live successor claimants/);
+  assert.deepEqual(app.archived, []);
+});
+
+test('intentional person stops on the predecessor are always held, even with a turned successor, explicit supersession, and idleLanded', async (t) => {
+  const home = tmp('retire-stop-pred-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  handedOff(home);
+  const app = fakeApp();
+  const d = testDeps(home, { app });
+  supersedeAutomation(d, { predecessor: P, successor: S, why: 'moved schedule' });
+
+  // Case 1: detail says 'stopped by the person' (also old enough for finished/idle-landed).
+  const byDetail = await retireSessions([
+    row(P, { name: 'Stopped parent', ...day, coordinatingCreatorSessionId: GONE, detail: 'stopped by the person', automation: true }),
+    row(S, { ...working, name: 'Successor' }),
+  ], d, { apply: true, idleLanded: true });
+  assert.deepEqual(byDetail.map((e) => [e.what, e.id, e.reason, e.done]), [['hold', P, 'stopped', false]]);
+  assert.match(byDetail[0].why, /stopped by the person/);
+
+  // Case 2: events.jsonl ends with user_initiated abort even when row.detail is generic and !row.automation.
+  writeHistory(home, P, [
+    { type: 'session.start', data: { sessionId: P }, at: NOW - FINISHED_IDLE_MS - 10_000 },
+    { type: 'user.message', data: { content: 'Do work.' }, at: NOW - FINISHED_IDLE_MS - 5_000 },
+    { type: 'abort', data: { reason: 'user_initiated' }, at: NOW - FINISHED_IDLE_MS - 1_000 },
+  ]);
+  const byAbort = await retireSessions([
+    row(P, { name: 'Aborted parent', ...day, coordinatingCreatorSessionId: GONE, detail: 'its turn ended' }),
+    row(S, { ...working, name: 'Successor' }),
+  ], d, { apply: true, idleLanded: true });
+  assert.deepEqual(byAbort.map((e) => [e.what, e.id, e.reason, e.done]), [['hold', P, 'stopped', false]]);
+  assert.deepEqual(app.archived, []);
+});
+
+test('stopped, stuck, interrupted, or archived successor holds handed-off retirement for both automated and unautomated predecessors', async (t) => {
+  const home = tmp('retire-stop-heir-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  handedOff(home);
+  const app = fakeApp();
+  const d = testDeps(home, { app });
+  supersedeAutomation(d, { predecessor: P, successor: S, why: 'moved schedule' });
+
+  const badHeirs = [
+    ['stopped state', row(S, { ...quiet, state: 'stopped', detail: 'stopped' })],
+    ['person stop detail', row(S, { ...quiet, detail: 'stopped by the person' })],
+    ['stuck', row(S, { ...quiet, state: 'stuck', detail: 'mid-turn' })],
+    ['interrupted idle', row(S, { ...quiet, wasInterrupted: true })],
+    ['archived', row(S, { ...quiet, archived: true })],
+  ];
+  for (const [label, heirRow] of badHeirs) {
+    for (const auto of [false, true]) {
+      const out = await retireSessions([
+        row(P, { name: 'Parent', ...quiet, ...(auto ? { automation: true } : {}) }),
+        heirRow,
+      ], d, { apply: true });
+      assert.deepEqual(out.map((e) => [e.what, e.id, e.reason, e.done]), [['hold', P, 'successor-stopped', false]], `${label} auto=${auto}`);
+    }
+  }
+  assert.deepEqual(app.archived, []);
+});
+
+test('legitimate unautomated hand-off with an idle automated child still retires the parent cleanly while keeping the automated child unarchived', async (t) => {
+  const home = tmp('retire-unauto-child-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  handedOff(home);
+  const app = fakeApp();
+  const d = testDeps(home, { app });
+  const listed = [
+    row(P, { name: 'Plain parent', ...quiet }),
+    row(S, { ...working, name: 'Healthy successor' }),
+    row(CHILD, { ...day, name: 'Automated child', coordinatingCreatorSessionId: P, automation: true }),
+  ];
+  const out = await retireSessions(listed, d, { apply: true, idleLanded: true });
+  assert.deepEqual(out.map((e) => [e.what, e.id, e.reason, e.done]), [['archive', P, 'handed-off', true]]);
+  assert.deepEqual(app.archived, ['w-aaaa'], 'only the unautomated parent is archived; the automated child stays');
+  assert.equal(app.sent.length, 1);
+  assert.match(app.sent[0].text, /"Automated child" \(cccccccc-0000-4000-8000-000000000003, still has an active automation\)/);
 });

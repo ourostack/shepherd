@@ -1,6 +1,7 @@
 // The retire duties' own records, in Shepherd's state folder: the hand-off record, the over-limit flags and the archive log; and
 // the sessions this agent created (probes, which it may archive) and the questions and plans the app announced (pending).
 // A write that fails is ignored and a read that fails is empty: each is a record, not a gate.
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,7 +10,7 @@ import { rowIds, rows } from './rows.mjs';
 import { MAX_HISTORY_BYTES } from './sessions.mjs';
 import { ALREADY_ARCHIVED, archive, deleteWorkspace } from './socket.mjs';
 
-export const FILES = { successions: 'successions.json', oversize: 'oversize.json', retireLog: 'retire-log.jsonl', probes: 'probes.json', pending: 'pending.json', identity: 'identity.json', lineage: 'lineage.json', abruptRecovery: 'abrupt-recovery.json' };
+export const FILES = { successions: 'successions.json', oversize: 'oversize.json', retireLog: 'retire-log.jsonl', retireSupersessions: 'retire-supersessions.json', probes: 'probes.json', pending: 'pending.json', identity: 'identity.json', lineage: 'lineage.json', abruptRecovery: 'abrupt-recovery.json' };
 export const DELIVER_MS = 60000;
 
 export const statePath = (d, name) => path.join(d.state, FILES[name]);
@@ -27,11 +28,19 @@ export function findOuro(home = os.homedir(), env = process.env) {
   return onPath || [path.join(home, '.ouro-cli', 'bin', 'ouro')].find((p) => fs.existsSync(p)) || null;
 }
 
-export function writeJson(file, value) {
+export function writeJson(file, value, { strict = false } = {}) {
+  let tmp;
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(value, null, 2));
-  } catch { /* the record is best effort */ }
+    const dir = path.dirname(file);
+    fs.mkdirSync(dir, { recursive: true });
+    tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
+    fs.writeFileSync(tmp, JSON.stringify(value, null, 2));
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    if (tmp) try { fs.unlinkSync(tmp); } catch { /* ignore cleanup error */ }
+    if (strict) throw error;
+    /* the record is best effort */
+  }
 }
 
 function appendLog(file, row) {

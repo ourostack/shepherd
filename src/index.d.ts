@@ -294,12 +294,20 @@ export interface AppSessionRow {
   automation?: true;
 }
 
+/** Explicit authorization to retire a handed-off automated predecessor in favor of one exact live successor. */
+export interface AutomationSupersession {
+  predecessor: string;
+  successor: string;
+  why: string;
+  at?: string;
+}
+
 /** One decision of the retire duties or the size watch. done is false in a plan. */
 export interface RetireAction {
-  what: 'archive' | 'hold' | 'flag' | 'ask' | 'owner';
+  what: 'archive' | 'hold' | 'land' | 'flag' | 'ask' | 'soft-ask' | 'handoff' | 'owner';
   id: string;
   name?: string;
-  reason?: 'handed-off' | 'finished' | 'oversize-idle' | 'memory-pressure';
+  reason?: 'handed-off' | 'finished' | 'idle-landed' | 'oversize-idle' | 'oversize-handoff' | 'memory-pressure' | 'drain-target' | 'unlanded' | 'landing' | 'archive-refused' | 'automation' | 'stopped' | 'successor-stopped';
   done: boolean;
   why: string;
   to?: string[];
@@ -318,11 +326,15 @@ export function rowMatchesId(row: Pick<AppSessionRow, 'id' | 'workspaceId' | 'pr
 export function rowsWithArchivedMeta(deps: Deps, now?: number): Promise<{ live: AppSessionRow[]; archived: Array<Pick<AppSessionRow, 'id' | 'name' | 'kind' | 'workspaceId' | 'projectSessionId' | 'aliases'> & { archived: true }> }>;
 export function lookupSessionIds(deps: Deps, value: string, opts?: { prefixMin?: number; exactOnly?: boolean }): Promise<Array<{ sessionId: string; projectSessionId: string | null; aliasId?: string | null; name: string | null; archived: boolean; matchedBy: 'project-session' | 'alias' | 'session'; exact: boolean }>>;
 /** The retire config from retire.json (SHEPHERD_RETIRE_CONFIG overrides the path). No file: { enabled: false }. */
-export function retireConfig(file?: string): { enabled: boolean; idleLanded: boolean };
+export function retireConfig(file?: string): { enabled: boolean; idleLanded: boolean; sizeWatch: boolean; autoHandoff: boolean };
 export function retireFile(env?: Record<string, string | undefined>, home?: string): string;
+export function retireSupersessionsFile(deps: Pick<Deps, 'state'>): string;
+export function readAutomationSupersessions(deps: Pick<Deps, 'state'>): Record<string, AutomationSupersession>;
+export function supersedeAutomation(deps: Pick<Deps, 'state'> & Partial<Pick<Deps, 'now'>>, opts: { predecessor: string; successor: string; why: string }): AutomationSupersession & { at: string };
+export function clearAutomationSupersession(deps: Pick<Deps, 'state'>, predecessor: string): { predecessor: string; cleared: boolean };
 export function retireDeps(opts?: { copilotHome?: string; base?: Deps }): Deps & { tell(text: string): Promise<{ ok: boolean; error: string | null }> };
 /** Hand-off and orphan retirement over the sidebar's sessions. apply false decides and changes nothing. */
-export function retireSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean; idleLanded?: boolean }): Promise<RetireAction[]>;
+export function retireSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean; idleLanded?: boolean; stress?: unknown; superseded?: AutomationSupersession[] | Record<string, AutomationSupersession> | null }): Promise<RetireAction[]>;
 /** One pass of retirement then the size watch. apply false is a plan. */
 export function watchRetire(deps: Deps, opts?: { apply?: boolean; idleLanded?: boolean | 'plan' }): Promise<RetireResult>;
 /** Flags over-limit histories, asks for hand-offs, and archives idle giants. */

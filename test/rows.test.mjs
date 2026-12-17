@@ -39,7 +39,24 @@ test('the sidebar rows carry the coordinator, the open pull request and the auto
     state: 'idle', detail: 'its turn ended', isRunning: false, remote: false, updatedAt: '2026-11-16T15:00:00Z',
     openPullRequest: 'https://github.com/example/project/pull/7', automation: true,
   });
-  assert.equal(listed.find((r) => r.id === CHAT).parentSessionId, WORKING);
+  const chat = listed.find((r) => r.id === CHAT);
+  assert.equal(chat.parentSessionId, WORKING);
+  assert.equal(chat.automation, undefined);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('a general chat session with sessionAutomation carries automation: true', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'rows-chat-auto-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const app = fakeApp({
+    chats: [
+      { id: CHAT, title: 'Automated chat', isRunning: false, updatedAt: '2026-11-16T15:00:00Z', sessionAutomation: { id: 'auto-chat-1' } },
+      { id: IDLE, title: 'Plain chat', isRunning: false, updatedAt: '2026-11-16T15:00:00Z' },
+    ],
+  });
+  const listed = await rows(testDeps(home, { app }));
+  assert.equal(listed.find((r) => r.id === CHAT).automation, true);
+  assert.equal(listed.find((r) => r.id === IDLE).automation, undefined);
 });
 
 test('a session the app marks running is working, and one whose history waits on an answer is waiting', async () => {

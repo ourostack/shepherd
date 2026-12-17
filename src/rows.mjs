@@ -297,6 +297,7 @@ function chatRow(d, now, chat, meta) {
     wasInterrupted: chat.wasInterrupted === true,
     isRunning: chat.isRunning === true, remote: (str(chat.executionLocation) ?? 'local') !== 'local', updatedAt: str(chat.updatedAt),
     ...(meta.archived ? { archived: true } : {}),
+    ...(chat.sessionAutomation || chat.session?.sessionAutomation ? { automation: true } : {}),
   }, chat.isRunning === true);
 }
 
