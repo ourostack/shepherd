@@ -95,6 +95,12 @@ export function lastTurnAt(lines) {
 // subagent running, or waiting on an async shell or background agent that never reported back. A person's stop, a
 // finished task and a plain finished turn are not work.
 export function loopState(lines) {
+  const { working, why } = loopDetails(lines);
+  return { working, why };
+}
+
+// Keep shell commands local to the watch, out of public loop summaries.
+export function loopDetails(lines) {
   let last = null, lastMsg = null, running = 0, finished = false;
   let shells = new Map(), agents = new Map();
   const starts = new Map();
@@ -110,7 +116,9 @@ export function loopState(lines) {
       const out = textOf(d.result);
       if (s?.toolName === 'bash' && s.arguments?.mode === 'async') {
         const id = (out.match(/shellId:\s*([^\s>"\\]+)/) || [])[1] || s.arguments?.shellId;
-        if (id && !/completed with exit code|has completed/i.test(out)) shells.set(String(id), s.arguments?.description || 'shell');
+        if (id && !/completed with exit code|has completed/i.test(out)) shells.set(String(id), {
+          name: `shell "${s.arguments.description || 'shell'}"`, command: s.arguments.command,
+        });
       }
       if (s && (s.toolName === 'read_bash' || s.toolName === 'stop_bash') && s.arguments?.shellId != null) {
         if (s.toolName === 'stop_bash' || /completed with exit code|has completed|no (such )?shell|not found|stopped/i.test(out)) shells.delete(String(s.arguments.shellId));
@@ -132,14 +140,16 @@ export function loopState(lines) {
     if (e.type === 'user.message') { lastMsg = null; running = 0; finished = false; }
     last = e.type;
   }
-  const owed = [...[...shells.values()].map((x) => `shell "${x}"`), ...[...agents.values()].map((x) => `background agent ${x}`)];
   if (last === 'abort') return { working: false, why: 'stopped by the person' };
   if (last === 'session.task_complete' || (last === 'assistant.turn_end' && finished)) return { working: false, why: 'task complete' };
   if (last === 'assistant.turn_end') {
     const asked = (lastMsg?.data?.toolRequests || []).length > 0;
     if (asked) return { working: true, why: 'between turns (its last turn called tools and no next turn started)' };
     if (running > 0) return { working: true, why: `${running} subagent(s) still running` };
-    if (owed.length) return { working: true, why: `waiting on ${owed.slice(0, 3).join(', ')}` };
+    if (shells.size || agents.size) {
+      const owed = [...shells.values(), ...[...agents.values()].map((x) => ({ name: `background agent ${x}` }))];
+      return { working: true, why: `waiting on ${owed.slice(0, 3).map((x) => x.name).join(', ')}`, owed };
+    }
     return { working: false, why: 'its turn had ended' };
   }
   return last ? { working: true, why: `mid-turn (last ${last})` } : { working: false, why: 'no agent activity' };

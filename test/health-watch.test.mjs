@@ -33,6 +33,46 @@ test('erroredSince and diagnose: no turn, an error after the last turn, stuck bu
   assert.equal(diagnose({ ...base, row: null, lines: [] }).kind, 'gone');
 });
 
+const watcher = (command) => [
+  ev('assistant.turn_start'),
+  ev('tool.execution_start', { toolCallId: 't', toolName: 'bash', arguments: { mode: 'async', description: 'watch build', command } }),
+  ev('tool.execution_complete', { toolCallId: 't', result: 'shellId: 7' }),
+  ev('assistant.message', { toolRequests: [] }),
+  ev('assistant.turn_end'),
+];
+const command = 'while true; do\n  check-build --queue release-123\n  sleep 240\ndone';
+const live = ' PID COMMAND\n 123 bash -c while true; do check-build --queue release-123; sleep 240; done';
+const dead = ' PID COMMAND\n 124 bash -c while true; do check-build --queue release-456; sleep 240; done';
+
+const check = (events, ps, minutes = 120) => diagnose({
+  since: 0, now: (minutes + 1) * MIN, mtime: MIN, row: {}, working: true, processes: () => ps,
+  lines: events.map(([type, data]) => JSON.stringify({ type, data, timestamp: new Date(MIN) })),
+});
+
+test('diagnose names a live quiet shell even after two hours', () => {
+  assert.deepEqual(check(watcher(command), live), { kind: 'waiting', why: 'waiting on shell "watch build"' });
+});
+
+test('diagnose recognizes a dead shell even before the history ages', () => {
+  assert.deepEqual(check(watcher(command), dead, 1), { kind: 'stuck', why: 'waiting on shell "watch build", whose process is gone' });
+});
+
+test('diagnose keeps the 90-minute boundary mid-turn, even with an earlier watcher', () => {
+  const mid = [...watcher(command), ev('assistant.turn_start')];
+  assert.equal(check(mid, live, 90), null);
+  assert.match(check(mid, live, 91).why, /no step.*91 min/);
+});
+
+test('diagnose falls back to history age for unmatchable commands, unavailable ps and background agents', () => {
+  for (const [events, ps] of [
+    [watcher('sleep 1'), dead], [watcher(command), null], [watcher(command), ''],
+    [[ev('assistant.turn_start'), ev('subagent.started', { executionMode: 'background' }), ev('assistant.turn_end')], dead],
+  ]) {
+    assert.equal(check(events, ps, 1), null);
+    assert.match(check(events, ps).why, /no step.*120 min/);
+  }
+});
+
 function world() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-watch-'));
   const home = path.join(root, 'copilot');
@@ -50,6 +90,27 @@ function watchDeps(w, rows) {
 }
 
 const writeRoster = (w, o) => { fs.mkdirSync(w.state, { recursive: true }); fs.writeFileSync(path.join(w.state, 'resume-last.json'), JSON.stringify(o)); };
+
+test('a live watcher clears a stale broken report without a resend or notice', async () => {
+  const w = world();
+  try {
+    const d = watchDeps(w, [{ id: A, loc: 'local', running: 0 }]);
+    writeHistory(w.home, A, watcher(command));
+    d.now = () => Date.now() + 120 * MIN;
+    d.processes = () => live;
+    d.writeState({ roster: { since: Date.now() - MIN, until: new Date(d.now() + MIN), sessions: {
+      [A]: { status: 'broken', problem: 'stuck', resent: new Date() },
+    } } });
+    const result = await pass({}, d);
+    assert.equal(result.counts.broken, 0);
+    assert.equal(result.counts.pending, 1);
+    assert.equal(d.readState().roster.sessions[A].problem, 'waiting on shell "watch build"');
+    assert.deepEqual(result.acts, []);
+    assert.deepEqual(w.told, []);
+  } finally {
+    w.cleanup();
+  }
+});
 
 test('importRoster: the newest resume record this watch has not followed; an empty one starts nothing', () => {
   const w = world();
