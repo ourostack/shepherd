@@ -313,7 +313,7 @@ test('shepherd retire supersede, plan --json, and clear-supersede gate automated
 
   // Plan holds the automated handed-off parent before supersession.
   const held = await runAsync(['retire', 'plan', '--json', '--copilot-home', appHome], env);
-  assert.equal(held.status, 0, held.stderr);
+  assert.equal(held.status, 0, `${held.stderr}\n${held.stdout}`);
   const heldData = JSON.parse(held.stdout);
   assert.deepEqual(heldData.retire.map((e) => [e.what, e.id, e.reason, e.done]), [['hold', P, 'automation', false]]);
 

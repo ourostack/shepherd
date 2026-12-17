@@ -420,9 +420,11 @@ export async function watchRetire(d, { apply = false, idleLanded = false, retire
   }
   if (retire) {
     try {
-      const archived = new Set(await archivedIds(d).catch(() => []));
-      for (const e of [...out.retire, ...out.size]) if (e.what === 'archive' && (e.done || !apply)) archived.add(e.id);
-      out.unload = await unloadIdle({ runtimes: await (d.runtimes ? d.runtimes() : realRuntimes()), listed: listed.filter((row) => !archived.has(row.id)), d, stress, apply, archived }, d.kill ?? realKill);
+      const stressed = Boolean(stress?.stressed);
+      const archived = stressed ? new Set(await archivedIds(d).catch(() => [])) : new Set();
+      if (stressed) for (const e of [...out.retire, ...out.size]) if (e.what === 'archive' && (e.done || !apply)) archived.add(e.id);
+      const runtimes = stressed ? await (d.runtimes ? d.runtimes() : realRuntimes()) : [];
+      out.unload = await unloadIdle({ runtimes, listed: listed.filter((row) => !archived.has(row.id)), d, stress, apply, archived }, d.kill ?? realKill);
     } catch (e) { out.errors.push(`idle runtimes: ${e.message}`); }
   }
   return out;
