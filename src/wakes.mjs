@@ -44,6 +44,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ShepherdError } from './error.mjs';
 import { allSuccessions, successorOf, verifySuccessionChain } from './handoff.mjs';
+import { loopState, readTail } from './history.mjs';
 import { sendTo } from './socket.mjs';
 import { followSession, resolveRoleSession, resolveSession } from './operate.mjs';
 import { lookupSessionIds, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
@@ -335,11 +336,43 @@ export function wakeDelivered(d, id, text, sinceMs) {
   return logHasMessage(d, id, probe, sinceMs);
 }
 
-// Why a sidebar session was explicitly stopped by a person (or is in stopped state), or null.
-export function explicitStopReason(row) {
+const PERSON_STOP_DETAIL = /\b(?:stopped by (?:the )?(?:person|user|operator|human)|user[-_ ]?initiated\s+(?:abort|stop)|explicit(?:ly)?\s+stop(?:ped)?|user\s+stop(?:ped)?|manual(?:ly)?\s+stop(?:ped)?|person\s+stop(?:ped)?)\b/i;
+const CRASH_STOP_DETAIL = /\b(?:kill(?:ed)?|sigkill|sigterm|sigsegv|sigabrt|crash(?:ed)?|exited|terminated|died|abrupt|lost|oom|out of memory|interrupted)\b/i;
+
+export const isCrashStopDetail = (detail) => typeof detail === 'string' && !PERSON_STOP_DETAIL.test(detail) && CRASH_STOP_DETAIL.test(detail);
+
+function historyLinesOf(d, id) {
+  if (!d || !id) return null;
+  if (typeof d.history === 'function') {
+    try {
+      const h = d.history(id);
+      if (Array.isArray(h?.lines)) return h.lines;
+    } catch { /* fall through to historyPath */ }
+  }
+  if (typeof d.historyPath === 'function') {
+    try { return readTail(d.historyPath(id)); } catch { /* unreadable history */ }
+  }
+  return null;
+}
+
+// Why a sidebar session was explicitly stopped by a person (or is in an ambiguous stopped state), or null.
+// Non-person crash/kill stops (such as state "stopped" with detail "killed" and no user_initiated abort in history)
+// return null so verified abrupt-loss cutovers can route past an unarchived crashed predecessor while still holding
+// closed on every explicit person stop and on every stopped target (via stoppedReason).
+export function explicitStopReason(row, d = null) {
   if (!row) return null;
-  if (row.state === 'stopped') return row.detail && /stop/i.test(row.detail) ? row.detail : 'is stopped';
-  if (row.state === 'idle' && row.detail === 'stopped by the person') return 'was stopped by the person';
+  const lines = historyLinesOf(d, row.id);
+  if (lines && lines.length > 0 && loopState(lines).why === 'stopped by the person') {
+    return 'was stopped by the person';
+  }
+  const detail = typeof row.detail === 'string' ? row.detail.trim() : '';
+  if (detail && PERSON_STOP_DETAIL.test(detail)) {
+    return detail === 'stopped by the person' ? 'was stopped by the person' : detail;
+  }
+  if (row.state === 'stopped') {
+    if (detail && CRASH_STOP_DETAIL.test(detail)) return null;
+    return detail && /stop/i.test(detail) ? detail : 'is stopped';
+  }
   return null;
 }
 
@@ -348,8 +381,9 @@ export function explicitStopReason(row) {
 export function stoppedReason(d, row) {
   if (!row) return 'is archived or missing';
   if (row.archived === true) return 'is archived';
-  const explicit = explicitStopReason(row);
+  const explicit = explicitStopReason(row, d);
   if (explicit) return explicit;
+  if (row.state === 'stopped') return row.detail ? `is stopped (${row.detail})` : 'is stopped';
   if (row.state === 'stuck') return row.detail || 'loop stopped';
   if (row.state === 'idle' && row.wasInterrupted === true) return 'was interrupted and has not resumed';
   if (!row.isRunning && d && isOversizeSession(d, row.id)) return 'history is over the 500 MB resume cap';
@@ -666,7 +700,7 @@ function resolveCutoverTarget(d, all, live, spec, { write = false, now = d?.now?
   if (!alreadyAtTarget) {
     for (const hopId of redirectChain.slice(0, -1)) {
       const hopRow = liveById.get(hopId);
-      const stopWhy = explicitStopReason(hopRow);
+      const stopWhy = explicitStopReason(hopRow, d);
       if (stopWhy) {
         return hold('cutover-stopped', `predecessor "${hopRow.name}" (${shortId(hopId)}) ${stopWhy}; preserving explicit stop`, { row: hopRow, session: hopId, name: hopRow.name });
       }

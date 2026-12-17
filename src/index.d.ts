@@ -400,8 +400,8 @@ export function verifySuccessionChain(
 export function resolveRoleSession(deps: Deps | null, listed: AppSessionRow[], role: string, opts?: { write?: boolean }): RoleResolution;
 /** Resolves a wake target spec against listed sidebar sessions, validating confirmed scoped cutovers when declared and flagging archived or stopped sessions. */
 export function resolveWakeTarget(deps: Deps | null, listed: AppSessionRow[], spec: { role?: string; session?: string; stringTarget?: string; name?: string; cutover?: WakeCutover; cutovers?: WakeCutover[] }, opts?: { write?: boolean; now?: number }): WakeTargetResolution;
-/** Returns why a listed session was explicitly stopped by a person (or is in stopped state), or null. */
-export function explicitStopReason(row: AppSessionRow | null | undefined): string | null;
+/** Returns why a listed session was explicitly stopped by a person (or is in an ambiguous stopped state), or null. */
+export function explicitStopReason(row: AppSessionRow | null | undefined, deps?: Partial<Deps> | null): string | null;
 /** Returns why a listed session cannot accept a wake right now (stopped, archived, loop stopped, interrupted, oversize), or null. */
 export function stoppedReason(deps: Deps | null, row: AppSessionRow | null | undefined): string | null;
 export function formatFallbackMessage(primaryReason: string, message: string): string;

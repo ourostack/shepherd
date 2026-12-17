@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { UNANSWERED, UNANSWERED_KEEP_MS, WAKE_HOLD_MS, formatWakeDecision, parseWakeOutput, planWakes, readWakeDecisions, readWakeStates, recordWakeDecisions, resolveWakeTarget, runCommand, runDueWakes, runWakeRunner, runWakeRunners, runnerDeps, stoppedReason, unansweredWakes, wakeDelivered, wakeSender, wakeStatusLines, wakesConfig, withdrawQueued } from '../src/wakes.mjs';
+import { UNANSWERED, UNANSWERED_KEEP_MS, WAKE_HOLD_MS, explicitStopReason, formatWakeDecision, parseWakeOutput, planWakes, readWakeDecisions, readWakeStates, recordWakeDecisions, resolveWakeTarget, runCommand, runDueWakes, runWakeRunner, runWakeRunners, runnerDeps, stoppedReason, unansweredWakes, wakeDelivered, wakeSender, wakeStatusLines, wakesConfig, withdrawQueued } from '../src/wakes.mjs';
 import { resolveRoleSession, send as operateSend } from '../src/operate.mjs';
 import { deps as realDeps } from '../src/sessions.mjs';
 import { drainTargets } from '../src/store.mjs';
@@ -1497,6 +1497,70 @@ test('confirmed cutover holds on stale ownership, ambiguity, stopped targets, ex
   assert.equal(roleStaleRes.ok, false);
   assert.equal(roleStaleRes.hold, true);
   assert.equal(roleStaleRes.code, 'cutover-stale');
+});
+
+test('confirmed cutover routes past unarchived crash-stopped predecessor (state="stopped", detail="killed") while still holding on explicit person stops, history user_initiated aborts, and killed targets', (t) => {
+  const home = tmp('wake-cutover-crash-pred-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const PRED = 'aa900000-0000-4000-8000-00000000000b';
+  const SUCC = 'bb900000-0000-4000-8000-00000000000c';
+  const d = testDeps(home);
+  const cutover = { from: PRED, to: SUCC, confirmedAt: new Date(NOW - 30_000).toISOString(), schedule: 'worker-loop' };
+  const wakeSpec = { name: 'worker-loop', session: PRED, cutover };
+
+  // Predecessor crashed mid-turn (no user_initiated abort) and remains unarchived in sidebar as state="stopped", detail="killed".
+  writeHistory(home, PRED, [
+    { type: 'user.message', data: { content: 'Run assignment.' }, at: NOW - 120_000 },
+    { type: 'assistant.turn_start', data: {}, at: NOW - 60_000 },
+  ]);
+  sessionHistory(home, SUCC, `Succeeds: ${PRED}\n\nResume step 2.`, { turned: true, at: NOW - 20_000 });
+
+  const predKilled = row(PRED, { name: 'Worker (2)', state: 'stopped', detail: 'killed', isRunning: false });
+  const succLive = row(SUCC, { name: 'Worker (3)', state: 'idle', detail: 'its turn ended', isRunning: false });
+
+  // Non-person crash detail on predecessor allows cutover to verified live successor C.
+  assert.equal(explicitStopReason(predKilled, d), null);
+  const delivered = resolveWakeTarget(d, [predKilled, succLive], wakeSpec, { now: NOW });
+  assert.equal(delivered.ok, true);
+  assert.equal(delivered.session, SUCC);
+  assert.equal(delivered.cutover, true);
+
+  // Target C in state="stopped", detail="killed" STILL holds closed via stoppedReason.
+  const succKilled = row(SUCC, { name: 'Worker (3)', state: 'stopped', detail: 'killed', isRunning: false });
+  assert.match(stoppedReason(d, succKilled), /stopped \(killed\)/);
+  const heldDeadTarget = resolveWakeTarget(d, [predKilled, succKilled], wakeSpec, { now: NOW });
+  assert.equal(heldDeadTarget.ok, false);
+  assert.equal(heldDeadTarget.hold, true);
+  assert.equal(heldDeadTarget.code, 'cutover-stopped');
+  assert.equal(heldDeadTarget.session, SUCC);
+
+  // Explicit person stop detail on predecessor holds closed.
+  const predPersonStop = row(PRED, { name: 'Worker (2)', state: 'stopped', detail: 'stopped by the person', isRunning: false });
+  const heldPersonDetail = resolveWakeTarget(d, [predPersonStop, succLive], wakeSpec, { now: NOW });
+  assert.equal(heldPersonDetail.ok, false);
+  assert.equal(heldPersonDetail.hold, true);
+  assert.equal(heldPersonDetail.code, 'cutover-stopped');
+
+  // Ambiguous bare state="stopped" with no crash detail fails closed.
+  const predBareStopped = row(PRED, { name: 'Worker (2)', state: 'stopped', detail: '', isRunning: false });
+  const heldBare = resolveWakeTarget(d, [predBareStopped, succLive], wakeSpec, { now: NOW });
+  assert.equal(heldBare.ok, false);
+  assert.equal(heldBare.hold, true);
+  assert.equal(heldBare.code, 'cutover-stopped');
+
+  // History user_initiated abort on predecessor holds closed EVEN WHEN row detail says "killed" or is empty.
+  writeHistory(home, PRED, [
+    { type: 'user.message', data: { content: 'Run assignment.' }, at: NOW - 120_000 },
+    { type: 'abort', data: { reason: 'user_initiated' }, at: NOW - 60_000 },
+  ]);
+  for (const predRow of [predKilled, predBareStopped]) {
+    assert.match(explicitStopReason(predRow, d), /stopped by the person/);
+    const heldByHistory = resolveWakeTarget(d, [predRow, succLive], wakeSpec, { now: NOW });
+    assert.equal(heldByHistory.ok, false);
+    assert.equal(heldByHistory.hold, true);
+    assert.equal(heldByHistory.code, 'cutover-stopped');
+    assert.match(heldByHistory.reason, /preserving explicit stop/);
+  }
 });
 
 

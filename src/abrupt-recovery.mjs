@@ -23,7 +23,7 @@ import { plain } from './notice.mjs';
 import { create } from './operate.mjs';
 import { rowMatchesId, rows } from './rows.mjs';
 import { readJson, statePath, writeJson } from './store.mjs';
-import { explicitStopReason } from './wakes.mjs';
+import { explicitStopReason, isCrashStopDetail } from './wakes.mjs';
 
 export const RECEIPT_SCHEMA_VERSION = 1;
 export const PROVENANCE_SCHEME = 'shepherd-ed25519-v1';
@@ -522,12 +522,12 @@ function isHeartbeatMissingOrStale(heartbeat, nowMs) {
   return false;
 }
 
-function hasExplicitStopEvidence({ row, historySignals, stopSignal, explicitStop, assignment }) {
+function hasExplicitStopEvidence({ row, d = null, historySignals, stopSignal, explicitStop, assignment }) {
   if (explicitStop === true || stopSignal === 'explicit-stop') return 'explicit stop requested or recorded';
   if (assignment?.status === 'stopped-by-user' || assignment?.explicitStop === true) return 'assignment was explicitly stopped by the person';
-  const rowStop = explicitStopReason(row);
-  if (rowStop) return `session ${rowStop}`;
   if (historySignals.loop.why === 'stopped by the person' || historySignals.sawUserAbort) return 'session history ends with a user-initiated stop';
+  const rowStop = explicitStopReason(row, d);
+  if (rowStop) return `session ${rowStop}`;
   return null;
 }
 
@@ -660,7 +660,7 @@ export async function inspectHostRelease(d, opts = {}) {
 
   // 3. Fail closed if writer generation identity (pid + processStartedAt) is missing or invalid.
   if (!recordedPid || !recordedStartIso || parsedRecordedStart.ms === null) {
-    const explicitWhy = hasExplicitStopEvidence({ row: opts.row, historySignals, stopSignal: opts.stopSignal, explicitStop: opts.explicitStop, assignment: opts.assignment });
+    const explicitWhy = hasExplicitStopEvidence({ row: opts.row, d, historySignals, stopSignal: opts.stopSignal, explicitStop: opts.explicitStop, assignment: opts.assignment });
     if (explicitWhy) {
       return finalize({
         hostRelease: 'unknown',
@@ -912,6 +912,7 @@ export async function inspectHostRelease(d, opts = {}) {
   // Now classify `loss` without ever inferring death from history size or silence.
   const explicitWhy = hasExplicitStopEvidence({
     row: opts.row,
+    d,
     historySignals,
     stopSignal: opts.stopSignal,
     explicitStop: opts.explicitStop,
@@ -952,7 +953,9 @@ export async function inspectHostRelease(d, opts = {}) {
     || (Number.isInteger(writer.exitCode) && writer.exitCode !== 0);
   const hasCleanExit = writer.exitCode === 0 && !writer.exitSignal;
   const hasCleanStopSignal = opts.stopSignal === 'clean-stop' || opts.assignment?.status === 'stopped' || opts.assignment?.status === 'paused' || opts.assignment?.status === 'completed';
-  const hasInterruptedRow = opts.row?.wasInterrupted === true || opts.row?.state === 'stuck';
+  const hasInterruptedRow = opts.row?.wasInterrupted === true
+    || opts.row?.state === 'stuck'
+    || (opts.row?.state === 'stopped' && isCrashStopDetail(opts.row?.detail));
   const hasMidTurnHistory = historySignals.loop.working === true;
   const hasCleanHistoryEnd = historySignals.sawShutdown
     || historySignals.sawTaskComplete

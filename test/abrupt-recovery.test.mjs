@@ -31,6 +31,7 @@ import {
   planAbruptRecovery,
   readAbruptRecoveryState,
   recoveryIdentityDir,
+  resolveWakeTarget,
   runnerDeps,
   verifyDurableCheckpoint,
   verifyEffectsReconciled,
@@ -1220,4 +1221,116 @@ test('parseProcessTable parses single-digit lstart dates into strict ISO UTC, ma
   assert.equal(cfgMismatch.decision, 'held');
   assert.equal(cfgMismatch.code, 'unarmed');
   assert.match(cfgMismatch.why, /armed for card/);
+});
+
+test('applyAbruptRecovery outstandingEvent.wake delivers once to C through resolveWakeTarget and runWakeRunner when unarchived B stays in sidebar as state="stopped", detail="killed", and holds on explicit stops or killed C', async (t) => {
+  const root = mkTmp(t, 'shepherd-1009-1004-');
+  const state = path.join(root, 'state');
+  const { file: cpFile } = makeCompleteCheckpoint(root, SESSION_B, {
+    effects: [],
+    outstandingEvent: {
+      name: 'worker-loop',
+      repo: 'example/project',
+      message: 'Preserved event #1009: continue step 2',
+      seenAt: new Date(NOW - 5000).toISOString(),
+    },
+  });
+
+  // B's history ends mid-turn (no user_initiated abort).
+  writeHistory(root, SESSION_B, [
+    { type: 'user.message', data: { content: 'Execute step 1.' }, at: NOW - 30_000 },
+    { type: 'assistant.turn_start', data: {}, at: NOW - 15_000 },
+  ], NOW);
+
+  const predKilledRow = row(SESSION_B, { name: 'Worker (2)', state: 'stopped', detail: 'killed', isRunning: false });
+  const d = { ...testDeps(root, { state, now: NOW }), hostname: () => LOCAL_HOST };
+  const deadWriter = { pid: 61234, processGroup: 61234, processStartedAt: new Date(NOW - 60_000).toISOString(), host: LOCAL_HOST, exitSignal: 'SIGKILL' };
+
+  const recovered = await applyAbruptRecovery(d, {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 1, card: CARD_1, leaseToken: LEASE_SHA_1, schedule: 'worker-loop' },
+    sessionId: SESSION_B,
+    row: predKilledRow,
+    writer: deadWriter,
+    checkpoint: cpFile,
+    authority: makeDeskAuthority(SESSION_B),
+    listProcesses: async () => [],
+    openBy: async () => [],
+    listed: [predKilledRow],
+    stateDir: state,
+    createSession: async () => {
+      sessionHistory(root, SESSION_C, `Succeeds: ${SESSION_B}\n\nResume step 2.`, { turned: true, at: NOW - 1000 });
+      return { ok: true, session_id: SESSION_C };
+    },
+  });
+
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.decision, 'recovered');
+  assert.equal(recovered.writeAuthorized, true);
+  assert.equal(recovered.successor_id, SESSION_C);
+  const wake = recovered.outstandingEvent?.wake;
+  assert.ok(wake, 'recovery emits outstandingEvent.wake');
+
+  const succLiveRow = row(SESSION_C, { name: 'Worker (3)', state: 'idle', detail: 'its turn ended', isRunning: false });
+
+  // Direct resolveWakeTarget with unarchived B as { state: "stopped", detail: "killed" } routes cleanly to C.
+  const resolved = resolveWakeTarget(d, [predKilledRow, succLiveRow], wake, { now: NOW });
+  assert.equal(resolved.ok, true);
+  assert.equal(resolved.session, SESSION_C);
+  assert.equal(resolved.cutover, true);
+
+  // Full runWakeRunner with unarchived B as { state: "stopped", detail: "killed" } delivers ONCE to C (0 sends to B).
+  const sent = [];
+  const acks = [];
+  const runner = { name: 'worker-loop', command: ['poll'], everySeconds: 60, delivery: 'immediate' };
+  const wState = await runWakeRunner(runner, {
+    run: async (argv) => {
+      if (argv[0] === 'poll') return { ok: true, stdout: JSON.stringify({ wakes: [{ ...wake, done: ['ack'] }], status: [] }) };
+      acks.push(argv);
+      return { ok: true, stdout: '' };
+    },
+    send: async (id, text) => { sent.push({ id, text }); return { ok: true, error: null }; },
+    delivered: () => false,
+    listSessions: async () => [predKilledRow, succLiveRow],
+    resolveTarget: (listed, spec) => resolveWakeTarget(d, listed, spec, { write: true, now: NOW }),
+    now: NOW,
+  }, {});
+  assert.equal(wState.lastDelivered, 1);
+  assert.deepEqual(acks, [['ack']]);
+  assert.deepEqual(sent.map((s) => s.id), [SESSION_C]);
+  assert.equal(sent.filter((s) => s.id === SESSION_B).length, 0);
+
+  // Negative control 1: Target C in state="stopped", detail="killed" holds closed (0 sends).
+  const succKilledRow = row(SESSION_C, { name: 'Worker (3)', state: 'stopped', detail: 'killed', isRunning: false });
+  const deadTarget = resolveWakeTarget(d, [predKilledRow, succKilledRow], wake, { now: NOW });
+  assert.equal(deadTarget.ok, false);
+  assert.equal(deadTarget.hold, true);
+  assert.equal(deadTarget.code, 'cutover-stopped');
+
+  // Negative control 2: Predecessor B with detail="stopped by the person" holds closed (0 sends).
+  const personStoppedB = row(SESSION_B, { name: 'Worker (2)', state: 'stopped', detail: 'stopped by the person', isRunning: false });
+  const heldPerson = resolveWakeTarget(d, [personStoppedB, succLiveRow], wake, { now: NOW });
+  assert.equal(heldPerson.ok, false);
+  assert.equal(heldPerson.hold, true);
+  assert.equal(heldPerson.code, 'cutover-stopped');
+
+  // Negative control 3: Predecessor B with user_initiated abort in events.jsonl holds closed EVEN when row detail is "killed" or empty (0 sends).
+  writeHistory(root, SESSION_B, [
+    { type: 'user.message', data: { content: 'Execute step 1.' }, at: NOW - 30_000 },
+    { type: 'abort', data: { reason: 'user_initiated' }, at: NOW - 15_000 },
+  ], NOW);
+  const heldSent = [];
+  const heldDecisions = [];
+  const heldRunner = await runWakeRunner(runner, {
+    run: async (argv) => (argv[0] === 'poll' ? { ok: true, stdout: JSON.stringify({ wakes: [{ ...wake, done: ['ack'] }], status: [] }) } : { ok: true, stdout: '' }),
+    send: async (id, text) => { heldSent.push({ id, text }); return { ok: true, error: null }; },
+    delivered: () => false,
+    listSessions: async () => [predKilledRow, succLiveRow],
+    resolveTarget: (listed, spec) => resolveWakeTarget(d, listed, spec, { write: true, now: NOW }),
+    onDecisions: (entries) => heldDecisions.push(...entries),
+    now: NOW,
+  }, {});
+  assert.equal(heldRunner.lastDelivered, 0);
+  assert.equal(heldSent.length, 0);
+  assert.equal(heldDecisions[0]?.decision, 'held');
+  assert.match(heldDecisions[0]?.reason ?? '', /preserving explicit stop/);
 });
