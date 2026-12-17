@@ -11,6 +11,7 @@ import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
 import { allSuccessions, claimants, liveRivalClaimants, liveSuccessorOf, mergeSuccessions, refreshSuccessions, succeedsAny } from './handoff.mjs';
 import { messagesIn, readTail, TAIL_BYTES } from './history.mjs';
 import { restoreHistory } from './compress.mjs';
+import { prepareSend } from './model-fallback.mjs';
 import { addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, readProbes, removeProbe } from './store.mjs';
 import { archive } from './socket.mjs';
 import { sendAsPeer } from './peer.mjs';
@@ -508,6 +509,8 @@ export async function messages(d, id, count = 6) {
 // first). A message the app began to deliver and did not confirm in time is not called lost: the caller reads the session first.
 export async function deliver(d, id, message, mode) {
   await restoreHistory(d, id).catch(() => undefined);
+  const error = await prepareSend(d, id);
+  if (error) return { ok: false, frame: null, delivery_state: 'not_sent', error };
   let interim = false;
   const sent = await ask(d, { type: 'send_message', session_id: id, prompt: message, delivery_mode: mode }, (reply, requestId) => {
     if (/^session_message_(sent|queued)$/.test(String(reply.type)) && reply.request_id === requestId) return 'ok';
@@ -536,6 +539,8 @@ export const RELAYED_LABEL = '[Relayed by Ouroboros at the owner\'s request]';
 // as the owner's own prompt instead, which only a message the owner asked Ouroboros to relay may do, and it says so.
 async function tell(d, id, message, mode, asUser, listed) {
   if (asUser) return deliver(d, id, `${RELAYED_LABEL}\n${message}`, mode);
+  const error = await prepareSend(d, id);
+  if (error) return { ok: false, delivery_state: 'not_sent', error };
   try {
     const sent = await sendAsPeer(d, id, message, mode, { rows: listed ? async () => listed : rows, create, deliver });
     return { ok: sent.ok, frame: { type: 'peer_message_sent' }, delivery_state: sent.delivery_state, error: sent.error, peer: sent };
