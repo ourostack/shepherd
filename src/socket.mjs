@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ShepherdError } from './error.mjs';
+import { prepareSend } from './model-fallback.mjs';
 import { identityId } from './store.mjs';
 import { compressHistory, restoreHistory, waitForArchive } from './compress.mjs';
 import { lookupSessionIds, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
@@ -65,6 +66,8 @@ async function sendOnce(deps, id, prompt, waitMs, delivery) {
   // Best effort: a session restored after its history was compressed gets it back before it resumes. A restore that
   // can't run (deps without historyPath, an id that isn't a session id, a failed gunzip) never stops the send.
   if (typeof deps.historyPath === 'function') await restoreHistory(deps, id);
+  const error = await prepareSend(deps, id);
+  if (error) return { ok: false, reply: 'model_fallback_failed', error };
   const request_id = randomUUID();
   const got = await deps.exchange([{ type: 'send_message', session_id: id, prompt, delivery_mode: delivery, request_id }], {
     keep: (j) => j.request_id === request_id || (j.session_id === id && /message_(sent|queued|delivery)/.test(j.type)) || j.type === 'socket_error',
