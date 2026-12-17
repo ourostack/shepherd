@@ -297,7 +297,7 @@ export function renderWatch(r, now = Date.now()) {
     L.push(`broken morning sign-ins: ${s.count} item(s) undelivered for ${formatDuration(s.undeliveredMs)} (since ${s.dueAt}); last error: ${s.lastError} (check: shepherd signin preview)`);
   }
   if (r.models?.error) L.push(`model fallback skipped: ${r.models.error}`);
-  if (r.models?.deferred?.length) L.push(`model fallback: ${r.models.deferred.length} deferred until send (runtime not loaded)`);
+  if (r.models?.deferred?.length) L.push(`model fallback: ${r.models.deferred.length} deferred (runtime unloaded or unavailable)`);
   if (r.models?.failures.length) {
     L.push(`model fallback: ${r.models.failures.length} BROKEN`);
     for (const f of r.models.failures) L.push(`  ${f.id} (${f.model}): ${f.reason} (check: shepherd session ${f.id})`);

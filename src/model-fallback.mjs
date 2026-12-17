@@ -107,7 +107,7 @@ export async function recoverModels(d, log, quiet) {
       if (!missing(row, available)) continue;
       try {
         const probe = await request(d, { type: 'probe_session_liveness', session_id: row.id }, ['session_liveness_result']);
-        if (probe.status === 'idle_without_runtime') {
+        if (probe.status === 'idle_without_runtime' || probe.status === 'unavailable') {
           deferred.push(row.id);
           continue;
         }

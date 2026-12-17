@@ -104,6 +104,22 @@ test('an unloaded session is deferred, not broken, until a real send', async (t)
     ['list_models', 'set_session_model', 'send_message']);
 });
 
+test('an unavailable runtime is deferred until it responds on a later pass', async (t) => {
+  let runtime = 'unavailable';
+  const { run, status, app } = await fixture(t, (m) => m.type === 'probe_session_liveness'
+    ? { type: 'session_liveness_result', status: runtime } : null);
+  await run();
+  assert.equal(status().counts.broken, 0);
+  assert.deepEqual(status().models.deferred, ['old']);
+  assert.match(renderWatch(status()), /1 deferred.*unavailable/);
+  assert.deepEqual(app.received.map((m) => m.type), ['list_models', 'probe_session_liveness']);
+
+  runtime = 'responsive';
+  await run();
+  assert.equal(app.received.at(-1).type, 'set_session_model');
+  assert.doesNotMatch(renderWatch(status()), /deferred|BROKEN/);
+});
+
 test('old or missing model echoes never count as a move or authorize delivery', async (t) => {
   for (const model of ['retired', undefined]) {
     const { run, status, app, logs, d } = await fixture(t, (m) => m.type === 'set_session_model'
