@@ -1574,6 +1574,16 @@ function cleanGitEnv(baseEnv = process.env) {
   return out;
 }
 
+function isBareGitDir(repoDir) {
+  try {
+    if (fs.existsSync(path.join(repoDir, '.git'))) return false;
+    return fs.statSync(path.join(repoDir, 'HEAD')).isFile()
+      && fs.statSync(path.join(repoDir, 'objects')).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 function runReadOnlyGit(repoDir, args, { git = null, env = process.env } = {}) {
   if (typeof git === 'function') {
     const res = git(repoDir, args);
@@ -1584,7 +1594,10 @@ function runReadOnlyGit(repoDir, args, { git = null, env = process.env } = {}) {
       error: res?.error ?? null,
     };
   }
-  const run = spawnSync('git', ['-C', repoDir, ...args], {
+  const gitArgs = isBareGitDir(repoDir)
+    ? ['--git-dir', repoDir, ...args]
+    : ['-C', repoDir, ...args];
+  const run = spawnSync('git', gitArgs, {
     encoding: 'utf8',
     env: cleanGitEnv(env),
     timeout: GIT_TIMEOUT_MS,
@@ -2580,6 +2593,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       publicKeyPem: opts.publicKeyPem,
       now: nowMs,
       git: opts.git,
+      ...(opts.env ? { env: opts.env } : {}),
     });
     if (!auth.ok) {
       return held(auth.code, auth.reason, {

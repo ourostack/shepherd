@@ -77,8 +77,9 @@ const runCli = (args, env = {}, input = undefined) => spawnSync(process.execPath
 });
 
 const runCliAsync = (args, env = {}, input = undefined) => new Promise((resolve, reject) => {
+  const mergedEnv = Object.fromEntries(Object.entries({ ...process.env, ...env }).filter(([, v]) => v !== undefined));
   const child = spawn(process.execPath, [BIN, ...args], {
-    env: { ...process.env, ...env },
+    env: mergedEnv,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   let stdout = '';
@@ -107,7 +108,10 @@ function cleanGitEnv() {
 }
 
 function gitBare(repoDir, args, input = undefined) {
-  const run = spawnSync('git', ['-C', repoDir, ...args], {
+  const gitArgs = args[0] === 'init'
+    ? ['init', ...args.slice(1), repoDir]
+    : ['--git-dir', repoDir, ...args];
+  const run = spawnSync('git', gitArgs, {
     encoding: 'utf8',
     env: cleanGitEnv(),
     ...(input !== undefined ? { input } : {}),
@@ -2624,4 +2628,144 @@ test('verifyHostReleaseReceipt and CLI recover verify --public-key match raw and
   assert.equal(cliPlanOut.ok, false);
   assert.equal(cliPlanOut.decision, 'held');
   assert.equal(cliPlanOut.code, 'receipt-untrusted');
+});
+
+test('verifyDeskAuthority, planAbruptRecovery, and CLI recover plan succeed on bare authority repos under safe.bareRepository=explicit and on non-bare repos', async (t) => {
+  const root = mkTmp(t, 'shepherd-bare-explicit-');
+  const tmpHome = path.join(root, 'fake-home');
+  const copilotHome = path.join(root, 'copilot-home');
+  const state = path.join(root, 'state');
+  const bareRepo = path.join(root, 'authority.git');
+  const nonBareRepo = path.join(root, 'authority-nonbare');
+  const now = Date.now();
+  const localHost = os.hostname();
+
+  fs.mkdirSync(tmpHome, { recursive: true });
+  fs.writeFileSync(path.join(tmpHome, '.gitconfig'), '[safe]\n\tbareRepository = explicit\n', 'utf8');
+
+  const safeEnv = {
+    ...cleanGitEnv(),
+    HOME: tmpHome,
+    XDG_CONFIG_HOME: path.join(tmpHome, '.config'),
+  };
+
+  const { file: cpFile } = makeCompleteCheckpoint(root, SESSION_B);
+  const effects = [
+    { key: 'op-1', destination: DEST_REPO, fencing: 'fenced', state: 'applied', ref: 'refs/heads/work:safe-111' },
+    { key: 'op-2', destination: DEST_REPO, fencing: 'fenced', state: 'absent' },
+  ];
+  const chain = buildDeskLeaseChain(bareRepo, {
+    stateDir: state,
+    fromHost: localHost,
+    selectedHost: localHost,
+    effects,
+    nowMs: now,
+  });
+
+  // Prove git -C <bareRepo> genuinely fails under this HOME/.gitconfig with safe.bareRepository = explicit.
+  const rawDashC = spawnSync('git', ['-C', bareRepo, 'rev-parse', '--git-dir'], { encoding: 'utf8', env: safeEnv });
+  assert.equal(rawDashC.status, 128, `expected git -C on bare repo to fail under safe.bareRepository=explicit, got status=${rawDashC.status}`);
+  assert.match(rawDashC.stderr, /bareRepository/i);
+
+  // 1) verifyDeskAuthority succeeds directly on the bare authority repo under safe.bareRepository = explicit.
+  const bareAuth = verifyDeskAuthority(null, {
+    authorityMode: 'write-resumption',
+    authorityRepo: bareRepo,
+    card: CARD_1,
+    sessionId: SESSION_B,
+    stateDir: state,
+    now,
+    env: safeEnv,
+  });
+  assert.equal(bareAuth.ok, true, JSON.stringify(bareAuth));
+  assert.equal(bareAuth.selectedOwner, SESSION_C);
+  assert.equal(bareAuth.leaseToken, chain.leaseToken);
+  assert.equal(bareAuth.destinationOutcomes.length, 2);
+
+  // 2) planAbruptRecovery succeeds on the bare authority repo under safe.bareRepository = explicit.
+  const d = { ...testDeps(copilotHome, { state, now }), hostname: () => localHost, now: () => now };
+  const liveC = row(SESSION_C, { name: 'Bare Explicit C', mode: 'autopilot', permissionMode: 'allow-all' });
+  const barePlan = await planAbruptRecovery(d, {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 2, card: CARD_1, authorityRepo: bareRepo },
+    sessionId: SESSION_B,
+    checkpoint: cpFile,
+    listed: [liveC],
+    stateDir: state,
+    env: safeEnv,
+  });
+  assert.equal(barePlan.ok, true, JSON.stringify(barePlan));
+  assert.equal(barePlan.decision, 'planned');
+  assert.equal(barePlan.writeAuthorized, true);
+  assert.equal(barePlan.selectedWorker.id, SESSION_C);
+  assert.equal(barePlan.leaseToken, chain.leaseToken);
+
+  // 3) CLI `shepherd recover plan --authority-repo <bareRepo>` spawned with HOME=tmpHome succeeds cleanly.
+  const cfgFile = path.join(root, 'recovery.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    enabled: true,
+    scopes: { worker: { armed: true, session: SESSION_B, card: CARD_1, authorityRepo: bareRepo, maxAttempts: 2 } },
+  }));
+  const workspaces = [
+    { id: 'w-c', name: 'Bare Explicit C', branch: 'main', workspaceType: 'branch', projectId: 'proj-1', session: { sessionId: SESSION_C, isRunning: false, updatedAt: new Date(now - 5000).toISOString(), executionLocation: 'local' } },
+  ];
+  writeSessionsDb(copilotHome, [
+    { id: SESSION_C, name: 'Bare Explicit C', workspaceId: 'w-c', mode: 'autopilot', permissionMode: 'allow-all' },
+  ]);
+  const app = await startFakeApp(copilotHome, { reply: copilotReplies({ workspaces, projects: [{ id: 'proj-1', name: 'Project' }] }) });
+  t.after(() => app.close());
+
+  const cliPlan = await runCliAsync([
+    'recover', 'plan',
+    '--scope', 'worker',
+    '--authority-repo', bareRepo,
+    '--checkpoint', cpFile,
+    '--config', cfgFile,
+    '--state', state,
+    '--copilot-home', copilotHome,
+    '--json',
+  ], {
+    HOME: tmpHome,
+    XDG_CONFIG_HOME: path.join(tmpHome, '.config'),
+    GIT_CONFIG_GLOBAL: undefined,
+    SHEPHERD_NO_SERVE: '1',
+  });
+  assert.equal(cliPlan.status, 0, cliPlan.stderr);
+  const cliOut = JSON.parse(cliPlan.stdout);
+  assert.equal(cliOut.ok, true, JSON.stringify(cliOut));
+  assert.equal(cliOut.decision, 'planned');
+  assert.equal(cliOut.selectedWorker.id, SESSION_C);
+  assert.equal(cliOut.leaseToken, chain.leaseToken);
+  assert.equal(cliOut.destinationOutcomes.length, 2);
+
+  // 4) Non-bare Git repository containing the same lease ref ALSO works cleanly via `-C`.
+  fs.mkdirSync(nonBareRepo, { recursive: true });
+  assert.equal(spawnSync('git', ['init', '--quiet', nonBareRepo], { encoding: 'utf8', env: safeEnv }).status, 0);
+  const fetched = spawnSync('git', ['-C', nonBareRepo, 'fetch', '--quiet', bareRepo, `+${chain.ref}:${chain.ref}`], { encoding: 'utf8', env: safeEnv });
+  assert.equal(fetched.status, 0, fetched.stderr);
+  assert.equal(fs.existsSync(path.join(nonBareRepo, '.git')), true);
+
+  const nonBareAuth = verifyDeskAuthority(null, {
+    authorityMode: 'write-resumption',
+    authorityRepo: nonBareRepo,
+    card: CARD_1,
+    sessionId: SESSION_B,
+    stateDir: state,
+    now,
+    env: safeEnv,
+  });
+  assert.equal(nonBareAuth.ok, true, JSON.stringify(nonBareAuth));
+  assert.equal(nonBareAuth.selectedOwner, SESSION_C);
+  assert.equal(nonBareAuth.leaseToken, chain.leaseToken);
+
+  const nonBarePlan = await planAbruptRecovery(d, {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 2, card: CARD_1, authorityRepo: nonBareRepo },
+    sessionId: SESSION_B,
+    checkpoint: cpFile,
+    listed: [liveC],
+    stateDir: state,
+    env: safeEnv,
+  });
+  assert.equal(nonBarePlan.ok, true, JSON.stringify(nonBarePlan));
+  assert.equal(nonBarePlan.decision, 'planned');
+  assert.equal(nonBarePlan.selectedWorker.id, SESSION_C);
 });
