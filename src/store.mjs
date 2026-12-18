@@ -16,6 +16,12 @@ export const DELIVER_MS = 60000;
 export const statePath = (d, name) => path.join(d.state, FILES[name]);
 // Ouroboros' own chat, the sender of its peer messages: the one session no duty may archive.
 export const identityId = (d) => { if (!d?.state) return null; const id = readJson(path.join(d.state, FILES.identity), {}).session_id; return typeof id === 'string' ? id : null; };
+// Relays Ouroboros handed off from keep their history: their sessions are never archived either.
+export const RETIRED_IDENTITY = /^identity\.retired-(.+)\.json$/;
+export const retiredRelayIds = (d) => {
+  if (!d?.state) return [];
+  try { return fs.readdirSync(d.state).map((f) => RETIRED_IDENTITY.exec(f)?.[1]).filter(Boolean); } catch { return []; }
+};
 export const sessionsRoot = (d) => path.join(d.copilotHome, 'session-state');
 
 export function readJson(file, fallback) {

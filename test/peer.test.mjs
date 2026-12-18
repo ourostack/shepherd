@@ -642,3 +642,172 @@ test('a relay request under ten minutes old, or one the relay recorded, is never
     }, options);
   }
 });
+
+const DISPOSED = 'Failed to send message: RPC error -32603: Request session.mcp.list failed with message: MCP session host is disposed';
+const FRESH = 'b2000000-0000-4000-8000-000000000002';
+
+// A relay whose runtime the app cannot start: a send set to fail is refused before the relay records it, and the app then reports the
+// relay idle with no runtime and no queue. `send(outcome)` sends 'hello' 11 minutes after the last one; outcome is an error to fail
+// with, or null for a receipt. A fresh relay, once made, always delivers.
+async function withStuckRelay(fn, { liveness = idle } = {}) {
+  await withPeer(async ({ d, append, start, end, operations }) => {
+    let skew = 0, created = 0, outcome = null;
+    const base = d.now;
+    d.now = () => base() + skew;
+    const relaySends = { [CHAT_SESSION]: 0, [FRESH]: 0 };
+    operations.create = async () => { created += 1; return { ok: true, session_id: FRESH }; };
+    operations.deliver = async (_d, sessionId, prompt) => {
+      relaySends[sessionId] += 1;
+      if (sessionId === FRESH) {
+        const file = d.historyPath(FRESH);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        const at = new Date(d.now()).toISOString();
+        for (const [type, data] of [['user.message', { content: prompt }], ['assistant.turn_start', {}],
+          ['tool.execution_start', { toolCallId: 'f1', toolName: 'send_session_message', arguments: { session_id: TARGET, message: 'hello' } }],
+          ['tool.execution_complete', { toolCallId: 'f1', success: true }]]) fs.appendFileSync(file, `${JSON.stringify({ type, timestamp: at, data })}\n`);
+        return { ok: true };
+      }
+      if (outcome) return { ok: false, error: outcome };
+      append('user.message', { content: prompt });
+      append('assistant.turn_start', {});
+      start(`c${relaySends[sessionId]}`);
+      end(`c${relaySends[sessionId]}`);
+      return { ok: true };
+    };
+    d.exchange = async ([frame]) => {
+      const answer = { probe_session_liveness: liveness, get_session_queue: notAttached }[frame.type];
+      return [{ request_id: frame.request_id, session_id: frame.session_id, ...answer() }];
+    };
+    const logged = [];
+    d.log = (line) => logged.push(line);
+    const send = async (error = null) => {
+      skew += 11 * 60_000;
+      outcome = error;
+      return sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
+    };
+    const failures = path.join(d.state, `relay-failures-${CHAT_SESSION}.json`);
+    await fn({ d, send, logged, relaySends, operations, created: () => created, failures, record: path.join(d.state, `relay-${CHAT_SESSION}.json`) });
+  });
+}
+
+const storedRelay = (d) => JSON.parse(fs.readFileSync(path.join(d.state, 'identity.json'), 'utf8')).session_id;
+
+test('a relay the app twice fails to start is retired, and the next send goes out once through a fresh relay', async () => {
+  await withStuckRelay(async ({ d, send, logged, relaySends, created, failures, record }) => {
+    assert.equal((await send(DISPOSED)).delivery_state, 'unknown');
+    assert.equal((await send(DISPOSED)).delivery_state, 'unknown');
+    assert.equal(JSON.parse(fs.readFileSync(failures, 'utf8')).count, 2);
+    const r = await send();
+    assert.equal(r.delivery_state, 'accepted', r.error);
+    assert.equal(r.from_session_id, FRESH);
+    assert.deepEqual(relaySends, { [CHAT_SESSION]: 2, [FRESH]: 1 });
+    assert.equal(created(), 1);
+    assert.equal(storedRelay(d), FRESH);
+    const aside = JSON.parse(fs.readFileSync(path.join(d.state, `identity.retired-${CHAT_SESSION}.json`), 'utf8'));
+    assert.equal(aside.session_id, CHAT_SESSION);
+    assert.match(aside.reason, /session host is disposed/);
+    assert.ok(Date.parse(aside.retired_at));
+    assert.equal(fs.existsSync(record), false);
+    assert.equal(fs.existsSync(failures), false);
+    assert.equal(logged.filter((line) => line.includes('retired')).length, 1);
+    assert.match(logged.at(-1), new RegExp(`relay ${CHAT_SESSION}: retired .* new relay ${FRESH}`));
+    assert.deepEqual(await archive(d, { id: CHAT_SESSION }), { ok: false, error: 'a retired Ouroboros relay keeps its history and is never archived' });
+  });
+});
+
+test('a single start failure does not retire the relay', async () => {
+  await withStuckRelay(async ({ d, send, relaySends, created }) => {
+    await send(DISPOSED);
+    assert.equal((await send()).delivery_state, 'accepted');
+    assert.deepEqual(relaySends, { [CHAT_SESSION]: 2, [FRESH]: 0 });
+    assert.equal(created(), 0);
+    assert.equal(storedRelay(d), CHAT_SESSION);
+  });
+});
+
+test('a confirmed relay send resets the start-failure count', async () => {
+  await withStuckRelay(async ({ d, send, relaySends, created, failures }) => {
+    await send(DISPOSED);
+    assert.equal((await send()).delivery_state, 'accepted');
+    assert.equal(fs.existsSync(failures), false);
+    await send(DISPOSED);
+    assert.equal(JSON.parse(fs.readFileSync(failures, 'utf8')).count, 1);
+    assert.equal((await send()).delivery_state, 'accepted');
+    assert.deepEqual(relaySends, { [CHAT_SESSION]: 4, [FRESH]: 0 });
+    assert.equal(created(), 0);
+    assert.equal(storedRelay(d), CHAT_SESSION);
+  });
+});
+
+test('a relay whose last request may still run is not retired and keeps blocking', async () => {
+  const responsive = () => ({ type: 'session_liveness_result', status: 'responsive', is_running: false });
+  await withStuckRelay(async ({ d, send, relaySends, created, record, failures }) => {
+    let liveness = idle;
+    d.exchange = ((exchange) => async (frames) => {
+      if (frames[0].type !== 'probe_session_liveness') return exchange(frames);
+      return [{ request_id: frames[0].request_id, session_id: frames[0].session_id, ...liveness() }];
+    })(d.exchange);
+    await send(DISPOSED);
+    await send(DISPOSED);
+    liveness = responsive;
+    const r = await send();
+    assert.equal(r.delivery_state, 'not_sent');
+    assert.match(r.error, /unresolved/);
+    assert.deepEqual(relaySends, { [CHAT_SESSION]: 2, [FRESH]: 0 });
+    assert.equal(created(), 0);
+    assert.equal(storedRelay(d), CHAT_SESSION);
+    assert.equal(fs.existsSync(path.join(d.state, `identity.retired-${CHAT_SESSION}.json`)), false);
+    assert.equal(fs.existsSync(record), true);
+    assert.equal(JSON.parse(fs.readFileSync(failures, 'utf8')).count, 2);
+  });
+});
+
+test('a relay failure of another kind does not count toward retiring it', async () => {
+  await withStuckRelay(async ({ d, send, relaySends, created, failures }) => {
+    await send('Failed to send message: session is archived');
+    await send('timed out waiting for the app');
+    assert.equal(fs.existsSync(failures), false);
+    assert.equal((await send()).delivery_state, 'accepted');
+    assert.deepEqual(relaySends, { [CHAT_SESSION]: 3, [FRESH]: 0 });
+    assert.equal(created(), 0);
+    assert.equal(storedRelay(d), CHAT_SESSION);
+  });
+});
+
+test('a send that resolved the old relay before its handoff is refused rather than sent through it', async () => {
+  await withStuckRelay(async ({ d, send, relaySends, operations }) => {
+    await send(DISPOSED);
+    await send(DISPOSED);
+    const listed = operations.rows;
+    let resume;
+    const paused = new Promise((resolve) => { resume = resolve; });
+    let reading;
+    const read = new Promise((resolve) => { reading = resolve; });
+    const late = sendAsPeer(d, TARGET, 'hello', 'immediate', { ...operations, rows: async (...a) => { reading(); await paused; return listed(...a); } });
+    await read;
+    assert.equal((await send()).from_session_id, FRESH);
+    resume();
+    const r = await late;
+    assert.equal(r.delivery_state, 'not_sent');
+    assert.equal(r.from_session_id, CHAT_SESSION);
+    assert.match(r.error, /handed off/);
+    assert.deepEqual(relaySends, { [CHAT_SESSION]: 2, [FRESH]: 1 });
+  });
+});
+
+test('if the app will not make a fresh relay, the handoff is undone and tried again on the next send', async () => {
+  await withStuckRelay(async ({ d, send, relaySends, operations, failures, record }) => {
+    await send(DISPOSED);
+    await send(DISPOSED);
+    const make = operations.create;
+    operations.create = async () => ({ ok: false, error: 'app starting' });
+    await assert.rejects(send(), /would not make/);
+    assert.equal(storedRelay(d), CHAT_SESSION);
+    assert.equal(fs.existsSync(path.join(d.state, `identity.retired-${CHAT_SESSION}.json`)), false);
+    assert.equal(fs.existsSync(record), true);
+    assert.equal(fs.existsSync(failures), true);
+    operations.create = make;
+    assert.equal((await send()).from_session_id, FRESH);
+    assert.deepEqual(relaySends, { [CHAT_SESSION]: 2, [FRESH]: 1 });
+  });
+});

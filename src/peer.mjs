@@ -18,6 +18,11 @@ export const identityProject = (env = process.env) => env.SHEPHERD_IDENTITY_PROJ
 export const RELAY_WAIT_MS = 120000;
 // How long an unconfirmed relay request must be old before Shepherd checks whether it was lost.
 export const LOST_REQUEST_MS = 10 * 60_000;
+// Errors that mean the app could not start or keep the relay's runtime, not that a message was refused. Add a signature here.
+export const RELAY_START_FAILURES = [/session host is disposed/i, /JSON-RPC connection is closed/i, /session replaced before message dispatch/i];
+// This many such failures in a row, the first and last this far apart, retire the relay on the next send.
+export const RELAY_RETIRE_FAILURES = 2;
+export const RELAY_RETIRE_SPAN_MS = 5 * 60_000;
 const PROBE_WAIT_MS = 10000;
 const POLL_MS = 1000;
 const TOOL = 'send_session_message';
@@ -38,6 +43,10 @@ export async function identity(d, { rows, create }) {
   const listed = await rows(d);
   const row = listed.find((r) => r.id === stored);
   if (typeof stored === 'string' && row) return { id: stored, name: IDENTITY_NAME, row };
+  return makeIdentity(d, create);
+}
+
+async function makeIdentity(d, create) {
   // A chat shows to its peers as "General Chat" whatever its title; a project session shows under its name.
   const made = await create(d, { name: IDENTITY_NAME, project_id: identityProject(), workspace_type: 'branch', kickoff: { model: IDENTITY_MODEL } });
   if (!made.ok || !made.session_id) throw new ShepherdError({ code: 'no-identity', problem: `the app would not make Ouroboros' own session (${made.error ?? 'no reason given'})`, fix: 'open the GitHub Copilot app, let it finish starting, and try again' });
@@ -182,9 +191,9 @@ async function probe(d, frame) {
 // A request the relay never recorded is lost once nothing in the app can still run it: the relay has no runtime and the app
 // holds no queue for it, or a queue without anything that could be the request (a truncated copy counts). Any unclear probe
 // keeps it pending.
-async function lostRequest(d, relayId, previous) {
+async function lostRequest(d, relayId, previous, { anyAge = false } = {}) {
   const since = Date.parse(previous.since);
-  if (!Number.isFinite(since) || d.now() - since < LOST_REQUEST_MS) return false;
+  if (!anyAge && (!Number.isFinite(since) || d.now() - since < LOST_REQUEST_MS)) return false;
   if (typeof d.exchange !== 'function') return false;
   const live = await probe(d, { type: 'probe_session_liveness', session_id: relayId });
   if (live?.type !== 'session_liveness_result' || live.status !== 'idle_without_runtime' || live.is_running === true || live.error) return false;
@@ -197,10 +206,74 @@ async function lostRequest(d, relayId, previous) {
   });
 }
 
+const failuresFile = (d, relayId) => path.join(d.state, `relay-failures-${relayId}.json`);
+const clearFailures = (d, relayId) => { try { fs.rmSync(failuresFile(d, relayId), { force: true }); } catch { /* the counter is best effort */ } };
+
+// A relay send the app could not start counts toward retiring that relay; any other error neither counts nor resets.
+function countStartFailure(d, relayId, error) {
+  if (!RELAY_START_FAILURES.some((signature) => signature.test(String(error)))) return;
+  const previous = readJson(failuresFile(d, relayId), {});
+  const at = new Date(d.now()).toISOString();
+  const count = Number.isSafeInteger(previous.count) && previous.count > 0 ? previous.count : 0;
+  writeJson(failuresFile(d, relayId), { relay: relayId, count: count + 1, first: count ? previous.first : at, last: at, error: String(error).slice(0, 200) });
+}
+
+// What the old relay's request record says: none, its receipt was found ('sent'), it never reached the relay and nothing in the app
+// holds it ('lost'), or it may still run ('live').
+async function oldRequest(d, relayId, pending) {
+  if (!fs.existsSync(pending)) return 'none';
+  const previous = readJson(pending, {});
+  if (previous.recoverable !== true) return 'live';
+  const outcome = recoveredOutcome(d, relayId, previous);
+  if (outcome === 'sent') return 'sent';
+  const lost = outcome === 'absent' && await lostRequest(d, relayId, previous, { anyAge: true }) && recoveredOutcome(d, relayId, previous) === 'absent';
+  return lost ? 'lost' : 'live';
+}
+
+const retiredFile = (d, relayId) => path.join(d.state, `identity.retired-${relayId}.json`);
+
+// A relay the app has repeatedly failed to start is set aside for a fresh one, once its last request cannot still run. Its session is
+// never archived or deleted; identity.retired-<id>.json keeps the record and why. identity.json names the old relay until the new one
+// is made, so a concurrent send never makes a second one; if the app will not make it, the handoff is undone and tried again next send.
+async function retireStuckRelay(d, from, { create }) {
+  const failures = readJson(failuresFile(d, from.id), null);
+  const first = Date.parse(failures?.first), last = Date.parse(failures?.last);
+  if (!(failures?.count >= RELAY_RETIRE_FAILURES) || !(last - first >= RELAY_RETIRE_SPAN_MS)) return from;
+  const pending = path.join(d.state, `relay-${from.id}.json`);
+  const recovery = `${pending}.recovery`;
+  let lock;
+  try { lock = claimRecovery(recovery); } catch { return from; }
+  const aside = retiredFile(d, from.id);
+  try {
+    const stored = readJson(identityFile(d), null);
+    if (stored?.session_id !== from.id) return from;
+    const old = await oldRequest(d, from.id, pending);
+    // A found receipt is a confirmed send: the relay runs after all.
+    if (old === 'sent') clearFailures(d, from.id);
+    if (old !== 'none' && old !== 'lost') return from;
+    const reason = `${failures.count} sends failed to start the relay between ${failures.first} and ${failures.last}: ${failures.error}`;
+    try { writeJson(aside, { ...stored, retired_at: new Date(d.now()).toISOString(), reason }, { strict: true }); } catch { return from; }
+    let next;
+    try {
+      next = await makeIdentity(d, create);
+      if (readJson(identityFile(d), {}).session_id !== next.id) throw new ShepherdError({ code: 'no-identity', problem: `the new relay ${next.id} could not be recorded in ${identityFile(d)}`, fix: `check write access to ${d.state} and try again` });
+    } catch (error) {
+      fs.rmSync(aside, { force: true });
+      throw error;
+    }
+    fs.rmSync(pending, { force: true });
+    clearFailures(d, from.id);
+    (d.log ?? console.error)(`relay ${from.id}: retired after ${failures.count} failed starts (${failures.error}); new relay ${next.id}; the old session keeps its history (${aside})`);
+    return next;
+  } finally {
+    releaseRecovery(recovery, lock);
+  }
+}
+
 // Sends `message` to session `id` as a peer message from Ouroboros. Resolves { ok, from, from_session_id, message, error }.
 export async function sendAsPeer(d, id, message, mode, { rows, create, deliver }) {
-  const from = await identity(d, { rows, create });
   const args = relayArgs(id, message);
+  const from = await retireStuckRelay(d, await identity(d, { rows, create }), { create });
   const base = { from: from.name, from_session_id: from.id, message: args.message };
   const notSent = (error) => ({ ok: false, ...base, delivery_state: 'not_sent', error: `not sent: ${error}` });
   if (from.row?.awaiting || from.row?.state === 'waiting') return notSent(`the relay session ${from.id} is waiting for ${from.row.awaiting ?? 'input'}; run shepherd open ${from.id} and resolve it before retrying`);
@@ -216,6 +289,7 @@ export async function sendAsPeer(d, id, message, mode, { rows, create, deliver }
     // Serialize retiring a recovered guard with claiming the next request.
     const recoveryFd = claimRecovery(recovery);
     try {
+      if (fs.existsSync(retiredFile(d, from.id))) return notSent(`the relay ${from.id} was just handed off to a fresh one; send again to use it`);
       try {
         fd = fs.openSync(pending, 'wx', 0o600);
       } catch (error) {
@@ -223,6 +297,7 @@ export async function sendAsPeer(d, id, message, mode, { rows, create, deliver }
         const previous = readJson(pending, {});
         if (previous.recoverable !== true) throw error;
         const outcome = recoveredOutcome(d, from.id, previous);
+        if (outcome === 'sent') clearFailures(d, from.id);
         if (outcome === 'sent' && same(previous.args, args)) return { ok: true, ...base, delivery_state: 'accepted', error: null };
         if (outcome === 'absent') {
           if (!await lostRequest(d, from.id, previous) || recoveredOutcome(d, from.id, previous) !== 'absent') throw error;
@@ -265,6 +340,7 @@ export async function sendAsPeer(d, id, message, mode, { rows, create, deliver }
     dispatched = true;
     const asked = await deliver({ ...d, sendWaitMs: Math.min(d.sendWaitMs ?? RELAY_WAIT_MS, d.relayWaitMs ?? RELAY_WAIT_MS) }, from.id, request.prompt, 'immediate');
     let error = asked.ok ? null : `the relay request was not confirmed: ${asked.error}`;
+    if (!asked.ok) countStartFailure(d, from.id, asked.error);
     while (!error) {
       const before = offset;
       let skipped = false;
@@ -274,13 +350,14 @@ export async function sendAsPeer(d, id, message, mode, { rows, create, deliver }
       if (next.offset < offset) { error = 'the relay history was truncated while waiting for its receipt'; break; }
       offset = next.offset;
       const outcome = relayOutcome(next.lines, args, 0, calls, request);
-      if (outcome.state === 'sent') { confirmed = true; return { ok: true, ...base, delivery_state: 'accepted', error: null }; }
+      if (outcome.state === 'sent') { confirmed = true; clearFailures(d, from.id); return { ok: true, ...base, delivery_state: 'accepted', error: null }; }
       if (outcome.state === 'failed') { error = outcome.error; break; }
       if (d.now() >= deadline) { error = `no delivery receipt within ${Math.round((d.relayWaitMs ?? RELAY_WAIT_MS) / 1000)} s`; break; }
       if (offset === before || offset >= d.historySize(from.id)) await d.sleep(d.pollMs ?? POLL_MS);
     }
     return unresolved(error);
   } catch (error) {
+    if (dispatched) countStartFailure(d, from.id, error.message);
     return dispatched ? unresolved(error.message) : notSent(`${error.message}. Check write access to ${pending} before retrying`);
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
