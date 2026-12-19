@@ -4,7 +4,7 @@
 // each flow resumes with its own command. The queue is a record in Shepherd's state folder; a write that fails throws, because an
 // item that was not recorded would be lost.
 import crypto from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -90,11 +90,12 @@ const write = (d, q) => writeJson(queueFile(d), q);
 // An ask reaches the owner only when it is current and verified. Queuing needs proof that the step fails without the sign-in (the
 // failing command and its output, from the last EVIDENCE_WINDOW_MS); an item that is withdrawn, incomplete (no resume step, no request
 // body, text cut off) or past its expiry (its own `expires`, a URL's expiry, or evidence older than MAX_AGE_MS once it has been sent
-// at least once) is dropped by sweep. An ask that was never part of a successful send is never dropped by MAX_AGE_MS alone: it stays
-// open marked staleEvidence so the batch says its evidence is older than a day. The drop is kept in `dropped` with its reason.
+// at least once) is dropped by sweep. Proof older than EVIDENCE_WINDOW_MS is checked again live before the ask is queued or sent:
+// see recheck. The drop is kept in `dropped` with its reason.
 export const EVIDENCE_WINDOW_MS = 24 * 3600000;
 export const MAX_AGE_MS = 48 * 3600000;
 export const UNDELIVERED_GRACE_MS = 2 * 3600000;
+export const RECHECK_MS = 60000;
 const WHAT_MAX = 160;
 const WHY_MAX = 240;
 const droppedKept = 50;
@@ -142,11 +143,16 @@ export function wasSent(item, q = null, cfg = null) {
   return q ? inferredSentIds(q, cfg).has(item?.id) : false;
 }
 
-export function isStaleEvidence(item, now = null) {
-  if (item?.staleEvidence) return true;
-  const at = ts(item?.evidence?.at);
-  return now != null && at != null && now - at > EVIDENCE_WINDOW_MS;
+// Runs an ask's evidence command again, live, as `sh -c` would. Only a live failure keeps proof current: { output } when it still
+// fails; { reason } to drop the ask when it now passes, or cannot be run (a syntax error, a missing command, a timeout).
+export function recheck(command, run = spawnSync) {
+  const sh = (args) => run('/bin/sh', args, { encoding: 'utf8', timeout: RECHECK_MS, stdio: ['ignore', 'pipe', 'pipe'] });
+  const r = sh(['-n', '-c', command]).status === 0 ? sh(['-c', command]) : { status: 2, error: { code: 'a syntax error' } };
+  if (r.status === 0) return { reason: `resolved: \`${plain(command, 100)}\` passes now` };
+  if (r.error || r.status == null || r.status === 126 || r.status === 127) return { reason: `unverified: \`${plain(command, 100)}\` could not be run again (${r.error?.code ?? `exit ${r.status}`})` };
+  return { output: plain(`${r.stdout ?? ''} ${r.stderr ?? ''}`, 1000) || `exit ${r.status}` };
 }
+const stale = (item, now) => now - (ts(item.evidence?.at) ?? now) > EVIDENCE_WINDOW_MS;
 
 const dropMeta = (item, delivered) => {
   const sentAt = deliveredAtOf(item);
@@ -194,8 +200,9 @@ export function staleReason(item, now, { delivered = wasSent(item) } = {}) {
   return null;
 }
 
-// Drops every open item that is withdrawn, incomplete, unverified or expired and records why. Open items whose evidence is older
-// than EVIDENCE_WINDOW_MS stay open (never dropped by MAX_AGE_MS alone before a successful send) and are marked staleEvidence.
+// Drops every open item that is withdrawn, incomplete, unverified or expired and records why. An open item whose proof is older
+// than EVIDENCE_WINDOW_MS is checked again live (d.recheck in tests): it is dropped unless the check still fails, and then its proof is
+// the live run.
 export function sweep(d, cfg = null) {
   const q = read(d);
   const now = d.now();
@@ -206,24 +213,13 @@ export function sweep(d, cfg = null) {
   for (const i of q.items) {
     if (i.doneAt) { keep.push(i); continue; }
     const delivered = deliveredAtOf(i) != null || sentSet.has(i.id);
-    const reason = staleReason(i, now, { delivered });
-    if (reason) {
-      gone.push({ id: i.id, what: i.what, reason, at: new Date(now).toISOString(), ...dropMeta(i, delivered) });
-      changed = true;
-      continue;
-    }
-    const at = ts(i.evidence?.at);
-    const stale = at != null && now - at > EVIDENCE_WINDOW_MS;
-    if (stale && !i.staleEvidence) {
-      keep.push({ ...i, staleEvidence: true });
-      changed = true;
-    } else if (!stale && i.staleEvidence) {
-      const { staleEvidence: _, ...fresh } = i;
-      keep.push(fresh);
-      changed = true;
-    } else {
-      keep.push(i);
-    }
+    const { staleEvidence: legacy, ...item } = i;
+    const expired = staleReason(i, now, { delivered });
+    const live = !expired && stale(i, now) ? (d.recheck ?? recheck)(i.evidence.command) : null;
+    const reason = expired ?? live?.reason;
+    if (reason || live || legacy) changed = true;
+    if (reason) gone.push({ id: i.id, what: i.what, reason, at: new Date(now).toISOString(), ...dropMeta(i, delivered) });
+    else keep.push(live ? { ...item, evidence: { ...i.evidence, output: live.output, at: new Date(now).toISOString() } } : item);
   }
   const deliveryFailures = pruneFailures(q.deliveryFailures, keep);
   if (Object.keys(deliveryFailures).length !== Object.keys(q.deliveryFailures).length) changed = true;
@@ -250,7 +246,9 @@ export function queue(d, { what, why, resume, tool, key, forWhom, scope, evidenc
   const proof = { command: plain(evidence?.command ?? '', 300), output: plain(evidence?.output ?? '', 1000), at: evidence?.at == null || evidence.at === '' ? now : ts(evidence.at) };
   if (!proof.command || proof.output.length < 8) throw refuse('no evidence that the step fails without this sign-in, so it is not queued', EVIDENCE_FIX);
   if (proof.at == null || proof.at > now + 300000) throw refuse('the evidence time is not a time in the past', 'give --evidence-at as an ISO time, or leave it out for now');
-  if (now - proof.at > EVIDENCE_WINDOW_MS) throw refuse('the evidence is more than a day old, so it may no longer be true', `run the command again and ${EVIDENCE_FIX}`);
+  const live = stale({ evidence: proof }, now) ? (d.recheck ?? recheck)(proof.command) : null;
+  if (live?.reason) throw refuse(`the evidence is more than a day old, and checked again now it is ${live.reason}, so it is not queued`, `queue it only while ${EVIDENCE_FIX.replace('shepherd signin queue ... ', '')} fails`);
+  if (live) Object.assign(proof, { output: live.output, at: now });
   if (expires != null && expires !== '' && ts(expires) == null) throw refuse('expires is not a time', 'give --expires as an ISO time');
   const extra = { ...(key ? { key: plain(key, 80) } : {}), ...(forWhom && !isOwner(forWhom) ? { for: plain(forWhom, 60) } : {}), ...(scope ? { scope } : {}), ...(expires ? { expires: new Date(ts(expires)).toISOString() } : {}) };
   const item = { id: crypto.createHash('sha256').update(`${clean.tool}|${clean.what}|${clean.resume}|${now}`).digest('hex').slice(0, 8), ...clean, ...extra, evidence: { ...proof, at: new Date(proof.at).toISOString() }, at: new Date(now).toISOString(), doneAt: null };
@@ -350,14 +348,14 @@ export function done(d, id) {
 }
 
 // The one message: every open item, what it is and the command that resumes it once the owner has done it.
-export function batchMessage(items, { now = null } = {}) {
+export function batchMessage(items) {
   if (!items.length) return null;
   return [
     `Morning sign-ins: ${items.length} thing${items.length === 1 ? '' : 's'} waiting on the owner. Tell the owner on Teams as one message; they do them in one sitting, then run each resume command and \`shepherd signin done <id>\`.`,
-    ...items.map((i, n) => `${n + 1}. [${i.id}] ${i.what}: ${i.why}. Resume: ${/\n/.test(i.resume) ? `\n\`\`\`\n${i.resume}\n\`\`\`` : i.resume}${proofLine(i, now)}`),
+    ...items.map((i, n) => `${n + 1}. [${i.id}] ${i.what}: ${i.why}. Resume: ${/\n/.test(i.resume) ? `\n\`\`\`\n${i.resume}\n\`\`\`` : i.resume}${proofLine(i)}`),
   ].join('\n');
 }
-const proofLine = (i, now = null) => (i.evidence ? ` Proof (${i.evidence.at}${isStaleEvidence(i, now) ? '; stale evidence: older than a day' : ''}): \`${plain(i.evidence.command, 100)}\` printed: ${plain(i.evidence.output, 120)}` : '');
+const proofLine = (i) => (i.evidence ? ` Proof (${i.evidence.at}): \`${plain(i.evidence.command, 100)}\` printed: ${plain(i.evidence.output, 120)}` : '');
 
 const dayKey = (ms) => { const t = new Date(ms); return `${t.getFullYear()}-${t.getMonth() + 1}-${t.getDate()}`; };
 const isoDay = (ms) => { const t = new Date(ms); return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`; };
@@ -374,8 +372,8 @@ export function personalMessage(items, { owner = 'the owner', now = Date.now(), 
     `ask: ${n} waiting on ${owner}; do them in one sitting.`,
     `why only ${owner}: each needs ${owner}'s own sign-in, passkey or approval, which no agent can give.`,
     'steps:',
-    ...items.map((i, k) => `${k + 1}. [${i.id}] ${i.what}: ${i.why}. Then run: ${/\n/.test(i.resume) ? `\n\`\`\`\n${i.resume}\n\`\`\`` : i.resume}${proofLine(i, now)}`),
-    `${items.length + 1}. Then \`shepherd signin done <id>\` for each one done.`,
+    ...items.map((i, k) => `${k + 1}. [${i.id}] ${i.what}: ${i.why}. Then run: ${/\n/.test(i.resume) ? `\n\`\`\`\n${i.resume}\n\`\`\`` : i.resume}${proofLine(i)}`),
+    `${items.length + 1}. Then \`shepherd signin done <id>\` on ${host} for each one done.`,
     `deadline: end of today (${isoDay(now)}); each flow stays paused until it is done.`,
     `dedupe key: ${dedupeKey(now)}`,
   ].join('\n');
@@ -675,7 +673,7 @@ export async function morning(d, cfg = signinConfig(), send = wakeSender(d), sen
   const sessionFp = new Map(toSession.map((i) => [i.id, housesitterSig(i)]));
   let r;
   try {
-    r = await send(session, [route === 'fallback' && fallbackNote(cfg.personal.name), batchMessage(toSession, { now: d.now() })].filter(Boolean).join('\n'), 'enqueue');
+    r = await send(session, [route === 'fallback' && fallbackNote(cfg.personal.name), batchMessage(toSession)].filter(Boolean).join('\n'), 'enqueue');
   } catch (e) {
     r = { ok: false, error: plain(e?.message ?? String(e), 240) || 'send failed' };
   }
