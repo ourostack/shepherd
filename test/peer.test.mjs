@@ -20,11 +20,11 @@ const TARGET = 'a1000000-0000-4000-8000-000000000001';
 const target = { id: TARGET, name: 'Target', isRunning: false, updatedAt: new Date().toISOString() };
 
 // The pretend app, with Ouroboros' chat listed and its agent making (relay: 'ok'), failing or altering the send_session_message call.
-async function withRelay(relay, fn, sendReply = null) {
+async function withRelay(relay, fn, sendReply = null, { workspaces = [] } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-peer-'));
   const home = path.join(root, 'app');
   const chats = [{ id: CHAT_SESSION, title: 'Ouroboros', updatedAt: new Date().toISOString() }];
-  const base = copilotReplies({ chats, workspaces: [{ id: 'w1', name: 'Target', workspaceType: 'worktree', session: { sessionId: TARGET, isRunning: false, updatedAt: target.updatedAt, executionLocation: 'local' } }] });
+  const base = copilotReplies({ chats, workspaces: [{ id: 'w1', name: 'Target', workspaceType: 'worktree', session: { sessionId: TARGET, isRunning: false, updatedAt: target.updatedAt, executionLocation: 'local' } }, ...workspaces] });
   const append = (event) => {
     const file = historyFile(home, CHAT_SESSION);
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -543,7 +543,7 @@ test('an exact call in the turn that was running when the prompt was queued does
   });
 });
 
-test('an identical tool call in an unrelated turn does not confirm the relay', async () => {
+test('an identical tool call in an unrelated turn does not confirm the relay; its own ended turn fails it', async () => {
   await withPeer(async ({ d, start, end, append, operations, sends }) => {
     await sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
     append('assistant.turn_end', {});
@@ -551,8 +551,12 @@ test('an identical tool call in an unrelated turn does not confirm the relay', a
     append('assistant.turn_start', {});
     start('unrelated');
     end('unrelated');
-    assert.equal((await sendAsPeer({ ...d }, TARGET, 'hello', 'immediate', operations)).delivery_state, 'not_sent');
-    assert.equal(sends(), 1);
+    const logged = [];
+    d.log = (line) => logged.push(line);
+    const next = await sendAsPeer({ ...d }, TARGET, 'hello', 'immediate', operations);
+    assert.equal(next.delivery_state, 'unknown', 'a fresh request went out instead of borrowing the unrelated receipt');
+    assert.equal(sends(), 2);
+    assert.match(logged.join('\n'), /failed: the relay's turn ended without/);
   });
 });
 
@@ -857,4 +861,205 @@ test('if the app will not make a fresh relay, the handoff is undone and tried ag
     assert.equal((await send()).from_session_id, FRESH);
     assert.deepEqual(relaySends, { [CHAT_SESSION]: 2, [FRESH]: 1 });
   });
+});
+
+// A session that took over TARGET's job: Shepherd's lineage records it, and the sidebar lists it.
+const SUCCESSOR = 'c3000000-0000-4000-8000-000000000003';
+const successor = { id: SUCCESSOR, name: 'Target (2)', isRunning: false, updatedAt: new Date().toISOString() };
+const recordSuccession = (d, from = TARGET, to = SUCCESSOR) => fs.writeFileSync(path.join(d.state, 'lineage.json'),
+  JSON.stringify({ sessions: { [to]: { predecessor: from, marker: 'structured', at: new Date().toISOString() } } }));
+const relayRecord = (d) => JSON.parse(fs.readFileSync(path.join(d.state, `relay-${CHAT_SESSION}.json`), 'utf8'));
+
+test('the turn that consumed a relay prompt is final once it ends', () => {
+  const args = { session_id: TARGET, message: 'hello' };
+  const prompt = relayRequest(args, 'request-1');
+  const at = new Date().toISOString();
+  const line = (type, data = {}) => JSON.stringify({ type, timestamp: at, data });
+  const call = (id, a) => [line('tool.execution_start', { toolCallId: id, toolName: 'send_session_message', arguments: a }), line('tool.execution_complete', { toolCallId: id, success: true })];
+  const outcome = (body, successors) => relayOutcome([line('user.message', { content: prompt }), line('assistant.turn_start'), ...body], args, 0, new Map(), { prompt, phase: null, successors });
+  const toSuccessor = call('s', { session_id: SUCCESSOR, message: 'hello' });
+
+  const moved = outcome([...toSuccessor, line('assistant.turn_end')], new Set([SUCCESSOR]));
+  assert.equal(moved.state, 'sent');
+  assert.equal(moved.successor, SUCCESSOR);
+  assert.match(moved.note, new RegExp(`${SUCCESSOR}.*succeeds ${TARGET}`));
+
+  for (const [name, body] of [
+    ['no call', [line('assistant.message', { content: 'I cannot do that' })]],
+    ['a different message', call('x', { session_id: TARGET, message: 'other' })],
+    ['an unrecorded successor', toSuccessor],
+    ['another session', call('y', { session_id: 'd4000000-0000-4000-8000-000000000004', message: 'hello' })],
+  ]) {
+    const r = outcome([...body, line('assistant.turn_end')], new Set());
+    assert.equal(r.state, 'failed', name);
+    assert.equal(r.final, true, name);
+    assert.match(r.error, /the relay's turn ended without/, name);
+  }
+
+  assert.equal(outcome(toSuccessor, new Set([SUCCESSOR])).state, 'pending', 'an unfinished turn stays pending');
+  assert.equal(outcome([], new Set()).state, 'pending');
+});
+
+test('a relay run that continues past a tool-calling step is final only when the run ends', () => {
+  const args = { session_id: TARGET, message: 'hello' };
+  const prompt = relayRequest(args, 'request-1');
+  const at = new Date().toISOString();
+  const line = (type, data = {}) => JSON.stringify({ type, timestamp: at, data });
+  const run = { interactionId: 'run-1' };
+  const lines = [line('user.message', { content: prompt, interactionId: 'run-1' }), line('assistant.turn_start', { turnId: '0', ...run }),
+    line('assistant.message', { content: '', toolRequests: [{ name: 'report_intent' }] }),
+    line('tool.execution_start', { toolCallId: 'i', toolName: 'report_intent', arguments: {} }), line('tool.execution_complete', { toolCallId: 'i', success: true }),
+    line('assistant.turn_end', { turnId: '0' })];
+  const request = () => ({ prompt, phase: null });
+  assert.equal(relayOutcome(lines, args, 0, new Map(), request()).state, 'pending', 'the run may still make the call');
+  const exact = [line('assistant.turn_start', { turnId: '1', ...run }),
+    line('tool.execution_start', { toolCallId: 's', toolName: 'send_session_message', arguments: args }), line('tool.execution_complete', { toolCallId: 's', success: true }),
+    line('assistant.turn_end', { turnId: '1' })];
+  assert.equal(relayOutcome([...lines, ...exact], args, 0, new Map(), request()).state, 'sent', 'a later step of the same run counts');
+  const finished = [line('assistant.turn_start', { turnId: '1', ...run }), line('assistant.message', { content: 'done' }), line('assistant.turn_end', { turnId: '1' })];
+  assert.equal(relayOutcome([...lines, ...finished], args, 0, new Map(), request()).state, 'failed', 'a step without tool calls ends the run');
+  const next = [line('user.message', { content: 'Another prompt' }), line('assistant.turn_start', { turnId: '0', interactionId: 'run-2' }),
+    line('tool.execution_start', { toolCallId: 'n', toolName: 'send_session_message', arguments: args }), line('tool.execution_complete', { toolCallId: 'n', success: true })];
+  assert.equal(relayOutcome([...lines, ...next], args, 0, new Map(), request()).state, 'failed', 'another run ends it, and its call does not count');
+});
+
+test('a relay that sent the message to the target\'s recorded successor counts as sent and frees the relay', async () => {
+  await withPeer(async ({ d, start, end, append, operations, sends, onSend }) => {
+    assert.equal((await sendAsPeer(d, TARGET, 'hello', 'immediate', operations)).delivery_state, 'unknown');
+    recordSuccession(d);
+    operations.rows = async () => [target, successor, { id: CHAT_SESSION, name: 'Ouroboros', state: 'idle' }];
+    start('moved', { session_id: SUCCESSOR, message: 'hello' });
+    end('moved');
+    append('assistant.turn_end', {});
+    const logged = [];
+    d.log = (line) => logged.push(line);
+    const again = await sendAsPeer({ ...d }, TARGET, 'hello', 'immediate', operations);
+    assert.equal(again.delivery_state, 'accepted', again.error);
+    assert.equal(again.session_id, SUCCESSOR);
+    assert.equal(sends(), 1, 'the message the successor already has is not sent again');
+    let n = 0;
+    onSend(async () => { n += 1; start('next', { session_id: SUCCESSOR, message: 'next' }); end('next'); return { ok: true }; });
+    const next = await sendAsPeer({ ...d }, TARGET, 'next', 'immediate', operations);
+    assert.equal(next.delivery_state, 'accepted', next.error);
+    assert.equal(n, 1);
+    assert.ok(logged.some((line) => line.includes(`sent request`) && line.includes(SUCCESSOR)), logged.join('\n'));
+  });
+});
+
+test('a consumed relay turn with no send or a different message fails and unblocks the next send', async () => {
+  for (const how of ['no send', 'different message']) {
+    await withPeer(async ({ d, start, end, append, operations, sends, onSend }) => {
+      assert.equal((await sendAsPeer(d, TARGET, 'hello', 'immediate', operations)).delivery_state, 'unknown', how);
+      if (how === 'no send') append('assistant.message', { content: 'I will not send that' });
+      else { start('altered', { session_id: TARGET, message: 'Hello!' }); end('altered'); }
+      append('assistant.turn_end', {});
+      const logged = [];
+      d.log = (line) => logged.push(line);
+      let n = 0;
+      onSend(async () => { n += 1; start('retry'); end('retry'); return { ok: true }; });
+      const retry = await sendAsPeer({ ...d }, TARGET, 'hello', 'immediate', operations);
+      assert.equal(retry.delivery_state, 'accepted', `${how}: ${retry.error}`);
+      assert.equal(sends(), 1, how);
+      assert.equal(n, 1, how);
+      assert.equal(logged.length, 1, how);
+      assert.match(logged[0], new RegExp(`relay ${CHAT_SESSION}: request .* for ${TARGET} failed: the relay's turn ended without`), how);
+    });
+  }
+});
+
+test('a relay turn that ends without the call while Shepherd waits fails at once and leaves no record', async () => {
+  await withPeer(async ({ d, append, operations, onSend, start, end }) => {
+    let n = 0;
+    onSend(async () => { n += 1; append('assistant.message', { content: 'No.' }); append('assistant.turn_end', {}); return { ok: true }; });
+    let slept = 0;
+    const sleep = d.sleep;
+    d.sleep = async (ms) => { slept += 1; await sleep(ms); };
+    const r = await sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
+    assert.equal(r.ok, false);
+    assert.equal(r.delivery_state, 'unknown');
+    assert.match(r.error, /the relay's turn ended without/);
+    assert.match(r.error, /free/);
+    assert.equal(slept, 0, 'no wait for the deadline');
+    assert.equal(fs.existsSync(path.join(d.state, `relay-${CHAT_SESSION}.json`)), false);
+    onSend(async () => { n += 1; start('next'); end('next'); return { ok: true }; });
+    assert.equal((await sendAsPeer({ ...d }, TARGET, 'hello', 'immediate', operations)).delivery_state, 'accepted');
+    assert.equal(n, 2);
+  });
+});
+
+test('a successor send in a turn that has not ended keeps the request pending', async () => {
+  await withPeer(async ({ d, start, end, operations, sends }) => {
+    await sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
+    recordSuccession(d);
+    operations.rows = async () => [target, successor, { id: CHAT_SESSION, name: 'Ouroboros', state: 'idle' }];
+    start('moved', { session_id: SUCCESSOR, message: 'hello' });
+    end('moved');
+    const next = await sendAsPeer({ ...d }, TARGET, 'next', 'immediate', operations);
+    assert.equal(next.delivery_state, 'not_sent');
+    assert.match(next.error, /unresolved/);
+    assert.equal(sends(), 1);
+  });
+});
+
+test('a relay to a session that has been handed off goes to its newest live successor', async () => {
+  await withPeer(async ({ d, operations, onSend, start, end }) => {
+    recordSuccession(d);
+    operations.rows = async () => [target, successor, { id: CHAT_SESSION, name: 'Ouroboros', state: 'idle' }];
+    let prompt, record;
+    const deliver = operations.deliver;
+    operations.deliver = async (...a) => { prompt = a[2]; record = relayRecord(d); return deliver(...a); };
+    onSend(async () => { start('s', { session_id: SUCCESSOR, message: 'hello' }); end('s'); return { ok: true }; });
+    const logged = [];
+    d.log = (line) => logged.push(line);
+    const r = await sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
+    assert.equal(r.delivery_state, 'accepted', r.error);
+    assert.equal(r.session_id, SUCCESSOR);
+    assert.equal(r.requested_session_id, TARGET);
+    assert.deepEqual(JSON.parse(prompt.split('\n').at(-1)), { session_id: SUCCESSOR, message: 'hello' });
+    assert.equal(record.target, SUCCESSOR);
+    assert.equal(record.requested, TARGET);
+    assert.equal(logged.length, 1);
+    assert.match(logged[0], new RegExp(`${TARGET}.*succeeded by ${SUCCESSOR}`));
+  });
+});
+
+test('a relay target with no live successor is relayed to as named', async () => {
+  for (const how of ['none', 'not listed', 'follow: false']) {
+    await withPeer(async ({ d, operations, onSend, start, end }) => {
+      if (how !== 'none') recordSuccession(d);
+      if (how === 'follow: false') operations.rows = async () => [target, successor, { id: CHAT_SESSION, name: 'Ouroboros', state: 'idle' }];
+      let prompt, record;
+      const deliver = operations.deliver;
+      operations.deliver = async (...a) => { prompt = a[2]; record = relayRecord(d); return deliver(...a); };
+      onSend(async () => { start('s'); end('s'); return { ok: true }; });
+      const logged = [];
+      d.log = (line) => logged.push(line);
+      const r = await sendAsPeer(d, TARGET, 'hello', 'immediate', { ...operations, follow: how !== 'follow: false' });
+      assert.equal(r.delivery_state, 'accepted', `${how}: ${r.error}`);
+      assert.equal(r.session_id, TARGET, how);
+      assert.equal(r.requested_session_id, undefined, how);
+      assert.equal(JSON.parse(prompt.split('\n').at(-1)).session_id, TARGET, how);
+      assert.equal(record.target, TARGET, how);
+      assert.equal(record.requested, TARGET, how);
+      assert.deepEqual(logged, [], how);
+    });
+  }
+});
+
+test('send reports the successor a handed-off session\'s message was relayed to', async () => {
+  const workspaces = [{ id: 'w2', name: 'Target (2)', workspaceType: 'worktree', session: { sessionId: SUCCESSOR, isRunning: false, updatedAt: successor.updatedAt, executionLocation: 'local' } }];
+  await withRelay('ok', async ({ d, app }) => {
+    fs.mkdirSync(d.state, { recursive: true });
+    fs.writeFileSync(path.join(d.state, 'identity.json'), JSON.stringify({ session_id: CHAT_SESSION }));
+    recordSuccession(d);
+    d.log = () => {};
+    const r = await send(d, { session_id: TARGET, message: 'hello' });
+    assert.equal(r.ok, true, r.error);
+    assert.equal(r.session_id, SUCCESSOR);
+    assert.equal(r.name, 'Target (2)');
+    assert.equal(r.followed_from, TARGET);
+    assert.match(r.note, /successor/);
+    const relayed = app.received.find((m) => m.type === 'send_message' && m.session_id === CHAT_SESSION);
+    assert.equal(JSON.parse(relayed.prompt.split('\n').at(-1)).session_id, SUCCESSOR);
+  }, null, { workspaces });
 });
