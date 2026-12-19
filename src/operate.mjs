@@ -14,7 +14,7 @@ import { restoreHistory } from './compress.mjs';
 import { prepareSend } from './model-fallback.mjs';
 import { addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, readProbes, removeProbe } from './store.mjs';
 import { archive } from './socket.mjs';
-import { sendAsPeer } from './peer.mjs';
+import { relayTarget, sendAsPeer } from './peer.mjs';
 import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsWithArchivedMeta, tailFacts } from './rows.mjs';
 
 const REQUEST_WAIT_MS = 30000;
@@ -540,12 +540,12 @@ export const RELAYED_LABEL = '[Relayed by Ouroboros at the owner\'s request]';
 
 // A message to a session, from Ouroboros as a peer (the session sees Ouroboros' own chat as the sender). With asUser it goes in
 // as the owner's own prompt instead, which only a message the owner asked Ouroboros to relay may do, and it says so.
-async function tell(d, id, message, mode, asUser, listed) {
+async function tell(d, id, message, mode, asUser, listed, { requested = id, follow = true } = {}) {
   if (asUser) return deliver(d, id, `${RELAYED_LABEL}\n${message}`, mode);
   const error = await prepareSend(d, id);
   if (error) return { ok: false, delivery_state: 'not_sent', error };
   try {
-    const sent = await sendAsPeer(d, id, message, mode, { rows: listed ? async () => listed : rows, create, deliver });
+    const sent = await sendAsPeer(d, id, message, mode, { rows: listed ? async () => listed : rows, create, deliver, requested, follow });
     return { ok: sent.ok, frame: { type: 'peer_message_sent' }, delivery_state: sent.delivery_state, error: sent.error, peer: sent };
   } catch (error) {
     if (!(error instanceof ShepherdError) || !['sidebar-unlisted', 'no-identity'].includes(error.code)) throw error;
@@ -618,7 +618,16 @@ export async function send(d, args) {
     if (!(error instanceof ShepherdError) || error.code !== 'sidebar-unlisted') throw error;
     return { ok: false, status: 'failed', delivery_state: 'not_sent', session_id: args.session_id, error: `not sent: ${error.code}: ${error.message}` };
   }
-  const row = found.row;
+  let row = found.row;
+  let via = followed(found);
+  const requested = row.id;
+  // A relay goes to the newest listed successor Shepherd has recorded, so the busy check and the reply wait follow it too.
+  const to = args.as_user === true || !found.listed ? row.id : relayTarget(d, row.id, found.listed);
+  const successor = to === row.id ? null : found.listed.find((r) => r.id === to);
+  if (successor) {
+    via = { followed_from: found.from ?? row.id, note: `${row.id.slice(0, 8)} has been handed off: relayed to its successor ${successor.name} (${successor.id.slice(0, 8)})` };
+    row = successor;
+  }
   const busy = busyAtSend(d, row, d.now());
   let cursor;
   if (wait) {
@@ -642,7 +651,7 @@ export async function send(d, args) {
     },
   } : d;
   let sent;
-  try { sent = await tell(sending, row.id, message, args.delivery_mode === 'enqueue' ? 'enqueue' : 'immediate', args.as_user === true, found.listed); }
+  try { sent = await tell(sending, row.id, message, args.delivery_mode === 'enqueue' ? 'enqueue' : 'immediate', args.as_user === true, found.listed, { requested }); }
   catch (error) {
     if (!wait) throw error;
     sent = { ok: false, delivery_state: dispatched ? 'unknown' : 'not_sent', error: `${error.code ?? error.message}; run shepherd messages ${row.id} before retrying; no automatic resend was made` };
@@ -650,7 +659,7 @@ export async function send(d, args) {
   const result = sent.peer
     ? compact({ ok: sent.ok, status: sent.ok ? 'sent' : 'failed', delivery_state: sent.delivery_state, session_id: row.id, name: row.name, from: sent.peer.from, from_session_id: sent.peer.from_session_id, message: sent.peer.message, error: sent.error })
     : deliveryResult(row, sent);
-  const delivered = { ...result, ...followed(found), ...busy, ...(wait ? { sent_at: new Date(since).toISOString() } : {}) };
+  const delivered = { ...result, ...(sent.peer?.note ? { note: sent.peer.note } : {}), ...via, ...busy, ...(wait ? { sent_at: new Date(since).toISOString() } : {}) };
   if (!wait) return delivered;
   if (!sent.ok) return { ...delivered, reply_state: d.now() >= since + timeoutMs ? 'timed_out' : 'unavailable' };
   return waitForReply(d, row, delivered, cursor, since, timeoutMs);
@@ -818,7 +827,8 @@ export async function plan(d, args) {
   const responded = await ask(d, { type: 'respond_to_exit_plan_mode', session_id: row.id, request_id: request.requestId, approved, ...(str(args.selected_action) ? { selected_action: str(args.selected_action) } : {}) },
     (reply) => (reply.request_id === request.requestId ? (reply.type === 'exit_plan_mode_resolved' ? 'ok' : reply.type === 'exit_plan_mode_response_failed' ? 'fail' : 'ignore') : 'ignore'), ANSWER_WAIT_MS);
   const feedback = str(args.feedback);
-  const told = responded.ok && feedback ? await tell(d, row.id, feedback, 'immediate', args.as_user === true) : null;
+  // Feedback belongs with the session that presented the plan, never a successor of it.
+  const told = responded.ok && feedback ? await tell(d, row.id, feedback, 'immediate', args.as_user === true, undefined, { follow: false }) : null;
   return compact({ ok: responded.ok, approved, session_id: row.id, feedback_sent: told ? told.ok : undefined, error: responded.error });
 }
 
