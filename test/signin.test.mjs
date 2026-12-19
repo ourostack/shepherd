@@ -6,11 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { HOUSESITTER_MAX_ATTEMPTS, MAX_AGE_MS, UNDELIVERED_GRACE_MS, dropped, withdraw, RETRY_MS, batchMessage, done, due, housesitterMessage, housesitterSender, list, morning, ouroSender, personalMessage, queue, routeHousesitter, routedToHousesitter, scopeOf, signinConfig, split, status, sweep, undeliveredMorning } from '../src/signin.mjs';
+import { HOUSESITTER_MAX_ATTEMPTS, MAX_AGE_MS, UNDELIVERED_GRACE_MS, dropped, withdraw, RETRY_MS, batchMessage, done, due, housesitterMessage, housesitterSender, list, morning, ouroSender, personalMessage, queue, recheck, routeHousesitter, routedToHousesitter, scopeOf, signinConfig, split, status, sweep, undeliveredMorning } from '../src/signin.mjs';
 
 const MORNING = new Date(2026, 10, 17, 8, 5).getTime();
 const EARLY = new Date(2026, 10, 17, 6, 0).getTime();
-const world = (now) => { const state = fs.mkdtempSync(path.join(os.tmpdir(), 'signin-')); const d = { state, now: () => w.now }; const w = { state, d, now }; return w; };
+// Proof older than a day is checked again live; here the check still fails unless a test says otherwise.
+const world = (now) => { const state = fs.mkdtempSync(path.join(os.tmpdir(), 'signin-')); const d = { state, now: () => w.now, recheck: (c) => w.recheck(c) }; const w = { state, d, now, recheck: () => ({ output: EV.output }) }; return w; };
 const EV = { command: 'gh api user', output: 'HTTP 403: Resource protected by organization SAML enforcement' };
 const EVF = ['--evidence-command', EV.command, '--evidence-output', EV.output];
 const ITEM = { evidence: EV, what: 'GitHub passkey', why: 'a release is waiting', resume: 'node release.mjs --resume', tool: 'github-browser' };
@@ -233,6 +234,7 @@ test('the personal message keeps a multi-line resume command whole, and is null 
   assert.match(m, /^from: Shepherd, the morning sign-in queue on h$/m);
   assert.match(m, /Then run: \n```\na\nb\n```/);
   assert.match(m, /why only the owner: /);
+  assert.match(m, /`shepherd signin done <id>` on h for each one done/);
 });
 
 test('the sender runs ouro a2a message with the card, the text, --json and --why, and reads a refusal or a failure', async () => {
@@ -311,11 +313,24 @@ test('an ask without evidence that the step fails is refused, and says what to p
   assert.equal(queue(w.d, bare({ evidence: EV })).evidence.command, 'gh api user');
 });
 
-test('evidence older than a day is refused; evidence from the window is kept', () => {
+test('stale proof is checked again live: a check that passes now is not queued; one that still fails queues with the live proof', () => {
   const w = world(MORNING);
-  const at = (h) => new Date(MORNING - h * 3600000).toISOString();
-  assert.throws(() => queue(w.d, bare({ evidence: { ...EV, at: at(30) } })), /more than a day old/);
-  assert.ok(queue(w.d, bare({ evidence: { ...EV, at: at(3) } })).id);
+  const old = { ...EV, at: new Date(MORNING - 30 * 3600000).toISOString() };
+  w.recheck = () => ({ reason: 'resolved: `gh api user` passes now' });
+  assert.throws(() => queue(w.d, bare({ evidence: old })), /checked again now it is resolved[\s\S]*not queued/);
+  assert.deepEqual(list(w.d), []);
+  w.recheck = () => ({ output: 'HTTP 403: still SAML' });
+  const a = queue(w.d, bare({ evidence: old }));
+  assert.deepEqual([a.evidence.output, a.evidence.at], ['HTTP 403: still SAML', new Date(MORNING).toISOString()]);
+  w.recheck = () => assert.fail('fresh proof is not run again');
+  assert.ok(queue(w.d, bare({ what: 'fresh', evidence: { ...EV, at: new Date(MORNING - 3 * 3600000).toISOString() } })).id);
+});
+
+test('recheck runs the evidence command: it passes, still fails, or cannot be run', () => {
+  assert.match(recheck('true').reason, /^resolved: `true` passes now/);
+  assert.deepEqual(recheck('echo HTTP 403 SAML; exit 3'), { output: 'HTTP 403 SAML' });
+  assert.match(recheck('no-such-command-xyz').reason, /^unverified: .*could not be run again \(exit 127\)/);
+  assert.match(recheck('gh run view 1 --log-failed (main, 08:05Z)').reason, /^unverified: .*a syntax error/);
 });
 
 test('a withdrawn ask is never sent', async () => {
@@ -648,47 +663,20 @@ test('CLI queues and routes to Housesitter, skips duplicates, shows routing stat
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
-test('an ask that was never sent survives past 48 h marked staleEvidence, says so in the batch, and drops only after being sent and aging out', async () => {
-  const queuedAt = new Date(2026, 11, 11, 17, 16).getTime();
-  const w = world(queuedAt);
-  const ask = queue(w.d, bare({ key: 'npm-publish-token', what: 'create npm publish token', why: 'releases are blocked', evidence: EV }));
-  // Morning sends keep failing past 48 h.
-  w.now = new Date(2026, 11, 12, 8, 0).getTime();
-  assert.equal((await morning(w.d, cfg, async () => ({ ok: false, error: 'history_preserved' }))).sent, false);
-  w.now = new Date(2026, 11, 13, 8, 5).getTime();
-  assert.equal((await morning(w.d, cfg, async () => ({ ok: false, error: 'the app did not answer in time' }))).sent, false);
-  // Past MAX_AGE_MS (48 h after evidence): still open, marked staleEvidence, never added to dropped.
-  w.now = queuedAt + MAX_AGE_MS + 60000;
-  assert.deepEqual(sweep(w.d), []);
-  assert.deepEqual(dropped(w.d), []);
-  const open = list(w.d);
-  assert.equal(open.length, 1);
-  assert.equal(open[0].id, ask.id);
-  assert.equal(open[0].staleEvidence, true);
-  assert.equal(status(w.d, ask.id).dropped, undefined);
-  assert.equal(status(w.d, ask.id).staleEvidence, true);
-  assert.match(batchMessage(open), /stale evidence: older than a day/);
-  assert.match(personalMessage(open, { now: w.now }), /stale evidence: older than a day/);
-  // When a send finally succeeds, the batch goes out with the stale-evidence note and records sentIds + sentAt.
+test('before an ask is sent again, proof older than a day is checked live: passing drops it, failing refreshes it, and a sent ask still ages out', async () => {
+  const w = world(MORNING);
+  const fixed = queue(w.d, bare({ what: 'fixed since', evidence: EV }));
+  const blocked = queue(w.d, bare({ what: 'still blocked', tool: 't2', evidence: { ...EV, command: 'gh api orgs/o' } }));
+  w.now = MORNING + 25 * 3600000;
+  w.recheck = (c) => (c === EV.command ? { reason: 'resolved: `gh api user` passes now' } : { output: 'HTTP 403: still SAML' });
   const c = collect();
-  const res = await morning(w.d, cfg, c.send);
-  assert.deepEqual([res.sent, res.count, res.error], [true, 1, null]);
-  assert.match(c.sent[0], /create npm publish token[\s\S]*stale evidence: older than a day/);
-  const stored = JSON.parse(fs.readFileSync(path.join(w.state, 'signin-queue.json'), 'utf8'));
-  assert.deepEqual(stored.sentIds.work, [ask.id]);
-  assert.ok(stored.items.find((i) => i.id === ask.id).sentAt);
-  // Right after delivery the ask stays open so the owner can act on it and mark it done.
-  w.now += 5 * 60000;
-  assert.equal(list(w.d).length, 1);
-  // Once it has aged out after delivery (past the post-send window), sweep drops it with sent provenance.
-  w.now += 25 * 3600000;
-  const gone = sweep(w.d);
-  assert.equal(gone.length, 1);
-  assert.equal(gone[0].id, ask.id);
-  assert.equal(gone[0].sent, true);
-  assert.ok(gone[0].sentAt);
-  assert.match(gone[0].reason, /expired/);
-  assert.equal(status(w.d, ask.id).dropped, true);
+  assert.equal((await morning(w.d, cfg, c.send)).count, 1);
+  assert.doesNotMatch(c.sent[0], /fixed since/);
+  assert.match(c.sent[0], /still blocked[\s\S]*HTTP 403: still SAML/);
+  assert.match(status(w.d, fixed.id).reason, /^resolved/);
+  assert.equal(status(w.d, blocked.id).evidence.at, new Date(w.now).toISOString());
+  w.now += MAX_AGE_MS + 60000;
+  assert.match(status(w.d, blocked.id).reason, /expired/);
 });
 
 test('an ask that was sent and then aged out past MAX_AGE_MS is dropped; other drop reasons still apply to unsent asks', async () => {
@@ -887,7 +875,7 @@ test('personal-only and fallback delivery failures turn broken past 2 h and clea
   assert.equal(undeliveredMorning(w2.d, pcfg), null);
 });
 
-test('CLI list, status and preview show stale evidence on unsent aged asks and sent provenance on aged-out drops', () => {
+test('CLI list and status check stale proof live and show sent provenance on aged-out drops', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'signin-stale-cli-'));
   const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'shepherd.mjs');
   const run = (args) => spawnSync(process.execPath, [bin, ...args, '--copilot-home', home], {
@@ -901,7 +889,8 @@ test('CLI list, status and preview show stale evidence on unsent aged asks and s
     const sentAt = new Date(Date.now() - 30 * 3600000).toISOString();
     fs.writeFileSync(path.join(state, 'signin-queue.json'), JSON.stringify({
       items: [
-        { id: 'unsent01', what: 'unsent token', why: 'release waiting', resume: 'echo go', tool: 'release', evidence: { ...EV, at: oldAt }, at: oldAt, doneAt: null },
+        { id: 'unsent01', what: 'unsent token', why: 'release waiting', resume: 'echo go', tool: 'release', evidence: { command: 'echo HTTP 401 still; exit 1', output: EV.output, at: oldAt }, at: oldAt, doneAt: null },
+        { id: 'unsent02', what: 'fixed token', why: 'release waiting', resume: 'echo go', tool: 'fixed', evidence: { command: 'true', output: EV.output, at: oldAt }, at: oldAt, doneAt: null },
         { id: 'sent0002', what: 'sent token', why: 'old ask', resume: 'echo old', tool: 'release', evidence: { ...EV, at: oldAt }, at: oldAt, sentAt, doneAt: null },
       ],
       dropped: [],
@@ -910,10 +899,10 @@ test('CLI list, status and preview show stale evidence on unsent aged asks and s
     }));
     const listOut = run(['signin', 'list']);
     assert.equal(listOut.status, 0, listOut.stderr);
-    assert.match(listOut.stdout, /unsent01.*\[stale evidence: older than a day\]/);
-    assert.match(listOut.stdout, /Dropped: sent0002 \(sent .*expired/);
-    assert.match(run(['signin', 'status', 'unsent01']).stdout, /open \(stale evidence: older than a day\)/);
+    assert.match(listOut.stdout, /unsent01  unsent token/);
+    assert.match(listOut.stdout, /Dropped: .*unsent02 \(never sent; resolved: `true` passes now/);
+    assert.match(listOut.stdout, /sent0002 \(sent .*expired/);
+    assert.match(JSON.parse(run(['signin', 'status', 'unsent01', '--json']).stdout).evidence.output, /HTTP 401 still/);
     assert.match(run(['signin', 'status', 'sent0002']).stdout, /dropped \(sent .*\): expired/);
-    assert.match(run(['signin', 'preview']).stdout, /unsent01[\s\S]*stale evidence: older than a day/);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });

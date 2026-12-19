@@ -521,7 +521,7 @@ export const COMMANDS = [
         : i.housesitter?.status === 'failed'
           ? `  [housesitter failed: ${i.housesitter.error}; queued for morning]`
           : '');
-      const show = (i) => `${i.id}  ${i.what}: ${i.why}  (resume: ${i.resume})${i.for ? `  [for ${i.for}]` : ''}${i.staleEvidence ? '  [stale evidence: older than a day]' : ''}${hsTag(i)}`;
+      const show = (i) => `${i.id}  ${i.what}: ${i.why}  (resume: ${i.resume})${i.for ? `  [for ${i.for}]` : ''}${hsTag(i)}`;
       if (id === 'queue') {
         const queued = signin.queue(d, { ...input, forWhom: input.for, evidence: { command: input['evidence-command'], output: input['evidence-output'], at: input['evidence-at'] } });
         const cfg = signin.signinConfig();
@@ -550,7 +550,7 @@ export const COMMANDS = [
         const open = signin.list(d);
         const parts = signin.split(signin.forMorning(open), cfg);
         const routed = open.filter((i) => !i.for && signin.routedToHousesitter(i));
-        const message = signin.batchMessage(parts.work, { now: d.now() });
+        const message = signin.batchMessage(parts.work);
         const personal = cfg.personal ? { to: cfg.personal.card, items: parts.personal, message: signin.personalMessage(parts.personal, { owner: cfg.personal.owner, now: d.now() }) } : null;
         const housesitter = cfg.housesitter || routed.length ? { as: cfg.housesitter?.as ?? signin.DEFAULT_HOUSESITTER_AS, items: routed } : null;
         const batchText = [personal?.message && `To ${cfg.personal.name} (${personal.to}):\n${personal.message}`, message && (personal ? `To the session:\n${message}` : message)].filter(Boolean).join('\n\n');
@@ -565,14 +565,11 @@ export const COMMANDS = [
           if (!item) throw usage('signin', `no item ${input.id}`, 'shepherd signin list');
           if (item.dropped) return withText({ ...item, state: 'dropped' }, item.sent || item.sentAt ? `dropped (${item.sentAt ? `sent ${item.sentAt}` : 'sent'}): ${item.reason}` : `dropped, never sent: ${item.reason}`);
           const state = item.doneAt ? 'done' : 'open';
-          const staleNote = item.staleEvidence ? '; stale evidence: older than a day' : '';
           const text = item.doneAt ? 'done' : signin.routedToHousesitter(item)
-            ? `open (routed to housesitter at ${item.housesitter.sentAt}${item.housesitter.messageId ? `, message ${item.housesitter.messageId}` : ''}${staleNote})`
+            ? `open (routed to housesitter at ${item.housesitter.sentAt}${item.housesitter.messageId ? `, message ${item.housesitter.messageId}` : ''})`
             : item.housesitter?.status === 'failed'
-              ? `open (housesitter failed: ${item.housesitter.error}; queued for the morning${staleNote})`
-              : item.staleEvidence
-                ? 'open (stale evidence: older than a day)'
-                : 'open';
+              ? `open (housesitter failed: ${item.housesitter.error}; queued for the morning)`
+              : 'open';
           return withText({ ...item, state }, text);
         }
         if (id === 'withdraw') {
