@@ -22,7 +22,7 @@ import { MAX_HISTORY_BYTES, deps, snapshot, stateDir } from './sessions.mjs';
 import { sendTo } from './socket.mjs';
 import { hhmm, resumeText, short } from './resume.mjs';
 import { findOuro } from './store.mjs';
-import { signinConfig, undeliveredMorning } from './signin.mjs';
+import { ouroSender, signinConfig, signinFile, undeliveredMorning } from './signin.mjs';
 
 export { findOuro };
 
@@ -241,13 +241,21 @@ const run = (file, argv, env) => new Promise((res) => {
   execFile(file, argv, { timeout: 60000, maxBuffer: 16 << 20, env }, (err, stdout, stderr) => res({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout: String(stdout || ''), stderr: String(stderr || '') }));
 });
 
-// One message to the agent, which tells the person. Every attempt is appended to told.log in the state folder. Never throws.
-export function tellAgent({ state, home = os.homedir(), agent = process.env.SHEPHERD_AGENT || 'ouroboros', env = process.env } = {}) {
+// One message to the agent, which tells the person. With a personal agent in signin.json (`personal.card`) it goes there
+// with `ouro a2a message`, which crosses machines; otherwise to `agent` on this Mac with `ouro msg`. Every attempt is
+// appended to told.log in the state folder. Never throws.
+export function tellAgent({ state, home = os.homedir(), agent = process.env.SHEPHERD_AGENT || 'ouroboros', env = process.env, personal = signinConfig(signinFile(env, home)).personal } = {}) {
+  const sendA2a = personal ? ouroSender(personal, undefined, () => personal.ouro ?? findOuro(home, env), WHY) : null;
   return async (text) => {
     let r = { code: 1, stderr: 'the ouro CLI was not found' };
     try {
-      const ouro = findOuro(home, env);
-      if (ouro) r = await run(ouro, ['msg', '--to', agent, '--why', WHY, text], env);
+      if (sendA2a) {
+        const s = await sendA2a(personal.card, text);
+        r = s.ok ? { code: 0 } : { code: 1, stderr: s.error };
+      } else {
+        const ouro = findOuro(home, env);
+        if (ouro) r = await run(ouro, ['msg', '--to', agent, '--why', WHY, text], env);
+      }
     } catch (e) { r = { code: 1, stderr: e.message }; }
     const error = r.code === 0 ? null : String(r.stderr).trim().slice(0, 200);
     try {
