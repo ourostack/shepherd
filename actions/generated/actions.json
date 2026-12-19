@@ -59,8 +59,8 @@
       "id": "messages",
       "consent": "read",
       "label": "Read a session's messages",
-      "description": "A session's last messages, oldest first.",
-      "agent": "Read the last messages of a session. Read-only.",
+      "description": "Recent messages, keeping assistant replies visible, oldest first.",
+      "agent": "Read recent messages with half the window reserved for assistant replies. Read-only.",
       "input": {
         "id": {
           "label": "Session",
@@ -70,7 +70,7 @@
         },
         "count": {
           "label": "Count",
-          "description": "How many messages. Defaults to 6.",
+          "description": "At most this many messages, with half reserved for recent assistant replies. Defaults to 6.",
           "optional": true,
           "min": 1,
           "kind": "integer"
@@ -129,7 +129,7 @@
       "consent": "consequential",
       "label": "Message a session",
       "description": "Send a message to a session, as a peer message.",
-      "agent": "Send a message to a session, which its owner may read. A person says yes first.",
+      "agent": "Send a message to a session, optionally waiting for its next assistant reply. Timeout never resends. A person says yes first.",
       "input": {
         "id": {
           "label": "Session",
@@ -151,6 +151,18 @@
           ],
           "optional": true,
           "kind": "enum"
+        },
+        "wait": {
+          "label": "Wait for reply",
+          "description": "Wait for the first new top-level assistant reply; timeout exits 1 without resending.",
+          "optional": true,
+          "kind": "boolean"
+        },
+        "timeout": {
+          "label": "Reply timeout",
+          "description": "With wait, how long to wait, such as 90s or 5m. Defaults to 2m.",
+          "optional": true,
+          "kind": "string"
         }
       },
       "output": {

@@ -33,7 +33,7 @@ const NAME = ['name', 'name', 'The title.'];
 export const AGENT_VERBS = {
   sessions: { summary: 'Every session in the sidebar: a summary and each session\'s activity.', read: true, options: [['state', 'state', 'Keep only the sessions in this state.']] },
   session: { summary: 'One session, with what it waits on (awaiting_input).', read: true, positional: 'session_id' },
-  messages: { summary: 'A session\'s last messages, oldest first.', read: true, positional: 'session_id', options: [['count', 'count', 'How many messages: 6 by default.']] },
+  messages: { summary: 'Recent messages, keeping assistant replies visible, oldest first.', read: true, positional: 'session_id', options: [['count', 'count', 'At most this many messages (default 6), with half reserved for recent assistant replies.']] },
   send: {
     summary: 'Send a message to a session, as a peer message from Ouroboros\' own chat.', positional: 'session_id',
     options: [['message', 'message', 'The text to send.'], ['delivery', 'delivery_mode', 'immediate, or enqueue behind what the session is doing.'], ['timeout', 'timeout_ms', 'With --wait, wait for a reply up to this duration (default 2m; e.g. 90s or 5m).']],

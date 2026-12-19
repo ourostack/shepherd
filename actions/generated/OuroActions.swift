@@ -377,7 +377,7 @@ public struct MessagesOutput: Codable, Sendable, Hashable {
     }
 }
 
-/// Read a session's messages: A session's last messages, oldest first.
+/// Read a session's messages: Recent messages, keeping assistant replies visible, oldest first.
 @MainActor
 public enum MessagesAction {
     public static let id = "messages"
@@ -417,11 +417,11 @@ public enum MessagesAction {
 
 public struct MessagesIntent: AppIntent {
     public static let title: LocalizedStringResource = "Read a session's messages"
-    public static let description = IntentDescription("A session's last messages, oldest first.")
+    public static let description = IntentDescription("Recent messages, keeping assistant replies visible, oldest first.")
 
     @Parameter(title: "Session", description: "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.")
     public var id: String
-    @Parameter(title: "Count", description: "How many messages. Defaults to 6.")
+    @Parameter(title: "Count", description: "At most this many messages, with half reserved for recent assistant replies. Defaults to 6.")
     public var count: Int?
 
     public init() {}
@@ -467,7 +467,7 @@ public struct MessagesButton<Label: View>: View {
             label
         }
         .accessibilityAction { Task { await press(.assistiveTechnology) } }
-        .accessibilityHint(Text(verbatim: "A session's last messages, oldest first."))
+        .accessibilityHint(Text(verbatim: "Recent messages, keeping assistant replies visible, oldest first."))
     }
 
     /// One press, from any origin, with this button's input. A failure goes to MessagesAction.failed.
@@ -731,10 +731,14 @@ public struct SendInput: Codable, Sendable, Hashable {
     public var id: String
     public var message: String
     public var delivery: SendDeliveryValue?
-    public init(id: String, message: String, delivery: SendDeliveryValue? = nil) {
+    public var wait: Bool?
+    public var timeout: String?
+    public init(id: String, message: String, delivery: SendDeliveryValue? = nil, wait: Bool? = nil, timeout: String? = nil) {
         self.id = id
         self.message = message
         self.delivery = delivery
+        self.wait = wait
+        self.timeout = timeout
     }
 }
 
@@ -798,6 +802,10 @@ public struct SendIntent: AppIntent {
     public var message: String
     @Parameter(title: "Delivery", description: "Now, or behind what the session is doing.")
     public var delivery: SendDeliveryValue?
+    @Parameter(title: "Wait for reply", description: "Wait for the first new top-level assistant reply; timeout exits 1 without resending.")
+    public var wait: Bool?
+    @Parameter(title: "Reply timeout", description: "With wait, how long to wait, such as 90s or 5m. Defaults to 2m.")
+    public var timeout: String?
 
     public init() {}
 
@@ -806,10 +814,12 @@ public struct SendIntent: AppIntent {
         self.id = input.id
         self.message = input.message
         self.delivery = input.delivery
+        self.wait = input.wait
+        self.timeout = input.timeout
     }
 
     public var input: SendInput {
-        SendInput(id: id, message: message, delivery: delivery)
+        SendInput(id: id, message: message, delivery: delivery, wait: wait, timeout: timeout)
     }
 
     @MainActor

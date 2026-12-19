@@ -81,7 +81,7 @@
     {
       "name": "messages",
       "title": "Read a session's messages",
-      "description": "Read the last messages of a session. Read-only.",
+      "description": "Read recent messages with half the window reserved for assistant replies. Read-only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -91,7 +91,7 @@
           },
           "count": {
             "type": "integer",
-            "description": "How many messages. Defaults to 6.",
+            "description": "At most this many messages, with half reserved for recent assistant replies. Defaults to 6.",
             "minimum": 1
           }
         },
@@ -187,7 +187,7 @@
     {
       "name": "send",
       "title": "Message a session",
-      "description": "Send a message to a session, which its owner may read. A person says yes first.",
+      "description": "Send a message to a session, optionally waiting for its next assistant reply. Timeout never resends. A person says yes first.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -206,6 +206,14 @@
               "immediate",
               "enqueue"
             ]
+          },
+          "wait": {
+            "type": "boolean",
+            "description": "Wait for the first new top-level assistant reply; timeout exits 1 without resending."
+          },
+          "timeout": {
+            "type": "string",
+            "description": "With wait, how long to wait, such as 90s or 5m. Defaults to 2m."
           }
         },
         "required": [
