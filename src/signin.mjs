@@ -234,7 +234,8 @@ const EVIDENCE_FIX = 'shepherd signin queue ... --evidence-command "<the command
 // it: the open item comes back with merged: true. A keyed repeat replaces the open item's words, resume command and evidence, so an
 // asker can correct its ask without a duplicate; an unkeyed repeat records nothing new. The resume command is stored exactly as given; only the
 // owner-facing what and why are flattened. `forWhom` names someone other than the owner; that item is recorded but never goes in the owner's batch.
-// `evidence` is { command, output, at }: the failing command, what it printed and when it ran (now when omitted); without it the ask is refused.
+// `evidence` is { command, output, at }: the failing command (kept byte for byte, since it is run again), what it printed and when it ran
+// (now when omitted); without it the ask is refused.
 export function queue(d, { what, why, resume, tool, key, forWhom, scope, evidence, expires }) {
   const clean = { what: plain(what ?? '', WHAT_MAX), why: plain(why ?? '', WHY_MAX), resume: typeof resume === 'string' ? resume.trim().slice(0, 2000) : '', tool: plain(tool ?? 'agent', 60) };
   if (!clean.what || !clean.why || !clean.resume) throw refuse('an item needs what, why and the command that resumes it', 'shepherd signin queue --what "<what to sign in to>" --why "<what is waiting>" --resume "<the one command>" ' + EVIDENCE_FIX.replace('shepherd signin queue ... ', ''));
@@ -243,7 +244,7 @@ export function queue(d, { what, why, resume, tool, key, forWhom, scope, evidenc
   const bad = incomplete(clean);
   if (bad) throw refuse(`the ask is incomplete: ${bad}`, 'give the whole resume command, including any request body');
   const now = d.now();
-  const proof = { command: plain(evidence?.command ?? '', 300), output: plain(evidence?.output ?? '', 1000), at: evidence?.at == null || evidence.at === '' ? now : ts(evidence.at) };
+  const proof = { command: typeof evidence?.command === 'string' ? evidence.command.trim().slice(0, 2000) : '', output: plain(evidence?.output ?? '', 1000), at: evidence?.at == null || evidence.at === '' ? now : ts(evidence.at) };
   if (!proof.command || proof.output.length < 8) throw refuse('no evidence that the step fails without this sign-in, so it is not queued', EVIDENCE_FIX);
   if (proof.at == null || proof.at > now + 300000) throw refuse('the evidence time is not a time in the past', 'give --evidence-at as an ISO time, or leave it out for now');
   const live = stale({ evidence: proof }, now) ? (d.recheck ?? recheck)(proof.command) : null;
