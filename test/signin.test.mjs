@@ -253,6 +253,7 @@ test('the sender runs ouro a2a message with the card, the text, --json and --why
   assert.deepEqual(await send((cb) => cb(Object.assign(new Error('exit 1')), '', 'fetch failed: ECONNREFUSED')), { ok: false, error: 'fetch failed: ECONNREFUSED' });
   assert.deepEqual(await send((cb) => cb(new Error('exit 1'), '{"ok":false,"reason":"not-a-friend"}', '')), { ok: false, error: 'not-a-friend' });
   assert.deepEqual(await send((cb) => cb(Object.assign(new Error('timed out'), { killed: true, signal: 'SIGTERM' }), '', '')), { ok: true, error: null, unconfirmed: true });
+  assert.deepEqual(await send((cb) => cb(new Error('exit 1'), '', 'A2A chat returned no reply message\n')), { ok: true, error: null, unconfirmed: true });
   assert.deepEqual(await ouroSender({ ...PERSONAL, ouro: null }, fake(() => assert.fail('ran')), () => null)('c', 't'), { ok: false, error: 'the ouro CLI was not found' });
 });
 

@@ -599,6 +599,8 @@ export function ouroSender(personal, run = execFile, ouro = () => personal.ouro 
       try { r = JSON.parse(String(stdout).trim().split('\n').pop()); } catch {}
       if (r?.ok === false) return resolve({ ok: false, error: plain(r.reason ?? r.message ?? 'refused', 240) });
       if (err?.killed) return resolve({ ok: true, error: null, unconfirmed: true });
+      // An ouro CLI older than the fix for v2 peers says this when the peer took the message and will answer later: it has it.
+      if (err && /A2A chat returned no reply message/.test(String(stderr))) return resolve({ ok: true, error: null, unconfirmed: true });
       if (err) return resolve({ ok: false, error: plain(String(stderr || err.message), 240) || 'ouro a2a message failed' });
       resolve({ ok: true, error: null });
     });
