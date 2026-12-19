@@ -50,9 +50,12 @@ const MAX_LINE_BYTES = 8 * 1024 * 1024;
 // The complete lines of a file from byte `from` on, about `maxBytes` of them at most (the line that crosses it is read
 // whole), and the byte offset they end at. A line over MAX_LINE_BYTES invokes onSkip and is cut short. Missing file:
 // no lines, offset 0.
-export function readFrom(f, from, maxBytes, chunkBytes = 256 * 1024, onSkip = () => {}) {
+export function readFrom(f, from, maxBytes, chunkBytes = 256 * 1024, onSkip = () => {}, strict = false) {
   let fd;
-  try { fd = fs.openSync(f, 'r'); } catch { return { lines: [], offset: 0 }; }
+  try { fd = fs.openSync(f, 'r'); } catch (error) {
+    if (strict) throw error;
+    return { lines: [], offset: 0 };
+  }
   try {
     const size = fs.fstatSync(fd).size;
     const lines = [];
@@ -243,14 +246,14 @@ export function lastReply(lines, since) {
 export const MESSAGE_MAX_CHARS = 4000;
 
 // The top-level user and assistant messages among these parsed events, oldest first. Text past MESSAGE_MAX_CHARS is cut and marked.
-export function messagesIn(events) {
+export function messagesIn(events, { maxChars = MESSAGE_MAX_CHARS } = {}) {
   const messages = [];
   for (const event of events) {
     if (!event || event.agentId !== undefined) continue;
     const data = event.data && typeof event.data === 'object' ? event.data : {};
     const text = typeof data.content === 'string' ? data.content : '';
     if ((event.type === 'user.message' || event.type === 'assistant.message') && text.trim()) {
-      messages.push({ at: typeof event.timestamp === 'string' ? event.timestamp : null, role: event.type === 'user.message' ? 'user' : 'assistant', text: text.slice(0, MESSAGE_MAX_CHARS), ...(text.length > MESSAGE_MAX_CHARS ? { truncated: true } : {}) });
+      messages.push({ at: typeof event.timestamp === 'string' ? event.timestamp : null, role: event.type === 'user.message' ? 'user' : 'assistant', text: text.slice(0, maxChars), ...(text.length > maxChars ? { truncated: true } : {}) });
     }
   }
   return messages;

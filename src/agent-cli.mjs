@@ -9,6 +9,7 @@ import { outcome } from '../lib/ouro-ui/registry/ouro/ax/outcome.ts';
 import { deps } from './sessions.mjs';
 import { SESSION_STATES, runOperation } from './operate.mjs';
 import { readViaWatch } from './serve.mjs';
+import { parseDuration } from '../lib/ouro-ui/registry/ouro/ax/wait.ts';
 
 const ENUM = (values) => ({ kind: 'enum', values });
 const TYPES = {
@@ -16,6 +17,7 @@ const TYPES = {
   delivery_mode: ENUM(['immediate', 'enqueue']), name: { kind: 'string' }, project_id: { kind: 'string' }, session_kind: ENUM(['chat', 'project']),
   workspace_type: ENUM(['worktree', 'branch']), branch_name: { kind: 'string' }, answer: { kind: 'string' }, approved: { kind: 'bool' },
   selected_action: { kind: 'string' }, feedback: { kind: 'string' }, owner_asked: { kind: 'bool' }, as_user: { kind: 'bool' }, clear: { kind: 'bool' }, prompt: { kind: 'string' },
+  wait: { kind: 'bool' }, timeout_ms: { kind: 'duration' },
   interval: ENUM(['once', 'minutes', 'daily', 'weekly', 'cron']), run_at: { kind: 'string' }, every_minutes: { kind: 'number' }, schedule_hour: { kind: 'number' },
   schedule_minute: { kind: 'number' }, schedule_day: { kind: 'number' }, cron_expression: { kind: 'string' },
   'kickoff.prompt': { kind: 'string' }, 'kickoff.mode': ENUM(['interactive', 'plan', 'autopilot']), 'kickoff.model': { kind: 'string' }, 'kickoff.agent': { kind: 'string' },
@@ -34,7 +36,8 @@ export const AGENT_VERBS = {
   messages: { summary: 'A session\'s last messages, oldest first.', read: true, positional: 'session_id', options: [['count', 'count', 'How many messages: 6 by default.']] },
   send: {
     summary: 'Send a message to a session, as a peer message from Ouroboros\' own chat.', positional: 'session_id',
-    options: [['message', 'message', 'The text to send.'], ['delivery', 'delivery_mode', 'immediate, or enqueue behind what the session is doing.']], switches: [AS_USER],
+    options: [['message', 'message', 'The text to send.'], ['delivery', 'delivery_mode', 'immediate, or enqueue behind what the session is doing.'], ['timeout', 'timeout_ms', 'With --wait, wait for a reply up to this duration (default 2m; e.g. 90s or 5m).']],
+    switches: [AS_USER, ['wait', 'wait', 'Wait for the first new top-level assistant reply. Timeout exits 1 without resending.']],
   },
   create: {
     summary: 'Make a session on a project (or a chat), optionally with a kickoff prompt.',
@@ -67,6 +70,10 @@ const setPath = (obj, key, value) => {
 // The value of a key from a flag or from the JSON input (any JSON type): { ok, value } or { ok: false, takes }.
 function coerce(key, value) {
   const t = TYPES[key];
+  if (t.kind === 'duration') {
+    const ms = typeof value === 'number' ? value : typeof value === 'string' ? parseDuration(value) : null;
+    return Number.isSafeInteger(ms) && ms > 0 && ms <= 2147483647 ? { ok: true, value: ms } : { ok: false, takes: 'a positive duration such as 90s or 2m (at most 2147483647 ms)' };
+  }
   if (t.kind === 'bool') {
     if (value === true || value === 'true') return { ok: true, value: true };
     if (value === false || value === 'false') return { ok: true, value: false };

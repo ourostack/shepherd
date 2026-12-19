@@ -360,7 +360,13 @@ export async function sendAsPeer(d, id, message, mode, { rows, create, deliver }
     if (dispatched) countStartFailure(d, from.id, error.message);
     return dispatched ? unresolved(error.message) : notSent(`${error.message}. Check write access to ${pending} before retrying`);
   } finally {
-    if (fd !== undefined) fs.closeSync(fd);
-    if (confirmed || !dispatched) fs.unlinkSync(pending);
+    try {
+      if (fd !== undefined) fs.closeSync(fd);
+      if (confirmed || !dispatched) fs.unlinkSync(pending);
+    } catch (error) {
+      const cleanup = `could not clean up the relay record (${error.code ?? error.message}); inspect ${pending} before retrying`;
+      if (!dispatched) return notSent(cleanup);
+      return { ok: false, ...base, delivery_state: confirmed ? 'accepted' : 'unknown', error: `${confirmed ? 'the relay confirmed delivery, but ' : 'delivery is unknown: '}${cleanup}` };
+    }
   }
 }

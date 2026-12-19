@@ -128,12 +128,12 @@ export function parseLines(lines) {
 export function tailFacts(events) {
   const tools = new Map();
   const permissions = new Map();
-  let last = null, lastActivity = null, askedTools = false, finished = false;
+  let last = null, lastActivity = null, askedTools = false, finished = false, busySince = null, busyTools = null, busyBoundary = false;
   for (const event of events) {
     if (event.agentId !== undefined) continue;
     const type = str(event.type) ?? '';
     const data = isRecord(event.data) ? event.data : {};
-    if (type === 'session.shutdown' || type === 'session.resume' || type === 'session.start') { tools.clear(); permissions.clear(); }
+    if (type === 'session.shutdown' || type === 'session.resume' || type === 'session.start') { tools.clear(); permissions.clear(); busySince = null; busyTools = null; busyBoundary = true; }
     if (type === 'tool.execution_start' && str(data.toolCallId)) tools.set(data.toolCallId, str(data.toolName) ?? '');
     if (type === 'tool.execution_complete' && str(data.toolCallId)) tools.delete(data.toolCallId);
     if (type === 'permission.requested' && str(data.requestId) && data.resolvedByHook !== true) permissions.set(data.requestId, { requestId: data.requestId, what: describePermission(data.permissionRequest), at: str(event.timestamp) });
@@ -141,9 +141,11 @@ export function tailFacts(events) {
     if (!LOOP.has(type)) continue;
     // Only a person's stop counts; a runtime shutdown cancels sub-agents with other reasons.
     if (type === 'abort' && str(data.reason) && data.reason !== 'user_initiated') continue;
-    if (type === 'assistant.message') { askedTools = Array.isArray(data.toolRequests) && data.toolRequests.length > 0; finished = false; }
+    if (type === 'assistant.message') { askedTools = Array.isArray(data.toolRequests) && data.toolRequests.length > 0; busyTools = askedTools; finished = false; }
+    if (type === 'assistant.turn_start') busySince ??= str(event.timestamp);
     if (type === 'session.task_complete') finished = true;
     if (type === 'user.message') { askedTools = false; finished = false; }
+    if (type === 'abort' || type === 'session.task_complete' || (type === 'assistant.turn_end' && busyTools === false)) { busySince = null; busyBoundary = true; }
     last = type;
     lastActivity = str(event.timestamp) ?? lastActivity;
   }
@@ -157,7 +159,7 @@ export function tailFacts(events) {
     detail = askedTools ? 'between turns (its last turn called tools and no next turn started)' : 'its turn ended';
   } else if (last) { loopCut = true; detail = `mid-turn (last ${last})`; }
   const prompt = permissions.values().next().value;
-  return { awaiting, loopCut, detail, lastActivity, ...(prompt ? { prompt } : {}) };
+  return { awaiting, loopCut, detail, lastActivity, busySince, busyBoundary, ...(prompt ? { prompt } : {}) };
 }
 
 export function classify(isRunning, facts, nowMs, writtenAtMs = null) {
