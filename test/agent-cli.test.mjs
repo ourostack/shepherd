@@ -39,12 +39,13 @@ function cli(args, { home, stdin = null, why = true, env = {} }) {
 }
 
 // An app with a sidebar of four sessions and their histories, a project, and a question and a plan the tracker heard.
-async function withApp(fn, { refuse = [] } = {}) {
+async function withApp(fn, { refuse = [], reply = null } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-agent-cli-'));
   const home = path.join(root, 'home');
   const appHome = path.join(root, 'app');
   const workspaces = [lane('w-idle', IDLE, { coordinatingCreatorSessionId: WORKING }), lane('w-work', WORKING, { session: { sessionId: WORKING, isRunning: true, updatedAt: new Date(at(1000)).toISOString(), executionLocation: 'local' } }), lane('w-wait', WAITING), lane('w-plan', PLANNING)];
-  const app = await startFakeApp(appHome, { reply: copilotReplies({ workspaces, projects: [{ id: 'proj-1', name: 'Shepherd' }], refuse }) });
+  const base = copilotReplies({ workspaces, projects: [{ id: 'proj-1', name: 'Shepherd' }], refuse });
+  const app = await startFakeApp(appHome, { reply: (m) => reply?.(m, appHome) ?? base(m) });
   writeHistory(appHome, IDLE, [{ type: 'user.message', data: { content: 'Carry on.' }, at: at(120_000) }, { type: 'assistant.message', data: { content: 'Done.' }, at: at(110_000) }, { type: 'assistant.turn_end', data: {}, at: at(100_000) }]);
   writeHistory(appHome, WORKING, [{ type: 'user.message', data: { content: 'Work.' }, at: at(30_000) }, { type: 'assistant.turn_start', data: {}, at: at(20_000) }]);
   writeHistory(appHome, WAITING, [{ type: 'assistant.message', data: { toolRequests: [{ name: 'ask_user' }] }, at: at(80_000) }, { type: 'tool.execution_start', data: { toolCallId: 'c1', toolName: 'ask_user' }, at: at(70_000) }]);
@@ -82,9 +83,63 @@ test('toolArgs reads one JSON object from --input, and a flag wins over the inpu
 test('toolArgs refuses what it cannot read, with the verb\'s help as the fix', () => {
   const bad = (verb, input, problem) => assert.throws(() => toolArgs(verb, input), (e) => e.exit === 2 && e.shape.problem === problem && e.shape.fix === `shepherd ${verb} --help`);
   bad('send', { id: IDLE, delivery: 'sometimes' }, '--delivery takes immediate|enqueue');
-  bad('send', { input: JSON.stringify({ bogus: 1 }) }, 'unknown input key "bogus" for send; it takes session_id, message, delivery_mode, as_user');
+  bad('send', { input: JSON.stringify({ bogus: 1 }) }, 'unknown input key "bogus" for send; it takes session_id, message, delivery_mode, timeout_ms, as_user, wait');
   bad('send', { input: JSON.stringify({ delivery: 'enqueue', delivery_mode: 'immediate' }) }, '"delivery" and "delivery_mode" are the same input; give one');
   bad('send', { input: '[1]' }, '--input needs one JSON object on stdin');
+});
+
+test('shepherd send --wait returns one JSON reply and timeout preserves accepted delivery with exit 1', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const r = await cli(['send', IDLE, '--message', 'Question', '--wait', '--timeout', '1s', '--as-user', '--json', '--copilot-home', appHome], { home });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(json(r).reply.text, 'New answer');
+    assert.equal(json(r).reply_state, 'replied');
+  }, { reply: (m, home) => {
+    if (m.type === 'send_message') {
+      const file = path.join(home, 'session-state', m.session_id, 'events.jsonl');
+      fs.appendFileSync(file, JSON.stringify({ type: 'assistant.message', timestamp: new Date(Date.now() + 1).toISOString(), data: { content: 'New answer' } }) + '\n');
+    }
+    return null;
+  } });
+  await withApp(async ({ appHome, home, app }) => {
+    const r = await cli(['send', IDLE, '--message', 'Question', '--wait', '--timeout', '20ms', '--as-user', '--json', '--copilot-home', appHome], { home });
+    assert.equal(r.status, 1, r.stderr);
+    assert.equal(json(r).delivery_state, 'accepted');
+    assert.equal(json(r).reply_state, 'timed_out');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+    const invalid = await cli(['send', IDLE, '--message', 'Question', '--timeout', '1s', '--as-user', '--json', '--copilot-home', appHome], { home });
+    assert.equal(invalid.status, 1);
+    assert.equal(json(invalid).code, 'bad-wait');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('create --prompt exits 1 and preserves the created id when state writes fail with EPERM', async () => {
+  await withApp(async ({ appHome, home, app }) => {
+    const state = path.join(home, 'Library', 'Caches', 'shepherd');
+    fs.writeFileSync(path.join(state, 'identity.json'), JSON.stringify({ session_id: IDLE }));
+    const preload = path.join(home, 'deny-state.mjs');
+    fs.writeFileSync(preload, `import fs from 'node:fs';
+const mkdir = fs.mkdirSync;
+fs.mkdirSync = function(file, ...args) {
+  if (file === ${JSON.stringify(state)}) {
+    const error = new Error('operation not permitted'); error.code = 'EPERM'; throw error;
+  }
+  return mkdir.call(this, file, ...args);
+};
+`);
+    const r = await cli(['create', '--session-kind', 'chat', '--name', 'Notes', '--prompt', 'Start', '--json', '--copilot-home', appHome], { home, env: { NODE_OPTIONS: `--import=${preload}` } });
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    const result = json(r);
+    assert.equal(result.ok, false);
+    assert.equal(result.created, true);
+    assert.equal(result.session_id, CHAT_SESSION);
+    assert.equal(result.delivery_state, 'not_sent');
+    assert.match(result.error, /EPERM/);
+    assert.match(result.error, new RegExp(`shepherd send ${CHAT_SESSION}`));
+    assert.equal(app.received.filter((m) => m.type === 'create_session').length, 1);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 0);
+  });
 });
 
 test('shepherd sessions --json lists the sidebar with its summary, and --state keeps one state', async () => {

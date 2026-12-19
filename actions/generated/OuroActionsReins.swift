@@ -26,7 +26,7 @@ extension OpenInput: ReinsInput {
 }
 
 extension SendInput: ReinsInput {
-    public static var reinsSchema: ReinsSchema { .object(properties: ["id": .string, "message": .string, "delivery": .oneOf(["immediate", "enqueue"])], required: ["id", "message"]) }
+    public static var reinsSchema: ReinsSchema { .object(properties: ["id": .string, "message": .string, "delivery": .oneOf(["immediate", "enqueue"]), "wait": .boolean, "timeout": .string], required: ["id", "message"]) }
 }
 
 extension CreateInput: ReinsInput {
@@ -64,7 +64,7 @@ extension ReinsAction {
         ReinsAction("session", "Read one session", input: SessionInput.self) { input in _ = try await SessionAction.run(input) }
     }
 
-    /// Read a session's messages: A session's last messages, oldest first.
+    /// Read a session's messages: Recent messages, keeping assistant replies visible, oldest first.
     public static func messages() -> ReinsAction {
         ReinsAction("messages", "Read a session's messages", input: MessagesInput.self) { input in _ = try await MessagesAction.run(input) }
     }

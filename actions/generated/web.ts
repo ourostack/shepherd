@@ -8,7 +8,7 @@ export const componentAx = {
   actions: [
     { id: "sessions", summary: "Every session in the sidebar: a summary and each session's activity.", effect: "private", agent: true },
     { id: "session", summary: "One session, with what it waits on.", effect: "private", agent: true },
-    { id: "messages", summary: "A session's last messages, oldest first.", effect: "private", agent: true },
+    { id: "messages", summary: "Recent messages, keeping assistant replies visible, oldest first.", effect: "private", agent: true },
     { id: "workflows", summary: "The app's workflows.", effect: "private", agent: true },
     { id: "open", summary: "Show a session in the app's window.", effect: "private", agent: true },
     { id: "send", summary: "Send a message to a session, as a peer message.", effect: "others", agent: true },
@@ -43,7 +43,7 @@ export const twins = {
 export const controls = {
   "sessions": { label: "List the sessions", description: "Every session in the sidebar: a summary and each session's activity.", consent: "read", props: { "data-ax-action": "sessions" } },
   "session": { label: "Read one session", description: "One session, with what it waits on.", consent: "read", props: { "data-ax-action": "session" } },
-  "messages": { label: "Read a session's messages", description: "A session's last messages, oldest first.", consent: "read", props: { "data-ax-action": "messages" } },
+  "messages": { label: "Read a session's messages", description: "Recent messages, keeping assistant replies visible, oldest first.", consent: "read", props: { "data-ax-action": "messages" } },
   "workflows": { label: "List the workflows", description: "The app's workflows.", consent: "read", props: { "data-ax-action": "workflows" } },
   "open": { label: "Show a session", description: "Show a session in the app's window.", consent: "read", props: { "data-ax-action": "open" } },
   "send": { label: "Message a session", description: "Send a message to a session, as a peer message.", consent: "consequential", confirm: "Send a message to a session, as a peer message.", props: { "data-ax-action": "send" } },

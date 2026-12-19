@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { deps } from '../src/index.mjs';
 import { approveStalePlans } from '../src/plan-backstop.mjs';
-import { answer, archiveSession, automation, automationOf, create, findSession, messages, plan, RELAYED_LABEL, runWorkflow, send, session, sessions, show, workflows } from '../src/operate.mjs';
+import { answer, archiveSession, automation, automationOf, create, findSession, messages, plan, readMessages, RELAYED_LABEL, runWorkflow, send, session, sessions, show, workflows } from '../src/operate.mjs';
 import { writePending } from '../src/store.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { CHAT_SESSION, WORKSPACE_SESSION, copilotReplies } from './fake-copilot.mjs';
@@ -135,12 +135,198 @@ test('messages returns the last n messages, oldest first, with where they came f
   });
 });
 
-test('messages says a missing history is missing, and clamps the count to 1..50', async () => {
+test('messages says a missing history is missing and honors the requested count', async () => {
   await withCopilot({ workspaces: [lane('w-none', 'c0000000-0000-4000-8000-000000000001')] }, async ({ d }) => {
     const r = await messages(d, 'c0000000-0000-4000-8000-000000000001', 500);
     assert.equal(r.missing, true);
     assert.equal(r.coverage, 'missing');
-    assert.equal(r.requestedCount, 50);
+    assert.equal(r.requestedCount, 500);
+  });
+});
+
+test('messages keeps recent replies visible through a peer flood and widens past a tool-heavy tail', async () => {
+  await withCopilot({ workspaces: [lane('w-idle', IDLE)] }, async ({ d, home }) => {
+    const file = writeHistory(home, IDLE, [
+      ...[1, 2, 3].map((n) => ({ type: 'assistant.message', data: { content: `Reply ${n}` }, at: at(120_000 - n) })),
+    ]);
+    const filler = JSON.stringify({ type: 'tool.execution_complete', data: { result: 'x'.repeat(1024 * 1024) } }) + '\n';
+    for (let n = 0; n < 54; n++) fs.appendFileSync(file, filler);
+    for (let n = 0; n < 200; n++) fs.appendFileSync(file, JSON.stringify({
+      type: 'user.message', timestamp: new Date(at(60_000 - n)).toISOString(),
+      data: { source: 'agent-workspace-peer', content: `Peer notice ${n}` },
+    }) + '\n');
+    fs.appendFileSync(file, JSON.stringify({ type: 'assistant.message', agentId: 'child', data: { content: 'Nested reply' } }) + '\n');
+    const r = await messages(d, IDLE);
+    assert.equal(r.messages.length, 6);
+    assert.deepEqual(r.messages.map((m) => m.text), ['Reply 1', 'Reply 2', 'Reply 3', 'Peer notice 197', 'Peer notice 198', 'Peer notice 199']);
+    assert.equal(r.beginningReached, true);
+    assert.equal(r.selection, 'recent-with-replies');
+    assert.deepEqual(readMessages(d, IDLE, 1).messages.map((m) => m.text), ['Reply 3']);
+    assert.equal(readMessages(d, IDLE, 200).messages.length, 200);
+  });
+});
+
+test('send --wait returns an early full assistant reply, excluding old, peer, and nested messages', async () => {
+  let file;
+  const now = Date.parse('2026-12-01T12:00:00Z');
+  await withCopilot({ workspaces: [lane('w-idle', IDLE)], reply: (m) => {
+    if (m.type !== 'send_message') return null;
+    const event = (type, content, timestamp, extra = {}) => JSON.stringify({ type, timestamp, data: { content }, ...extra }) + '\n';
+    fs.appendFileSync(file, event('user.message', 'Inbound peer', new Date(now + 1).toISOString()));
+    fs.appendFileSync(file, event('assistant.message', 'Nested', new Date(now + 2).toISOString(), { agentId: 'child' }));
+    fs.appendFileSync(file, event('assistant.message', 'Equal timestamp', new Date(now).toISOString()));
+    fs.appendFileSync(file, event('assistant.message', 'Invalid timestamp', 'invalid'));
+    fs.appendFileSync(file, event('assistant.message', '', new Date(now + 3).toISOString()));
+    fs.appendFileSync(file, event('assistant.message', 'Answer '.repeat(1000), new Date(now + 4).toISOString()));
+    return null;
+  } }, async ({ d, home, app }) => {
+    file = writeHistory(home, IDLE, [{ type: 'assistant.message', data: { content: 'Old answer' }, at: now - 1 }]);
+    d.now = () => now;
+    const r = await send(d, { session_id: IDLE, message: 'Question', as_user: true, wait: true, timeout_ms: 100 });
+    assert.equal(r.ok, true, r.error);
+    assert.equal(r.reply_state, 'replied');
+    assert.equal(r.sent_at, new Date(now).toISOString());
+    assert.deepEqual(r.reply, { at: new Date(now + 4).toISOString(), role: 'assistant', text: 'Answer '.repeat(1000) });
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('send --wait times out without resending and reports busy age unaffected by inbound peers', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, home, app }) => {
+    let now = Date.parse('2026-12-01T12:00:00Z');
+    writeHistory(home, WORKING, [
+      { type: 'assistant.turn_start', at: now - 600_000 },
+      { type: 'user.message', data: { source: 'agent-peer', content: 'Inbound' }, at: now - 1000 },
+    ]);
+    d.now = () => now;
+    d.sleep = async (ms) => { now += ms; };
+    const r = await send(d, { session_id: WORKING, message: 'Question', as_user: true, wait: true, timeout_ms: 100 });
+    assert.equal(r.ok, false);
+    assert.equal(r.delivery_state, 'accepted');
+    assert.equal(r.reply_state, 'timed_out');
+    assert.equal(r.busy_for_ms, 600_000);
+    assert.equal(r.busy_since, new Date(now - 600_100).toISOString());
+    assert.match(r.error, /shepherd messages/);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('send --wait gives dispatch only the remaining timeout budget', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, home }) => {
+    histories(d, home);
+    let now = Date.parse('2026-12-01T12:00:00Z');
+    const exchange = d.exchange;
+    let dispatchBudget;
+    d.now = () => now;
+    d.exchange = async (frames, options) => {
+      if (frames.some((m) => m.type === 'send_message')) {
+        dispatchBudget = options.waitMs;
+        now += options.waitMs;
+        return [];
+      }
+      return exchange(frames, options);
+    };
+    const r = await send(d, { session_id: IDLE, message: 'Question', as_user: true, wait: true, timeout_ms: 20 });
+    assert.equal(r.ok, false);
+    assert.ok(dispatchBudget <= 20, `dispatch budget was ${dispatchBudget}`);
+    assert.equal(r.delivery_state, 'unknown');
+  });
+});
+
+test('send --wait drains an already-appended reply behind a multi-batch inbound backlog at its deadline', async () => {
+  let file, now = Date.parse('2026-12-01T12:00:00Z');
+  const since = now;
+  await withCopilot({ workspaces: [lane('w-idle', IDLE)], reply: (m) => {
+    if (m.type === 'send_message') {
+      for (let n = 0; n < 6; n++) fs.appendFileSync(file, JSON.stringify({ type: 'user.message', timestamp: new Date(since + 1).toISOString(), data: { source: 'agent-peer', content: 'x'.repeat(400_000) } }) + '\n');
+      fs.appendFileSync(file, JSON.stringify({ type: 'assistant.message', timestamp: new Date(since + 2).toISOString(), data: { content: 'Already answered' } }) + '\n');
+      now += 100;
+    }
+    return null;
+  } }, async ({ d, home }) => {
+    file = writeHistory(home, IDLE, []);
+    d.now = () => now;
+    const r = await send(d, { session_id: IDLE, message: 'Question', as_user: true, wait: true, timeout_ms: 100 });
+    assert.equal(r.ok, true, r.error);
+    assert.equal(r.reply.text, 'Already answered');
+  });
+});
+
+test('busy duration widens through later tool turns to the continuous turn onset', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, home }) => {
+    const now = Date.parse('2026-12-01T12:00:00Z');
+    d.now = () => now;
+    const file = writeHistory(home, WORKING, [{ type: 'assistant.turn_start', at: now - 600_000 }]);
+    const filler = JSON.stringify({ type: 'tool.execution_complete', data: { result: 'x'.repeat(1024 * 1024) } }) + '\n';
+    for (let n = 0; n < 5; n++) fs.appendFileSync(file, filler);
+    fs.appendFileSync(file, JSON.stringify({ type: 'assistant.turn_start', timestamp: new Date(now - 20_000).toISOString() }) + '\n');
+    const r = await send(d, { session_id: WORKING, message: 'Question', as_user: true });
+    assert.equal(r.busy_for_ms, 600_000);
+  });
+});
+
+test('send --wait detects replaced history and does not attribute its contents to a reply', async () => {
+  let file;
+  await withCopilot({ workspaces: [lane('w-idle', IDLE)], reply: (m) => {
+    if (m.type === 'send_message') {
+      fs.renameSync(file, `${file}.old`);
+      fs.writeFileSync(file, JSON.stringify({ type: 'assistant.message', timestamp: new Date(Date.now() + 1).toISOString(), data: { content: 'Wrong history' } }) + '\n');
+    }
+    return null;
+  } }, async ({ d, home, app }) => {
+    file = writeHistory(home, IDLE, [{ type: 'assistant.message', data: { content: 'Old' }, at: at(1000) }]);
+    const r = await send(d, { session_id: IDLE, message: 'Question', as_user: true, wait: true, timeout_ms: 100 });
+    assert.equal(r.ok, false);
+    assert.equal(r.reply_state, 'unavailable');
+    assert.equal(r.delivery_state, 'accepted');
+    assert.match(r.error, /replaced/);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('send --wait carries a split UTF-8 reply line across polls and excludes replies beyond the deadline', async () => {
+  let file, remaining;
+  let now = Date.parse('2026-12-01T12:00:00Z');
+  await withCopilot({ workspaces: [lane('w-idle', IDLE)], reply: (m) => {
+    if (m.type !== 'send_message') return null;
+    fs.appendFileSync(file, JSON.stringify({ type: 'assistant.message', timestamp: new Date(now + 1000).toISOString(), data: { content: 'Too late' } }) + '\n');
+    const line = Buffer.from(JSON.stringify({ type: 'assistant.message', timestamp: new Date(now + 1).toISOString(), data: { content: 'Reply \u2014 complete' } }) + '\n');
+    const split = line.indexOf(Buffer.from('\u2014')) + 1;
+    fs.appendFileSync(file, line.subarray(0, split));
+    remaining = line.subarray(split);
+    return null;
+  } }, async ({ d, home }) => {
+    file = writeHistory(home, IDLE, []);
+    d.now = () => now;
+    d.sleep = async (ms) => { now += ms; fs.appendFileSync(file, remaining); };
+    const r = await send(d, { session_id: IDLE, message: 'Question', as_user: true, wait: true, timeout_ms: 100 });
+    assert.equal(r.ok, true, r.error);
+    assert.equal(r.reply.text, 'Reply \u2014 complete');
+  });
+});
+
+test('send --wait refuses unreadable history before dispatch and ordinary send reports unknown busy onset', async (t) => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, app, home }) => {
+    histories(d, home);
+    const stat = fs.statSync;
+    t.mock.method(fs, 'statSync', (file, ...args) => {
+      if (file === d.historyPath(IDLE)) {
+        const error = new Error('operation not permitted');
+        error.code = 'EPERM';
+        throw error;
+      }
+      return stat(file, ...args);
+    });
+    const r = await send(d, { session_id: IDLE, message: 'Question', as_user: true, wait: true });
+    assert.equal(r.ok, false);
+    assert.equal(r.delivery_state, 'not_sent');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 0);
+    writeHistory(home, WORKING, [{ type: 'tool.execution_complete', at: d.now() }]);
+    const ordinary = await send(d, { session_id: WORKING, message: 'Question', as_user: true });
+    assert.equal(ordinary.ok, true);
+    assert.equal(ordinary.busy_at_send, true);
+    assert.equal(ordinary.busy_for_ms, null);
+    assert.equal(ordinary.busy_since, null);
   });
 });
 
@@ -148,7 +334,10 @@ test('send delivers immediately by default, queues when asked, and reports a ref
   await withCopilot({ workspaces: sidebar(), refuse: [IDLE] }, async ({ d, app, home }) => {
     histories(d, home);
     const ok = await send(d, { session_id: WORKING, message: 'carry on', as_user: true });
-    assert.deepEqual(ok, { ok: true, status: 'accepted', delivery_state: 'accepted', session_id: WORKING, name: 'Lane w-work', message_id: 'msg-1' });
+    assert.equal(ok.busy_at_send, true);
+    assert.ok(ok.busy_for_ms >= 20_000);
+    const { busy_since, busy_for_ms, busy_at_send, ...receipt } = ok;
+    assert.deepEqual(receipt, { ok: true, status: 'accepted', delivery_state: 'accepted', session_id: WORKING, name: 'Lane w-work', message_id: 'msg-1' });
     assert.equal(app.received.at(-1).delivery_mode, 'immediate');
     const queued = await send(d, { session_id: WORKING, message: 'after', delivery_mode: 'enqueue', as_user: true });
     assert.equal(queued.ok, true);

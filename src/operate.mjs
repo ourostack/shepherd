@@ -9,13 +9,13 @@ import path from 'node:path';
 import { ShepherdError } from './error.mjs';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
 import { allSuccessions, claimants, liveRivalClaimants, liveSuccessorOf, mergeSuccessions, refreshSuccessions, succeedsAny } from './handoff.mjs';
-import { messagesIn, readTail, TAIL_BYTES } from './history.mjs';
+import { messagesIn, readFrom, readTail, TAIL_BYTES } from './history.mjs';
 import { restoreHistory } from './compress.mjs';
 import { prepareSend } from './model-fallback.mjs';
 import { addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, readProbes, removeProbe } from './store.mjs';
 import { archive } from './socket.mjs';
 import { sendAsPeer } from './peer.mjs';
-import { lookupSessionIds, rowIds, rowMatchesId, rows, rowsWithArchivedMeta } from './rows.mjs';
+import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsWithArchivedMeta, tailFacts } from './rows.mjs';
 
 const REQUEST_WAIT_MS = 30000;
 const CREATE_WAIT_MS = 300000;
@@ -463,11 +463,12 @@ export async function session(d, id) {
   return { ...status(found.row, found.listed, readPending(d), d, handoffSuccessors(d)), ...followed(found) };
 }
 
-// The last `count` user and assistant messages of a session, oldest first, from its history. The read widens (4 MB, 16 MB,
-// then 64 MB) until it has enough messages or reaches the beginning of the log.
+// Reserve half the window for replies so incoming peer traffic cannot hide the session's own answers.
+// Reads widen to 64 MiB; beginningReached says whether the whole history was searched.
 export function readMessages(d, id, count = 6) {
-  const requested = Math.min(50, Math.max(1, Math.trunc(Number(count)) || 1));
-  const base = { messages: [], observedAt: new Date(d.now()).toISOString(), source: 'local_event_log', requestedCount: requested, returnedCount: 0, logBytes: 0, scannedBytes: 0, beginningReached: false, skippedEvents: 0, missing: false };
+  const requested = Number.isSafeInteger(Number(count)) ? Math.max(1, Number(count)) : 6;
+  const repliesWanted = Math.ceil(requested / 2);
+  const base = { messages: [], observedAt: new Date(d.now()).toISOString(), source: 'local_event_log', selection: 'recent-with-replies', requestedCount: requested, returnedCount: 0, logBytes: 0, scannedBytes: 0, beginningReached: false, skippedEvents: 0, missing: false };
   const file = d.historyPath(id);
   let size;
   try { size = fs.statSync(file).size; } catch { return { ...base, missing: true }; }
@@ -485,10 +486,12 @@ export function readMessages(d, id, count = 6) {
     }
     all = messagesIn(events);
     scanned = Math.min(bytes, size);
-    if (all.length >= requested || scanned >= size) break;
+    if ((all.length >= requested && all.filter((m) => m.role === 'assistant').length >= repliesWanted) || scanned >= size) break;
   }
-  const messages = all.slice(-requested);
-  return { ...base, messages, returnedCount: messages.length, logBytes: size, scannedBytes: scanned, beginningReached: scanned >= size, skippedEvents: skipped };
+  const selected = new Set(all.filter((m) => m.role === 'assistant').slice(-repliesWanted));
+  for (let i = all.length - 1; i >= 0 && selected.size < requested; i--) selected.add(all[i]);
+  const messages = all.filter((m) => selected.has(m));
+  return { ...base, messages, returnedCount: messages.length, logBytes: size, scannedBytes: scanned, beginningReached: scanned >= size, replySearchLimited: scanned < size && all.filter((m) => m.role === 'assistant').length < repliesWanted, skippedEvents: skipped };
 }
 
 export async function messages(d, id, count = 6) {
@@ -550,9 +553,65 @@ async function tell(d, id, message, mode, asUser, listed) {
   }
 }
 
+function busyAtSend(d, row, now) {
+  if (!row.isRunning && row.state !== 'working') return { busy_at_send: false };
+  let since = null;
+  for (const bytes of MESSAGE_WINDOWS) {
+    const facts = tailFacts(parseLines(readTail(d.historyPath(row.id), bytes)));
+    const complete = bytes >= d.historySize(row.id);
+    if (facts.busySince && (facts.busyBoundary || complete)) { since = facts.busySince; break; }
+    if (complete) break;
+  }
+  const at = Date.parse(since ?? '');
+  return { busy_at_send: true, busy_since: Number.isFinite(at) && at <= now ? since : null, busy_for_ms: Number.isFinite(at) && at <= now ? now - at : null };
+}
+
+const historyIdentity = (stat) => stat ? `${stat.dev}:${stat.ino}` : null;
+
+async function waitForReply(d, row, result, cursor, since, timeoutMs) {
+  const file = d.historyPath(row.id);
+  const deadline = since + timeoutMs;
+  let offset = cursor.offset, identity = cursor.identity, snapshotEnd = null;
+  const fail = (state, error) => ({
+    ...result, ok: false, reply_state: state,
+    error: `${error}; delivery remains ${result.delivery_state}. Run shepherd messages ${row.id} before sending again; no automatic resend was made`,
+  });
+  while (true) {
+    try {
+      const before = fs.statSync(file, { throwIfNoEntry: false });
+      if ((identity && historyIdentity(before) !== identity) || (before && before.size < offset)) return fail('unavailable', 'the target history was replaced or truncated while waiting');
+      identity ??= historyIdentity(before);
+      if (d.now() >= deadline) {
+        snapshotEnd ??= before?.size ?? offset;
+        if (snapshotEnd - offset > MESSAGE_WINDOWS.at(-1)) return fail('unavailable', 'the unread reply backlog exceeds the 64 MiB search limit');
+      }
+      let skipped = false;
+      const next = before ? readFrom(file, offset, Math.min(1024 * 1024, (snapshotEnd ?? before.size) - offset), undefined, () => { skipped = true; }, true) : { lines: [], offset };
+      const after = fs.statSync(file, { throwIfNoEntry: false });
+      if (before && (historyIdentity(after) !== identity || after.size < next.offset)) return fail('unavailable', 'the target history was replaced or truncated while reading');
+      if (skipped) return fail('unavailable', 'the target history skipped an oversized event while waiting');
+      offset = next.offset;
+      const reply = messagesIn(parseLines(next.lines), { maxChars: Infinity }).find((m) => m.role === 'assistant' && Date.parse(m.at ?? '') > since && Date.parse(m.at ?? '') <= deadline);
+      if (reply) return { ...result, reply_state: 'replied', reply };
+      if (snapshotEnd !== null) {
+        if (offset >= snapshotEnd || !next.lines.length) return fail('timed_out', `no assistant reply within ${timeoutMs / 1000} s`);
+        continue;
+      }
+      if (!after || offset >= after.size || !next.lines.length) await d.sleep(Math.min(d.replyPollMs ?? 250, deadline - d.now()));
+    } catch (error) {
+      return fail('unavailable', `could not read the target history (${error.code ?? error.message})`);
+    }
+  }
+}
+
 export async function send(d, args) {
   const message = typeof args.message === 'string' ? args.message : '';
   if (!message.trim()) throw new ShepherdError({ code: 'no-message', problem: 'the message is empty', fix: 'pass --message <text>' });
+  const wait = args.wait === true;
+  const timeoutMs = args.timeout_ms ?? 120_000;
+  if ((args.timeout_ms !== undefined && !wait) || (wait && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647))) {
+    throw new ShepherdError({ code: 'bad-wait', problem: '--timeout needs --wait and a positive duration of at most 2147483647 ms', fix: 'shepherd send <id> --message <text> --wait --timeout 2m' });
+  }
   let found;
   try { found = await resolved(d, args.session_id); }
   catch (error) {
@@ -560,11 +619,41 @@ export async function send(d, args) {
     return { ok: false, status: 'failed', delivery_state: 'not_sent', session_id: args.session_id, error: `not sent: ${error.code}: ${error.message}` };
   }
   const row = found.row;
-  const sent = await tell(d, row.id, message, args.delivery_mode === 'enqueue' ? 'enqueue' : 'immediate', args.as_user === true, found.listed);
+  const busy = busyAtSend(d, row, d.now());
+  let cursor;
+  if (wait) {
+    try {
+      const stat = fs.statSync(d.historyPath(row.id), { throwIfNoEntry: false });
+      cursor = { offset: stat?.size ?? 0, identity: historyIdentity(stat) };
+    } catch (error) {
+      return { ok: false, status: 'failed', delivery_state: 'not_sent', session_id: row.id, reply_state: 'unavailable', error: `not sent: could not open the target history (${error.code ?? error.message}); check read access before retrying` };
+    }
+  }
+  const since = d.now();
+  let dispatched = false;
+  const sending = wait ? {
+    ...d, sendWaitMs: Math.min(d.sendWaitMs ?? SEND_WAIT_MS, timeoutMs), relayWaitMs: Math.min(d.relayWaitMs ?? SEND_WAIT_MS, timeoutMs),
+    sleep: (ms) => d.sleep(Math.max(0, Math.min(ms, since + timeoutMs - d.now()))),
+    exchange(frames, options = {}) {
+      const remaining = since + timeoutMs - d.now();
+      if (remaining <= 0) throw new ShepherdError({ code: 'reply-timeout', problem: 'the reply deadline passed before dispatch', fix: `shepherd messages ${row.id}` });
+      dispatched ||= frames.some((frame) => frame.type === 'send_message');
+      return d.exchange(frames, { ...options, waitMs: Math.min(options.waitMs ?? REQUEST_WAIT_MS, remaining) });
+    },
+  } : d;
+  let sent;
+  try { sent = await tell(sending, row.id, message, args.delivery_mode === 'enqueue' ? 'enqueue' : 'immediate', args.as_user === true, found.listed); }
+  catch (error) {
+    if (!wait) throw error;
+    sent = { ok: false, delivery_state: dispatched ? 'unknown' : 'not_sent', error: `${error.code ?? error.message}; run shepherd messages ${row.id} before retrying; no automatic resend was made` };
+  }
   const result = sent.peer
     ? compact({ ok: sent.ok, status: sent.ok ? 'sent' : 'failed', delivery_state: sent.delivery_state, session_id: row.id, name: row.name, from: sent.peer.from, from_session_id: sent.peer.from_session_id, message: sent.peer.message, error: sent.error })
     : deliveryResult(row, sent);
-  return { ...result, ...followed(found) };
+  const delivered = { ...result, ...followed(found), ...busy, ...(wait ? { sent_at: new Date(since).toISOString() } : {}) };
+  if (!wait) return delivered;
+  if (!sent.ok) return { ...delivered, reply_state: d.now() >= since + timeoutMs ? 'timed_out' : 'unavailable' };
+  return waitForReply(d, row, delivered, cursor, since, timeoutMs);
 }
 
 // The repository/project a create request names: its id, or its name, as the app lists it.
@@ -693,8 +782,17 @@ export async function create(d, args) {
   // A session that is sent a first message and no mode would otherwise wait in whatever mode the app opened it in; lanes run unattended.
   const mode = str(kickoff.mode) ?? (prompt ? 'autopilot' : null);
   if (mode && mode !== 'interactive') await ask(d, { type: 'set_session_mode', session_id: id, mode }, (reply) => (reply.type === 'session_mode_result' && reply.session_id === id ? 'ok' : 'ignore'), REQUEST_WAIT_MS);
-  const sent = prompt ? await tell(d, id, prompt, 'immediate', args.as_user === true) : null;
-  const error = sent && !sent.ok ? `created, but the first message has delivery state ${sent.delivery_state}: ${sent.error}` : null;
+  let sent = null;
+  if (prompt) {
+    try { sent = await tell(d, id, prompt, 'immediate', args.as_user === true); }
+    catch (error) {
+      sent = { ok: false, delivery_state: 'unknown', error: `kickoff failed (${error.code ?? error.message}); dispatch could not be confirmed` };
+    }
+  }
+  const next = sent?.delivery_state === 'not_sent'
+    ? `Run shepherd send ${id} --message <text> --why <reason> after fixing the reported error; do not create another session`
+    : `Run shepherd messages ${id} before sending again; do not create another session`;
+  const error = sent && (!sent.ok || sent.delivery_state !== 'accepted') ? `created, but the first message has delivery state ${sent.delivery_state}: ${sent.error}. ${next}` : null;
   return compact({ ok: error === null, created: true, session_id: id, app_url: appUrl(id), kind: chat ? 'chat' : 'session', workspace_id: str(created.frame?.workspace_id), coordination: COORDINATION_NOTE, delivery_state: sent?.delivery_state, error });
 }
 

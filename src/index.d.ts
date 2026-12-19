@@ -447,6 +447,14 @@ export interface AgentOperation {
   error?: string | null;
   /** accepted confirms admission to the target, not execution; unknown must not be retried blindly. */
   delivery_state?: 'accepted' | 'not_sent' | 'unknown';
+  busy_at_send?: boolean;
+  /** Unknown onset is null; incoming peer messages do not reset this clock. */
+  busy_since?: string | null;
+  busy_for_ms?: number | null;
+  sent_at?: string;
+  reply_state?: 'replied' | 'timed_out' | 'unavailable';
+  /** First top-level assistant text after sent_at; full text, without the messages command's truncation. */
+  reply?: { at: string; role: 'assistant'; text: string };
   [key: string]: unknown;
 }
 export function findSession(listed: AppSessionRow[], value: string): AppSessionRow;
@@ -455,7 +463,8 @@ export function resolveSession(deps: Deps, value: string, opts?: { follow?: bool
 export function sessions(deps: Deps, opts?: { state?: 'busy' | 'idle' | 'waiting' | 'stuck' }): Promise<{ summary: Record<string, number>; sessions: Record<string, unknown>[] }>;
 export function session(deps: Deps, id: string): Promise<Record<string, unknown>>;
 export function messages(deps: Deps, id: string, count?: number): Promise<Record<string, unknown>>;
-export function send(deps: Deps, args: { session_id: string; message: string; delivery_mode?: 'immediate' | 'enqueue'; as_user?: boolean }): Promise<AgentOperation>;
+/** With wait, timeout_ms defaults to 120000 and includes dispatch time. A timeout preserves delivery_state and never resends. */
+export function send(deps: Deps, args: { session_id: string; message: string; delivery_mode?: 'immediate' | 'enqueue'; as_user?: boolean; wait?: boolean; timeout_ms?: number }): Promise<AgentOperation>;
 export function createFile(env?: Record<string, string | undefined>, home?: string): string;
 export function createConfig(deps?: Partial<Deps> & { home?: string; createConfigFile?: string }, opts?: { env?: Record<string, string | undefined>; home?: string }): { require_model?: boolean; model: string | null; reasoning_effort: string | null; context_tier: string | null; blocked_models: string[] };
 export function create(deps: Deps, args: { name?: string; project_id?: string; session_kind?: 'chat' | 'project'; workspace_type?: 'worktree' | 'branch'; branch_name?: string; as_user?: boolean; allow_blocked_model?: boolean; kickoff?: { prompt?: string; mode?: 'interactive' | 'plan' | 'autopilot'; model?: string; agent?: string; reasoning_effort?: string; context_tier?: string; permission_mode?: 'allow-all' | 'manual' }; }): Promise<AgentOperation>;

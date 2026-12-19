@@ -344,6 +344,53 @@ test('a failed kickoff keeps the newly created session id and reports delivery u
   });
 });
 
+test('create preserves its id when relay cleanup throws after dispatch', async (t) => {
+  await withRelay('ok', async ({ d }) => {
+    fs.mkdirSync(d.state, { recursive: true });
+    fs.writeFileSync(path.join(d.state, 'identity.json'), JSON.stringify({ session_id: CHAT_SESSION }));
+    const unlink = fs.unlinkSync;
+    t.mock.method(fs, 'unlinkSync', (file) => {
+      if (file === path.join(d.state, `relay-${CHAT_SESSION}.json`)) {
+        const error = new Error('operation not permitted');
+        error.code = 'EPERM';
+        throw error;
+      }
+      return unlink(file);
+    });
+    const r = await create(d, { session_kind: 'chat', kickoff: { prompt: 'hello' } });
+    assert.equal(r.ok, false);
+    assert.equal(r.created, true);
+    assert.equal(r.session_id, CHAT_SESSION);
+    assert.equal(r.delivery_state, 'accepted');
+    assert.match(r.error, /EPERM/);
+    assert.match(r.error, new RegExp(`shepherd messages ${CHAT_SESSION}`));
+  });
+});
+
+test('create keeps not_sent when recording and cleanup both fail before dispatch', async (t) => {
+  await withRelay('ok', async ({ d, app }) => {
+    fs.mkdirSync(d.state, { recursive: true });
+    fs.writeFileSync(path.join(d.state, 'identity.json'), JSON.stringify({ session_id: CHAT_SESSION }));
+    const record = path.join(d.state, `relay-${CHAT_SESSION}.json`);
+    const write = fs.writeFileSync, unlink = fs.unlinkSync;
+    t.mock.method(fs, 'writeFileSync', (file, ...args) => {
+      if (typeof file === 'number') {
+        const error = new Error('record denied'); error.code = 'EPERM'; throw error;
+      }
+      return write(file, ...args);
+    });
+    t.mock.method(fs, 'unlinkSync', (file) => {
+      if (file === record) { const error = new Error('cleanup denied'); error.code = 'EPERM'; throw error; }
+      return unlink(file);
+    });
+    const r = await create(d, { session_kind: 'chat', kickoff: { prompt: 'hello' } });
+    assert.equal(r.created, true);
+    assert.equal(r.delivery_state, 'not_sent');
+    assert.match(r.error, /EPERM/);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 0);
+  });
+});
+
 test('the identity chat is never archived, and the retire watch leaves it out', async () => {
   await withRelay('ok', async ({ d }) => {
     fs.mkdirSync(d.state, { recursive: true });

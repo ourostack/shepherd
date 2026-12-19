@@ -38,7 +38,7 @@
     },
     {
       "name": "messages",
-      "summary": "Read the last messages of a session. Read-only.",
+      "summary": "Read recent messages with half the window reserved for assistant replies. Read-only.",
       "effect": "private",
       "readOnly": true,
       "args": [
@@ -51,7 +51,7 @@
       "flags": {
         "count": {
           "type": "number",
-          "description": "How many messages. Defaults to 6.",
+          "description": "At most this many messages, with half reserved for recent assistant replies. Defaults to 6.",
           "min": 1
         }
       },
@@ -80,7 +80,7 @@
     },
     {
       "name": "send",
-      "summary": "Send a message to a session, which its owner may read. A person says yes first.",
+      "summary": "Send a message to a session, optionally waiting for its next assistant reply. Timeout never resends. A person says yes first.",
       "effect": "others",
       "args": [
         {
@@ -102,6 +102,14 @@
             "immediate",
             "enqueue"
           ]
+        },
+        "wait": {
+          "type": "boolean",
+          "description": "Wait for the first new top-level assistant reply; timeout exits 1 without resending."
+        },
+        "timeout": {
+          "type": "string",
+          "description": "With wait, how long to wait, such as 90s or 5m. Defaults to 2m."
         }
       },
       "output": "{ ok }"
