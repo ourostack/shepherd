@@ -588,11 +588,12 @@ export const due = (d, cfg) => {
 // never throws. Only a definite non-delivery (no connection, a refusal) is a failure: a timeout means the agent may well have it and is
 // still answering, so it counts as sent (unconfirmed), never as a reason to send the same items to the work chat too.
 export const SEND_TIMEOUT_MS = 120000;
-export function ouroSender(personal, run = execFile, ouro = () => personal.ouro ?? findOuro()) {
+export const SIGNIN_WHY = 'Shepherd morning sign-ins: the owner asked that personal sign-ins reach them only through their personal agent';
+export function ouroSender(personal, run = execFile, ouro = () => personal.ouro ?? findOuro(), why = SIGNIN_WHY) {
   return (card, text) => new Promise((resolve) => {
     const bin = ouro();
     if (!bin) return resolve({ ok: false, error: 'the ouro CLI was not found' });
-    const args = ['a2a', 'message', '--to', card, '--text', text, '--json', '--why', 'Shepherd morning sign-ins: the owner asked that personal sign-ins reach them only through their personal agent'];
+    const args = ['a2a', 'message', '--to', card, '--text', text, '--json', '--why', why];
     if (personal.identityFile) args.push('--identity-file', personal.identityFile);
     run(bin, args, { timeout: SEND_TIMEOUT_MS, maxBuffer: 1 << 20 }, (err, stdout, stderr) => {
       let r = null;

@@ -233,6 +233,34 @@ test('tellAgent runs ouro msg with the reason and logs each attempt; without our
   }
 });
 
+test('with a personal agent in signin.json, tellAgent sends it the message over ouro a2a message instead', async () => {
+  const w = world();
+  const bin = path.join(w.root, 'bin');
+  fs.mkdirSync(bin, { recursive: true });
+  const ouro = path.join(bin, 'ouro');
+  fs.writeFileSync(ouro, `#!/bin/sh\nprintf '%s\\n' "$@" > '${path.join(bin, 'argv.txt')}'\necho '{"ok":true}'\n`, { mode: 0o755 });
+  const card = 'http://127.0.0.1:18922/.well-known/agent-card.json';
+  try {
+    const tell = tellAgent({ state: w.state, home: w.root, env: { ...process.env, PATH: path.join(w.root, 'empty') }, personal: { card, ouro } });
+    assert.deepEqual(await tell('stayed broken'), { ok: true, error: null });
+    assert.deepEqual(fs.readFileSync(path.join(bin, 'argv.txt'), 'utf8').split('\n').slice(0, 9), ['a2a', 'message', '--to', card, '--text', 'stayed broken', '--json', '--why', WHY]);
+    fs.writeFileSync(ouro, `#!/bin/sh\necho '{"ok":false,"reason":"not a friend"}'\n`, { mode: 0o755 });
+    const r = await tell('again');
+    assert.equal(r.ok, false);
+    assert.match(r.error, /not a friend/);
+    const cfgDir = path.join(w.root, '.config', 'shepherd');
+    fs.mkdirSync(cfgDir, { recursive: true });
+    fs.writeFileSync(path.join(cfgDir, 'signin.json'), JSON.stringify({ personal: { card, ouro: path.join(bin, 'ouro') } }));
+    fs.writeFileSync(ouro, `#!/bin/sh\nprintf '%s\\n' "$@" > '${path.join(bin, 'argv2.txt')}'\n`, { mode: 0o755 });
+    const env = { ...process.env, PATH: path.join(w.root, 'empty') };
+    delete env.SHEPHERD_SIGNIN_CONFIG;
+    assert.deepEqual(await tellAgent({ state: w.state, home: w.root, env })('from the config'), { ok: true, error: null });
+    assert.deepEqual(fs.readFileSync(path.join(bin, 'argv2.txt'), 'utf8').split('\n').slice(0, 4), ['a2a', 'message', '--to', card]);
+  } finally {
+    w.cleanup();
+  }
+});
+
 test('watchStatus turns broken 2 h past cfg.hour with failed morning sign-ins, adds to counts.broken, and clears after a send', async () => {
   const w = world();
   try {
