@@ -180,7 +180,7 @@ test('an over-cap cold opener admits the last route alone and retains interrupte
   assert.deepEqual(opened(), ['d']);
   assert.equal(releaseDue(w.client()).released, 0);
   w.advance(120000);
-  assert.equal(releaseDue(w.client()).released, 1);
+  assert.deepEqual(releaseDue(w.client()), { released: 0, workspaceRestored: true });
   assert.deepEqual(opened(), ['a', 'd']);
   db.exec("UPDATE workspaces SET updated_at='user edit' WHERE id='b'");
   w.advance(120000);

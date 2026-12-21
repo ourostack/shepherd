@@ -70,6 +70,7 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
         if (!hasCatchUp(d) || !await appReady(d)) return;
         const result = releaseDue(d);
         if (result.reason) log(`automation catch-up: ${result.reason}`);
+        if (result.workspaceRestored && !quiet) say('startup: restored one saved workspace preference');
         if (result.released && !quiet) say('automation catch-up: released one due schedule');
       },
     },

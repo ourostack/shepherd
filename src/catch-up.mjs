@@ -110,9 +110,14 @@ export function releaseDue(d) {
       if (!row) return { released: 0 };
       const slot = reserveStart(d, row.session);
       if (!slot.ok) return { released: 0, reason: slot.error };
+      // Restore the saved preference only. Navigating to an idle workspace
+      // would take over the user's window and is not a work-resume receipt.
       db.prepare('UPDATE workspaces SET explicitly_opened = 1 WHERE id = ?').run(row.id);
+      if (!db.prepare('SELECT 1 FROM workspaces WHERE id = ? AND session_id = ? AND explicitly_opened = 1').get(row.id, row.session)) {
+        throw new Error('workspace preference restoration was not confirmed');
+      }
       db.prepare('DELETE FROM queue.opened WHERE id = ?').run(row.id);
-      return { released: 1 };
+      return { released: 0, workspaceRestored: true };
     }
     const slot = reserveStart(d, timer.session);
     if (!slot.ok) return { released: 0, reason: slot.error };
