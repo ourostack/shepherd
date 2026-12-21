@@ -75,8 +75,8 @@ export function reserveStart(d, id, relay) {
 
 // While the app is down its persisted running flags describe work it might
 // restore, not warm runtimes to which a message can be delivered for free.
-export function reserveRestore(d, targets) {
-  return reserve(d, targets, { restoring: true });
+export function reserveRestore(d) {
+  return reserve(d, ['restore:last-route'], { restoring: true });
 }
 
 function reserve(d, ids, { anonymous = false, restoring = false }) {

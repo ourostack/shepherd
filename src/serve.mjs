@@ -73,7 +73,7 @@ const wire = (e) => (e instanceof ShepherdError ? { code: e.code, problem: e.pro
 
 // Serves the read verbs on servePath(copilotHome) until close(). `d` is the usual deps; its exchange is replaced by the held one.
 // A request is one JSON line { verb, args }; the answer is one JSON line { ok: true, result } or { ok: false, error }.
-export async function startReadServer(d, { path: sockPath = servePath(d.copilotHome), catchUp = false } = {}) {
+export async function startReadServer(d, { path: sockPath = servePath(d.copilotHome), catchUp = false, canResume = () => false } = {}) {
   const held = heldExchange(d.copilotHome);
   const served = { ...d, exchange: held };
   // A leftover file from a watch that died: removed when nothing answers on it, refused when another watch does.
@@ -96,7 +96,7 @@ export async function startReadServer(d, { path: sockPath = servePath(d.copilotH
         const { verb, args } = JSON.parse(line);
         if (!SERVED_VERBS.includes(verb)) throw new ShepherdError({ code: 'unknown-verb', problem: `${String(verb)} is not a read this server answers`, fix: `use one of ${SERVED_VERBS.join(', ')}` });
         const result = verb === 'catch-up-ready'
-          ? { ready: catchUp && typeof d.capacity === 'function' }
+          ? { ready: catchUp && typeof d.capacity === 'function', resume: catchUp && canResume() }
           : await runOperation(verb, args ?? {}, served);
         reply = { ok: true, result };
       } catch (e) { reply = { ok: false, error: wire(e) }; }

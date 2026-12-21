@@ -41,12 +41,12 @@ test('the opener can verify a matching resident before the app is started', asyn
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const d = { ...deps({ copilotHome: home }), capacity: () => { throw new Error('no app yet'); } };
   assert.equal(await readViaWatch(home, 'catch-up-ready', {}), null);
-  const server = await startReadServer(d, { catchUp: true });
+  const server = await startReadServer(d, { catchUp: true, canResume: () => true });
   try {
-    assert.deepEqual(await readViaWatch(home, 'catch-up-ready', {}), { ready: true });
+    assert.deepEqual(await readViaWatch(home, 'catch-up-ready', {}), { ready: true, resume: true });
   } finally { await server.close(); }
   await withServer(async ({ appHome, app }) => {
-    assert.deepEqual(await readViaWatch(appHome, 'catch-up-ready', {}), { ready: false });
+    assert.deepEqual(await readViaWatch(appHome, 'catch-up-ready', {}), { ready: false, resume: false });
     assert.equal(app.connections, 0);
   });
 });
