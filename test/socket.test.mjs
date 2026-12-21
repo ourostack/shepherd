@@ -69,12 +69,12 @@ test('archive: a row with no workspace archives the session; a refusal says why,
   });
 });
 
-test('exchange with no port file: the app is not serving, and the fix is to open it', async () => {
+test('exchange with no port file: the app is not serving, and the fix is to leave it down', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-none-'));
   try {
     const [m] = await exchange(home, [{ type: 'x' }]);
     assert.equal(m.type, 'socket_error');
-    assert.match(m.message, /the app is not serving\. Fix: open the GitHub Copilot app/);
+    assert.match(m.message, /the app is not serving\. Fix: leave the GitHub Copilot app down: .*housesitter#1352/);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

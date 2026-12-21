@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ShepherdError } from './error.mjs';
+import { APP_DOWN, ShepherdError } from './error.mjs';
 import { prepareSend } from './model-fallback.mjs';
 import { identityId, retiredRelayIds } from './store.mjs';
 import { compressHistory, restoreHistory, waitForArchive } from './compress.mjs';
@@ -23,7 +23,7 @@ export function socketUrl(copilotHome) {
 export function exchange(copilotHome, messages, { done = () => false, waitMs = 10000, keep = () => true } = {}) {
   let url;
   try { url = socketUrl(copilotHome); } catch {
-    return Promise.resolve([{ type: 'socket_error', message: `no ws.port or ws.token in ${path.join(copilotHome, 'run')}: the app is not serving. Fix: open the GitHub Copilot app and try again.` }]);
+    return Promise.resolve([{ type: 'socket_error', message: `no ws.port or ws.token in ${path.join(copilotHome, 'run')}: the app is not serving. Fix: ${APP_DOWN}.` }]);
   }
   if (typeof WebSocket !== 'function') throw new ShepherdError({ code: 'node-too-old', problem: 'this Node has no global WebSocket', fix: 'run it on Node 22.18 or newer' });
   return new Promise((resolve) => {

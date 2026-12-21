@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { ShepherdError } from './error.mjs';
+import { APP_DOWN, ShepherdError } from './error.mjs';
 import { socketUrl } from './socket.mjs';
 import { runOperation } from './operate.mjs';
 
@@ -46,7 +46,7 @@ export function heldExchange(copilotHome) {
   };
   const once = async (messages, { done = () => false, waitMs = 10000, keep = () => true } = {}) => {
     const socket = await open();
-    if (!socket) return [{ type: 'socket_error', message: 'the app is not serving. Fix: open the GitHub Copilot app and try again.' }];
+    if (!socket) return [{ type: 'socket_error', message: `the app is not serving. Fix: ${APP_DOWN}.` }];
     return new Promise((resolve) => {
       const got = [];
       let over = false;

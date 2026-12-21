@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ShepherdError } from './error.mjs';
+import { APP_DOWN, ShepherdError } from './error.mjs';
 
 export const SIDEBAR_DEFAULTS = { enabled: false, homes: [], everyMinutes: 30 };
 
@@ -60,7 +60,7 @@ async function setShown(deps, projectId, show, waitMs) {
   });
   const hit = got.find((j) => j.type === 'project_updated');
   const refused = got.find((j) => j.type === 'error' || j.type === 'socket_error');
-  return { ok: Boolean(hit), error: hit ? null : refused ? String(refused.message || refused.type).slice(0, 200) : 'the app did not answer. Fix: open the GitHub Copilot app and try again.' };
+  return { ok: Boolean(hit), error: hit ? null : refused ? String(refused.message || refused.type).slice(0, 200) : `the app did not answer. Fix: ${APP_DOWN}.` };
 }
 
 // Plans the sidebar from the app's database and, with apply, sends only the changes. Reads the database only.

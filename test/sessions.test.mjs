@@ -64,7 +64,7 @@ test('deps.sql: no database says where it looked and how to fix it', async () =>
     await assert.rejects(deps({ copilotHome: home }).sql('SELECT 1'), (e) => {
       assert.ok(e instanceof ShepherdError);
       assert.equal(e.code, 'no-database');
-      assert.match(e.message, /there is no GitHub Copilot app database at .*data\.db\. Fix: open the GitHub Copilot app/);
+      assert.match(e.message, /there is no GitHub Copilot app database at .*data\.db\. Fix: point copilotHome/);
       return true;
     });
   } finally {
