@@ -178,10 +178,10 @@ test('an over-cap cold opener admits the last route alone and retains interrupte
   assert.equal(db.prepare('SELECT id FROM sessions WHERE is_running=1').get().id, 'away');
   const opened = () => db.prepare('SELECT id FROM workspaces WHERE explicitly_opened=1 ORDER BY id').all().map(r => r.id);
   assert.deepEqual(opened(), ['d']);
-  assert.equal(releaseDue(w.client()).released, 0);
   w.advance(120000);
   assert.deepEqual(releaseDue(w.client()), { released: 0, workspaceRestored: true });
   assert.deepEqual(opened(), ['a', 'd']);
+  assert.equal(reserveStart(w.client(), 'three').ok, true, 'restoring a preference leaves the next slot for actual work');
   db.exec("UPDATE workspaces SET updated_at='user edit' WHERE id='b'");
   w.advance(120000);
   assert.equal(releaseDue(w.client()).released, 0);

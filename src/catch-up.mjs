@@ -108,8 +108,6 @@ export function releaseDue(d) {
     if (!timer || Date.parse(timer.due) > d.now()) {
       const row = db.prepare('SELECT * FROM queue.opened ORDER BY id LIMIT 1').get();
       if (!row) return { released: 0 };
-      const slot = reserveStart(d, row.session);
-      if (!slot.ok) return { released: 0, reason: slot.error };
       // Restore the saved preference only. Navigating to an idle workspace
       // would take over the user's window and is not a work-resume receipt.
       db.prepare('UPDATE workspaces SET explicitly_opened = 1 WHERE id = ?').run(row.id);
