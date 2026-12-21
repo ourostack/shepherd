@@ -93,12 +93,16 @@ export function reserveStart(d, id, relay) {
 // A message to a session whose runtime the app already has loaded starts nothing, so it needs no slot. A session without a
 // loaded runtime loads one to take the message, which costs what a new session does, so it is admitted like one. Only a
 // definite "responsive" from the app counts; no answer, an error or any other status is treated as cold.
-export async function admitMessage(d, id) {
-  if (id !== undefined && id === d[reserved]) return { ok: true };
+// A relayed send names the relay session too: each of the two is admitted only if its runtime is not loaded.
+export async function admitMessage(d, id, relay) {
+  if (id === undefined) return reserveStart(d);
+  const ids = [...new Set([id, relay].filter(x => x && x !== d[reserved]))];
+  if (!ids.length) return { ok: true };
   const host = d.capacity ? d : admissionFor(d.home);
   if (!host.capacity) return { ok: true };
-  if (id !== undefined && await loadedRuntime(d, id)) return { ok: true, warm: true };
-  return reserveStart(d, id);
+  const cold = [];
+  for (const target of ids) if (!await loadedRuntime(d, target)) cold.push(target);
+  return cold.length ? reserve(d, cold, {}) : { ok: true, warm: true };
 }
 
 async function loadedRuntime(d, id) {

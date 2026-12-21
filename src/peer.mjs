@@ -3,7 +3,7 @@
 // peer message (its send_session_message is a tool a session's agent calls), so that chat's agent makes the call: Shepherd
 // asks it to, then reads its history to see that the call went out with exactly the text it was given.
 import { APP_DOWN, ShepherdError } from './error.mjs';
-import { admitted, reserveStart } from './admission.mjs';
+import { admitMessage, admitted } from './admission.mjs';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -408,7 +408,7 @@ export async function sendAsPeer(d, id, message, mode, { rows, create, deliver, 
     return { ok: false, ...base, delivery_state: 'unknown', error: `delivery is unknown: ${error}; the request may still run. ${inspect}. No automatic retry was made. Unresolved request: ${pending}.${recordError}` };
   };
   try {
-    const slot = reserveStart(d, to, from.id);
+    const slot = await admitMessage(d, to, from.id);
     if (!slot.ok) return notSent(slot.error);
     const since = d.now();
     const file = d.historyPath(from.id);
