@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ShepherdError } from './error.mjs';
+import { APP_DOWN, ShepherdError } from './error.mjs';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
 import { allSuccessions, claimants, liveRivalClaimants, liveSuccessorOf, mergeSuccessions, refreshSuccessions, succeedsAny } from './handoff.mjs';
 import { messagesIn, readFrom, readTail, TAIL_BYTES } from './history.mjs';
@@ -677,7 +677,7 @@ async function projectTarget(d, value) {
     listed = await ask(d, { type: 'list_projects' }, (reply) => (reply.type === 'project_list' ? 'ok' : 'ignore'), REQUEST_WAIT_MS);
     key = 'project_id';
   }
-  if (!listed.ok) throw new ShepherdError({ code: 'projects-unlisted', problem: `the app did not list its projects (${listed.error})`, fix: 'open the GitHub Copilot app, let it finish starting, and try again' });
+  if (!listed.ok) throw new ShepherdError({ code: 'projects-unlisted', problem: `the app did not list its projects (${listed.error})`, fix: APP_DOWN });
   const raw = Array.isArray(listed.frame?.repositories) ? listed.frame.repositories : listed.frame?.projects;
   const projects = Array.isArray(raw) ? raw.filter(isRecord) : [];
   const found = projects.find((p) => p.id === value) ?? projects.find((p) => p.name === value);

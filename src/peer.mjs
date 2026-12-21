@@ -2,7 +2,7 @@
 // way one session messages another, never as a prompt the app shows as the owner's own. The app's socket has no frame for a
 // peer message (its send_session_message is a tool a session's agent calls), so that chat's agent makes the call: Shepherd
 // asks it to, then reads its history to see that the call went out with exactly the text it was given.
-import { ShepherdError } from './error.mjs';
+import { APP_DOWN, ShepherdError } from './error.mjs';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -50,7 +50,7 @@ export async function identity(d, { rows, create }) {
 async function makeIdentity(d, create) {
   // A chat shows to its peers as "General Chat" whatever its title; a project session shows under its name.
   const made = await create(d, { name: IDENTITY_NAME, project_id: identityProject(), workspace_type: 'branch', kickoff: { model: IDENTITY_MODEL } });
-  if (!made.ok || !made.session_id) throw new ShepherdError({ code: 'no-identity', problem: `the app would not make Ouroboros' own session (${made.error ?? 'no reason given'})`, fix: 'open the GitHub Copilot app, let it finish starting, and try again' });
+  if (!made.ok || !made.session_id) throw new ShepherdError({ code: 'no-identity', problem: `the app would not make Ouroboros' own session (${made.error ?? 'no reason given'})`, fix: APP_DOWN });
   writeJson(identityFile(d), { session_id: made.session_id, name: IDENTITY_NAME, at: new Date(d.now()).toISOString() });
   return { id: made.session_id, name: IDENTITY_NAME };
 }

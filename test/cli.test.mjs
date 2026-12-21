@@ -31,7 +31,7 @@ test('shepherd status with no app database says where it looked and exits 1', ()
   try {
     const r = run(['status', '--json', '--copilot-home', home]);
     assert.equal(r.status, 1);
-    assert.match(r.stderr, /^shepherd: no-database: there is no GitHub Copilot app database at .*data\.db\. Fix: open the GitHub Copilot app/);
+    assert.match(r.stderr, /^shepherd: no-database: there is no GitHub Copilot app database at .*data\.db\. Fix: point copilotHome/);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

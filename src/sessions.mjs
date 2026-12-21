@@ -3,7 +3,7 @@ import { execFileGroup as execFile } from './group-exec.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ShepherdError } from './error.mjs';
+import { APP_DOWN, ShepherdError } from './error.mjs';
 import { exchange } from './socket.mjs';
 import { derivedFromHistory, lastTurnAt, loopState, readTail } from './history.mjs';
 
@@ -47,10 +47,10 @@ export async function snapshot(deps, now = deps.now(), skip = []) {
 
 function sqlite(copilotHome, query) {
   const db = path.join(copilotHome, 'data.db');
-  if (!fs.existsSync(db)) return Promise.reject(new ShepherdError({ code: 'no-database', problem: `there is no GitHub Copilot app database at ${db}`, fix: 'open the GitHub Copilot app once so it creates the database, or point copilotHome (shepherd status --copilot-home) at the folder that holds data.db' }));
+  if (!fs.existsSync(db)) return Promise.reject(new ShepherdError({ code: 'no-database', problem: `there is no GitHub Copilot app database at ${db}`, fix: 'point copilotHome (shepherd status --copilot-home) at the folder that holds data.db' }));
   return new Promise((resolve, reject) => execFile(SQLITE, ['-readonly', '-json', '-cmd', '.timeout 3000', db, query], { timeout: 30000, maxBuffer: 64 << 20 }, (err, stdout, stderr) => {
     if (err?.code === 'ENOENT') return reject(new ShepherdError({ code: 'no-sqlite3', problem: `${SQLITE} is missing`, fix: 'install the Xcode command line tools with xcode-select --install' }));
-    if (err) return reject(new ShepherdError({ code: 'sqlite-refused', problem: `SQLite refused the app's database at ${db}: ${String(stderr).trim().slice(0, 160) || err.message}`, fix: 'quit and reopen the GitHub Copilot app, then try again' }));
+    if (err) return reject(new ShepherdError({ code: 'sqlite-refused', problem: `SQLite refused the app's database at ${db}: ${String(stderr).trim().slice(0, 160) || err.message}`, fix: APP_DOWN }));
     try { resolve(String(stdout).trim() ? JSON.parse(stdout) : []); } catch (e) { reject(new ShepherdError({ code: 'sqlite-refused', problem: `SQLite's answer was not JSON (${e.message})`, fix: 'check that /usr/bin/sqlite3 is the system SQLite' })); }
   }));
 }
@@ -59,7 +59,7 @@ function sqlite(copilotHome, query) {
 function sqliteWrite(copilotHome, script) {
   const db = path.join(copilotHome, 'data.db');
   return new Promise((resolve, reject) => execFile(SQLITE, ['-cmd', '.timeout 5000', db, `BEGIN IMMEDIATE;\n${script}\nCOMMIT;`], { timeout: 30000 }, (err, stdout, stderr) => {
-    if (err) return reject(new ShepherdError({ code: 'sqlite-refused', problem: `SQLite refused a write to the app's database at ${db}: ${String(stderr).trim().slice(0, 160) || err.message}`, fix: 'quit and reopen the GitHub Copilot app, then try again' }));
+    if (err) return reject(new ShepherdError({ code: 'sqlite-refused', problem: `SQLite refused a write to the app's database at ${db}: ${String(stderr).trim().slice(0, 160) || err.message}`, fix: APP_DOWN }));
     resolve();
   }));
 }

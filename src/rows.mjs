@@ -2,7 +2,7 @@
 // app's socket (list_workspaces, list_general_chat_sessions), which is where the coordinator, pull request and automation
 // fields are. The history's tail says whether the session is working, waiting on a person, stuck, or idle.
 import fs from 'node:fs';
-import { ShepherdError } from './error.mjs';
+import { APP_DOWN, ShepherdError } from './error.mjs';
 import { readTail } from './history.mjs';
 
 export const HUNG_MS = 30 * 60000;
@@ -203,7 +203,7 @@ async function sidebarItems(d) {
   const workspaces = got.find((f) => f.type === 'workspace_list');
   const chats = got.find((f) => f.type === 'general_chat_sessions_list');
   if (!workspaces || !chats) {
-    throw new ShepherdError({ code: 'sidebar-unlisted', problem: str(got.find((f) => f.type === 'socket_error')?.message) ?? 'the GitHub Copilot app did not list its sessions in time', fix: 'open the GitHub Copilot app, let it finish starting, and try again; if it is open and still does not list them, it is not answering (frozen, or starved of memory) and needs a restart: housesitter restart-copilot --resume' });
+    throw new ShepherdError({ code: 'sidebar-unlisted', problem: str(got.find((f) => f.type === 'socket_error')?.message) ?? 'the GitHub Copilot app did not list its sessions in time', fix: APP_DOWN });
   }
   return { workspaces: arr(workspaces.workspaces), chats: arr(chats.sessions) };
 }
