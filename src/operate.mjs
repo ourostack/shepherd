@@ -869,6 +869,10 @@ export async function archiveSession(d, args) {
 // Shows a session in the app's window, as following its link does.
 export async function show(d, id) {
   const row = await resolve(d, id);
+  if (!row.remote) {
+    const slot = reserveStart(d, row.id);
+    if (!slot.ok) return { ...slot, session_id: row.id };
+  }
   const shown = await ask(d, { type: 'handle_deep_link', url: appUrl(row.id) }, (reply) => (reply.type === 'deep_link_received' ? 'ok' : 'ignore'), REQUEST_WAIT_MS);
   return compact({ ok: shown.ok, session_id: row.id, app_url: appUrl(row.id), error: shown.error });
 }

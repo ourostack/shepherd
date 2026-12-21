@@ -36,6 +36,21 @@ const cli = (args, home) => new Promise((resolve) => {
   child.stdin.end();
 });
 
+test('the opener can verify a matching resident before the app is started', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-watch-ready-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const d = { ...deps({ copilotHome: home }), capacity: () => { throw new Error('no app yet'); } };
+  assert.equal(await readViaWatch(home, 'catch-up-ready', {}), null);
+  const server = await startReadServer(d, { catchUp: true, canResume: () => true });
+  try {
+    assert.deepEqual(await readViaWatch(home, 'catch-up-ready', {}), { ready: true, resume: true });
+  } finally { await server.close(); }
+  await withServer(async ({ appHome, app }) => {
+    assert.deepEqual(await readViaWatch(appHome, 'catch-up-ready', {}), { ready: false, resume: false });
+    assert.equal(app.connections, 0);
+  });
+});
+
 test('reads asked of the resident server share one app connection', async () => {
   await withServer(async ({ appHome, app }) => {
     for (let i = 0; i < 4; i++) {

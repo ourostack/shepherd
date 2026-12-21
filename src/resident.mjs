@@ -60,7 +60,7 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
       run: async () => {
         if (reads) return;
         reads = true;
-        try { reads = await startReadServer(deps({ copilotHome })); } catch (e) { reads = null; log(`shepherd: read server: ${e.message}`); }
+        try { reads = await startReadServer(deps({ copilotHome }), { catchUp: true, canResume: () => stuckResumeConfig().enabled }); } catch (e) { reads = null; log(`shepherd: read server: ${e.message}`); }
       },
     },
     {
@@ -70,6 +70,7 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
         if (!hasCatchUp(d) || !await appReady(d)) return;
         const result = releaseDue(d);
         if (result.reason) log(`automation catch-up: ${result.reason}`);
+        if (result.workspaceRestored && !quiet) say('startup: restored one saved workspace preference');
         if (result.released && !quiet) say('automation catch-up: released one due schedule');
       },
     },

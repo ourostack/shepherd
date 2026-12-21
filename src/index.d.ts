@@ -158,8 +158,8 @@ export function deadWork(lines: string[]): { subagents: { name: string; what: st
 export function lastReply(lines: string[], since: number): Reply | null;
 
 export function deps(options?: { copilotHome?: string; ledger?: string; state?: string }): Deps;
-export function stageCatchUp(deps: Deps): { held: number };
-export function releaseDue(deps: Deps): { released: number; reason?: string };
+export function stageCatchUp(deps: Deps, options?: { ready: boolean; resume?: boolean }): { held: number; restoring?: number; interrupted?: number; deferred?: number };
+export function releaseDue(deps: Deps): { released: number; workspaceRestored?: boolean; reason?: string };
 export function stateDir(home?: string): string;
 export function historyFile(copilotHome: string, id: string): string;
 export function snapshot(deps: Deps, now?: number, skip?: string[]): Promise<Snapshot[]>;

@@ -47,6 +47,14 @@ const sidebar = () => [
   lane('w-plan', PLANNING),
 ];
 
+test('opening a cold session at capacity leaves the window alone', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, app }) => {
+    d.capacity = () => ({ total: 16 * 1024 ** 3, free: 0, webBytes: 0, live: 3, running: [] });
+    assert.equal((await show(d, IDLE)).held, true);
+    assert.equal(app.received.some(frame => frame.type === 'handle_deep_link'), false);
+  });
+});
+
 function histories(d, home) {
   writeHistory(home, IDLE, [{ type: 'user.message', data: { content: 'Carry on.' }, at: at(120_000) }, { type: 'assistant.message', data: { content: 'Done.' }, at: at(110_000) }, { type: 'assistant.turn_end', data: {}, at: at(100_000) }]);
   writeHistory(home, WORKING, [{ type: 'user.message', data: { content: 'Work.' }, at: at(30_000) }, { type: 'assistant.turn_start', data: {}, at: at(20_000) }]);

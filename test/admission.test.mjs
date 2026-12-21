@@ -145,16 +145,54 @@ test('a started session replaces its anonymous reservation; an uncertain workflo
   }
 });
 
-test('native backlog is held before open, then shares the host budget without lifting other pauses', async (t) => {
-  const w = world(t);
+function nativeApp(t, w) {
   const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
   const file = path.join(w.client().copilotHome, 'data.db');
   const db = new DatabaseSync(file);
   t.after(() => db.close());
-  db.exec(`CREATE TABLE sessions(id TEXT PRIMARY KEY, execution_location TEXT, archived_at TEXT);
+  db.exec(`CREATE TABLE sessions(id TEXT PRIMARY KEY, execution_location TEXT, archived_at TEXT, is_running INTEGER DEFAULT 0, was_interrupted INTEGER DEFAULT 0);
+    CREATE TABLE app_state(key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE workspaces(id TEXT PRIMARY KEY, session_id TEXT, archived_at TEXT, explicitly_opened INTEGER, host_id TEXT, updated_at TEXT);
     CREATE TABLE session_automations(id TEXT PRIMARY KEY, session_id TEXT, next_run_at TEXT, paused_at TEXT, execution TEXT, updated_at TEXT)`);
+  return db;
+}
+
+test('an over-cap cold opener admits the last route alone and retains interrupted work and open workspaces', (t) => {
+  const w = world(t);
+  const db = nativeApp(t, w);
+  db.exec(`INSERT INTO app_state VALUES ('lastRoutePath', '/session/other');
+    INSERT INTO sessions VALUES ('one', 'local', NULL, 1, 0), ('two', 'local', NULL, 0, 0), ('three', 'local', NULL, 1, 0), ('away', 'cloud', NULL, 1, 0);
+    INSERT INTO workspaces VALUES ('a', 'one', NULL, 1, 'local', 'v1'), ('b', 'two', NULL, 1, 'local', 'v1'), ('c', 'three', NULL, 0, 'local', 'v1'), ('d', 'away', NULL, 1, 'cloud', 'v1')`);
+  w.sample.running = ['one', 'three'];
+  w.sample.free = 0;
+  assert.throws(() => stageCatchUp(w.client(), { ready: true, resume: true }), /raw free/);
+  assert.equal(db.prepare('SELECT count(*) n FROM sessions WHERE is_running=1').get().n, 3);
+  w.sample.free = 12 * GiB;
+  assert.throws(() => stageCatchUp(w.client()), /resident watch/);
+  assert.throws(() => stageCatchUp(w.client(), { ready: true }), /interrupted-session recovery/);
+  assert.equal(stageCatchUp(w.client(), { ready: true, resume: true }).restoring, 1);
+  w.sample.running = [];
+  assert.equal(reserveStart(w.client(), 'concurrent').held, true);
+  assert.equal(db.prepare("SELECT value FROM app_state WHERE key='lastRoutePath'").get().value, '/session/other');
+  assert.deepEqual(db.prepare('SELECT id FROM sessions WHERE was_interrupted=1 ORDER BY id').all().map(r => r.id), ['one', 'three']);
+  assert.equal(db.prepare('SELECT id FROM sessions WHERE is_running=1').get().id, 'away');
+  const opened = () => db.prepare('SELECT id FROM workspaces WHERE explicitly_opened=1 ORDER BY id').all().map(r => r.id);
+  assert.deepEqual(opened(), ['d']);
+  w.advance(120000);
+  assert.deepEqual(releaseDue(w.client()), { released: 0, workspaceRestored: true });
+  assert.deepEqual(opened(), ['a', 'd']);
+  assert.equal(reserveStart(w.client(), 'three').ok, true, 'restoring a preference leaves the next slot for actual work');
+  db.exec("UPDATE workspaces SET updated_at='user edit' WHERE id='b'");
+  w.advance(120000);
+  assert.equal(releaseDue(w.client()).released, 0);
+  assert.deepEqual(opened(), ['a', 'd']);
+});
+
+test('native backlog is held before open, then shares the host budget without lifting other pauses', async (t) => {
+  const w = world(t);
+  const db = nativeApp(t, w);
   const add = (id, due, paused = null, location = 'local') => {
-    db.prepare('INSERT INTO sessions VALUES (?, ?, NULL)').run(id, location);
+    db.prepare('INSERT INTO sessions(id, execution_location) VALUES (?, ?)').run(id, location);
     db.prepare("INSERT INTO session_automations VALUES (?, ?, ?, ?, 'session', ?)").run(id, id, new Date(due).toISOString(), paused, new Date(NOW - 3600000).toISOString());
   };
   const enabled = () => db.prepare('SELECT id FROM session_automations WHERE paused_at IS NULL ORDER BY id').all().map(r => r.id);
@@ -162,9 +200,11 @@ test('native backlog is held before open, then shares the host budget without li
   add('paused', NOW - 800000, new Date(NOW - 2000).toISOString());
   add('remote', NOW - 400000, null, 'cloud');
   add('later', NOW + 3600000);
-  assert.equal(stageCatchUp(w.client()).held, 24);
+  assert.throws(() => stageCatchUp(w.client()), /resident watch/);
+  assert.equal(enabled().length, 26, 'no new pause without a resident to release it');
+  assert.equal(stageCatchUp(w.client(), { ready: true }).held, 24);
   assert.deepEqual(enabled(), ['later', 'remote']);
-  assert.equal(stageCatchUp(w.client()).held, 0, 'a second launch retains the same holds');
+  assert.equal(stageCatchUp(w.client(), { ready: true }).held, 0, 'a second launch retains the same holds');
   w.sample.free = 0;
   assert.equal(releaseDue(w.client()).released, 0);
   assert.deepEqual(enabled(), ['later', 'remote']);
