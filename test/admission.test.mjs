@@ -188,9 +188,11 @@ test('native backlog is held before open, then shares the host budget without li
   add('paused', NOW - 800000, new Date(NOW - 2000).toISOString());
   add('remote', NOW - 400000, null, 'cloud');
   add('later', NOW + 3600000);
-  assert.equal(stageCatchUp(w.client()).held, 24);
+  assert.throws(() => stageCatchUp(w.client()), /resident watch/);
+  assert.equal(enabled().length, 26, 'no new pause without a resident to release it');
+  assert.equal(stageCatchUp(w.client(), { ready: true }).held, 24);
   assert.deepEqual(enabled(), ['later', 'remote']);
-  assert.equal(stageCatchUp(w.client()).held, 0, 'a second launch retains the same holds');
+  assert.equal(stageCatchUp(w.client(), { ready: true }).held, 0, 'a second launch retains the same holds');
   w.sample.free = 0;
   assert.equal(releaseDue(w.client()).released, 0);
   assert.deepEqual(enabled(), ['later', 'remote']);

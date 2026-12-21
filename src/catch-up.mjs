@@ -44,7 +44,7 @@ function withSchedules(d, work) {
 
 // The app can dispatch its own overdue timers before accepting socket commands.
 // The opener calls this while the app is down, before starting the process.
-export function stageCatchUp(d) {
+export function stageCatchUp(d, { ready = false } = {}) {
   if (!d.capacity) return { held: 0 };
   return withSchedules(d, db => {
     const now = d.now();
@@ -56,6 +56,7 @@ export function stageCatchUp(d) {
       const due = Date.parse(timer.next_run_at);
       if (!Number.isFinite(due)) throw new Error('cannot verify a local automation deadline');
       if (due > now + 120_000) continue;
+      if (!ready) throw new Error('the resident watch has not confirmed catch-up support');
       if (hold.run(stamp, timer.id).changes !== 1) throw new Error('schedule changed during startup');
       record.run(timer.id, timer.session_id, timer.next_run_at, stamp, timer.updated_at);
       held++;

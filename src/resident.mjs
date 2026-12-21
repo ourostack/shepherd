@@ -60,7 +60,7 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
       run: async () => {
         if (reads) return;
         reads = true;
-        try { reads = await startReadServer(deps({ copilotHome })); } catch (e) { reads = null; log(`shepherd: read server: ${e.message}`); }
+        try { reads = await startReadServer(deps({ copilotHome }), { catchUp: true }); } catch (e) { reads = null; log(`shepherd: read server: ${e.message}`); }
       },
     },
     {
