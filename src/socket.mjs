@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { APP_DOWN, ShepherdError } from './error.mjs';
+import { reserveStart } from './admission.mjs';
 import { prepareSend } from './model-fallback.mjs';
 import { identityId, retiredRelayIds } from './store.mjs';
 import { compressHistory, restoreHistory, waitForArchive } from './compress.mjs';
@@ -63,6 +64,8 @@ export function sendError(last) {
 const NOT_FOUND = /not found/i;
 
 async function sendOnce(deps, id, prompt, waitMs, delivery) {
+  const slot = reserveStart(deps, id);
+  if (!slot.ok) return slot;
   // Best effort: a session restored after its history was compressed gets it back before it resumes. A restore that
   // can't run (deps without historyPath, an id that isn't a session id, a failed gunzip) never stops the send.
   if (typeof deps.historyPath === 'function') await restoreHistory(deps, id);

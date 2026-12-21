@@ -158,6 +158,7 @@ export async function pass(opts, deps, say = () => {}) {
     if (!s.resent) {
       if (opts.dry_run) { acts.push({ id, would: 'resend', problem: s.problem }); continue; }
       const sent = await sendTo(deps, id, resumeText({ at: r.since, why: `${r.why} (this is a second message: you had not taken a turn, or were failing, or had stopped)` }), t.deliver);
+      if (sent.held) { s.status = 'pending'; s.problem = sent.error; continue; }
       s.resent = iso(now); s.status = 'asked-again';
       out(`${short(id)} ${s.title || ''}: ${s.problem}; sent the resume once more (${sent.ok ? sent.reply : `refused: ${sent.error || sent.reply}`})`);
       acts.push({ id, resent: sent.ok });
