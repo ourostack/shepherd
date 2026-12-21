@@ -97,7 +97,7 @@ export interface Reply {
 export interface Deps {
   /** Enrolled clients share reservations independently of the calling duty's state folder. */
   admissionDir?: string;
-  capacity?(): { total: number; free: number | null; live: number; webBytes: number; running: string[] };
+  capacity?(): { total: number; free: number | null; inactive?: number | null; pressure?: number | null; live: number; webBytes: number; running: string[] };
   /** The GitHub Copilot app's home folder (data.db, session-state, run/, logs/). */
   copilotHome: string;
   /** Shepherd's own records (the last resume, the health watch): ~/Library/Caches/shepherd by default. */

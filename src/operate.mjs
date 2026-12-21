@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { APP_DOWN, ShepherdError } from './error.mjs';
-import { admitted, reserveStart } from './admission.mjs';
+import { admitMessage, admitted, reserveStart } from './admission.mjs';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
 import { allSuccessions, claimants, liveRivalClaimants, liveSuccessorOf, mergeSuccessions, refreshSuccessions, succeedsAny } from './handoff.mjs';
 import { messagesIn, readFrom, readTail, TAIL_BYTES } from './history.mjs';
@@ -512,7 +512,7 @@ export async function messages(d, id, count = 6) {
 // Puts a message into a session, as its message box does, and waits for the app to accept it (a session that is not loaded loads
 // first). A message the app began to deliver and did not confirm in time is not called lost: the caller reads the session first.
 export async function deliver(d, id, message, mode) {
-  const slot = reserveStart(d, id);
+  const slot = await admitMessage(d, id);
   if (!slot.ok) return { ...slot, frame: null };
   await restoreHistory(d, id).catch(() => undefined);
   const error = await prepareSend(d, id);
