@@ -909,6 +909,118 @@ test('write-resumption never promotes read-only sessions and fails closed on mis
 // 4. Uncertain delivery hold + local-history reconciliation + idempotent delivery via fake-app
 // ---------------------------------------------------------------------------
 
+function deliveryCase(t) {
+  const home = mkTmp(t, 'shepherd-delivery-intent-');
+  const state = path.join(home, 'state');
+  const repoDir = path.join(home, 'authority.git');
+  buildDeskLeaseChain(repoDir, { stateDir: state, nowMs: Date.now() });
+  const { file: checkpoint } = makeCompleteCheckpoint(home, SESSION_B);
+  return {
+    home,
+    state,
+    d: { ...testDeps(home, { state }), hostname: () => LOCAL_HOST, now: () => Date.now() },
+    opts: {
+      scope: { name: 'worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: repoDir },
+      sessionId: SESSION_B,
+      checkpoint,
+      listed: [row(SESSION_C, { mode: 'autopilot', permissionMode: 'allow-all' })],
+    },
+  };
+}
+
+test('recovery sender killed after dispatch cannot replay the continuation, even through another scope', async (t) => {
+  const { home, state, d, opts } = deliveryCase(t);
+  let sender;
+  const app = await startFakeApp(home, {
+    reply: (m) => {
+      if (m.type !== 'send_message') return null;
+      sender.kill('SIGKILL');
+      return [];
+    },
+  });
+  t.after(() => app.close());
+  const source = `
+    import { deps, applyAbruptRecovery } from './src/index.mjs';
+    const { home, state, opts, host } = JSON.parse(process.argv[1]);
+    await applyAbruptRecovery({ ...deps({ copilotHome: home, state }), sql: async () => [], hostname: () => host }, opts);
+  `;
+  sender = spawn(process.execPath, ['--input-type=module', '-e', source, JSON.stringify({ home, state, opts, host: LOCAL_HOST })], {
+    cwd: path.join(import.meta.dirname, '..'),
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => { if (sender.exitCode === null && sender.signalCode === null) sender.kill('SIGKILL'); });
+  let stderr = '';
+  sender.stderr.on('data', (chunk) => { stderr += String(chunk); });
+  const exited = await new Promise((resolve, reject) => {
+    sender.on('error', reject);
+    sender.on('close', (code, signal) => resolve({ code, signal }));
+  });
+  assert.equal(exited.signal, 'SIGKILL', stderr);
+  assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  let retries = 0;
+  const retryOpts = {
+    ...opts,
+    scope: { ...opts.scope, name: 'another-scope' },
+    deliver: async () => { retries++; return { ok: true }; },
+  };
+  const retry = await applyAbruptRecovery(d, retryOpts);
+  assert.equal(retry.code, 'delivery-uncertain', JSON.stringify(retry));
+  assert.equal(retries, 0);
+
+  const prompt = app.received.find((m) => m.type === 'send_message').prompt;
+  writeHistory(home, SESSION_C, [{ type: 'user.message', data: { content: prompt }, at: Date.now() }]);
+  const reconciled = await applyAbruptRecovery(d, retryOpts);
+  assert.equal(reconciled.code, 'already-delivered', JSON.stringify(reconciled));
+  assert.equal(retries, 0);
+});
+
+test('concurrent recovery scopes reserve one continuation before dispatch', async (t) => {
+  const { d, opts } = deliveryCase(t);
+  let release, entered;
+  const blocked = new Promise((resolve) => { release = resolve; });
+  const sending = new Promise((resolve) => { entered = resolve; });
+  let sends = 0;
+  const deliver = async () => {
+    sends++;
+    entered();
+    if (sends === 1) await blocked;
+    return { ok: true };
+  };
+  const first = applyAbruptRecovery(d, { ...opts, deliver });
+  await sending;
+  try {
+    assert.equal(readAbruptRecoveryState(d.state).scopes.worker?.attempts, 1, 'reserve the recovery budget before dispatch');
+    const second = await applyAbruptRecovery(d, { ...opts, scope: { ...opts.scope, name: 'another-scope' }, deliver });
+    assert.equal(second.code, 'delivery-uncertain', JSON.stringify(second));
+    assert.equal(sends, 1);
+  } finally {
+    release();
+    await first;
+  }
+  const repeated = await applyAbruptRecovery(d, { ...opts, deliver });
+  assert.equal(repeated.code, 'already-delivered');
+  assert.equal(sends, 1);
+});
+
+test('an unreadable or damaged recovery delivery journal holds without sending', async (t) => {
+  const { state, d, opts } = deliveryCase(t);
+  let sends = 0;
+  const deliver = async () => { sends++; return { deliveryState: 'unknown' }; };
+  await applyAbruptRecovery(d, { ...opts, deliver });
+  const journalDir = path.join(state, 'recovery-deliveries');
+  const journal = path.join(journalDir, fs.readdirSync(journalDir)[0]);
+  fs.writeFileSync(journal, '{"outcome":');
+  const damaged = await applyAbruptRecovery(d, { ...opts, deliver });
+  assert.equal(damaged.code, 'delivery-state-unavailable');
+  assert.equal(sends, 1);
+  fs.unlinkSync(journal);
+  fs.rmdirSync(journalDir);
+  fs.writeFileSync(journalDir, 'unrelated file');
+  const unreadable = await applyAbruptRecovery(d, { ...opts, deliver });
+  assert.equal(unreadable.code, 'delivery-state-unavailable');
+  assert.equal(sends, 1);
+});
+
 test('fake-app delivery: uncertain delivery holds without duplicate sends until observed in C history, confirmed delivery is idempotent, and definite refusal returns delivery-failed (0 create_session, 0 set_session_mode)', async (t) => {
   const home = mkTmp(t, 'shepherd-delivery-');
   const state = path.join(home, 'state');
@@ -1058,6 +1170,13 @@ test('fake-app delivery: uncertain delivery holds without duplicate sends until 
   assert.equal(refused.code, 'delivery-failed');
   assert.equal(refused.deliveryState, 'not_sent');
   assert.equal(refused.budget.attempts, 1);
+  mode = 'accept';
+  const retryRefused = await applyAbruptRecovery(d3, {
+    scope: { name: 'armed-worker', armed: true, maxAttempts: 2, card: CARD_1, authorityRepo: repo3 },
+    sessionId: SESSION_B, checkpoint: cpFile, stateDir: state3,
+  });
+  assert.equal(retryRefused.code, 'recovered', JSON.stringify(retryRefused));
+  assert.equal(retryRefused.budget.attempts, 2);
 
   // Phase 6: Silent timeout (no reply before sendWaitMs) ALSO holds as `delivery-uncertain` without duplicate sends!
   const state4 = path.join(home, 'state-timeout');

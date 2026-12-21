@@ -2424,6 +2424,37 @@ function resolveScopeSettings(opts) {
 }
 
 const deliveryStateKey = (card, leaseToken, selectedWorkerId) => `${card}|${leaseToken}|${selectedWorkerId}`;
+const deliveryJournal = (stateDir, key) => path.join(stateDir, 'recovery-deliveries', `${sha256Hex(key)}.json`);
+
+function readDeliveryJournal(file, key) {
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  const entry = JSON.parse(text);
+  if (!isRecord(entry) || deliveryStateKey(entry.card, entry.leaseToken, entry.selectedWorkerId) !== key
+    || !['uncertain', 'delivered'].includes(entry.outcome) || !str(entry.probe) || !Number.isFinite(entry.sentAtMs)) {
+    throw new Error('continuation delivery journal is incomplete or does not match the recovery');
+  }
+  return entry;
+}
+
+function reserveDelivery(file, entry) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  let fd;
+  try { fd = fs.openSync(file, 'wx', 0o600); } catch (error) {
+    if (error.code === 'EEXIST') return false;
+    throw error;
+  }
+  try {
+    fs.writeFileSync(fd, `${JSON.stringify(entry, null, 2)}\n`);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return true;
+}
 
 function buildCheckpointSummary(cp) {
   return {
@@ -2718,7 +2749,13 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       ...(scheduleCheck.value ? { schedule: scheduleCheck.value } : {}),
     };
     const dKey = deliveryStateKey(auth.card, auth.leaseToken, selectedWorker.id);
-    const prevDelivery = isRecord(prevDeliveries[dKey]) ? prevDeliveries[dKey] : null;
+    const journalFile = stateDir ? deliveryJournal(stateDir, dKey) : null;
+    let prevDelivery = isRecord(prevDeliveries[dKey]) ? prevDeliveries[dKey] : null;
+    try {
+      if (journalFile) prevDelivery = readDeliveryJournal(journalFile, dKey) ?? prevDelivery;
+    } catch (error) {
+      return held('delivery-state-unavailable', `cannot read continuation delivery journal ${journalFile}: ${error.message}; inspect the journal and selected worker's history before retrying`);
+    }
 
     const writeResult = (over) => ({
       authorityMode: 'write-resumption',
@@ -2766,6 +2803,8 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       if (observed) {
         if (apply && stateDir) {
           const reconciledAt = new Date(nowMs).toISOString();
+          const reconciledDelivery = { ...prevDelivery, outcome: 'delivered', deliveryState: 'accepted', reconciledAt };
+          writeFileAtomic(journalFile, `${JSON.stringify(reconciledDelivery, null, 2)}\n`, 0o600);
           const nextRecords = [...(Array.isArray(prevScopeState.records) ? prevScopeState.records : []), {
             at: reconciledAt,
             predecessorId: effectiveSessionId,
@@ -2783,7 +2822,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
             ...prevScopeState,
             attempts,
             maxAttempts,
-            deliveries: { ...prevDeliveries, [dKey]: { ...prevDelivery, outcome: 'delivered', deliveryState: 'accepted', reconciledAt } },
+            deliveries: { ...prevDeliveries, [dKey]: reconciledDelivery },
             records: nextRecords,
           };
           writeAbruptRecoveryState(stateDir, recoveryState);
@@ -2875,29 +2914,43 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     const deliveryMode = opts.deliveryMode === 'enqueue' ? 'enqueue' : 'immediate';
     const sentAtMs = nowMs;
     const sentAt = new Date(sentAtMs).toISOString();
+    const intent = {
+      card: auth.card,
+      leaseToken: auth.leaseToken,
+      fromToken: auth.fromToken,
+      predecessorId: effectiveSessionId,
+      selectedWorkerId: selectedWorker.id,
+      outcome: 'uncertain',
+      deliveryState: 'unknown',
+      sentAt,
+      sentAtMs,
+      messageDigest,
+      probe: deliveryProbe,
+    };
+    if (!journalFile) return held('delivery-state-unavailable', 'a persistent state directory is required before delivering a recovery continuation');
+    try {
+      // Exclusive creation covers other processes and scope aliases; a killed sender leaves an uncertain intent.
+      if (!reserveDelivery(journalFile, intent)) {
+        return writeResult({
+          ok: false, admitted: true, applied: false, decision: 'held', code: 'delivery-uncertain', deliveryState: 'unknown',
+          why: `another recovery caller reserved the continuation to ${selectedWorker.id.slice(0, 8)}; inspect its history before retrying`,
+        });
+      }
+    } catch (error) {
+      return held('delivery-state-unavailable', `cannot persist continuation delivery intent ${journalFile}: ${error.message}; no continuation was sent`);
+    }
 
-    const sent = await deliverContinuation(d, selectedWorker.id, prompt, deliveryMode, {
-      deliver: opts.deliver,
-      waitMs: opts.sendWaitMs,
-    });
-
+    let sent = { deliveryState: 'unknown' };
     const nextAttempts = attempts + 1;
     const updatedBudget = { attempts: nextAttempts, maxAttempts, remaining: Math.max(0, maxAttempts - nextAttempts) };
     const persistDelivery = (outcome, extraEntry = {}, extraRecord = {}) => {
       const deliveryEntry = {
-        card: auth.card,
-        leaseToken: auth.leaseToken,
-        fromToken: auth.fromToken,
-        predecessorId: effectiveSessionId,
-        selectedWorkerId: selectedWorker.id,
+        ...intent,
         outcome,
         deliveryState: sent.deliveryState,
-        sentAt,
-        sentAtMs,
-        messageDigest,
-        probe: deliveryProbe,
         ...extraEntry,
       };
+      if (outcome !== 'failed') writeFileAtomic(journalFile, `${JSON.stringify(deliveryEntry, null, 2)}\n`, 0o600);
       const nextRecords = [...(Array.isArray(prevScopeState.records) ? prevScopeState.records : []), {
         at: sentAt,
         predecessorId: effectiveSessionId,
@@ -2921,15 +2974,22 @@ async function evaluateAndMaybeApply(d, opts, apply) {
         records: nextRecords,
       };
       writeAbruptRecoveryState(stateDir, recoveryState);
+      if (outcome === 'failed') fs.unlinkSync(journalFile);
     };
 
+    persistDelivery('uncertain');
+    sent = await deliverContinuation(d, selectedWorker.id, prompt, deliveryMode, {
+      deliver: opts.deliver,
+      waitMs: opts.sendWaitMs,
+    });
+
     if (sent.deliveryState === 'accepted') {
-      recordRecoveryLineage(d, stateDir, effectiveSessionId, selectedWorker.id);
       persistDelivery(
         'delivered',
         sent.messageId ? { messageId: sent.messageId } : {},
         { hostRelease: receipt.hostRelease, loss: receipt.loss, checkpointGeneration: cp.generation },
       );
+      recordRecoveryLineage(d, stateDir, effectiveSessionId, selectedWorker.id);
       return writeResult({
         ok: true,
         admitted: true,
