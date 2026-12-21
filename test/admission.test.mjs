@@ -8,11 +8,12 @@ import { create, deliver, runWorkflow } from '../src/operate.mjs';
 import { resumeStuck } from '../src/stuck-resume.mjs';
 import { wakeSender } from '../src/wakes.mjs';
 import { fakeApp, NOW, row, testDeps } from './fake-sidebar.mjs';
-import { rawFreeBytes, reserveStart, residents } from '../src/admission.mjs';
+import { admitMessage, pressureLevel, reserveStart, residents, vmPages } from '../src/admission.mjs';
 import { deps } from '../src/sessions.mjs';
 import { stageCatchUp, releaseDue } from '../src/catch-up.mjs';
 
 const GiB = 1024 ** 3;
+const GB = 1e9;
 const first = 'aaaaaaaa-0000-4000-8000-000000000001';
 const second = 'bbbbbbbb-0000-4000-8000-000000000002';
 const stuck = (id) => row(id, { state: 'stuck', lastActivity: new Date(NOW - 60000).toISOString() });
@@ -76,16 +77,72 @@ test('low or unknown capacity holds cold work before side effects; a running ses
     assert.equal((await runWorkflow(d, 'nightly')).ok, false);
     assert.equal((await wakeSender(d)(second, 'new', 'immediate', 'old')).held, true);
   }
-  assert.ok(w.frames.every(f => f.type.startsWith('list_')));
+  assert.ok(w.frames.every(f => f.type.startsWith('list_') || f.type === 'probe_session_liveness'));
   assert.equal((await sendTo(d, first, 'still here')).ok, true);
   assert.deepEqual(w.app.sent, [{ id: first, text: 'still here' }]);
 });
 
-test('the host uses free pages at the reported page size, never inactive pages or a guessed page size', () => {
-  assert.equal(rawFreeBytes('Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages free: 32000.\nPages inactive: 9000000.'), 131072000);
-  assert.equal(rawFreeBytes('(page size of 16384 bytes)\nPages free: 0.'), 0);
-  assert.equal(rawFreeBytes('Pages free: 32000.'), null);
-  assert.equal(rawFreeBytes('(page size of 4096 bytes)\nPages inactive: 32000.'), null);
+test('the host reads free and inactive pages at the reported page size, and the kernel pressure level', () => {
+  assert.deepEqual(vmPages('Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages free: 32000.\nPages inactive: 9000.'), { free: 131072000, inactive: 36864000 });
+  assert.deepEqual(vmPages('(page size of 16384 bytes)\nPages free: 0.\nPages inactive: 0.'), { free: 0, inactive: 0 });
+  assert.equal(vmPages('Pages free: 32000.'), null, 'never a guessed page size');
+  assert.deepEqual(vmPages('(page size of 4096 bytes)\nPages inactive: 32000.'), { free: null, inactive: 131072000 });
+  assert.equal(pressureLevel('1\n'), 1);
+  assert.equal(pressureLevel('4'), 4);
+  assert.ok(Number.isNaN(pressureLevel('')));
+  assert.ok(Number.isNaN(pressureLevel('normal')));
+});
+
+// A 64 GiB host: a quarter of RAM capped at 12 GiB stays with the system, so one cold start needs 16 GiB of free+inactive.
+test('a filled file cache does not hold a start: tonight\'s readings at pressure 1 are admitted', (t) => {
+  for (const [free, inactive] of [[0.1, 31], [0.1, 20], [7.1, 31], [15, 20], [15.4, 19.9]]) {
+    const w = world(t);
+    Object.assign(w.sample, { total: 64 * GiB, free: Math.round(free * GB), inactive: Math.round(inactive * GB), pressure: 1, live: 4 });
+    assert.equal(reserveStart(w.client(), first).ok, true, `free ${free} GB, inactive ${inactive} GB`);
+  }
+});
+
+test('a balloon holds: pressure warning or critical, or too little free+inactive, whatever raw free says', (t) => {
+  const cases = [
+    [{ free: 0.125 * GB, inactive: 3 * GB, pressure: 2 }, /memory pressure warning/],
+    [{ free: 20 * GB, inactive: 20 * GB, pressure: 2 }, /memory pressure warning/],
+    [{ free: 20 * GB, inactive: 20 * GB, pressure: 4 }, /memory pressure critical/],
+    [{ free: 0.125 * GB, inactive: 9 * GB, pressure: 1 }, /not enough free memory .*needs 16\.0 GiB/],
+    [{ free: 20 * GB, inactive: 20 * GB, pressure: NaN }, /memory pressure unknown/],
+    [{ free: 20 * GB, inactive: null, pressure: 1 }, /host capacity unknown/],
+  ];
+  for (const [reading, why] of cases) {
+    const w = world(t);
+    Object.assign(w.sample, { total: 64 * GiB, live: 8 }, reading, { free: Math.round(reading.free), inactive: reading.inactive === null ? null : Math.round(reading.inactive) });
+    const slot = reserveStart(w.client(), first);
+    assert.equal(slot.held, true, JSON.stringify(reading));
+    assert.match(slot.error, why);
+  }
+});
+
+test('a message to a session whose runtime is loaded needs no slot; one without a runtime is admitted like a start', async (t) => {
+  const w = world(t);
+  Object.assign(w.sample, { free: 0, inactive: 0, pressure: 2 });
+  const status = { [first]: 'responsive', [second]: 'idle_without_runtime' };
+  const d = w.client();
+  const exchange = d.exchange;
+  d.exchange = async (messages) => {
+    const [m] = messages;
+    if (m.type === 'probe_session_liveness') {
+      w.frames.push(m);
+      return status[m.session_id] ? [{ type: 'session_liveness_result', session_id: m.session_id, status: status[m.session_id], is_running: false, request_id: m.request_id }] : [];
+    }
+    return exchange(messages);
+  };
+  assert.deepEqual(await admitMessage(d, first), { ok: true, warm: true });
+  assert.equal((await sendTo(d, first, 'warm')).ok, true);
+  assert.equal((await deliver(d, first, 'warm too', 'enqueue')).delivery_state, 'accepted');
+  assert.equal((await wakeSender(d)(first, 'woken', 'enqueue')).ok, true);
+  assert.equal((await sendTo(d, second, 'cold')).held, true, 'loading a runtime costs what a new session does');
+  assert.equal((await sendTo(d, 'unknown-session', 'cold')).held, true, 'no answer is not a loaded runtime');
+  status[first] = 'unknown';
+  assert.equal((await deliver(d, first, 'unclear', 'enqueue')).delivery_state, 'not_sent');
+  assert.deepEqual(w.app.sent.map(s => s.id), [first, first, first]);
 });
 
 test('WebContent reduces the total session budget without subtracting its memory from free pages twice', (t) => {
@@ -165,7 +222,7 @@ test('an over-cap cold opener admits the last route alone and retains interrupte
     INSERT INTO workspaces VALUES ('a', 'one', NULL, 1, 'local', 'v1'), ('b', 'two', NULL, 1, 'local', 'v1'), ('c', 'three', NULL, 0, 'local', 'v1'), ('d', 'away', NULL, 1, 'cloud', 'v1')`);
   w.sample.running = ['one', 'three'];
   w.sample.free = 0;
-  assert.throws(() => stageCatchUp(w.client(), { ready: true, resume: true }), /raw free/);
+  assert.throws(() => stageCatchUp(w.client(), { ready: true, resume: true }), /free memory/);
   assert.equal(db.prepare('SELECT count(*) n FROM sessions WHERE is_running=1').get().n, 3);
   w.sample.free = 12 * GiB;
   assert.throws(() => stageCatchUp(w.client()), /resident watch/);
