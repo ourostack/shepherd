@@ -101,6 +101,7 @@ export async function resume(deps, { targets, startedAt, restartedAt, why = null
       const s = await sendTo(deps, tg.id, text, tt.delivery);
       log(`${short(tg.id)}: send ${tries}: ${s.ok ? s.reply : `refused (${s.error || s.reply})`}`);
       if (!s.ok) {
+        if (s.held) return { ...rec, outcome: `NOT RESUMED (${s.error})` };
         rec.last = s.error || s.reply;
         if (/archived|not found|unknown session/i.test(rec.last)) return { ...rec, outcome: `gone: ${rec.last}` };
         if (tries < tt.tries) await deps.sleep((tt.backoff || [])[Math.min(tries - 1, (tt.backoff || []).length - 1)] ?? 0);

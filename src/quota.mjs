@@ -881,6 +881,7 @@ export async function tick(d, { apply = false, only = null, cfg = config(), now 
       for (const s of m.resume) {
         const why = s.reason === 'quota' && m.why !== 'out' ? 'quota-only' : m.why;
         const x = await send(d, s.id, resumePrompt(why, m.from, m.to, m.cap));
+        if (x.held) { logLine({ act: 'held', session: s.id, reason: x.error }); continue; }
         const stallId = live[s.id]?.stall?.id || null;
         state.resumed[s.id] = { at: new Date().toISOString(), error_id: stallId, ok: x.ok, tries: 1, why: m.why, verify: x.ok };
         logLine({ act: 'resume', session: s.id, name: s.name, reason: s.reason, result: x });
@@ -891,20 +892,23 @@ export async function tick(d, { apply = false, only = null, cfg = config(), now 
       const prior = state.resumed[r.id];
       if (prior && prior.error_id === r.error_id && (prior.tries >= 2 || now - Date.parse(prior.at) < cfg.resume_retry_ms)) continue;
       const x = await send(d, r.id, resumePrompt('quota-only', 'the account it was billing then', r.account));
+      if (x.held) { logLine({ act: 'held', session: r.id, reason: x.error }); continue; }
       state.resumed[r.id] = { at: new Date().toISOString(), error_id: r.error_id, ok: x.ok, tries: (prior?.error_id === r.error_id ? prior.tries : 0) + 1, why: 'quota', verify: x.ok };
       logLine({ act: 'resume', session: r.id, name: r.name, reason: 'quota (account already healthy)', account: r.account, result: x });
       done.resumed.push({ id: r.id, name: r.name, reason: 'quota', ok: x.ok, error: x.error });
     }
     // Every re-pin since the last tick, this tick's moves included: resume each session it stopped mid-work.
     const log = readAppLog(state.evict_cursor, { dir: path.join(d.copilotHome, 'logs') });
-    state.evict_cursor = log.cursor;
+    let heldEviction = false;
     for (const ev of evictionResumes(parseEvictions(log.text), history, { now: Date.now(), windowMin: cfg.resume_window_min, resumed: state.resumed })) {
       const name = st.sessions.find((x) => x.id === ev.session_id)?.name || null;
       const x = await send(d, ev.session_id, resumePrompt('evicted', ev.at.slice(11, 19) + 'Z'));
+      if (x.held) { heldEviction = true; logLine({ act: 'held', session: ev.session_id, reason: x.error }); continue; }
       state.resumed[ev.session_id] = { at: new Date().toISOString(), evicted_at: ev.at, ok: x.ok, tries: 1, why: 'evicted', verify: x.ok };
       logLine({ act: 'resume', session: ev.session_id, name, reason: `evicted mid-work by a re-pin at ${ev.at} (${ev.why})`, project_id: ev.project_id, result: x });
       done.resumed.push({ id: ev.session_id, name, reason: 'evicted', ok: x.ok, error: x.error });
     }
+    if (!heldEviction) state.evict_cursor = log.cursor;
     // Verify: a resumed session takes a turn. An evicted one that has not after resume_retry_ms is messaged once more.
     for (const [id, v] of Object.entries(state.resumed)) {
       if (!v.verify) continue;
@@ -913,6 +917,7 @@ export async function tick(d, { apply = false, only = null, cfg = config(), now 
       if (Date.now() - Date.parse(v.at) < cfg.resume_retry_ms) continue;
       if (v.why === 'evicted' && v.tries < 2) {
         const x = await send(d, id, resumePrompt('evicted', (v.evicted_at || v.at).slice(11, 19) + 'Z'));
+        if (x.held) { logLine({ act: 'held', session: id, reason: x.error }); continue; }
         Object.assign(v, { at: new Date().toISOString(), ok: x.ok, tries: v.tries + 1, verify: x.ok });
         logLine({ act: 'resume', session: id, reason: 'evicted: no turn after the first message, sent again', result: x });
         done.resumed.push({ id, name: null, reason: 'evicted (again)', ok: x.ok, error: x.error });

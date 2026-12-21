@@ -95,6 +95,9 @@ export interface Reply {
 }
 
 export interface Deps {
+  /** Enrolled clients share reservations independently of the calling duty's state folder. */
+  admissionDir?: string;
+  capacity?(): { total: number; free: number | null; live: number; webBytes: number; running: string[] };
   /** The GitHub Copilot app's home folder (data.db, session-state, run/, logs/). */
   copilotHome: string;
   /** Shepherd's own records (the last resume, the health watch): ~/Library/Caches/shepherd by default. */
@@ -155,13 +158,15 @@ export function deadWork(lines: string[]): { subagents: { name: string; what: st
 export function lastReply(lines: string[], since: number): Reply | null;
 
 export function deps(options?: { copilotHome?: string; ledger?: string; state?: string }): Deps;
+export function stageCatchUp(deps: Deps): { held: number };
+export function releaseDue(deps: Deps): { released: number; reason?: string };
 export function stateDir(home?: string): string;
 export function historyFile(copilotHome: string, id: string): string;
 export function snapshot(deps: Deps, now?: number, skip?: string[]): Promise<Snapshot[]>;
 
 export function exchange(copilotHome: string, messages: object[], opts?: { done?: (j: any, got: any[]) => boolean; keep?: (j: any) => boolean; waitMs?: number }): Promise<any[]>;
 export function appReady(deps: Deps): Promise<boolean>;
-export function sendTo(deps: Deps, id: string, prompt: string, waitMs?: number, delivery?: 'immediate' | 'enqueue'): Promise<{ ok: boolean; reply: string; error: string | null }>;
+export function sendTo(deps: Deps, id: string, prompt: string, waitMs?: number, delivery?: 'immediate' | 'enqueue'): Promise<{ ok: boolean; reply: string; error: string | null; held?: boolean }>;
 /** Once the app confirms, compresses the session's history (unless compress is false); compressed is null otherwise. */
 export function archive(deps: Deps, row: ArchiveRow, opts?: { keepWorktree?: boolean; waitMs?: number; compress?: boolean }): Promise<{ ok: boolean; session_id: string; error: string | null; compressed: CompressResult | null }>;
 export function compressHistory(deps: Deps, id: string, opts?: { dryRun?: boolean }): Promise<CompressResult>;

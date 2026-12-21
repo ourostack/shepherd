@@ -141,6 +141,10 @@ Read-only except `restore-history`, `watch`, `install`, an applied quota tick, `
 
 A duty that runs over 3 minutes (12 for the wake runners) is logged and left behind, and the pass moves on to the next one, so a stuck duty cannot stop the wake runners.
 
+**Starting work after an interruption.** Hosts with the resident watch installed or the fleet's `stuck-resume.json` share one admission budget across Shepherd clients. Each cold session needs 4 GiB, with a quarter of RAM (up to 12 GiB) left for the system. Shepherd subtracts resident WebContent memory from the total budget, counts running sessions, resident runtimes and recent reservations, and checks raw free pages on macOS. A cold start holds if capacity is unknown, another start was admitted in the last minute, or the work would not fit. A hold means nothing was sent. Messages to running sessions can still go through.
+
+Before opening a stopped app, the host calls `stageCatchUp` to hold local session timers that are overdue or due in the next two minutes. Once the app answers, each watch pass can release one due timer under the same budget. The app owns delivery. Shepherd waits for that occurrence to advance before releasing another. Only an unchanged pause made by this opener can be lifted. Existing pauses, cloud work and unrelated workflows stay untouched. Install the watch before the opener. Starting the app outside that opener bypasses startup staging.
+
 The resident watch also keeps one observer connection open to hear the questions and plans sessions ask, which `answer` and `plan` need.
 
 Each resident pass checks the app's model list. If a non-archived session's explicit model is gone, Shepherd switches a responsive runtime to `gpt-6.3-astra` (override with `model_fallback` in `~/.config/shepherd/create.json`). It keeps the effort and context tier, retrying once with long context if the conversation won't fit. An empty or failed list, an unavailable fallback, Auto or a Sonnet fallback authorizes no moves.

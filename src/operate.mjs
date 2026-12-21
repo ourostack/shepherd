@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { APP_DOWN, ShepherdError } from './error.mjs';
+import { admitted, reserveStart } from './admission.mjs';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
 import { allSuccessions, claimants, liveRivalClaimants, liveSuccessorOf, mergeSuccessions, refreshSuccessions, succeedsAny } from './handoff.mjs';
 import { messagesIn, readFrom, readTail, TAIL_BYTES } from './history.mjs';
@@ -511,6 +512,8 @@ export async function messages(d, id, count = 6) {
 // Puts a message into a session, as its message box does, and waits for the app to accept it (a session that is not loaded loads
 // first). A message the app began to deliver and did not confirm in time is not called lost: the caller reads the session first.
 export async function deliver(d, id, message, mode) {
+  const slot = reserveStart(d, id);
+  if (!slot.ok) return { ...slot, frame: null };
   await restoreHistory(d, id).catch(() => undefined);
   const error = await prepareSend(d, id);
   if (error) return { ok: false, frame: null, delivery_state: 'not_sent', error };
@@ -756,6 +759,8 @@ export async function create(d, args) {
     ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
     ...(contextTier ? { context_tier: contextTier } : {}),
   };
+  const slot = reserveStart(d);
+  if (!slot.ok) return { ...slot, created: false };
   let created;
   if (chat) {
     created = await ask(d, {
@@ -793,7 +798,7 @@ export async function create(d, args) {
   if (mode && mode !== 'interactive') await ask(d, { type: 'set_session_mode', session_id: id, mode }, (reply) => (reply.type === 'session_mode_result' && reply.session_id === id ? 'ok' : 'ignore'), REQUEST_WAIT_MS);
   let sent = null;
   if (prompt) {
-    try { sent = await tell(d, id, prompt, 'immediate', args.as_user === true); }
+    try { sent = await tell(admitted(d, id), id, prompt, 'immediate', args.as_user === true); }
     catch (error) {
       sent = { ok: false, delivery_state: 'unknown', error: `kickoff failed (${error.code ?? error.message}); dispatch could not be confirmed` };
     }
@@ -904,6 +909,8 @@ export async function workflows(d) {
 export async function runWorkflow(d, id) {
   const workflow = str(id);
   if (!workflow) throw new ShepherdError({ code: 'no-workflow', problem: 'the workflow is not named', fix: 'name the workflow by its id, from shepherd workflows' });
+  const slot = reserveStart(d);
+  if (!slot.ok) return slot;
   const started = await ask(d, { type: 'run_workflow_now', id: workflow }, (reply) => (reply.type === 'workflow_run_started' ? 'ok' : reply.type === 'workflow_run_rejected' ? 'fail' : 'ignore'), REQUEST_WAIT_MS);
   return compact({ ok: started.ok, run: started.frame?.run, error: started.error });
 }

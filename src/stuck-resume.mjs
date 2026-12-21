@@ -93,6 +93,7 @@ export async function resumeStuck(rows, d, now = d.now(), { send = (id, text) =>
   for (const row of rows) {
     if (!needs(row) || holdReason(row, resumed, now, d) !== null) continue;
     const asked = await send(row.id, textFor(row, d)).catch((error) => ({ ok: false, error: error.message }));
+    if (asked.held) { (d.log ?? console.error)(`stuck resume: ${asked.error}`); break; }
     const at = new Date(now).toISOString();
     const times = [...(resumed[row.id]?.times ?? []), at];
     resumed[row.id] = { name: row.name, lastActivity: row.lastActivity, at, ok: asked.ok, times };

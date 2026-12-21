@@ -18,6 +18,8 @@ import { approveStalePlans } from './plan-backstop.mjs';
 import { sample as sampleResponsiveness } from './responsiveness.mjs';
 import { heldExchange, startReadServer } from './serve.mjs';
 import { recoverModels } from './model-fallback.mjs';
+import { hasCatchUp, releaseDue } from './catch-up.mjs';
+import { appReady } from './socket.mjs';
 
 // Runs the duties every everyMs until stop() is true. The clock and the sleep are injected, so a test can run it on a fake one.
 // A duty that runs past its limit (`maxMs` on the duty, else DUTY_MAX_MS) is logged and left running in the background, and the pass moves
@@ -59,6 +61,16 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
         if (reads) return;
         reads = true;
         try { reads = await startReadServer(deps({ copilotHome })); } catch (e) { reads = null; log(`shepherd: read server: ${e.message}`); }
+      },
+    },
+    {
+      name: 'automation catch-up',
+      run: async () => {
+        const d = makeDeps({ copilotHome });
+        if (!hasCatchUp(d) || !await appReady(d)) return;
+        const result = releaseDue(d);
+        if (result.reason) log(`automation catch-up: ${result.reason}`);
+        if (result.released && !quiet) say('automation catch-up: released one due schedule');
       },
     },
     { name: 'health watch', run: () => pass({}, health, (line) => { if (!quiet) say(line); }) },

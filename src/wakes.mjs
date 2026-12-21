@@ -46,6 +46,7 @@ import { ShepherdError } from './error.mjs';
 import { allSuccessions, successorOf, verifySuccessionChain } from './handoff.mjs';
 import { loopState, readTail } from './history.mjs';
 import { sendTo } from './socket.mjs';
+import { admitted, reserveStart } from './admission.mjs';
 import { followSession, resolveRoleSession, resolveSession } from './operate.mjs';
 import { lookupSessionIds, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
 import { isOversizeSession, readJson, writeJson } from './store.mjs';
@@ -802,7 +803,7 @@ export function formatFallbackMessage(primaryReason, message) {
 }
 
 function isDefiniteSendRefusal(sent) {
-  if (!sent || sent.ok) return false;
+  if (!sent || sent.ok || sent.held) return false;
   if (sent.reply === 'no reply' || sent.reply === 'session_message_delivery_unknown') return false;
   const err = String(sent.error ?? '');
   if (err === UNANSWERED || /history_preserved|delivery may have started|delivery is unknown/i.test(err)) return false;
@@ -824,11 +825,13 @@ export const wakeSender = (d) => async (session, message, delivery, replaces, op
     return { ok: false, error: lookupError.problem, refused: true };
   }
   const target = found?.row?.id ?? session;
+  const slot = reserveStart(d, target);
+  if (!slot.ok) return slot;
   if (replaces) {
     const withdrawIds = new Set([target, ...(Array.isArray(opts?.withdrawFrom) ? opts.withdrawFrom : [])]);
     for (const wid of withdrawIds) await withdrawQueued(d, wid, replaces).catch(() => 0);
   }
-  const sent = await sendTo(d, target, message, WAKE_SEND_MS, delivery);
+  const sent = await sendTo(admitted(d, target), target, message, WAKE_SEND_MS, delivery);
   if (sent.ok) return { ok: true, error: null, ...(found?.from ? { note: found.note } : {}) };
   return {
     ok: false,
@@ -1136,7 +1139,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         if (primary.cutover && primary.withdrawFrom?.length) supersededIds = new Set(primary.withdrawFrom);
       } else {
         decisions.push(makeDecision({
-          at: nowIso, runner: runner.name, decision: 'undeliverable', repo: wake.repo,
+          at: nowIso, runner: runner.name, decision: sent.held ? 'held' : 'undeliverable', repo: wake.repo,
           target: primary.target, targetKind: primary.targetKind, resolvedSession: primary.session, resolvedName: primary.name,
           seenAt: wake.seenAt, reason: sendErr,
         }));
@@ -1217,7 +1220,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
       const reason = `${fallbackReason}; fallback failed: ${fbErr}`;
       if (fbErr === UNANSWERED) (state.unanswered ??= []).push(nowIso);
       decisions.push(makeDecision({
-        at: nowIso, runner: runner.name, decision: 'undeliverable', repo: wake.repo,
+        at: nowIso, runner: runner.name, decision: sentFb.held ? 'held' : 'undeliverable', repo: wake.repo,
         target: fb.target, targetKind: fb.targetKind, resolvedSession: fb.session, resolvedName: fb.name,
         fallbackFrom: primary.target, seenAt: wake.seenAt, reason,
       }));

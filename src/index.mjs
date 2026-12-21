@@ -1,4 +1,5 @@
 export { ShepherdError } from './error.mjs';
+export { stageCatchUp, releaseDue } from './catch-up.mjs';
 export { DEFER, READY, TAIL_BYTES, continuedSince, deadWork, lastReply, lastTurnAt, loopState, readTail, tookTurnSince } from './history.mjs';
 export { ARCHIVE_WAIT_MS, appReady, archive, exchange, sendTo } from './socket.mjs';
 export { compressHistory, restoreHistory } from './compress.mjs';

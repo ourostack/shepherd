@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { APP_DOWN, ShepherdError } from './error.mjs';
 import { exchange } from './socket.mjs';
+import { admissionFor } from './admission.mjs';
 import { derivedFromHistory, lastTurnAt, loopState, readTail } from './history.mjs';
 
 // A session whose history is bigger than this is never resumed: the app loads the whole file into memory on resume.
@@ -68,6 +69,7 @@ function sqliteWrite(copilotHome, script) {
 // The history is compressed with gzip; the disk ledger is a JSON-lines file that Housesitter's disk job also writes to.
 export function deps({ copilotHome = path.join(os.homedir(), '.copilot'), ledger = process.env.SHEPHERD_DISK_LEDGER || path.join(os.homedir(), 'Library', 'Caches', 'housesitter', 'restart-copilot', 'disk-ledger.jsonl'), state = stateDir() } = {}) {
   return {
+    ...admissionFor(copilotHome),
     copilotHome,
     state,
     now: () => Date.now(),
