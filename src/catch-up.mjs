@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { reserveStart } from './admission.mjs';
+import { reserveRestore, reserveStart } from './admission.mjs';
 
 export function hasCatchUp(d) {
   if (!d.capacity) return false;
@@ -60,7 +60,19 @@ export function stageCatchUp(d) {
       record.run(timer.id, timer.session_id, timer.next_run_at, stamp, timer.updated_at);
       held++;
     }
-    return { held };
+    // Budget the possible restores together. Never rewrite flags, navigate away
+    // from an open workspace, or read the contents of the last route.
+    const targets = db.prepare(`
+      SELECT DISTINCT s.id FROM sessions s
+      LEFT JOIN workspaces w ON w.session_id = s.id AND w.archived_at IS NULL
+      WHERE s.archived_at IS NULL AND COALESCE(s.execution_location, 'local') = 'local'
+        AND COALESCE(w.host_id, 'local') = 'local'
+        AND (s.is_running = 1 OR w.explicitly_opened = 1)
+    `).all().map(row => row.id);
+    if (db.prepare("SELECT 1 FROM app_state WHERE key = 'lastRoutePath' AND length(value) > 0").get()) targets.push('restore:last-route');
+    const slot = reserveRestore(d, targets);
+    if (!slot.ok) throw new Error(slot.error);
+    return { held, restoring: targets.length };
   });
 }
 

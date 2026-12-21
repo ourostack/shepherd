@@ -145,16 +145,42 @@ test('a started session replaces its anonymous reservation; an uncertain workflo
   }
 });
 
-test('native backlog is held before open, then shares the host budget without lifting other pauses', async (t) => {
-  const w = world(t);
+function nativeApp(t, w) {
   const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
   const file = path.join(w.client().copilotHome, 'data.db');
   const db = new DatabaseSync(file);
   t.after(() => db.close());
-  db.exec(`CREATE TABLE sessions(id TEXT PRIMARY KEY, execution_location TEXT, archived_at TEXT);
+  db.exec(`CREATE TABLE sessions(id TEXT PRIMARY KEY, execution_location TEXT, archived_at TEXT, is_running INTEGER DEFAULT 0);
+    CREATE TABLE app_state(key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE workspaces(id TEXT PRIMARY KEY, session_id TEXT, archived_at TEXT, explicitly_opened INTEGER, host_id TEXT);
     CREATE TABLE session_automations(id TEXT PRIMARY KEY, session_id TEXT, next_run_at TEXT, paused_at TEXT, execution TEXT, updated_at TEXT)`);
+  return db;
+}
+
+test('a cold opener budgets the last route, interrupted work and explicitly opened workspaces together', (t) => {
+  const w = world(t);
+  const db = nativeApp(t, w);
+  db.exec(`INSERT INTO app_state VALUES ('lastRoutePath', '/session/other');
+    INSERT INTO sessions VALUES ('one', 'local', NULL, 1), ('two', 'local', NULL, 0), ('three', 'local', NULL, 1), ('away', 'cloud', NULL, 1);
+    INSERT INTO workspaces VALUES ('a', 'one', NULL, 1, 'local'), ('b', 'two', NULL, 1, 'local'), ('c', 'three', NULL, 0, 'local'), ('d', 'away', NULL, 1, 'cloud')`);
+  w.sample.running = ['one', 'three'];
+  w.sample.free = 16 * GiB;
+  assert.throws(() => stageCatchUp(w.client()), /limit 3/);
+  db.exec("UPDATE workspaces SET explicitly_opened = 0 WHERE id = 'b'");
+  w.sample.free = 8 * GiB;
+  assert.throws(() => stageCatchUp(w.client()), /raw free/);
+  w.sample.free = 16 * GiB;
+  assert.equal(stageCatchUp(w.client()).restoring, 3);
+  assert.equal(reserveStart(w.client(), 'concurrent').held, true);
+  assert.equal(db.prepare("SELECT value FROM app_state WHERE key='lastRoutePath'").get().value, '/session/other');
+  assert.equal(db.prepare('SELECT count(*) n FROM sessions WHERE is_running=1').get().n, 3);
+});
+
+test('native backlog is held before open, then shares the host budget without lifting other pauses', async (t) => {
+  const w = world(t);
+  const db = nativeApp(t, w);
   const add = (id, due, paused = null, location = 'local') => {
-    db.prepare('INSERT INTO sessions VALUES (?, ?, NULL)').run(id, location);
+    db.prepare('INSERT INTO sessions(id, execution_location) VALUES (?, ?)').run(id, location);
     db.prepare("INSERT INTO session_automations VALUES (?, ?, ?, ?, 'session', ?)").run(id, id, new Date(due).toISOString(), paused, new Date(NOW - 3600000).toISOString());
   };
   const enabled = () => db.prepare('SELECT id FROM session_automations WHERE paused_at IS NULL ORDER BY id').all().map(r => r.id);
