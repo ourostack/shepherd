@@ -126,6 +126,25 @@ test('a create and its first message use one slot, not two', async (t) => {
   assert.equal((await runWorkflow(w.client(), 'other')).held, true);
 });
 
+test('a started session replaces its anonymous reservation; an uncertain workflow still consumes one slot', async (t) => {
+  for (const kind of ['chat', 'workflow', 'unconfirmed']) {
+    const w = world(t);
+    Object.assign(w.sample, { total: 12 * GiB, free: 9 * GiB });
+    const d = w.client();
+    d.exchange = async ([frame]) => {
+      if (frame.type === 'create_session') return [{ type: 'session_created', session_id: first, request_id: frame.request_id }];
+      if (kind === 'workflow') return [{ type: 'workflow_run_started', run: { session_id: first } }];
+      return [];
+    };
+    if (kind === 'chat') await create(d, { session_kind: 'chat' });
+    else await runWorkflow(d, 'nightly');
+    w.sample.live = 1;
+    w.sample.running = [first];
+    w.advance(60000);
+    assert.equal(reserveStart(w.client(), second).ok, kind !== 'unconfirmed', kind);
+  }
+});
+
 test('native backlog is held before open, then shares the host budget without lifting other pauses', async (t) => {
   const w = world(t);
   const { DatabaseSync } = process.getBuiltinModule('node:sqlite');

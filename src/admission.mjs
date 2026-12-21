@@ -69,9 +69,11 @@ export const admitted = (d, id) => ({ ...d, [reserved]: id });
 
 // CLI calls, the resident duties and restart callers can be different processes.
 // Keep the measurement and the reservation in one short transaction, never across a socket await.
-export function reserveStart(d, id = randomUUID(), relay) {
+export function reserveStart(d, id, relay) {
   const host = d.capacity ? d : admissionFor(d.home);
   if (!host.capacity) return { ok: true };
+  const anonymous = id === undefined;
+  if (anonymous) id = randomUUID();
   const targets = [...new Set([id, relay].filter(x => x && x !== d[reserved]))];
   if (!targets.length) return { ok: true };
   let db;
@@ -79,7 +81,8 @@ export function reserveStart(d, id = randomUUID(), relay) {
     const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
     const dir = host.admissionDir ?? d.state;
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    db = new DatabaseSync(path.join(dir, 'session-starts.db'));
+    const file = path.join(dir, 'session-starts.db');
+    db = new DatabaseSync(file);
     db.exec('PRAGMA busy_timeout=1000; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS starts (id TEXT PRIMARY KEY, at INTEGER NOT NULL)');
     const { total, free, live, running, webBytes } = host.capacity();
     if (!Array.isArray(running) || !running.every(x => typeof x === 'string' && x)) return hold('active sessions unknown');
@@ -100,10 +103,28 @@ export function reserveStart(d, id = randomUUID(), relay) {
     const insert = db.prepare('INSERT INTO starts VALUES (?, ?)');
     for (const target of cold) insert.run(target, now);
     db.exec('COMMIT');
-    return { ok: true };
+    return anonymous ? { ok: true, bind: session => bindStart(d, file, id, session) } : { ok: true };
   } catch (e) {
     return hold(`could not verify host capacity (${e.code ?? e.message})`);
   } finally {
     db?.close();
+  }
+
+  // Only a confirmed session identity can replace a reservation. A failed bind
+  // must not turn a successful creation into an invitation to create it again.
+  function bindStart(d, file, id, session) {
+    if (typeof session !== 'string' || !session.trim()) return;
+    let db;
+    try {
+      const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+      db = new DatabaseSync(file);
+      db.exec('PRAGMA busy_timeout=1000');
+      const result = db.prepare('UPDATE starts SET id = ?, at = ? WHERE id = ?').run(session, d.now(), id);
+      if (!result.changes) throw new Error('reservation no longer present');
+    } catch (error) {
+      (d.log ?? console.error)(`session created; could not match its reservation (${error.code ?? error.message}). Do not repeat the start.`);
+    } finally {
+      db?.close();
+    }
   }
 }
