@@ -798,12 +798,16 @@ function canonicalDirectory(directory) {
   }
 }
 
+function registeredDirectory(repo, root = canonicalDirectory(repo.mainRepoPath)) {
+  if (!root || !repo.workingDirectory) return root;
+  const scope = str(repo.workingDirectory);
+  if (!scope || path.isAbsolute(scope) || scope.split(path.sep).includes('..')) return null;
+  const directory = canonicalDirectory(path.join(root, scope));
+  return directory?.startsWith(root + path.sep) ? directory : null;
+}
+
 function matchesRepository(repo, source) {
-  if (source.path) {
-    const scope = repo.workingDirectory ?? '';
-    if (!path.isAbsolute(repo.mainRepoPath) || path.isAbsolute(scope) || scope.split(path.sep).includes('..')) return false;
-    return canonicalDirectory(path.resolve(repo.mainRepoPath, scope)) === source.path;
-  }
+  if (source.path) return registeredDirectory(repo) === source.path;
   return !repo.workingDirectory && (repo.githubHost ?? 'github.com').toLowerCase() === 'github.com'
     && str(repo.githubOwner)?.toLowerCase() === source.github_owner.toLowerCase()
     && str(repo.githubRepo)?.toLowerCase() === source.github_repo.toLowerCase();
@@ -925,13 +929,10 @@ async function projectTarget(d, value, add) {
 // A scoped checkout can be displayed at its Git root. Only the selected subdirectory may become the session's cwd.
 function inPlaceDirectory(target, displayed) {
   const root = canonicalDirectory(target.repo.mainRepoPath);
-  const directory = target.directory ?? root;
+  const directory = registeredDirectory(target.repo, root);
   const actual = canonicalDirectory(displayed);
-  if (!actual || !directory || !root) return null;
-  if (actual === directory) return directory;
-  const scope = str(target.repo.workingDirectory);
-  if (actual !== root || !scope || !directory.startsWith(root + path.sep)) return null;
-  return canonicalDirectory(path.join(root, scope)) === directory ? directory : null;
+  if (!directory || (target.directory && directory !== target.directory)) return null;
+  return actual === root || actual === directory ? directory : null;
 }
 
 // Default model settings for `shepherd create`: ~/.config/shepherd/create.json (or SHEPHERD_CREATE_CONFIG), falling back to
@@ -1030,13 +1031,14 @@ export async function create(d, args) {
     // The app opens a workspace's session only for its own window, so this client opens it.
     if (created.ok) {
       const workspace = isRecord(created.frame.workspace) ? created.frame.workspace : {};
-      if ((receipt || folder) && (workspace.repositoryId !== target.id || (workspace.hostId && workspace.hostId !== 'local'))) return { ok: false, created: false, ...receipt, error: 'The workspace did not confirm the requested local repository. Check the workspace in the app before retrying.' };
+      const verify = receipt || folder || (!worktree && target.repo.workingDirectory);
+      if (verify && (workspace.repositoryId !== target.id || (workspace.hostId && workspace.hostId !== 'local'))) return { ok: false, created: false, ...receipt, error: 'The workspace did not confirm the requested local repository. Check the workspace in the app before retrying.' };
       const workspaceId = str(workspace.id);
-      const inPlace = folder || (receipt && !worktree);
+      const inPlace = verify && !worktree;
       const cwd = inPlace ? inPlaceDirectory(target, workspace.displayPath) : str(workspace.displayPath);
       if (inPlace && !cwd) return { ok: false, created: false, ...receipt, error: 'The workspace did not confirm the requested directory. Check the checkout in the app before retrying.' };
       if (workspaceId && cwd) created = await ask(d, { type: 'create_session', workspace_id: workspaceId, cwd, ...sessionOpts, permission_mode: permissionMode }, settleCreate, CREATE_WAIT_MS);
-      if ((receipt || folder) && created.ok && (!workspaceId || !cwd || created.frame.workspace_id !== workspaceId)) return { ok: false, ...receipt, error: 'The session did not confirm the requested workspace. Check the app before retrying.' };
+      if (verify && created.ok && (!workspaceId || !cwd || created.frame.workspace_id !== workspaceId)) return { ok: false, ...receipt, error: 'The session did not confirm the requested workspace. Check the app before retrying.' };
     }
   }
   const id = str(created.frame?.session_id);

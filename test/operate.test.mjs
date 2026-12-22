@@ -761,7 +761,7 @@ test('create registers the selected local directory, not its parent or sibling, 
   await withCopilot({ projects, reply(m) {
     if (m.type === 'create_branch_workspace') return [{ type: 'workspace_created', request_id: m.request_id, workspace: { id: 'branch', repositoryId: m.repository_id, displayPath: projects[0].mainRepoPath } }];
     if (m.type !== 'create_repository_from_path') return null;
-    const repository = { ...projects[0], id: 'selected', workingDirectory: 'my package', repoConfigTrust: { status: 'repository_untrusted' } };
+    const repository = { ...projects[0], id: 'selected', name: 'package', workingDirectory: 'my package', repoConfigTrust: { status: 'repository_untrusted' } };
     projects.push(repository);
     return [{ type: 'repository_created', request_id: m.request_id, open_session: false, repository }];
   } }, async ({ d, app, root }) => {
@@ -780,6 +780,12 @@ test('create registers the selected local directory, not its parent or sibling, 
     assert.equal(writes[1].repository_id, 'selected');
     assert.equal(writes[2].cwd, project);
     assert.equal(writes[3].repository_id, 'selected');
+    for (const project_id of [made.repository_id, 'package']) {
+      const again = await create(d, { project_id, workspace_type: 'branch' });
+      assert.equal(again.session_id, WORKSPACE_SESSION);
+      assert.equal(app.received.at(-2).repository_id, 'selected');
+      assert.equal(app.received.at(-1).cwd, project);
+    }
   });
 });
 
