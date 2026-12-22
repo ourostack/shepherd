@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { judge, percentile, readReadings, sample } from '../src/responsiveness.mjs';
+import { judge, percentile, readReadings, realProbes, render, sample } from '../src/responsiveness.mjs';
+import { renderWatch, watchStatus } from '../src/health-watch.mjs';
 
 const probes = (over = {}) => ({
   loadavg: () => [12.34, 10, 9],
@@ -19,6 +20,65 @@ const probes = (over = {}) => ({
   ...over,
 });
 const fresh = (now = 1e12) => ({ state: fs.mkdtempSync(path.join(os.tmpdir(), 'resp-')), now: () => now });
+
+const app = ' 100 501 582656 Tue Dec 22 09:01:00 2026 /Applications/GitHub Copilot.app/Contents/MacOS/GitHub Copilot';
+const web = '/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit';
+const table = [
+  app,
+  `1126 501 9856614 Tue Dec 22 09:01:01 2026 ${web}.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent`,
+  `1127 501 10240 Tue Dec 22 09:01:02 2026 ${web}.GPU`,
+  `1128 501 2048 Tue Dec 22 09:01:00 2026 ${web}.Networking`,
+  '1129 501 1048576 Tue Dec 22 09:01:00 2026 /usr/local/bin/copilot-runtime',
+  '1130 501 1048576 Tue Dec 22 09:01:00 2026 /Applications/Browser.app/Contents/Resources/helper',
+  `1131 502 1048576 Tue Dec 22 09:01:01 2026 ${web}.WebContent`,
+];
+
+function mac(rows, owners = {}, uid = 501) {
+  const run = async (file, args) => {
+    if (file === '/bin/ps') return rows.join('\n');
+    if (file === '/bin/launchctl' && uid === 0) {
+      const owner = owners[args[1]];
+      if (owner == null) throw new Error('unavailable');
+      return `ppid = 1\nresponsible pid = ${owner}\nresponsible unique pid = 12345\n`;
+    }
+    throw new Error(`unexpected command ${file}`);
+  };
+  return probes({ appMemory: realProbes({}, { platform: 'darwin', uid, run }).appMemory });
+}
+
+test('the health watch reports the app with its WebKit RSS, not just the 569 MiB main process', async () => {
+  const d = fresh();
+  const reading = await sample(d, mac(table));
+  assert.deepEqual(reading.appMemory, { rssKiB: 10451558, webKitKiB: 9868902, estimatedKiB: 9868902, unmatchedKiB: 0 });
+  const status = watchStatus(d.state, { now: d.now(), signinCfg: { enabled: false } });
+  assert.deepEqual(status.appMemory, { at: d.now(), ...reading.appMemory });
+  assert.equal(status.counts, null);
+  assert.match(renderWatch(status), /Copilot.*10207 MiB.*9638 MiB.*WebKit.*estimat/i);
+  const verdict = judge(readReadings(d));
+  assert.equal(verdict.ok, true);
+  assert.deepEqual(verdict.misses, []);
+  assert.match(render(verdict), /10207 MiB/);
+  assert.doesNotMatch(JSON.stringify(readReadings(d)), /Applications|WebContent|1126|pid/i);
+});
+
+test('a responsible PID beats start time in either direction and a failed lookup uses the launch match', async () => {
+  const rows = [...table, `1150 501 8192 Tue Dec 22 12:00:00 2026 ${web}.WebContent`];
+  const r = await sample(fresh(), mac(rows, { 1126: 999, 1127: 100, 1150: 100 }, 0));
+  assert.deepEqual(r.appMemory, { rssKiB: 603136, webKitKiB: 20480, estimatedKiB: 2048, unmatchedKiB: 0 });
+});
+
+test('a shared launch window, older helper or late restart is reported separately, never charged to Copilot', async () => {
+  const d = fresh();
+  const r = await sample(d, mac([
+    app, '101 501 400 Tue Dec 22 09:01:00 2026 /Applications/Browser.app/Contents/MacOS/Browser',
+    table[1], `1140 501 512 Tue Dec 22 09:00:59 2026 ${web}.GPU`,
+    `1150 501 512 Tue Dec 22 11:30:00 2026 ${web}.WebContent`,
+  ]));
+  assert.deepEqual(r.appMemory, { rssKiB: 582656, webKitKiB: 0, estimatedKiB: 0, unmatchedKiB: 9857638 });
+  assert.match(render(judge([r])), /at least 569 MiB.*9627 MiB.*unmatched/i);
+  assert.equal((await sample(d, mac([table[1]]))).appMemory, null);
+  assert.equal((await sample(d, mac([app, app.replace('100 ', '120 ')]))).appMemory, null);
+});
 
 test('percentile picks the nearest rank and ignores missing values', () => {
   assert.equal(percentile([1, 2, 3, 4, 100, null], 95), 100);

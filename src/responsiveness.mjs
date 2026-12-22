@@ -1,4 +1,4 @@
-// The responsiveness bar: is this Mac still answering while agents load it? Each pass takes three counts-only readings:
+// The responsiveness bar: is this Mac still answering while agents load it? Each pass takes counts-only readings:
 // the load average, the memory pressure level and pages swapped in per second, how long `git rev-parse HEAD` takes in a
 // few session worktrees, and how long the app's socket takes to say hello. Readings are kept for a day in
 // responsiveness.jsonl (numbers only: no names, paths or session ids) and judged at the 95th percentile against a
@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { appReady } from './socket.mjs';
+import { appMemory, latestAppMemory, renderAppMemory } from './app-memory.mjs';
 
 export const TARGETS = { appMs: 2000, gitMs: 1000, pressure: 4, swapInsPerSec: 1000 };
 export const KEEP_MS = 24 * 3600000;
@@ -55,6 +56,7 @@ export async function sample(d, probes = realProbes(d)) {
   for (const dir of dirs) { const ms = await probes.gitMs(dir).catch(() => null); if (ms !== null) gitMs.push(ms); }
   const appMs = await probes.appMs().catch(() => null);
   const reading = { at, load1: Math.round(load1 * 10) / 10, cores: probes.cores(), swapPct, pressure, swapIns, swapInsPerSec, gitMs, appMs };
+  if (probes.appMemory) reading.appMemory = await probes.appMemory().catch(() => null);
   record(d, reading, at);
   return reading;
 }
@@ -72,7 +74,7 @@ export function judge(readings, targets = TARGETS) {
   if (git !== null && git >= targets.gitMs) misses.push(`git answers in ${git} ms at p95, over ${targets.gitMs} ms`);
   if (pressure !== null && pressure >= targets.pressure) misses.push('memory pressure is critical at p95');
   if (swapIns !== null && swapIns >= targets.swapInsPerSec) misses.push(`${swapIns} pages a second are swapped in at p95, over ${targets.swapInsPerSec}`);
-  return { samples: readings.length, appP95Ms: app, gitP95Ms: git, loadP95: load, pressureP95: pressure, swapInsP95PerSec: swapIns, swapP95Pct: swap, ok: misses.length === 0 && readings.length > 0, misses };
+  return { samples: readings.length, appP95Ms: app, gitP95Ms: git, loadP95: load, pressureP95: pressure, swapInsP95PerSec: swapIns, swapP95Pct: swap, ok: misses.length === 0 && readings.length > 0, misses, ...latestAppMemory(readings) };
 }
 
 export function render(v) {
@@ -86,14 +88,16 @@ export function render(v) {
     `  memory       ${show(v.pressureP95, '')}  (pressure level, 1 normal, 2 warning, 4 critical; target below ${TARGETS.pressure})`,
     `  swap-ins     ${show(v.swapInsP95PerSec, ' pages/s')}  (target under ${TARGETS.swapInsPerSec})`,
     `  swap used    ${show(v.swapP95Pct, '%')}  (for the record, not a bar)`,
+    ...(v.appMemory !== undefined ? [`  latest ${renderAppMemory(v.appMemory)}`] : []),
     ...v.misses.map((m) => `  miss: ${m}`),
   ].join('\n');
 }
 
-const run = (cmd, args, opts = {}) => new Promise((resolve, reject) => execFile(cmd, args, { timeout: GIT_TIMEOUT_MS, ...opts }, (e, out) => (e ? reject(e) : resolve(String(out)))));
+const runProbe = (cmd, args, opts = {}) => new Promise((resolve, reject) => execFile(cmd, args, { timeout: GIT_TIMEOUT_MS, ...opts }, (e, out) => (e ? reject(e) : resolve(String(out)))));
 
-export function realProbes(d) {
+export function realProbes(d, { platform = process.platform, uid = process.geteuid?.(), run = runProbe } = {}) {
   return {
+    appMemory: platform === 'darwin' ? () => appMemory(run, uid) : undefined,
     loadavg: () => os.loadavg(),
     cores: () => Math.max(1, os.cpus().length || 1),
     swapPct: async () => {
