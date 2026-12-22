@@ -2089,11 +2089,11 @@ function hasReadOnlyMarkerInHistory(d, id) {
   return false;
 }
 
-function hasObservedContinuation(d, id, entry) {
+function hasObservedContinuation(d, id, entry, historyLines = null) {
   const probe = squash(entry?.probe ?? '');
   if (!probe) return false;
   const sinceMs = Number.isFinite(entry?.sentAtMs) ? entry.sentAtMs : Date.parse(String(entry?.sentAt ?? ''));
-  const lines = readSessionHistoryLines(d, id);
+  const lines = historyLines ?? readSessionHistoryLines(d, id);
   for (const line of lines) {
     if (!line || !line.startsWith('{')) continue;
     let event;
@@ -2470,6 +2470,20 @@ function continuationBudget(state, scopeKey, key, maxAttempts) {
   return { attempts, maxAttempts, remaining: Math.max(0, maxAttempts - attempts) };
 }
 
+function cachedContinuations(state, key) {
+  const entries = [];
+  for (const scope of Object.values(state.scopes)) {
+    if (!isRecord(scope?.deliveries) || !Object.hasOwn(scope.deliveries, key)) continue;
+    const entry = scope.deliveries[key];
+    if (!isRecord(entry) || deliveryStateKey(entry.card, entry.leaseToken, entry.selectedWorkerId) !== key
+      || !['uncertain', 'delivered', 'failed'].includes(entry.outcome)) {
+      throw new Error('cached continuation delivery does not match the recovery');
+    }
+    entries.push(entry);
+  }
+  return entries;
+}
+
 function readDeliveryJournal(file, key) {
   let text;
   try { text = fs.readFileSync(file, 'utf8'); } catch (error) {
@@ -2799,10 +2813,23 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     };
     const dKey = deliveryStateKey(auth.card, auth.leaseToken, selectedWorker.id);
     const journalFile = stateDir ? deliveryJournal(stateDir, dKey) : null;
-    let prevDelivery = isRecord(prevDeliveries[dKey]) ? prevDeliveries[dKey] : null;
+    let prevDelivery = null;
+    let observedPriorDelivery = false;
     let writeBudget;
     try {
-      if (journalFile) prevDelivery = readDeliveryJournal(journalFile, dKey) ?? prevDelivery;
+      const entries = cachedContinuations(recoveryState, dKey);
+      const journalEntry = journalFile ? readDeliveryJournal(journalFile, dKey) : null;
+      if (journalEntry) entries.push(journalEntry);
+      prevDelivery = entries.find((entry) => entry.outcome === 'delivered') ?? null;
+      if (!prevDelivery) {
+        const uncertain = entries.filter((entry) => entry.outcome === 'uncertain');
+        if (uncertain.length) {
+          const history = readSessionHistoryLines(d, selectedWorker.id);
+          const observed = uncertain.find((entry) => hasObservedContinuation(d, selectedWorker.id, entry, history));
+          prevDelivery = observed ?? uncertain[0];
+          observedPriorDelivery = Boolean(observed);
+        }
+      }
       writeBudget = continuationBudget(recoveryState, scopeKey, dKey, maxAttempts);
     } catch (error) {
       return held('delivery-state-unavailable', `cannot read continuation delivery state: ${error.message}; inspect the recovery state, journal and selected worker's history before retrying`);
@@ -2851,8 +2878,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     }
 
     if (prevDelivery?.outcome === 'uncertain') {
-      const observed = hasObservedContinuation(d, selectedWorker.id, prevDelivery);
-      if (observed) {
+      if (observedPriorDelivery) {
         if (apply && stateDir) {
           const reconciledAt = new Date(nowMs).toISOString();
           const reconciledDelivery = { ...prevDelivery, outcome: 'delivered', deliveryState: 'accepted', reconciledAt };
