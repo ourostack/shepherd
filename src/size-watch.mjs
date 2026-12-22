@@ -1,19 +1,16 @@
 // The size watch. A session's events.jsonl is loaded whole when the app resumes it, so a history over the resume cap is never
 // resumed by Shepherd: it is flagged, and its coordinator (and the session itself while it runs) is asked to hand off. Each
-// time it grows by half, they are asked again, because one ask is easily ignored. A flagged session that then sits idle for
-// 30 minutes (or at once, when memory runs short) is archived through the app, reversibly and keeping its worktree, and its
-// coordinator is told where it left off. A session that is not running and has no smaller coordinator is never messaged,
-// because the message would reload it: the owner is told instead.
-import { execFileSync } from 'node:child_process';
+// time it grows by half, they are asked again, because one ask is easily ignored. A session that is not running and has no
+// smaller coordinator is never messaged, because the message would reload it: it is handed off (`autoHandoff`), or the owner
+// is told. The only session the size watch archives is one it handed off, once its successor is live: never one for sitting
+// idle, and never for the Mac's memory. An over-cap history is the app's to load well.
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
 import { allSuccessions, liveSuccessorOf } from './handoff.mjs';
 import { readTail } from './history.mjs';
 import { MAX_HISTORY_BYTES } from './sessions.mjs';
 import { mb, plain } from './notice.mjs';
-import { landedGate } from './landed.mjs';
 import { coldHandoff } from './cold-handoff.mjs';
 import { DELIVER_MS, archiveRow, readJson, sessionsRoot, statePath, writeJson } from './store.mjs';
 import { sendTo } from './socket.mjs';
@@ -23,11 +20,6 @@ export const OVERSIZE_BYTES = MAX_HISTORY_BYTES;
 export const SOFT_ROTATE_BYTES = 300 * 1024 * 1024;
 /** A flagged session that keeps running is asked again each time its history reaches this multiple of its size at the last ask. */
 export const RENUDGE_GROWTH = 1.5;
-/** A flagged session idle this long after its last ask is archived. */
-export const IDLE_ARCHIVE_MS = 30 * 60_000;
-/** Swap use above this, or free memory below the next, means the machine is short of memory: idle giants go at once. */
-export const PRESSURE_SWAP_BYTES = 8 * 1024 ** 3;
-export const PRESSURE_FREE_BYTES = 1024 ** 3;
 /** How far back from the end of a history to look for where the session last pushed and opened a pull request. */
 const PUSH_SCAN_BYTES = 64 * 1024 * 1024;
 
@@ -35,36 +27,12 @@ export const readOversize = (d) => readJson(statePath(d, 'oversize'), { sessions
 
 export function handoffNudge(name, bytes, asked = 0, askedAtBytes, id = '<its session id>') {
   const again = asked ? ` This is ask ${asked + 1}${askedAtBytes ? `: it was ${mb(askedAtBytes)} at the last one and is still growing` : ''}.` : '';
-  return `The session "${plain(name, 60)}" has a ${mb(bytes)} history, over the ${mb(OVERSIZE_BYTES)} limit: the app loads all of it into memory every time that session resumes, and a few like it froze this Mac.${again} Please hand it off now: write a checkpoint of its purpose and open work, then start a fresh successor session whose first message begins with the line \`Succeeds: ${id}\` and has it read that checkpoint plus the tail of the old log. That line is how the old session is retired: it is archived for you (reversibly) once the successor has taken its first turn and the old one is idle, or in any case once it has been idle ${IDLE_ARCHIVE_MS / 60_000} minutes after this ask. This goes to the session and to its coordinator; the coordinator starts the successor when there is one. Keep images out of chat (save screenshots and art as files and link the path): inline images are nearly all of the size.`;
+  return `The session "${plain(name, 60)}" has a ${mb(bytes)} history, over the ${mb(OVERSIZE_BYTES)} limit: the app loads all of it into memory every time that session resumes, and a few like it froze this Mac.${again} Please hand it off now: write a checkpoint of its purpose and open work, then start a fresh successor session whose first message begins with the line \`Succeeds: ${id}\` and has it read that checkpoint plus the tail of the old log. That line is how the old session is retired. This goes to the session and to its coordinator; the coordinator starts the successor when there is one. Keep images out of chat (save screenshots and art as files and link the path): inline images are nearly all of the size.`;
 }
 
 export function softRotateNudge(name, bytes, id = '<its session id>') {
   return `The session "${plain(name, 60)}" has reached a ${mb(bytes)} history (approaching the ${mb(OVERSIZE_BYTES)} resume cap). While it is still healthy, please plan a clean hand-off at your next safe point: write a concise checkpoint of open work, then start a fresh successor session whose first message begins with the line \`Succeeds: ${id}\` and points to that checkpoint. That lets Shepherd retire this session smoothly before it hits the ${mb(OVERSIZE_BYTES)} limit. Keep images out of chat (save screenshots and art as files and link the path).`;
 }
-
-export function archivedNote(name, id, bytes, where) {
-  return `I archived the session "${plain(name, 60)}" (${id}) to free memory: its ${mb(bytes)} history is over the ${mb(OVERSIZE_BYTES)} limit and it sat idle after the hand-off ask. The archive is reversible from the app, and its worktree was kept. Where it left off: ${where}. If its work is not finished, start a fresh successor session from there and the tail of its log (~/.copilot/session-state/${id}/events.jsonl).`;
-}
-
-// Swap in use and free memory: `sysctl vm.swapusage` on macOS, `/proc/meminfo` elsewhere. An unreadable swap counts as none.
-export function readMemory(platform = process.platform, read = (what) => (what === 'swapusage'
-  ? execFileSync('sysctl', ['-n', 'vm.swapusage'], { encoding: 'utf8', timeout: 5000 })
-  : fs.readFileSync('/proc/meminfo', 'utf8'))) {
-  let swapUsedBytes = 0;
-  try {
-    if (platform === 'darwin') swapUsedBytes = Number(/used = ([\d.]+)M/.exec(read('swapusage'))?.[1] ?? 0) * 1024 ** 2;
-    else {
-      const info = read('meminfo');
-      const kb = (key) => Number(new RegExp(`^${key}:\\s+(\\d+)`, 'm').exec(info)?.[1] ?? 0) * 1024;
-      swapUsedBytes = kb('SwapTotal') - kb('SwapFree');
-    }
-  } catch {
-    swapUsedBytes = 0;
-  }
-  return { swapUsedBytes, freeBytes: os.freemem() };
-}
-
-export const shortOfMemory = (memory) => memory.swapUsedBytes > PRESSURE_SWAP_BYTES || memory.freeBytes < PRESSURE_FREE_BYTES;
 
 // Every local session's history size, whether or not the sidebar lists it.
 function localLogSizes(d) {
@@ -108,9 +76,9 @@ const doArchive = async (d, row, reason, note) => {
 const failed = (error) => ({ ok: false, error: error.message });
 
 // Flags every over-limit session, asks for a hand-off as one grows, proactively nudges running sessions past SOFT_ROTATE_BYTES,
-// optionally hands off stopped giants with no smaller coordinator (`autoHandoff`), and archives idle giants when `archive` is true.
+// and optionally hands off stopped giants with no smaller coordinator (`autoHandoff`).
 // apply: false computes the same actions and changes nothing. Each action is { what, id, name, done, why, ... }.
-export async function noticeOversizedSessions(listed, d, { apply = true, archive = true, autoHandoff = false, handoff = null } = {}) {
+export async function noticeOversizedSessions(listed, d, { apply = true, autoHandoff = false, handoff = null } = {}) {
   const at = new Date(d.now()).toISOString();
   const before = readOversize(d);
   const sizes = localLogSizes(d);
@@ -221,8 +189,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, archive
     }
   }
 
-  // Archive: finish retiring idle over-cap sessions whose earlier cold hand-off succeeded to a live successor, and
-  // (when `archive` is true) archive flagged idle giants or all of them under memory pressure, largest first.
+  // Finish retiring idle over-cap sessions whose earlier cold hand-off succeeded to a live successor.
   let archived = 0;
   if (autoHandoff) {
     const liveIds = new Set(listedById.keys());
@@ -242,32 +209,6 @@ export async function noticeOversizedSessions(listed, d, { apply = true, archive
       actions.push({ what: 'archive', id: row.id, name: row.name, reason: 'oversize-handoff', done: true, why });
     }
   }
-  if (archive) {
-    const quiet = big.filter((row) => !row.isRunning && row.state !== 'waiting' && !next[row.id]?.archivedAt);
-    const pressed = quiet.length > 0 && shortOfMemory((d.memory ?? readMemory)());
-    const idle = quiet.filter((row) => {
-      const entry = next[row.id];
-      if (pressed) return true;
-      if (!entry.nudgedAt) return false;
-      return d.now() - Math.max(Date.parse(entry.nudgedAt), Date.parse(row.lastActivity ?? '') || 0) >= IDLE_ARCHIVE_MS;
-    }).sort((a, b) => next[b.id].bytes - next[a.id].bytes);
-    for (const row of idle) {
-      const entry = next[row.id];
-      const where = whereItLeftOff(row, d);
-      const reason = pressed ? 'memory-pressure' : 'oversize-idle';
-      const why = `${mb(entry.bytes)}; ${where}`;
-      const gate = await landedGate(row, d, apply, reason);
-      if (gate) { actions.push(gate); continue; }
-      if (!apply) { actions.push({ what: 'archive', id: row.id, name: row.name, reason, done: false, why }); continue; }
-      if (!(await doArchive(d, row, reason, why))) continue;
-      entry.archivedAt = at;
-      archived += 1;
-      actions.push({ what: 'archive', id: row.id, name: row.name, reason, done: true, why });
-      const boss = reachable(row);
-      if (boss && boss.id !== row.id) await send(d, boss.id, archivedNote(row.name, row.id, entry.bytes, where)).catch(failed);
-    }
-  }
-
   if (apply) writeJson(statePath(d, 'oversize'), { sessions: next });
   return { nudged, archived, handedOff, actions };
 }

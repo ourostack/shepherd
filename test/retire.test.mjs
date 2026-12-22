@@ -1,12 +1,12 @@
-// The retire duties: a handed-off session is archived once its successor has taken a turn; an idle orphan after a day. Plus the
-// config gate, and the plan that changes nothing.
+// Retirement: a handed-off session is archived once its successor has taken a turn; an idle orphan after a day. Plus the plan
+// that changes nothing.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { archiveRow, statePath } from '../src/store.mjs';
-import { COORDINATOR_RECENT_MS, FINISHED_IDLE_MS, PRESSURE_MAIN_MS, HANDOFF_QUIET_MS, IDLE_LANDED_MS, IDLE_LANDED_PER_PASS, census, childrenNote, clearAutomationSupersession, drainTargets, readAutomationSupersessions, retireConfig, retireSessions, retireSupersessionsFile, supersedeAutomation, watchRetire } from '../src/retire.mjs';
+import { FINISHED_IDLE_MS, HANDOFF_QUIET_MS, childrenNote, clearAutomationSupersession, drainTargets, readAutomationSupersessions, retireSessions, retireSupersessionsFile, supersedeAutomation, watchRetire } from '../src/retire.mjs';
 import { fakeApp, iso, NOW, row, sessionHistory, sparseHistory, testDeps, working, writeHistory } from './fake-sidebar.mjs';
 
 const P = 'aaaaaaaa-0000-4000-8000-000000000001';
@@ -129,23 +129,6 @@ test('a lane whose recorded coordinator is archived is kept while a listed sessi
   fs.rmSync(home, { recursive: true, force: true });
 });
 
-test('the config is off with no file, on only for "enabled": true, and an unreadable file is an error', () => {
-  const home = tmp('retire-config-');
-  const file = path.join(home, 'retire.json');
-  assert.deepEqual(retireConfig(file), { enabled: false, idleLanded: false, sizeWatch: false, autoHandoff: false });
-  fs.writeFileSync(file, '{"enabled": "yes"}');
-  assert.deepEqual(retireConfig(file), { enabled: false, idleLanded: false, sizeWatch: false, autoHandoff: false });
-  fs.writeFileSync(file, '{"enabled": true}');
-  assert.deepEqual(retireConfig(file), { enabled: true, idleLanded: false, sizeWatch: true, autoHandoff: false });
-  fs.writeFileSync(file, '{"enabled": true, "idleLanded": true}');
-  assert.deepEqual(retireConfig(file), { enabled: true, idleLanded: true, sizeWatch: true, autoHandoff: false });
-  fs.writeFileSync(file, '{"enabled": false, "sizeWatch": true, "autoHandoff": true}');
-  assert.deepEqual(retireConfig(file), { enabled: false, idleLanded: false, sizeWatch: true, autoHandoff: true });
-  fs.writeFileSync(file, '{ not json');
-  assert.throws(() => retireConfig(file), (e) => e.code === 'retire-config');
-  fs.rmSync(home, { recursive: true, force: true });
-});
-
 test('a pass that cannot list the app changes nothing and says why', async () => {
   const home = tmp('retire-down-');
   const d = testDeps(home, { app: { exchange: async () => [{ type: 'socket_error', message: 'no ws.port' }] } });
@@ -258,83 +241,21 @@ test('retire: a handed-off session with unlanded work is held, once, not again a
   fs.rmSync(home, { recursive: true, force: true });
 });
 
-// ---------- idle and landed: any idle session with its work on main, coordinated or not ----------
-
+const TWO_HOURS = 2 * 3_600_000;
 const idle = (ms, over = {}) => ({ lastActivity: iso(NOW - ms), updatedAt: iso(NOW - ms), ...over });
 const clean = { checkLanded: async () => ({ outcome: 'clean' }) };
-const LEAD = 'ffffffff-0000-4000-8000-000000000006';
-
-test('idle-landed: archives an idle session, coordinated or not, once it has been quiet two hours; off unless asked', async () => {
-  const home = tmp('retire-idle-');
-  const app = fakeApp();
-  const d = { ...testDeps(home, { app }), ...clean };
-  const listed = [row(LEAD, { ...working, name: 'Lead', createdAt: iso(NOW - 40 * 3600_000) }), row(ORPHAN, idle(IDLE_LANDED_MS + 1, { coordinatingCreatorSessionId: LEAD })), row(CHILD, idle(IDLE_LANDED_MS + 1))];
-  assert.deepEqual(await retireSessions(listed, d, { apply: true }), [], 'off by default');
-  const e = await retireSessions(listed, d, { apply: true, idleLanded: true });
-  assert.deepEqual(e.map((x) => [x.id, x.reason, x.done]).sort(), [[CHILD, 'idle-landed', true], [ORPHAN, 'idle-landed', true]].sort());
-  assert.match(e.find((x) => x.id === CHILD).why, /^idle 2 h, no coordinator; /);
-  assert.equal(app.archived.length, 2);
-  const log = fs.readFileSync(path.join(d.state, 'retire-log.jsonl'), 'utf8');
-  assert.match(log, /idle-landed/);
-  fs.rmSync(home, { recursive: true, force: true });
-});
 
 const HOT = { stressed: true, why: 'memory pressure warning' };
-test('memory pressure: a session idle six hours whose only unlanded work is on main itself is archived; without pressure, or with work on a branch, it stays', async () => {
-  const home = tmp('retire-pressure-');
-  const app = fakeApp();
-  const onMain = { checkLanded: async () => ({ outcome: 'hold', onDefault: true, why: 'it has uncommitted changes on main itself, which cannot be landed by a pull request' }) };
-  const onBranch = { checkLanded: async () => ({ outcome: 'hold', why: '1 unpushed commit(s) on a-branch' }) };
-  let n = 0;
-  const run = (deps, stress) => retireSessions([row(`${ORPHAN.slice(0, -2)}0${n}`, idle(PRESSURE_MAIN_MS + 1)), row(`${CHILD.slice(0, -2)}0${n++}`, idle(PRESSURE_MAIN_MS - 60_000))], { ...testDeps(home, { app }), ...deps }, { apply: true, idleLanded: true, stress });
-  assert.deepEqual((await run(onMain, { stressed: false, why: '' })).map((x) => x.what), ['hold', 'hold'], 'no pressure');
-  assert.deepEqual((await run(onBranch, HOT)).map((x) => x.what), ['hold', 'hold'], 'a branch with unpushed work stays');
-  const e = await run(onMain, HOT);
-  assert.deepEqual(e.map((x) => [x.id, x.what, x.reason]), [[`${ORPHAN.slice(0, -2)}02`, 'archive', 'memory-pressure'], [`${CHILD.slice(0, -2)}02`, 'hold', 'unlanded']]);
-  assert.match(e[0].why, /memory pressure warning; its folder keeps the changes it has on main/);
-  assert.equal(app.archived.length, 1);
-  fs.rmSync(home, { recursive: true, force: true });
-});
-
-test('idle-landed: never takes a session that works, waits, is recent, has a pull request or automation, or is a coordinator', async () => {
-  const home = tmp('retire-idle-guards-');
-  const app = fakeApp();
-  const d = { ...testDeps(home, { app }), ...clean };
-  const old = idle(IDLE_LANDED_MS + 1);
-  const kid = (over) => row(CHILD, { coordinatingCreatorSessionId: ORPHAN, createdAt: iso(NOW - 30 * 3600_000), ...idle(IDLE_LANDED_MS + 1), ...over });
-  const cases = {
-    working: [row(ORPHAN, { ...working })],
-    waiting: [row(ORPHAN, { ...old, state: 'waiting', awaiting: 'input' })],
-    'quiet under two hours': [row(ORPHAN, idle(IDLE_LANDED_MS - 60_000))],
-    'open pull request': [row(ORPHAN, { ...old, openPullRequest: 'https://github.com/example/project/pull/1' })],
-    automation: [row(ORPHAN, { ...old, automation: true })],
-    'remote, quiet under a day': [row(ORPHAN, { ...old, remote: true })],
-    'remote, running': [row(ORPHAN, { ...working, remote: true })],
-    'remote, waiting': [row(ORPHAN, { ...idle(FINISHED_IDLE_MS + 1), remote: true, state: 'waiting', awaiting: 'input' })],
-    'remote with a pull request': [row(ORPHAN, { ...idle(FINISHED_IDLE_MS + 1), remote: true, openPullRequest: 'https://github.com/example/project/pull/1' })],
-    'a working child': [row(ORPHAN, old), kid(working)],
-    'a child made in the last day': [row(ORPHAN, old), kid({ createdAt: iso(NOW - COORDINATOR_RECENT_MS + 60_000) })],
-    'named for its role': [row(ORPHAN, { ...old, name: 'Desk epoch 3 (2)' }), row(CHILD, { ...old, name: 'the coordinator' }), row(LEAD, { ...old, name: 'ouro ui' })],
-  };
-  for (const [name, listed] of Object.entries(cases)) {
-    const e = await retireSessions(listed, d, { apply: true, idleLanded: true });
-    const taken = e.filter((x) => x.what === 'archive').map((x) => x.id);
-    assert.ok(!taken.includes(ORPHAN), name);
-    if (name === 'named for its role') assert.deepEqual(taken, [], name);
-  }
-  fs.rmSync(home, { recursive: true, force: true });
-});
-
-test('a cloud-hosted session idle over a day is archived with nothing to land, coordinated or not; a live coordinator of one stays', async () => {
+test('a cloud-hosted orphan idle over a day is archived with nothing to land; one with a working child stays', async () => {
   const home = tmp('retire-remote-');
   const app = fakeApp();
   const d = { ...testDeps(home, { app }), checkLanded: async () => ({ outcome: 'hold', why: 'no working folder' }) };
   const old = { ...idle(FINISHED_IDLE_MS + 1), remote: true };
-  const listed = [row(ORPHAN, old), row(CHILD, { ...old, coordinatingCreatorSessionId: GONE }), row(LEAD, { ...old, ...idle(FINISHED_IDLE_MS + 1) })];
-  const e = await retireSessions(listed, d, { apply: true, idleLanded: true });
-  assert.deepEqual(e.filter((x) => x.what === 'archive').map((x) => x.id).sort(), [CHILD, LEAD, ORPHAN].sort());
-  assert.equal(app.archived.length, 3);
-  const e2 = await retireSessions([row(ORPHAN, old), row(CHILD, { ...working, coordinatingCreatorSessionId: ORPHAN })], d, { apply: true, idleLanded: true });
+  const orphan = { ...old, coordinatingCreatorSessionId: GONE };
+  const e = await retireSessions([row(ORPHAN, orphan), row(CHILD, orphan)], d, { apply: true });
+  assert.deepEqual(e.filter((x) => x.what === 'archive').map((x) => x.id).sort(), [CHILD, ORPHAN].sort());
+  assert.equal(app.archived.length, 2);
+  const e2 = await retireSessions([row(ORPHAN, orphan), row(CHILD, { ...working, coordinatingCreatorSessionId: ORPHAN })], d, { apply: true });
   assert.deepEqual(e2.filter((x) => x.id === ORPHAN), [], 'a working child keeps its coordinator');
   fs.rmSync(home, { recursive: true, force: true });
 });
@@ -344,65 +265,14 @@ test('a cloud session whose GitHub task is already archived (the app answers 409
   const app = fakeApp({ alreadyArchived: ['w-aaaa', 'w-bbbb'] });
   const d = { ...testDeps(home, { app }), ...clean };
   const old = { ...idle(FINISHED_IDLE_MS + 1), remote: true };
-  const e = await retireSessions([row(P, old), row(S, { ...old, remote: false })], d, { apply: true, idleLanded: true });
+  const orphan = { ...old, coordinatingCreatorSessionId: GONE };
+  const e = await retireSessions([row(P, orphan), row(S, { ...orphan, remote: false })], d, { apply: true });
   assert.deepEqual(e.filter((x) => x.what === 'archive').map((x) => x.id), [P]);
   assert.deepEqual(app.deleted, ['w-aaaa'], 'only the cloud session is deleted');
   assert.deepEqual(app.archived, []);
   const log = fs.readFileSync(path.join(d.state, 'retire-log.jsonl'), 'utf8');
   assert.match(log, /already archived, so its sidebar entry was deleted/);
   fs.rmSync(home, { recursive: true, force: true });
-});
-
-test('idle-landed: sessions the app refuses to archive do not use up every pass', async () => {
-  const home = tmp('retire-refused-');
-  const app = fakeApp();
-  const refused = new Set();
-  const d = { ...testDeps(home, { app }), ...clean, archive: async (r) => { if (refused.has(r.id)) return false; app.archived.push(r.workspaceId); return true; } };
-  const ids = Array.from({ length: IDLE_LANDED_PER_PASS + 1 }, (_, i) => `${String(i).padStart(2, '0')}${P.slice(2)}`);
-  const listed = ids.map((id, i) => row(id, { ...idle(IDLE_LANDED_MS + 1000 - i), name: `s${i}` }));
-  ids.slice(0, IDLE_LANDED_PER_PASS).forEach((id) => refused.add(id));
-  const first = await retireSessions(listed, d, { apply: true, idleLanded: true });
-  assert.equal(first.filter((x) => x.reason === 'archive-refused').length, IDLE_LANDED_PER_PASS);
-  const second = await retireSessions(listed, d, { apply: true, idleLanded: true });
-  assert.deepEqual(second.filter((x) => x.what === 'archive').map((x) => x.id), [ids[IDLE_LANDED_PER_PASS]]);
-  fs.rmSync(home, { recursive: true, force: true });
-});
-
-test('idle-landed: a child idle for days is archived once its coordinator has no working child and made none lately, and unlanded work is held, never landed', async () => {
-  const home = tmp('retire-idle-landed-');
-  const app = fakeApp();
-  let landed = false;
-  const d = { ...testDeps(home, { app }), checkLanded: async (r) => (r.id === CHILD ? { outcome: 'land', why: 'uncommitted changes on work' } : { outcome: 'clean' }), land: async () => { landed = true; return { ok: true }; } };
-  const old = idle(IDLE_LANDED_MS + 1);
-  const listed = [row(ORPHAN, { ...old, createdAt: iso(NOW - 90 * 3600_000), name: 'plain' }), row(CHILD, { ...old, name: 'dirty' }), row(LEAD, { ...old, name: 'tidy' })];
-  const e = await retireSessions(listed, d, { apply: true, idleLanded: true });
-  assert.deepEqual(e.map((x) => [x.id, x.what, x.reason]).sort(), [[CHILD, 'hold', 'unlanded'], [LEAD, 'archive', 'idle-landed'], [ORPHAN, 'archive', 'idle-landed']].sort());
-  assert.equal(landed, false);
-  assert.deepEqual(app.archived.length, 2);
-  fs.rmSync(home, { recursive: true, force: true });
-});
-
-test('idle-landed: a pass that applies checks a few per pass and does not re-check a held session for half an hour; a plan checks all', async () => {
-  const home = tmp('retire-idle-cap-');
-  const ids = Array.from({ length: IDLE_LANDED_PER_PASS + 5 }, (_, i) => `1000000${i.toString(16).padStart(1, '0')}-0000-4000-8000-0000000000${String(i).padStart(2, '0')}`);
-  let checks = 0;
-  const base = { ...testDeps(home, { app: fakeApp() }), checkLanded: async () => { checks += 1; return { outcome: 'hold', why: 'dirty' }; } };
-  const listed = ids.map((id, i) => row(id, idle(IDLE_LANDED_MS + 1 + i)));
-  await retireSessions(listed, base, { apply: true, idleLanded: true });
-  assert.equal(checks, IDLE_LANDED_PER_PASS);
-  checks = 0;
-  await retireSessions(listed, base, { apply: true, idleLanded: true });
-  assert.equal(checks, 5, 'the first pass\'s holds are not looked at again');
-  checks = 0;
-  await retireSessions(listed, base, { apply: false, idleLanded: true });
-  assert.equal(checks, ids.length);
-  fs.rmSync(home, { recursive: true, force: true });
-});
-
-test('census counts sessions by state and age, coordinated or not, and the memory the idle ones hold', () => {
-  const h = 3600_000;
-  const c = census([row(LEAD, working), row(ORPHAN, { ...idle(h), coordinatingCreatorSessionId: LEAD }), row(CHILD, idle(5 * h)), row(P, idle(30 * h)), row(S, { ...idle(5 * h), coordinatingCreatorSessionId: GONE })], NOW);
-  assert.deepEqual(c, { total: 5, running: 1, idleUnder2h: 1, idle2to24h: 2, idleOver24h: 1, coordinated: 1, orphans: 4, remote: 0, idleMemoryMb: 600 });
 });
 
 test('landed check: a work organization or work user repository is fetched and listed as the work account, a personal one is not, and a failed fetch is never landed', async () => {
@@ -444,16 +314,16 @@ test('the shared archive door refuses a drain target, so a duty that skips retir
   assert.equal(fs.existsSync(statePath(d, 'retireLog')), false);
 });
 
-test('retire retires an oversize handed-off drain target while protecting its live successor from idle-landed', async () => {
+test('retire retires an oversize handed-off drain target while protecting its live successor', async () => {
   const home = tmp('retire-drain-ho-');
   const dir = tmp('drains-');
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ drains: [{ repo: 'o/r', session: P }] }));
   sparseHistory(home, P, 520 * 1024 * 1024);
   sessionHistory(home, S, `Succeeds: ${P}\n\nCarry on.`, { turned: true });
-  const ws = (id, name) => ({ id: `w-${id.slice(0, 4)}`, name, branch: 'work', workspaceType: 'worktree', checkoutBindings: [{ repoFullName: 'example/project' }], session: { sessionId: id, isRunning: false, updatedAt: iso(NOW - IDLE_LANDED_MS - 1), executionLocation: 'local' } });
+  const ws = (id, name) => ({ id: `w-${id.slice(0, 4)}`, name, branch: 'work', workspaceType: 'worktree', checkoutBindings: [{ repoFullName: 'example/project' }], session: { sessionId: id, isRunning: false, updatedAt: iso(NOW - TWO_HOURS - 1), executionLocation: 'local' } });
   const app = fakeApp({ workspaces: [ws(P, 'Drain (1)'), ws(S, 'Drain (2)')] });
   const d = { ...testDeps(home, { app }), drainTargets: () => drainTargets(dir) };
-  const out = await retireSessions([row(P, { ...quiet, name: 'Drain (1)' }), row(S, { ...idle(IDLE_LANDED_MS + 1), name: 'Drain (2)' })], d, { apply: true, idleLanded: true });
+  const out = await retireSessions([row(P, { ...quiet, name: 'Drain (1)' }), row(S, { ...idle(TWO_HOURS + 1), name: 'Drain (2)' })], d, { apply: true });
   assert.deepEqual(out.filter((e) => e.what === 'archive').map((e) => [e.id, e.reason]), [[P, 'handed-off']]);
   assert.equal(out.find((e) => e.id === S).reason, 'drain-target', 'live successor is protected as active drain target');
   assert.deepEqual(app.archived, ['w-aaaa']);
@@ -481,7 +351,7 @@ test('handed-off predecessor carrying an ongoing automation is held even after s
       row(S, { ...working, name: 'Turned successor', ...(heirAuto ? { automation: true } : {}) }),
       row(CHILD, { ...quiet, name: 'Automated child', coordinatingCreatorSessionId: P, automation: true }),
     ];
-    const out = await retireSessions(listed, d, { apply: true, idleLanded: true });
+    const out = await retireSessions(listed, d, { apply: true });
     assert.deepEqual(out.map((e) => [e.what, e.id, e.reason, e.done]), [['hold', P, 'automation', false]], `heirAuto=${heirAuto}`);
     assert.match(out[0].why, /ongoing automation/);
     assert.match(out[0].why, new RegExp(`shepherd retire supersede ${P} --to ${S}`));
@@ -592,7 +462,7 @@ test('stale, mismatched, invalid, or rival-claimant supersessions fail closed an
   assert.deepEqual(app.archived, []);
 });
 
-test('intentional person stops on the predecessor are always held, even with a turned successor, explicit supersession, and idleLanded', async (t) => {
+test('intentional person stops on the predecessor are always held, even with a turned successor and explicit supersession', async (t) => {
   const home = tmp('retire-stop-pred-');
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   handedOff(home);
@@ -604,7 +474,7 @@ test('intentional person stops on the predecessor are always held, even with a t
   const byDetail = await retireSessions([
     row(P, { name: 'Stopped parent', ...day, coordinatingCreatorSessionId: GONE, detail: 'stopped by the person', automation: true }),
     row(S, { ...working, name: 'Successor' }),
-  ], d, { apply: true, idleLanded: true });
+  ], d, { apply: true });
   assert.deepEqual(byDetail.map((e) => [e.what, e.id, e.reason, e.done]), [['hold', P, 'stopped', false]]);
   assert.match(byDetail[0].why, /stopped by the person/);
 
@@ -617,7 +487,7 @@ test('intentional person stops on the predecessor are always held, even with a t
   const byAbort = await retireSessions([
     row(P, { name: 'Aborted parent', ...day, coordinatingCreatorSessionId: GONE, detail: 'its turn ended' }),
     row(S, { ...working, name: 'Successor' }),
-  ], d, { apply: true, idleLanded: true });
+  ], d, { apply: true });
   assert.deepEqual(byAbort.map((e) => [e.what, e.id, e.reason, e.done]), [['hold', P, 'stopped', false]]);
   assert.deepEqual(app.archived, []);
 });
@@ -660,7 +530,7 @@ test('legitimate unautomated hand-off with an idle automated child still retires
     row(S, { ...working, name: 'Healthy successor' }),
     row(CHILD, { ...day, name: 'Automated child', coordinatingCreatorSessionId: P, automation: true }),
   ];
-  const out = await retireSessions(listed, d, { apply: true, idleLanded: true });
+  const out = await retireSessions(listed, d, { apply: true });
   assert.deepEqual(out.map((e) => [e.what, e.id, e.reason, e.done]), [['archive', P, 'handed-off', true]]);
   assert.deepEqual(app.archived, ['w-aaaa'], 'only the unautomated parent is archived; the automated child stays');
   assert.equal(app.sent.length, 1);

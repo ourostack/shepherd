@@ -250,17 +250,15 @@ test('shepherd version and --version print the package version; --json prints it
   assert.deepEqual(JSON.parse(run(['version', '--json']).stdout), { version });
 });
 
-test('shepherd retire: apply is refused while retire.json is off, a bad subcommand is a usage error, and a plan with no app says why', () => {
+test('shepherd retire: a bad subcommand is a usage error, and a plan or an apply with no app says why', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-retire-cli-'));
   try {
-    const env = { SHEPHERD_RETIRE_CONFIG: path.join(home, 'retire.json') };
-    const apply = run(['retire', 'apply', '--copilot-home', home], env);
-    assert.equal(apply.status, 2);
-    assert.match(apply.stderr, /shepherd: retire: apply is off, because .*retire\.json does not say "enabled": true\. Fix: set "enabled": true/);
-    assert.equal(run(['retire', 'sweep'], env).status, 2);
-    const plan = run(['retire', '--copilot-home', home], env);
-    assert.equal(plan.status, 1);
-    assert.match(plan.stdout, /error: could not list the app's sessions: .*no ws\.port/);
+    assert.equal(run(['retire', 'sweep']).status, 2);
+    for (const action of ['plan', 'apply']) {
+      const r = run(['retire', action, '--copilot-home', home]);
+      assert.equal(r.status, 1, action);
+      assert.match(r.stdout, /error: could not list the app's sessions: .*no ws\.port/, action);
+    }
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -301,7 +299,7 @@ test('shepherd retire supersede, plan --json, and clear-supersede gate automated
     await app.close();
     fs.rmSync(home, { recursive: true, force: true });
   });
-  const env = { HOME: home, SHEPHERD_RETIRE_CONFIG: path.join(home, 'retire.json') };
+  const env = { HOME: home };
 
   // Usage checks.
   assert.equal((await runAsync(['retire', 'supersede', '--copilot-home', appHome], env)).status, 2);
