@@ -30,7 +30,7 @@ extension SendInput: ReinsInput {
 }
 
 extension CreateInput: ReinsInput {
-    public static var reinsSchema: ReinsSchema { .object(properties: ["project": .string, "add": .boolean, "name": .string, "prompt": .string], required: []) }
+    public static var reinsSchema: ReinsSchema { .object(properties: ["project": .string, "add": .boolean, "name": .string, "prompt": .string, "idempotencyKey": .string], required: []) }
 }
 
 extension AnswerQuestionInput: ReinsInput {

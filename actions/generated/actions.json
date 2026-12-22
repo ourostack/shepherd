@@ -211,6 +211,13 @@
           "description": "The first prompt.",
           "optional": true,
           "kind": "string"
+        },
+        "idempotencyKey": {
+          "label": "Idempotency key",
+          "description": "Set before starting. Repeat the same key and inputs after a timeout or interruption to finish the same session without sending twice.",
+          "wire": "idempotency_key",
+          "optional": true,
+          "kind": "string"
         }
       },
       "output": {

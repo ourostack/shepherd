@@ -138,6 +138,10 @@
         "prompt": {
           "type": "string",
           "description": "The first prompt."
+        },
+        "idempotency-key": {
+          "type": "string",
+          "description": "Set before starting. Repeat the same key and inputs after a timeout or interruption to finish the same session without sending twice."
         }
       },
       "output": "{ ok }"

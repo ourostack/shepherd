@@ -15,7 +15,7 @@ import { landedGate } from './landed.mjs';
 import { addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, removeProbe, writeJson } from './store.mjs';
 import { archive } from './socket.mjs';
 import { formatForApp } from './format.mjs';
-import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsWithArchivedMeta, tailFacts } from './rows.mjs';
+import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsWithArchivedMeta, tailFacts, workspaceMeta } from './rows.mjs';
 
 const REQUEST_WAIT_MS = 30000;
 const CREATE_WAIT_MS = 300000;
@@ -647,6 +647,18 @@ async function waitForReply(d, row, result, cursor, since, timeoutMs, prompt, re
 
 const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+// Publish a complete reservation without replacing a concurrent caller's receipt.
+function reserveJson(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const staged = `${file}.${randomUUID()}`;
+  try {
+    fs.writeFileSync(staged, JSON.stringify(data), { flag: 'wx', mode: 0o600 });
+    fs.linkSync(staged, file);
+  } finally {
+    fs.rmSync(staged, { force: true });
+  }
+}
+
 // Reserve one local receipt before the socket can see the request. A crash leaves an unknown outcome, never permission to resend.
 function sendReceipt(d, args, mode) {
   if (args.idempotency_key === undefined) return null;
@@ -668,17 +680,7 @@ function sendReceipt(d, args, mode) {
     if (saved.fingerprint !== fingerprint) return failure('not_sent', 'not sent: this key belongs to a different request. Repeat the original inputs or use a new key for a new send');
     return { ...saved, result: { ...saved.result, reused: true } };
   };
-  const reserve = (result) => {
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    // Publish a complete reservation without replacing a concurrent sender's receipt.
-    const staged = `${file}.${randomUUID()}`;
-    try {
-      fs.writeFileSync(staged, JSON.stringify({ fingerprint, result }), { flag: 'wx', mode: 0o600 });
-      fs.linkSync(staged, file);
-    } finally {
-      fs.rmSync(staged, { force: true });
-    }
-  };
+  const reserve = (result) => reserveJson(file, { fingerprint, result });
   const save = (result, cursor) => writeJson(file, { fingerprint, result, cursor }, { strict: true });
   return { read, reserve, save, cancel: () => fs.unlinkSync(file) };
 }
@@ -977,18 +979,7 @@ export function createConfig(d = {}, { env = process.env, home = d.home ?? os.ho
   return { model: null, reasoning_effort: null, context_tier: null, blocked_models: [] };
 }
 
-// Starts a session: a project session in its own worktree (or on the project's checkout), or a standalone chat. Records it as
-// created here, so this agent may archive it.
-export async function create(d, args) {
-  const kickoff = isRecord(args.kickoff) ? args.kickoff : {};
-  const prompt = str(kickoff.prompt);
-  const name = str(args.name);
-  const project = str(args.project_id);
-  // No project names a standalone chat, as the command's usage says; `session_kind: 'project'` without one is still refused.
-  const chat = args.session_kind === 'chat' || (!project && args.session_kind === undefined);
-  if (chat && args.add === true) throw badRepository('a standalone chat cannot add a repository');
-  if (!chat && !project) throw new ShepherdError({ code: 'no-project', problem: 'a session needs a project (its id or name; shepherd sessions shows project_id on its sessions)', fix: 'pass --project <id or name>, or --session-kind chat for a standalone chat' });
-  const settleCreate = (reply, requestId) => (reply.request_id === requestId ? (reply.type === 'session_created' ? 'ok' : 'fail') : 'ignore');
+function createOptions(d, args, kickoff) {
   const defaults = createConfig(d);
   const explicitModel = str(kickoff.model);
   if (defaults.require_model && !explicitModel) {
@@ -1001,67 +992,241 @@ export async function create(d, args) {
   const useDefaultExtras = defaults.model !== null && (!explicitModel || rewritten || explicitModel === defaults.model);
   const reasoningEffort = rewritten ? defaults.reasoning_effort : (str(kickoff.reasoning_effort) ?? (useDefaultExtras ? defaults.reasoning_effort : null));
   const contextTier = rewritten ? defaults.context_tier : (str(kickoff.context_tier) ?? (useDefaultExtras ? defaults.context_tier : null));
-  const sessionOpts = {
+  return {
     ...(model ? { model } : {}),
     ...(str(kickoff.agent) ? { agent: str(kickoff.agent) } : {}),
     ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
     ...(contextTier ? { context_tier: contextTier } : {}),
   };
-  let created, receipt;
-  if (chat) {
-    created = await ask(d, {
-      type: 'create_session', cwd: os.homedir(), session_type: 'general_chat', ...sessionOpts,
-      ...(str(kickoff.permission_mode) ? { permission_mode: str(kickoff.permission_mode) } : {}),
-    }, settleCreate, REQUEST_WAIT_MS);
-  } else {
-    const target = await projectTarget(d, project, args.add === true);
-    receipt = target.receipt;
-    const folder = target.repo.containerKind === 'folder';
-    if (folder && (args.workspace_type || args.branch_name)) return { ok: false, created: false, ...receipt, code: 'folder-workspace', error: `'${project}' is a plain folder. Run shepherd create without --workspace-type or --branch, or choose a Git checkout.` };
-    const worktree = !folder && args.workspace_type !== 'branch';
-    const permissionMode = str(kickoff.permission_mode) ?? 'allow-all';
-    created = await ask(d, {
-      type: folder ? 'create_folder_workspace' : worktree ? 'create_worktree_workspace' : 'create_branch_workspace', [target.key]: target.id,
-      ...(worktree ? { branch_name: str(args.branch_name) ?? `shepherd-${randomUUID().slice(0, 8)}`, checkout_existing_branch: false } : (str(args.branch_name) ? { branch: str(args.branch_name) } : {})),
-      ...(name ? { name } : {}), kickoff_permission_mode: permissionMode,
-      ...(model ? { kickoff_model: model } : {}), ...(str(kickoff.agent) ? { kickoff_agent: str(kickoff.agent) } : {}),
-      ...(reasoningEffort ? { kickoff_reasoning_effort: reasoningEffort } : {}),
-      ...(contextTier ? { kickoff_context_tier: contextTier } : {}),
-    }, (reply, requestId) => (reply.request_id === requestId ? (reply.type === 'workspace_created' ? 'ok' : reply.type === 'workspace_changed' ? 'wait' : 'fail') : reply.type === 'session_creation_failed' ? 'fail' : 'ignore'), CREATE_WAIT_MS);
-    // The app opens a workspace's session only for its own window, so this client opens it.
-    if (created.ok) {
-      const workspace = isRecord(created.frame.workspace) ? created.frame.workspace : {};
-      const verify = receipt || folder || (!worktree && target.repo.workingDirectory);
-      if (verify && (workspace.repositoryId !== target.id || (workspace.hostId && workspace.hostId !== 'local'))) return { ok: false, created: false, ...receipt, error: 'The workspace did not confirm the requested local repository. Check the workspace in the app before retrying.' };
-      const workspaceId = str(workspace.id);
-      const inPlace = verify && !worktree;
-      const cwd = inPlace ? inPlaceDirectory(target, workspace.displayPath) : str(workspace.displayPath);
-      if (inPlace && !cwd) return { ok: false, created: false, ...receipt, error: 'The workspace did not confirm the requested directory. Check the checkout in the app before retrying.' };
-      if (workspaceId && cwd) created = await ask(d, { type: 'create_session', workspace_id: workspaceId, cwd, ...sessionOpts, permission_mode: permissionMode }, settleCreate, CREATE_WAIT_MS);
-      if (verify && created.ok && (!workspaceId || !cwd || created.frame.workspace_id !== workspaceId)) return { ok: false, ...receipt, error: 'The session did not confirm the requested workspace. Check the app before retrying.' };
-    }
+}
+
+// Each irreversible step has a separate exclusive claim. A late reply or overlapping retry cannot
+// overwrite a later step. Bind the inputs without storing the brief or caller's key.
+function createReceipt(d, args, key) {
+  if (typeof key !== 'string' || !key.trim()) {
+    throw new ShepherdError({ code: 'bad-idempotency-key', problem: 'the idempotency key is empty or not text', fix: 'pass --idempotency-key <key> or omit it for a new session' });
   }
-  const id = str(created.frame?.session_id);
-  if (!created.ok || !id) return { ok: false, created: false, ...receipt, error: created.error ?? 'the app did not name the session it made' };
-  if (!SESSION_ID.test(id)) throw new ShepherdError({ code: 'bad-session-id', problem: `the app named '${id}', which is not a session id`, fix: 'open the session in the app and check it' });
+  const dir = path.join(d.state, 'create-receipts', digest(key));
+  const { idempotency_key: _key, kickoff, ...inputs } = args;
+  const ordered = (obj) => Object.keys(obj).sort().map((k) => [k, obj[k]]);
+  const relative = /^\.\.?(?:\/|$)/.test(inputs.project_id);
+  const file = (stage) => path.join(dir, `${stage}.json`);
+  const failure = (error) => new ShepherdError({ code: 'create-receipt', problem: `could not use the create receipt (${error.code ?? error.message})`, fix: 'check the Shepherd state directory and run shepherd sessions; do not create another session' });
+  let home;
+  try { home = fs.realpathSync.native(d.copilotHome); }
+  catch (error) { throw failure(error); }
+  const fingerprint = digest([home, relative ? process.cwd() : null, ordered(inputs), ordered(kickoff ?? {})]);
+  function read(stage) {
+    let record;
+    try {
+      record = JSON.parse(fs.readFileSync(file(stage), 'utf8'));
+      if (!isRecord(record?.data) || record.check !== digest([record.fingerprint, stage, record.data])) throw new Error('incomplete receipt');
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw failure(error);
+    }
+    if (record.fingerprint !== fingerprint) throw new ShepherdError({ code: 'create-key-conflict', problem: 'this key belongs to a different create request', fix: 'repeat the original inputs and app home, or use a new key for a new session' });
+    return record.data;
+  }
+  function claim(stage, data) {
+    try { reserveJson(file(stage), { fingerprint, data, check: digest([fingerprint, stage, data]) }); }
+    catch (error) {
+      if (error.code === 'EEXIST') {
+        const existing = read(stage);
+        if (existing) return existing;
+      }
+      throw failure(error);
+    }
+    return null;
+  }
+  return { read, claim };
+}
+
+async function askCreate(d, frame, success, waitMs) {
+  try {
+    return await ask(d, frame, (reply, requestId) => {
+      if (reply.request_id !== requestId) return 'ignore';
+      if (reply.type === success) return 'ok';
+      return /^(workspace|session)_creation_failed$/.test(reply.type) ? 'fail' : 'wait';
+    }, waitMs);
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
+}
+
+// A workspace can exist before it has a session, so it is not necessarily in rows() yet.
+async function lateWorkspace(d, request, workspaceId) {
+  if (!workspaceId && !request.generated) return null;
+  const listed = await ask(d, { type: 'list_workspaces' }, (reply, id) => (
+    reply.type === 'workspace_list' && (!reply.request_id || reply.request_id === id) ? 'ok' : 'ignore'
+  ), REQUEST_WAIT_MS);
+  if (!listed.ok || !Array.isArray(listed.frame.workspaces) || listed.frame.partial || listed.frame.has_more || listed.frame.next_cursor) return null;
+  const matches = listed.frame.workspaces.filter((w) => isRecord(w) && (workspaceId ? w.id === workspaceId
+    : w.branch === request.branch_name && (w.repositoryId ?? w.projectId) === request.project_id && w.workspaceType === 'worktree'));
+  if (matches.length !== 1) return null;
+  const [workspace] = matches;
+  if (workspace.archivedAt || workspace.session?.archivedAt || (workspace.hostId && workspace.hostId !== 'local') || workspace.session?.executionLocation === 'remote') return null;
+  const project = workspace.repositoryId ?? workspace.projectId;
+  return project && project !== request.project_id ? null : workspace;
+}
+
+// Starts a session or resumes the same create. Never open a second session to resolve a missing reply.
+export async function create(d, args) {
+  const kickoff = isRecord(args.kickoff) ? args.kickoff : {};
+  const name = str(args.name);
+  const project = str(args.project_id);
+  const chat = args.session_kind === 'chat' || (!project && args.session_kind === undefined);
+  if (chat && args.add === true) throw badRepository('a standalone chat cannot add a repository');
+  if (!chat && !project) throw new ShepherdError({ code: 'no-project', problem: 'a session needs a project (its id or name; shepherd sessions shows project_id on its sessions)', fix: 'pass --project <id or name>, or --session-kind chat for a standalone chat' });
+  const receipt = args.idempotency_key === undefined ? null : createReceipt(d, args, args.idempotency_key);
+  const previous = receipt?.read('result') ?? receipt?.read('kickoff');
+  if (previous) return { ...previous, reused: true };
+  let session = receipt?.read('session');
+  let open = receipt?.read('open');
+  let request = receipt?.read('request');
+  const reused = Boolean(request);
+  if (!request && (session || open)) throw new ShepherdError({ code: 'create-receipt', problem: 'the original create request is missing', fix: 'check shepherd sessions; do not create another session' });
+  let target;
+  if (!request) {
+    const options = createOptions(d, args, kickoff);
+    if (!chat) target = await projectTarget(d, project, args.add === true);
+    const folder = target?.repo.containerKind === 'folder';
+    if (folder && (args.workspace_type || args.branch_name)) return { ok: false, created: false, ...target.receipt, code: 'folder-workspace', error: `'${project}' is a plain folder. Run shepherd create without --workspace-type or --branch, or choose a Git checkout.` };
+    const worktree = !chat && !folder && args.workspace_type !== 'branch';
+    const generated = worktree && !str(args.branch_name);
+    const verify = Boolean(target?.receipt || folder || (!worktree && target?.repo.workingDirectory));
+    request = compact({
+      request_id: randomUUID(), project_id: target?.id, options, generated, folder, worktree, verify,
+      registration: target?.receipt,
+      branch_name: generated ? `shepherd-${randomUUID().slice(0, 8)}` : str(args.branch_name),
+    });
+    if (receipt?.claim('request', request)) return create(d, args);
+  }
+  const unknown = (reason) => {
+    const canFind = open || request.generated;
+    let key, warning;
+    if (!receipt && canFind) {
+      try {
+        key = randomUUID();
+        const late = createReceipt(d, args, key);
+        late.claim('request', request);
+        if (open) late.claim('open', open);
+      } catch (error) {
+        if (error.code !== 'create-receipt') throw error;
+        key = undefined;
+        warning = error.problem;
+      }
+    }
+    const next = warning ? `${warning}. Check shepherd sessions` : canFind
+      ? `Repeat shepherd create with the same inputs and ${key ? `--idempotency-key ${key}` : 'the same --idempotency-key'}`
+      : 'Check shepherd sessions before taking any further action';
+    return compact({
+      ok: false, created: 'unknown', ...request.registration, request_id: open?.request_id ?? request.request_id, branch_name: request.branch_name,
+      workspace_id: open?.workspace_id, idempotency_key: key, reused: reused || undefined,
+      error: `${reason}; creation is unknown. ${next}; do not create another session`,
+    });
+  };
+  const finish = (result) => {
+    if (!receipt || result.reused) return result;
+    // The app can echo the prompt in an error. Keep the dispatch reservation, not its error text.
+    if (result.delivery_state === 'unknown' && receipt.read('kickoff')) return { ...result, ...(reused ? { reused: true } : {}) };
+    const existing = receipt.claim('result', result);
+    return { ...(existing ?? result), ...(reused || existing ? { reused: true } : {}) };
+  };
+  const failed = (reply, requestId) => {
+    if (reply.frame?.request_id === requestId && /^(error|session_creation_failed|workspace_creation_failed)$/.test(reply.frame.type)) {
+      return finish({ ok: false, created: false, ...request.registration, error: reply.error });
+    }
+    return unknown(reply.error ?? 'the app did not confirm the requested session');
+  };
+  const { model, agent, reasoning_effort, context_tier } = request.options;
+  const permissionMode = str(kickoff.permission_mode) ?? 'allow-all';
+  let workspace;
+  if (!session && reused) {
+    workspace = await lateWorkspace(d, request, open?.workspace_id);
+    if (!workspace) return unknown('the app did not identify one matching workspace');
+  } else if (!session && !chat) {
+    const { folder, worktree } = request;
+    const made = await askCreate(d, {
+      request_id: request.request_id,
+      type: folder ? 'create_folder_workspace' : worktree ? 'create_worktree_workspace' : 'create_branch_workspace', [target.key]: target.id,
+      ...(worktree ? { branch_name: request.branch_name, checkout_existing_branch: false } : (request.branch_name ? { branch: request.branch_name } : {})),
+      ...(name ? { name } : {}), kickoff_permission_mode: permissionMode,
+      ...compact({ kickoff_model: model, kickoff_agent: agent, kickoff_reasoning_effort: reasoning_effort, kickoff_context_tier: context_tier }),
+    }, 'workspace_created', CREATE_WAIT_MS);
+    if (!made.ok) return failed(made, request.request_id);
+    workspace = made.frame.workspace;
+  }
+  if (!session) {
+    let id, cwd;
+    if (!chat) {
+      const workspaceId = str(workspace?.id);
+      if (!workspaceId) return unknown('the app did not name the workspace');
+      if (request.verify && (workspace.repositoryId !== request.project_id || (workspace.hostId && workspace.hostId !== 'local'))) return unknown('the workspace did not confirm the requested local repository');
+      const inPlace = request.verify && !request.worktree;
+      if (inPlace && !target) target = await projectTarget(d, project, false);
+      cwd = inPlace ? inPlaceDirectory(target, workspace.displayPath) : str(workspace.displayPath);
+      if (inPlace && (target.id !== request.project_id || !cwd)) return unknown('the workspace did not confirm the requested directory');
+      id = workspaceMeta(workspace)?.id;
+      if (!id && (open || workspace.sessionId || workspace.activeSessionId || workspace.session?.copilotSessionId || workspace.session?.sessionId)) return unknown('the workspace has no confirmed session yet');
+      if (!open) {
+        if (!id && !cwd) return unknown('the workspace has no checkout path yet');
+        open = { workspace_id: workspaceId, request_id: randomUUID() };
+        if (receipt?.claim('open', open)) return create(d, args);
+      }
+    }
+    if (!id) {
+      const request_id = open?.request_id ?? request.request_id;
+      const created = await askCreate(d, {
+        type: 'create_session', request_id, ...request.options,
+        ...(chat ? compact({ cwd: os.homedir(), session_type: 'general_chat', permission_mode: str(kickoff.permission_mode) })
+          : { workspace_id: open.workspace_id, cwd, permission_mode: permissionMode }),
+      }, 'session_created', chat ? REQUEST_WAIT_MS : CREATE_WAIT_MS);
+      if (!created.ok) return failed(created, request_id);
+      if ((request.verify || created.frame.workspace_id) && created.frame.workspace_id !== open?.workspace_id) return unknown('the app did not confirm the requested workspace');
+      id = str(created.frame.session_id);
+    }
+    if (!id || !SESSION_ID.test(id)) return unknown('the app did not return a valid session id');
+    session = compact({ session_id: id, workspace_id: open?.workspace_id });
+    if (receipt?.claim('session', session)) return create(d, args);
+  }
+  const result = await finishCreate(d, args, session, request.registration, receipt);
+  return finish(result);
+}
+
+async function finishCreate(d, args, session, registration, receipt) {
+  const { session_id: id } = session;
+  const name = str(args.name);
+  const prompt = str(args.kickoff?.prompt);
+  const result = { created: true, ...registration, ...session, app_url: appUrl(id), kind: session.workspace_id ? 'session' : 'chat', coordination: COORDINATION_NOTE };
   addProbe(d, id, name, d.now());
   // The app runs no kickoff for a client that is not its window, so the name, mode and first message are set here.
   if (name) await ask(d, { type: 'rename_session', session_id: id, title: name }, (reply) => (reply.type === 'session_title_updated' && reply.session_id === id ? 'ok' : 'ignore'), REQUEST_WAIT_MS);
   // A session that is sent a first message and no mode would otherwise wait in whatever mode the app opened it in; lanes run unattended.
-  const mode = str(kickoff.mode) ?? (prompt ? 'autopilot' : null);
+  const mode = str(args.kickoff?.mode) ?? (prompt ? 'autopilot' : null);
   if (mode && mode !== 'interactive') await ask(d, { type: 'set_session_mode', session_id: id, mode }, (reply) => (reply.type === 'session_mode_result' && reply.session_id === id ? 'ok' : 'ignore'), REQUEST_WAIT_MS);
   let sent = null;
   if (prompt) {
-    try { sent = await deliver(d, id, labelled(prompt, args.as_user === true), 'immediate'); }
+    let concurrent;
+    const sending = receipt ? { ...d, exchange(frames, options) {
+      if (frames[0].type === 'send_message') {
+        concurrent = receipt.claim('kickoff', { ...result, ok: false, delivery_state: 'unknown', error: `Kickoff delivery is unknown. Run shepherd messages ${id} before sending again; do not create another session` });
+        if (concurrent) return [];
+      }
+      return d.exchange(frames, options);
+    } } : d;
+    try { sent = await deliver(sending, id, labelled(prompt, args.as_user === true), 'immediate'); }
     catch (error) {
+      if (error.code === 'create-receipt') throw error;
       sent = { ok: false, delivery_state: 'unknown', error: `kickoff failed (${error.code ?? error.message}); dispatch could not be confirmed` };
     }
+    if (concurrent) return { ...(receipt.read('result') ?? concurrent), reused: true };
   }
   const next = sent?.delivery_state === 'not_sent'
     ? `Run shepherd send ${id} --message <text> --why <reason> after fixing the reported error; do not create another session`
     : `Run shepherd messages ${id} before sending again; do not create another session`;
   const error = sent && (!sent.ok || sent.delivery_state !== 'accepted') ? `created, but the first message has delivery state ${sent.delivery_state}: ${sent.error}. ${next}` : null;
-  return compact({ ok: error === null, created: true, ...receipt, session_id: id, app_url: appUrl(id), kind: chat ? 'chat' : 'session', workspace_id: str(created.frame?.workspace_id), coordination: COORDINATION_NOTE, delivery_state: sent?.delivery_state, error });
+  return compact({ ok: error === null, ...result, delivery_state: sent?.delivery_state, error });
 }
 
 // Answers the question a session asked with ask_user. Only a question this agent heard asked can be answered: the app

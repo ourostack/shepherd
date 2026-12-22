@@ -387,6 +387,99 @@ test('a failed kickoff keeps the new session\'s id and says delivery is unknown'
   });
 });
 
+test('create reports an unknown outcome before the late reply; retry finishes only that workspace once', async () => {
+  const workspaces = [lane('w-other', IDLE, { name: 'Review' })];
+  let pending;
+  await withCopilot({ projects: [{ id: 'proj-1' }], workspaces, reply(m) {
+    if (m.type === 'create_session') {
+      pending = m;
+      return [];
+    }
+  } }, async ({ d, app }) => {
+    const args = { project_id: 'proj-1', name: 'Review', kickoff: { prompt: 'Read the brief', mode: 'plan' }, idempotency_key: 'review/1' };
+    const first = await create({ ...d, exchange: (frames, opts) => d.exchange(frames, frames[0].type === 'create_session' ? { ...opts, waitMs: 100 } : opts) }, args);
+    assert.equal(first.created, 'unknown', first.error);
+    assert.equal(first.ok, false);
+    assert.equal(first.workspace_id, pending.workspace_id);
+    assert.equal(first.request_id, pending.request_id);
+    assert.match(first.error, /do not create another session/);
+    assert.match(first.error, /--idempotency-key/);
+    assert.equal((await create(d, args)).created, 'unknown', 'a matching title is not a session identity');
+    assert.equal(app.received.some((m) => m.type === 'send_message'), false);
+
+    workspaces.push(lane(pending.workspace_id, WORKSPACE_SESSION, { name: 'Review' }));
+    app.push({ type: 'session_created', request_id: pending.request_id, workspace_id: pending.workspace_id, session_id: WORKSPACE_SESSION });
+    const recovered = await create(d, args);
+    assert.equal(recovered.ok, true, recovered.error);
+    assert.equal(recovered.reused, true);
+    assert.equal(recovered.session_id, WORKSPACE_SESSION);
+    assert.equal(recovered.delivery_state, 'accepted');
+    assert.deepEqual(await create(d, args), recovered);
+    assert.deepEqual(app.received.filter((m) => m.type.startsWith('create_')).map((m) => m.type), ['create_worktree_workspace', 'create_session']);
+    assert.deepEqual(app.received.filter((m) => m.type === 'set_session_mode').map((m) => m.mode), ['plan']);
+    assert.deepEqual(app.received.filter((m) => m.type === 'send_message').map((m) => [m.session_id, m.prompt]), [[WORKSPACE_SESSION, `${AGENT_LABEL}\nRead the brief`]]);
+  });
+});
+
+test('an unkeyed timeout gives a recovery key for a unique generated worktree, never a caller-supplied branch', async () => {
+  const workspaces = [];
+  await withCopilot({ projects: [{ id: 'proj-1' }], workspaces, reply(m) {
+    if (m.type === 'create_worktree_workspace') return [{ type: 'socket_error', message: 'connection lost' }];
+  } }, async ({ d, app }) => {
+    const args = { project_id: 'proj-1', name: 'Review', kickoff: { prompt: 'Go' } };
+    const first = await create(d, args);
+    assert.equal(first.created, 'unknown');
+    assert.ok(first.idempotency_key);
+    assert.ok(first.error.includes(first.idempotency_key));
+    workspaces.push(lane('w-late', WORKSPACE_SESSION, { projectId: 'proj-1', branch: first.branch_name }));
+    const shared = { ...args, idempotency_key: 'shared', branch_name: first.branch_name };
+    assert.equal((await create(d, shared)).created, 'unknown');
+    assert.equal((await create(d, shared)).created, 'unknown');
+    assert.equal(app.received.some((m) => m.type === 'send_message'), false);
+    const result = await create(d, { ...args, idempotency_key: first.idempotency_key });
+    assert.equal(result.session_id, WORKSPACE_SESSION);
+    assert.equal(result.delivery_state, 'accepted');
+    assert.equal(app.received.some((m) => m.type === 'create_session'), false, 'the app already opened the session');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('create binds a key to its app and inputs and will not guess a chat by name or reuse a damaged receipt', async () => {
+  await withCopilot({ chats: [{ id: IDLE, title: 'Notes' }], reply(m) {
+    if (m.type === 'create_session') return [{ type: 'error', message: 'unconfirmed' }];
+  } }, async ({ d, app, state }) => {
+    const args = { idempotency_key: 'chat/1', name: 'Notes', kickoff: { prompt: 'Go' } };
+    await assert.rejects(create(d, { ...args, idempotency_key: ' ' }), { code: 'bad-idempotency-key' });
+    const first = await create(d, args);
+    assert.equal(first.created, 'unknown');
+    assert.match(first.error, /shepherd sessions/);
+    assert.equal((await create(d, args)).request_id, first.request_id);
+    for (const change of [{ project_id: 'proj-1' }, { name: 'Other' }, { as_user: true }, { kickoff: { prompt: 'Changed' } }, { kickoff: { prompt: 'Go', mode: 'plan' } }]) {
+      await assert.rejects(create(d, { ...args, ...change }), { code: 'create-key-conflict' });
+    }
+    await assert.rejects(create({ ...d, copilotHome: state }, args), { code: 'create-key-conflict' });
+    const dir = path.join(state, 'create-receipts');
+    fs.writeFileSync(path.join(dir, fs.readdirSync(dir)[0], 'request.json'), '{');
+    await assert.rejects(create(d, args), { code: 'create-receipt' });
+    assert.deepEqual(app.received.map((m) => m.type), ['create_session']);
+  });
+});
+
+test('only the refusal of this create is definitive, and a keyed retry returns it without creating again', async () => {
+  await withCopilot({ projects: [{ id: 'proj-1' }], reply(m) {
+    if (m.type === 'create_worktree_workspace') return [
+      { type: 'session_creation_failed', request_id: 'other', message: 'not ours' },
+      { type: 'error', request_id: m.request_id, message: 'branch refused' },
+    ];
+  } }, async ({ d, app }) => {
+    const args = { project_id: 'proj-1', idempotency_key: 'refused' };
+    const first = await create(d, args);
+    assert.deepEqual(first, { ok: false, created: false, error: 'branch refused' });
+    assert.deepEqual(await create(d, args), { ...first, reused: true });
+    assert.equal(app.received.filter((m) => m.type.startsWith('create_')).length, 1);
+  });
+});
+
 test('formatForApp wraps paths and commands in code and escapes a stray tilde', () => {
   assert.equal(formatForApp('See ~/Library/Caches/x, then /usr/local/bin/node.'), 'See `~/Library/Caches/x`, then `/usr/local/bin/node`.');
   assert.equal(formatForApp('Run:\n$ npm test'), 'Run:\n`npm test`');
@@ -828,6 +921,32 @@ test('a pending clone survives a lost reply and a fresh caller reuses the late r
     assert.equal(result.registration, 'reused');
     assert.equal(result.repository_id, 'late');
     assert.equal(app.received.filter((m) => m.type === 'create_repository_from_clone').length, 1);
+  });
+});
+
+test('a failed or pending registration does not consume the create key or start a workspace', async () => {
+  const projects = [];
+  let refused = true;
+  await withCopilot({ projects, reply(m) {
+    if (m.type === 'create_repository_from_clone') return refused
+      ? [{ type: 'repository_create_failed', request_id: m.request_id, message: 'unavailable' }]
+      : [{ type: 'socket_error', message: 'lost reply' }];
+  } }, async ({ d, app }) => {
+    const args = { project_id: 'example/orchard', add: true, idempotency_key: 'first-review', kickoff: { prompt: 'Review' } };
+    await assert.rejects(create(d, args), { code: 'registration-failed' });
+    refused = false;
+    await assert.rejects(create(d, args), { code: 'registration-unknown' });
+    await assert.rejects(create(d, args), { code: 'registration-unknown' });
+    assert.ok(app.received.every((m) => ['list_repositories', 'create_repository_from_clone'].includes(m.type)));
+    projects.push({ id: 'ready', mainRepoPath: '/work/orchard', githubOwner: 'example', githubRepo: 'orchard' });
+    const made = await create(d, args);
+    assert.equal(made.registration, 'reused');
+    assert.equal(made.repository_id, 'ready');
+    assert.equal(made.delivery_state, 'accepted');
+    assert.deepEqual(await create(d, args), { ...made, reused: true });
+    assert.deepEqual(app.received.filter((m) => m.type !== 'list_repositories').map((m) => m.type), [
+      'create_repository_from_clone', 'create_repository_from_clone', 'create_worktree_workspace', 'create_session', 'set_session_mode', 'send_message',
+    ]);
   });
 });
 
