@@ -1,11 +1,11 @@
-// Stuck resume, against fakes: a stopped session is resumed once per stop, at most three times a day, and the sessions it leaves
+// Stuck resume, against fakes: a stopped session is resumed once per stop, every time it stops, and the sessions it leaves
 // alone are left alone. The app is the fake socket; histories are temp files.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { RESUMES_PER_DAY, RESUME_TEXT, resumeStuck, stuckPlan, stuckResumeConfig } from '../src/stuck-resume.mjs';
+import { RESUME_TEXT, resumeStuck, stuckPlan, stuckResumeConfig } from '../src/stuck-resume.mjs';
 import { NOW, fakeApp, iso, row, sparseHistory, testDeps, writeHistory } from './fake-sidebar.mjs';
 
 // At 15:49 UTC the stopped session had stopped half an hour earlier.
@@ -34,17 +34,16 @@ test('a stopped session is resumed once per stop, with one message, and the reco
   }
 });
 
-test('a session that stops again is resumed at most three times a day, and a resume older than a day no longer counts', async () => {
+test('a session that stops again is resumed every time it stops: no daily count', async () => {
   const home = tmp();
   try {
     const app = fakeApp();
     const d = testDeps(home, { app });
-    for (let stop = 0; stop < RESUMES_PER_DAY + 1; stop += 1) {
+    const stops = 10;
+    for (let stop = 0; stop < stops; stop += 1) {
       await resumeStuck([stuck(TRACKER, { lastActivity: iso(NOW + stop * 60_000) })], d, NOW + stop * 60_000 + 1);
     }
-    assert.equal(app.sent.length, RESUMES_PER_DAY);
-    await resumeStuck([stuck(TRACKER, { lastActivity: iso(NOW + 25 * 3_600_000) })], d, NOW + 25 * 3_600_000);
-    assert.equal(app.sent.length, RESUMES_PER_DAY + 1);
+    assert.equal(app.sent.length, stops);
     await resumeStuck([], d, NOW + 50 * 3_600_000);
     assert.deepEqual(recorded(d).resumed, {}, 'the record forgets resumes over a day old');
   } finally {

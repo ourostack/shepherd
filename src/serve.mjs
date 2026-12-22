@@ -96,7 +96,7 @@ export async function startReadServer(d, { path: sockPath = servePath(d.copilotH
         const { verb, args } = JSON.parse(line);
         if (!SERVED_VERBS.includes(verb)) throw new ShepherdError({ code: 'unknown-verb', problem: `${String(verb)} is not a read this server answers`, fix: `use one of ${SERVED_VERBS.join(', ')}` });
         const result = verb === 'catch-up-ready'
-          ? { ready: catchUp && typeof d.capacity === 'function', resume: catchUp && canResume() }
+          ? { ready: catchUp && Boolean(d.admissionDir), resume: catchUp && canResume() }
           : await runOperation(verb, args ?? {}, served);
         reply = { ok: true, result };
       } catch (e) { reply = { ok: false, error: wire(e) }; }

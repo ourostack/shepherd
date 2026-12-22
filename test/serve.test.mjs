@@ -39,7 +39,7 @@ const cli = (args, home) => new Promise((resolve) => {
 test('the opener can verify a matching resident before the app is started', async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-watch-ready-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  const d = { ...deps({ copilotHome: home }), capacity: () => { throw new Error('no app yet'); } };
+  const d = { ...deps({ copilotHome: home }), admissionDir: path.join(home, 'shepherd') };
   assert.equal(await readViaWatch(home, 'catch-up-ready', {}), null);
   const server = await startReadServer(d, { catchUp: true, canResume: () => true });
   try {
