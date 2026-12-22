@@ -8,7 +8,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { findOuro, identityId, readJson, writeJson } from './store.mjs';
+import { findOuro, readJson, writeJson } from './store.mjs';
 import { plain } from './notice.mjs';
 import { ShepherdError } from './error.mjs';
 import { wakeSender } from './wakes.mjs';
@@ -20,7 +20,7 @@ export const DEFAULT_HOUR = 8;
 export const DEFAULT_HOUSESITTER_AS = 'shepherd';
 
 // { session, hour, personal, work, housesitter }: the session that gets the morning message and the local hour it goes out. With no
-// session named, Ouroboros' own chat (the stored identity) gets it: it is the one that tells the owner on Teams. `personal` splits the
+// session named, the agent (SHEPHERD_AGENT, else ouroboros) gets it with `ouro msg`, and tells the owner. `personal` splits the
 // batch: when it names an A2A card, the owner's personal items go to that agent instead, as one item, and only work items stay with the
 // session. `work` adds patterns (case-insensitive) that mark an item as work, beside the built-in ones (Microsoft, Teams and the like).
 // `housesitter` routes unattended sign-ins to Housesitter first via signed `housesitter peer send --op signin`, keeping sent items out
@@ -578,8 +578,7 @@ export const RETRY_MS = 15 * 60000;
 export const due = (d, cfg) => {
   if (new Date(d.now()).getHours() < cfg.hour) return false;
   const p = pending(d, cfg);
-  const session = !!(cfg.session ?? identityId(d));
-  return !!((p.work.length && session) || (p.personal.length && (session || !(p.retryAt > d.now()))));
+  return !!(p.work.length || (p.personal.length && (cfg.session || !(p.retryAt > d.now()))));
 };
 
 // Sends the personal message with `ouro a2a message`, which seals and signs it with this machine's A2A identity (the receiving agent
@@ -592,7 +591,7 @@ export function ouroSender(personal, run = execFile, ouro = () => personal.ouro 
   return (card, text) => new Promise((resolve) => {
     const bin = ouro();
     if (!bin) return resolve({ ok: false, error: 'the ouro CLI was not found' });
-    const args = ['a2a', 'message', '--to', card, '--text', text, '--json', '--why', why];
+    const args = card === null ? ['msg', '--to', personal.agent, '--why', why, text] : ['a2a', 'message', '--to', card, '--text', text, '--json', '--why', why];
     if (personal.identityFile) args.push('--identity-file', personal.identityFile);
     run(bin, args, { timeout: SEND_TIMEOUT_MS, maxBuffer: 1 << 20 }, (err, stdout, stderr) => {
       let r = null;
@@ -605,16 +604,23 @@ export function ouroSender(personal, run = execFile, ouro = () => personal.ouro 
   });
 }
 
+// The same sender for the agent on this Mac, which has no card.
+const agentSender = () => {
+  const agent = process.env.SHEPHERD_AGENT || 'ouroboros';
+  const tell = ouroSender({ agent }, execFile, findOuro, 'Shepherd morning sign-ins: work items waiting on the owner');
+  return (_session, text) => tell(null, text);
+};
+
 // Sends the batch when it is due. `send` (the session) and `sendPersonal` (the personal agent) are injected for tests. With a personal
 // agent configured, its items go there first as one item; if it can't be reached they join the session's message with a note saying
 // so. Each route records its own day, the ids it held, and any delivery failure; a route with nothing to send that morning counts as
 // sent, so an item queued later waits for tomorrow, as before. Resolves { sent, count, error, personal: 'sent' | 'fallback' | null, personalError }.
-export async function morning(d, cfg = signinConfig(), send = wakeSender(d), sendPersonal = cfg.personal ? ouroSender(cfg.personal) : null) {
+export async function morning(d, cfg = signinConfig(), send = cfg.session ? wakeSender(d) : agentSender(), sendPersonal = cfg.personal ? ouroSender(cfg.personal) : null) {
   sweep(d, cfg);
   if (!due(d, cfg)) return { sent: false, count: 0, error: null, personal: null, personalError: null };
   const today = dayKey(d.now());
   const p = pending(d, cfg);
-  const session = cfg.session ?? identityId(d);
+  const { session } = cfg;
   const mark = ({ routeItems, deliveredFp, failRoutes, clearFailures, ...m }) => {
     const q = read(d);
     const now = d.now();
@@ -646,7 +652,7 @@ export async function morning(d, cfg = signinConfig(), send = wakeSender(d), sen
   let route = null;
   let personalError = null;
   let count = 0;
-  let toSession = session ? p.work : [];
+  let toSession = p.work;
   if (p.personal.length && (session || !(p.retryAt > d.now()))) {
     const personalFp = new Map(p.personal.map((i) => [i.id, housesitterSig(i)]));
     let r;

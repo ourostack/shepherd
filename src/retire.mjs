@@ -18,7 +18,7 @@ import { coordinatorOf } from './coordinator.mjs';
 import { liveSuccessorOf, mergeSuccessions, readLineage, refreshSuccessions, succeedsAny, successorOf, verifySuccessionChain } from './handoff.mjs';
 import { plain } from './notice.mjs';
 import { rows } from './rows.mjs';
-import { DELIVER_MS, archiveRow, drainTargets, drainsDir, identityId, isOversizeSession, readJson, retiredRelayIds, statePath, writeJson } from './store.mjs';
+import { DELIVER_MS, archiveRow, drainTargets, drainsDir, isOversizeSession, readJson, statePath, writeJson } from './store.mjs';
 import { deps } from './sessions.mjs';
 import { sendTo } from './socket.mjs';
 import { landedGate } from './landed.mjs';
@@ -304,8 +304,7 @@ export async function watchRetire(d, { apply = false, retire = false, autoHandof
   const out = { retire: [], size: [], errors: [] };
   let listed;
   try {
-    const mine = new Set([identityId(d), ...retiredRelayIds(d)]);
-    listed = (await rows(d)).filter((row) => !mine.has(row.id));
+    listed = await rows(d);
   } catch (e) {
     out.errors.push(`could not list the app's sessions: ${e.message}`);
     return out;

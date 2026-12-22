@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { APP_DOWN, ShepherdError } from './error.mjs';
 import { prepareSend } from './model-fallback.mjs';
-import { identityId, retiredRelayIds } from './store.mjs';
 import { compressHistory, restoreHistory, waitForArchive } from './compress.mjs';
 import { lookupSessionIds, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
 
@@ -142,8 +141,6 @@ export async function deleteWorkspace(deps, row, { waitMs = ARCHIVE_WAIT_MS } = 
 export const ALREADY_ARCHIVED = /already archived/i;
 
 export async function archive(deps, row, { keepWorktree = false, waitMs = ARCHIVE_WAIT_MS, compress = true } = {}) {
-  if (row.id === identityId(deps)) return { ok: false, error: "Ouroboros' own chat is the sender of its peer messages and is never archived" };
-  if (retiredRelayIds(deps).includes(row.id)) return { ok: false, error: "a retired Ouroboros relay keeps its history and is never archived" };
   const request_id = randomUUID();
   const workspace = Boolean(row.workspaceId);
   const msg = workspace

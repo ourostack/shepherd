@@ -46,16 +46,26 @@ test('the morning goes out as one message, once a day, only from the hour, and o
   assert.equal((await morning(w.d, cfg, send)).sent, true);
 });
 
-test('a failed send leaves the batch to go out on the next pass, and no session named means the Ouroboros chat, and with none stored no send', async () => {
+test('a failed send leaves the batch to go out on the next pass, and with no session named the agent itself gets it', async () => {
   const w = world(MORNING);
   queue(w.d, ITEM);
   assert.equal((await morning(w.d, cfg, async () => ({ ok: false, error: 'down' }))).error, 'down');
   assert.equal(due(w.d, cfg), true);
-  assert.equal(due(w.d, { ...cfg, session: null }), false);
-  fs.writeFileSync(path.join(w.state, 'identity.json'), JSON.stringify({ session_id: 'bbbbbbbb-0000-4000-8000-0000000000b1' }));
-  const sent = [];
-  await morning(w.d, { ...cfg, session: null }, async (session) => { sent.push(session); return { ok: true }; });
-  assert.deepEqual(sent, ['bbbbbbbb-0000-4000-8000-0000000000b1']);
+  assert.equal(due(w.d, { ...cfg, session: null }), true);
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'signin-ouro-'));
+  fs.writeFileSync(path.join(bin, 'ouro'), `#!/bin/sh\nprintf '%s\\n' "$@" > "${bin}/argv.txt"\n`, { mode: 0o755 });
+  const was = [process.env.PATH, process.env.SHEPHERD_AGENT];
+  Object.assign(process.env, { PATH: `${bin}:${was[0]}`, SHEPHERD_AGENT: 'pip' });
+  try {
+    assert.equal((await morning(w.d, { ...cfg, session: null })).sent, true);
+    const argv = fs.readFileSync(path.join(bin, 'argv.txt'), 'utf8');
+    assert.deepEqual(argv.split('\n').slice(0, 4), ['msg', '--to', 'pip', '--why']);
+    assert.match(argv, /waiting on the owner/);
+  } finally {
+    process.env.PATH = was[0];
+    if (was[1] === undefined) delete process.env.SHEPHERD_AGENT; else process.env.SHEPHERD_AGENT = was[1];
+    fs.rmSync(bin, { recursive: true, force: true });
+  }
 });
 
 test('done resumes the flow: status reads done, the item leaves the batch', () => {

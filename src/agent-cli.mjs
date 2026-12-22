@@ -2,7 +2,7 @@
 // operation from operate.mjs and returns its result. With --json the result is one line of JSON (on a refusal too, with ok
 // false); without it, a short text. Keys in the JSON input are the tool arguments the operations take (session_id,
 // delivery_mode, kickoff: { prompt, mode, … }); flags are their kebab-case names, and a flag wins over the input. A message to
-// a session goes as a peer message from Ouroboros; --as-user sends the owner's own relayed words as a labelled user prompt.
+// a session is labelled as from Ouroboros; --as-user labels it as the owner's own relayed words.
 import { defineCommand } from '../lib/ouro-ui/registry/ouro/ax/ax-command.ts';
 import { AxError, errorLine } from '../lib/ouro-ui/registry/ouro/ax/problem.ts';
 import { outcome } from '../lib/ouro-ui/registry/ouro/ax/outcome.ts';
@@ -24,7 +24,7 @@ const TYPES = {
   'kickoff.reasoning_effort': { kind: 'string' }, 'kickoff.context_tier': { kind: 'string' }, 'kickoff.permission_mode': ENUM(['allow-all', 'manual']),
 };
 const KICKOFF_KEYS = ['prompt', 'mode', 'model', 'agent', 'reasoning_effort', 'context_tier', 'permission_mode'];
-const AS_USER = ['as-user', 'as_user', "Send the owner's own relayed words, labelled, as a user prompt instead of a peer message."];
+const AS_USER = ['as-user', 'as_user', "Label it as the owner's own relayed words, not Ouroboros's."];
 const AUDIENCE = 'the session it names and whoever reads it in the app';
 const NAME = ['name', 'name', 'The title.'];
 
@@ -35,9 +35,9 @@ export const AGENT_VERBS = {
   session: { summary: 'One session, with what it waits on (awaiting_input).', read: true, positional: 'session_id' },
   messages: { summary: 'Recent messages, keeping assistant replies visible, oldest first.', read: true, positional: 'session_id', options: [['count', 'count', 'At most this many messages (default 6), with half reserved for recent assistant replies.']] },
   send: {
-    summary: 'Send a message to a session, as a peer message from Ouroboros\' own chat.', positional: 'session_id',
-    options: [['message', 'message', 'The text to send.'], ['delivery', 'delivery_mode', 'immediate, or enqueue behind what the session is doing.'], ['timeout', 'timeout_ms', 'With --wait, wait for a reply up to this duration (default 2m; e.g. 90s or 5m).']],
-    switches: [AS_USER, ['wait', 'wait', 'Wait for the first new top-level assistant reply. Timeout exits 1 without resending.']],
+    summary: 'Send a message to a session; --wait returns its answer.', positional: 'session_id',
+    options: [['message', 'message', 'The text to send.'], ['delivery', 'delivery_mode', 'immediate, or enqueue behind what the session is doing.'], ['timeout', 'timeout_ms', 'With --wait, wait for a reply up to this duration (default 2m; e.g. 90s or 30m).']],
+    switches: [AS_USER, ['wait', 'wait', 'Wait for the session to finish and return its answer. Timeout exits 1 without resending.']],
   },
   create: {
     summary: 'Make a session on a project (or a chat), optionally with a kickoff prompt.',
