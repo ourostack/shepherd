@@ -30,7 +30,7 @@ extension SendInput: ReinsInput {
 }
 
 extension CreateInput: ReinsInput {
-    public static var reinsSchema: ReinsSchema { .object(properties: ["project": .string, "name": .string, "prompt": .string], required: []) }
+    public static var reinsSchema: ReinsSchema { .object(properties: ["project": .string, "add": .boolean, "name": .string, "prompt": .string], required: []) }
 }
 
 extension AnswerQuestionInput: ReinsInput {
@@ -84,7 +84,7 @@ extension ReinsAction {
         ReinsAction("send", "Message a session", input: SendInput.self) { input in _ = try await SendAction.run(input) }
     }
 
-    /// Create a session: Make a session on a project (or a chat), optionally with a first prompt.
+    /// Create a session: Start a session in a repository or folder, or a standalone chat.
     public static func create() -> ReinsAction {
         ReinsAction("create", "Create a session", input: CreateInput.self) { input in _ = try await CreateAction.run(input) }
     }

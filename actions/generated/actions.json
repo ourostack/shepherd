@@ -185,14 +185,20 @@
       "id": "create",
       "consent": "write",
       "label": "Create a session",
-      "description": "Make a session on a project (or a chat), optionally with a first prompt.",
-      "agent": "Create a session in the app, with an optional first prompt.",
+      "description": "Start a session in a repository or folder, or a standalone chat.",
+      "agent": "Start a session with an optional first prompt. Only add or clone a missing repository with explicit permission.",
       "input": {
         "project": {
-          "label": "Project",
-          "description": "The project, by id or name.",
+          "label": "Repository",
+          "description": "Repository id, name, local path (/path or ./path), or GitHub owner/repo.",
           "optional": true,
           "kind": "string"
+        },
+        "add": {
+          "label": "Add if missing",
+          "description": "Register the directory or clone owner/repo from GitHub.com only with permission. Trust stays in the app.",
+          "optional": true,
+          "kind": "boolean"
         },
         "name": {
           "label": "Name",

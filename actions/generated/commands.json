@@ -120,12 +120,16 @@
     },
     {
       "name": "create",
-      "summary": "Create a session in the app, with an optional first prompt.",
+      "summary": "Start a session with an optional first prompt. Only add or clone a missing repository with explicit permission.",
       "effect": "private",
       "flags": {
         "project": {
           "type": "string",
-          "description": "The project, by id or name."
+          "description": "Repository id, name, local path (/path or ./path), or GitHub owner/repo."
+        },
+        "add": {
+          "type": "boolean",
+          "description": "Register the directory or clone owner/repo from GitHub.com only with permission. Trust stays in the app."
         },
         "name": {
           "type": "string",

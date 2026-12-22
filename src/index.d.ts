@@ -446,6 +446,9 @@ export function resumeStuck(listed: AppSessionRow[], deps: Deps, now?: number, o
 export interface AgentOperation {
   ok?: boolean;
   error?: string | null;
+  repository?: string;
+  repository_id?: string;
+  registration?: 'registered' | 'reused';
   /** accepted confirms admission to the target, not execution; unknown must not be retried blindly. */
   delivery_state?: 'accepted' | 'not_sent' | 'unknown';
   /** The socket request ID. A repeated idempotency key checks the original request without dispatching again. */
@@ -473,7 +476,8 @@ export function messages(deps: Deps, id: string, count?: number): Promise<Record
 export function send(deps: Deps, args: { session_id: string; message: string; delivery_mode?: 'immediate' | 'enqueue'; idempotency_key?: string; as_user?: boolean; wait?: boolean; timeout_ms?: number }): Promise<AgentOperation>;
 export function createFile(env?: Record<string, string | undefined>, home?: string): string;
 export function createConfig(deps?: Partial<Deps> & { home?: string; createConfigFile?: string }, opts?: { env?: Record<string, string | undefined>; home?: string }): { require_model?: boolean; model: string | null; reasoning_effort: string | null; context_tier: string | null; blocked_models: string[] };
-export function create(deps: Deps, args: { name?: string; project_id?: string; session_kind?: 'chat' | 'project'; workspace_type?: 'worktree' | 'branch'; branch_name?: string; as_user?: boolean; allow_blocked_model?: boolean; kickoff?: { prompt?: string; mode?: 'interactive' | 'plan' | 'autopilot'; model?: string; agent?: string; reasoning_effort?: string; context_tier?: string; permission_mode?: 'allow-all' | 'manual' }; }): Promise<AgentOperation>;
+/** project_id is an id, name, local path or GitHub owner/repo. Only add: true authorizes registration or cloning when missing. */
+export function create(deps: Deps, args: { name?: string; project_id?: string; add?: boolean; session_kind?: 'chat' | 'project'; workspace_type?: 'worktree' | 'branch'; branch_name?: string; as_user?: boolean; allow_blocked_model?: boolean; kickoff?: { prompt?: string; mode?: 'interactive' | 'plan' | 'autopilot'; model?: string; agent?: string; reasoning_effort?: string; context_tier?: string; permission_mode?: 'allow-all' | 'manual' }; }): Promise<AgentOperation>;
 export function answer(deps: Deps, args: { session_id: string; answer: string }): Promise<AgentOperation>;
 export function plan(deps: Deps, args: { session_id: string; approved: boolean; selected_action?: string; feedback?: string }): Promise<AgentOperation>;
 export function archiveSession(deps: Deps, args: { session_id: string; keep_worktree?: boolean; why?: string }): Promise<AgentOperation>;

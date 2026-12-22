@@ -803,24 +803,172 @@ export async function send(d, args) {
   return finish({ result, cursor });
 }
 
-// The repository/project a create request names: its id, or its name, as the app lists it.
-// Current Copilot app lists repositories via list_repositories -> repository_list and takes repository_id on workspace create;
-// older builds used list_projects -> project_list and project_id (list_projects now lists persistent Projects instead).
-async function projectTarget(d, value) {
-  let listed = await ask(d, { type: 'list_repositories' }, (reply, requestId) => (
-    reply.type === 'repository_list' && (!reply.request_id || reply.request_id === requestId) ? 'ok' : 'ignore'
+const badRepository = (problem) => new ShepherdError({ code: 'bad-repository', problem, fix: 'use shepherd create --project with an existing absolute path, ./directory or GitHub owner/repo; use --add only with permission to register or clone it' });
+
+function repositorySource(value) {
+  if (path.isAbsolute(value) || /^\.\.?(?:\/|$)/.test(value)) {
+    try {
+      const directory = fs.realpathSync.native(value);
+      if (fs.statSync(directory).isDirectory()) return { type: 'create_repository_from_path', path: directory };
+    } catch (error) {
+      throw badRepository(`cannot open directory '${value}' (${error.code})`);
+    }
+    throw badRepository(`'${value}' is not a directory`);
+  }
+  const match = /^([a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?)\/([a-z0-9._-]{1,100})$/i.exec(value);
+  if (!match || /^\.{1,2}$|\.git$/i.test(match[2])) return null;
+  return { type: 'create_repository_from_clone', url: `https://github.com/${value}.git`, github_owner: match[1], github_repo: match[2] };
+}
+
+function validRepository(repo) {
+  return isRecord(repo) && str(repo.id)?.trim() && str(repo.mainRepoPath)
+    && ['githubOwner', 'githubRepo', 'githubHost', 'workingDirectory'].every((key) => repo[key] == null || typeof repo[key] === 'string');
+}
+
+function canonicalDirectory(directory) {
+  if (!str(directory) || !path.isAbsolute(directory)) return null;
+  try { return fs.realpathSync.native(directory); }
+  catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null;
+    throw badRepository(`cannot verify a registered directory (${error.code})`);
+  }
+}
+
+function registeredDirectory(repo, root = canonicalDirectory(repo.mainRepoPath)) {
+  if (!root || !repo.workingDirectory) return root;
+  const scope = str(repo.workingDirectory);
+  if (!scope || path.isAbsolute(scope) || scope.split(path.sep).includes('..')) return null;
+  const directory = canonicalDirectory(path.join(root, scope));
+  return directory?.startsWith(root + path.sep) ? directory : null;
+}
+
+function matchesRepository(repo, source) {
+  if (source.path) return registeredDirectory(repo) === source.path;
+  return !repo.workingDirectory && (repo.githubHost ?? 'github.com').toLowerCase() === 'github.com'
+    && str(repo.githubOwner)?.toLowerCase() === source.github_owner.toLowerCase()
+    && str(repo.githubRepo)?.toLowerCase() === source.github_repo.toLowerCase();
+}
+
+function readyRepository(repo, source) {
+  if (repo.isPending || !path.isAbsolute(repo.mainRepoPath)) return false;
+  if (repo.containerKind === 'folder') return Boolean(source.path);
+  if (repo.containerKind && repo.containerKind !== 'repository') return false;
+  if (repo.checkoutHealth && repo.checkoutHealth !== 'healthy') return false;
+  return Boolean(source.path) || !repo.originHealth || repo.originHealth.status === 'healthy';
+}
+
+// A persisted snapshot can omit GitHub identity. Never use one, or a broadcast, to decide a checkout is missing.
+async function listTargets(d, source) {
+  let listed = await ask(d, { type: 'list_repositories', ...(source ? { prefer_hydrated: true } : {}) }, (reply, requestId) => (
+    reply.type === 'repository_list' && ((!source && !reply.request_id) || reply.request_id === requestId) ? 'ok' : 'ignore'
   ), REQUEST_WAIT_MS);
   let key = 'repository_id';
-  if (!listed.ok && /unknown variant/i.test(listed.error ?? '')) {
-    listed = await ask(d, { type: 'list_projects' }, (reply) => (reply.type === 'project_list' ? 'ok' : 'ignore'), REQUEST_WAIT_MS);
+  // Only old builds answer with singular project_list. Today's projects_list contains persistent Projects.
+  if (!listed.ok && /unknown variant .?list_repositories/i.test(listed.error ?? '')) {
+    if (source) throw new ShepherdError({ code: 'registration-unsupported', problem: 'this app cannot look up repositories by path or owner/repo', fix: 'add the checkout in the app, then run shepherd create --project with its id' });
+    listed = await ask(d, { type: 'list_projects' }, (reply, requestId) => (reply.type === 'project_list' && (!reply.request_id || reply.request_id === requestId) ? 'ok' : 'ignore'), REQUEST_WAIT_MS);
     key = 'project_id';
   }
-  if (!listed.ok) throw new ShepherdError({ code: 'projects-unlisted', problem: `the app did not list its projects (${listed.error})`, fix: APP_DOWN });
-  const raw = Array.isArray(listed.frame?.repositories) ? listed.frame.repositories : listed.frame?.projects;
-  const projects = Array.isArray(raw) ? raw.filter(isRecord) : [];
-  const found = projects.find((p) => p.id === value) ?? projects.find((p) => p.name === value);
+  const projects = key === 'repository_id' ? listed.frame?.repositories : listed.frame?.projects;
+  const complete = Array.isArray(projects) && projects.every((p) => source ? validRepository(p) : isRecord(p) && str(p.id))
+    && new Set(projects.map((p) => p.id)).size === projects.length && (!source || listed.frame.hydration_complete !== false);
+  if (!listed.ok || !complete) {
+    throw new ShepherdError({ code: 'projects-unlisted', problem: `the app did not list its repositories (${listed.error ?? 'incomplete response'})`, fix: 'check the repositories in the app before running shepherd create again' });
+  }
+  return { projects, key };
+}
+
+function uniqueTarget(projects, value, source) {
+  const matches = source ? projects.filter((p) => matchesRepository(p, source)) : projects.filter((p) => p.name === value);
+  if (matches.length > 1) throw new ShepherdError({ code: 'ambiguous-project', problem: `'${value}' matches ${matches.length} repositories`, fix: 'run shepherd create --project with the exact repository id or checkout path' });
+  const found = matches[0];
+  if (source && found && !readyRepository(found, source)) {
+    throw new ShepherdError({ code: 'repository-unavailable', problem: `the app has no ready local checkout for '${value}'`, fix: 'check the checkout in the app before running shepherd create again' });
+  }
+  return found;
+}
+
+const registrationUnknown = (value, reason) => new ShepherdError({ code: 'registration-unknown', problem: `could not confirm registration of '${value}' (${reason})`, fix: 'check the app for a pending add or clone; once registered, run shepherd create without --add' });
+
+async function registerRepository(d, value, source, request_id) {
+  const added = await ask(d, { ...source, request_id, open_session: false }, (reply, requestId) => {
+    if (reply.request_id !== requestId) return 'ignore';
+    if (reply.type === 'repository_created') return 'ok';
+    if (reply.type === 'repository_create_failed' || reply.type === 'repository_requires_init') return 'fail';
+    return 'ignore';
+  }, CREATE_WAIT_MS);
+  if (!added.ok) {
+    if (added.frame?.request_id !== request_id) throw registrationUnknown(value, added.error);
+    const reason = added.frame.type === 'repository_requires_init' ? 'the directory needs Git initialization' : added.error;
+    throw new ShepherdError({ code: 'registration-failed', problem: `the app could not add '${value}': ${reason}`, fix: 'check the repository and its access in the app before running shepherd create again' });
+  }
+  const repo = added.frame.repository;
+  if (!validRepository(repo) || !matchesRepository(repo, source) || !readyRepository(repo, source) || added.frame.open_session === true) throw registrationUnknown(value, 'unexpected repository reply');
+  let listed;
+  try { listed = await listTargets(d, source); }
+  catch (error) {
+    if (!(error instanceof ShepherdError)) throw error;
+    throw registrationUnknown(value, error.problem);
+  }
+  const found = uniqueTarget(listed.projects, value, source);
+  if (found?.id !== repo.id) throw registrationUnknown(value, 'the repository list did not confirm the same id');
+  return found;
+}
+
+// A socket clone can outlive its caller. Only its owner may release this reservation, on confirmation or explicit refusal.
+async function addMissing(d, value, source) {
+  const requestId = randomUUID();
+  let file;
+  try {
+    const home = fs.realpathSync.native(d.copilotHome);
+    file = path.join(d.state, 'pending-registrations', digest([home, source.path ?? source.url.toLowerCase()]));
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, requestId, { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if (error.code === 'EEXIST') throw registrationUnknown(value, 'an earlier request is still unconfirmed');
+    throw new ShepherdError({ code: 'registration-unavailable', problem: `could not record the registration request (${error.code})`, fix: 'check the Shepherd state directory before running shepherd create again' });
+  }
+  let pending = false;
+  try {
+    // A different caller may have finished between our first lookup and the exclusive reservation.
+    const current = uniqueTarget((await listTargets(d, source)).projects, value, source);
+    if (current) return { repo: current, registration: 'reused' };
+    pending = true;
+    const repo = await registerRepository(d, value, source, requestId);
+    pending = false;
+    return { repo, registration: 'registered' };
+  } catch (error) {
+    if (error.code === 'registration-failed') pending = false;
+    throw error;
+  } finally {
+    if (!pending) fs.unlinkSync(file);
+  }
+}
+
+async function projectTarget(d, value, add) {
+  const source = repositorySource(value);
+  if (add && !source) throw badRepository('--add needs a local directory or GitHub owner/repo');
+  const { projects, key } = await listTargets(d, source);
+  const found = (!source && projects.find((p) => p.id === value)) || uniqueTarget(projects, value, source);
+  if (source) {
+    if (!found && !add) {
+      const action = source.path ? 'register the directory' : 'clone the repository from GitHub.com';
+      throw new ShepherdError({ code: 'registration-required', problem: `'${value}' is not in the Copilot app`, fix: `only with permission to ${action}, rerun shepherd create with --add` });
+    }
+    const { repo, registration } = found ? { repo: found, registration: 'reused' } : await addMissing(d, value, source);
+    return { id: repo.id, key, repo, directory: source.path, receipt: { repository: value, repository_id: repo.id, registration } };
+  }
   if (!found) throw new ShepherdError({ code: 'no-project', problem: `no project '${value}' in the Copilot app${projects.length ? ` (it has: ${projects.map((p) => str(p.name) ?? '?').join(', ')})` : ''}`, fix: 'pass a project id or name from shepherd sessions' });
-  return { id: found.id, key };
+  return { id: found.id, key, repo: found };
+}
+
+// A scoped checkout can be displayed at its Git root. Only the selected subdirectory may become the session's cwd.
+function inPlaceDirectory(target, displayed) {
+  const root = canonicalDirectory(target.repo.mainRepoPath);
+  const directory = registeredDirectory(target.repo, root);
+  const actual = canonicalDirectory(displayed);
+  if (!directory || (target.directory && directory !== target.directory)) return null;
+  return actual === root || actual === directory ? directory : null;
 }
 
 // Default model settings for `shepherd create`: ~/.config/shepherd/create.json (or SHEPHERD_CREATE_CONFIG), falling back to
@@ -874,6 +1022,7 @@ export async function create(d, args) {
   const project = str(args.project_id);
   // No project names a standalone chat, as the command's usage says; `session_kind: 'project'` without one is still refused.
   const chat = args.session_kind === 'chat' || (!project && args.session_kind === undefined);
+  if (chat && args.add === true) throw badRepository('a standalone chat cannot add a repository');
   if (!chat && !project) throw new ShepherdError({ code: 'no-project', problem: 'a session needs a project (its id or name; shepherd sessions shows project_id on its sessions)', fix: 'pass --project <id or name>, or --session-kind chat for a standalone chat' });
   const settleCreate = (reply, requestId) => (reply.request_id === requestId ? (reply.type === 'session_created' ? 'ok' : 'fail') : 'ignore');
   const defaults = createConfig(d);
@@ -894,18 +1043,21 @@ export async function create(d, args) {
     ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
     ...(contextTier ? { context_tier: contextTier } : {}),
   };
-  let created;
+  let created, receipt;
   if (chat) {
     created = await ask(d, {
       type: 'create_session', cwd: os.homedir(), session_type: 'general_chat', ...sessionOpts,
       ...(str(kickoff.permission_mode) ? { permission_mode: str(kickoff.permission_mode) } : {}),
     }, settleCreate, REQUEST_WAIT_MS);
   } else {
-    const worktree = args.workspace_type !== 'branch';
-    const target = await projectTarget(d, project);
+    const target = await projectTarget(d, project, args.add === true);
+    receipt = target.receipt;
+    const folder = target.repo.containerKind === 'folder';
+    if (folder && (args.workspace_type || args.branch_name)) return { ok: false, created: false, ...receipt, code: 'folder-workspace', error: `'${project}' is a plain folder. Run shepherd create without --workspace-type or --branch, or choose a Git checkout.` };
+    const worktree = !folder && args.workspace_type !== 'branch';
     const permissionMode = str(kickoff.permission_mode) ?? 'allow-all';
     created = await ask(d, {
-      type: worktree ? 'create_worktree_workspace' : 'create_branch_workspace', [target.key]: target.id,
+      type: folder ? 'create_folder_workspace' : worktree ? 'create_worktree_workspace' : 'create_branch_workspace', [target.key]: target.id,
       ...(worktree ? { branch_name: str(args.branch_name) ?? `shepherd-${randomUUID().slice(0, 8)}`, checkout_existing_branch: false } : (str(args.branch_name) ? { branch: str(args.branch_name) } : {})),
       ...(name ? { name } : {}), kickoff_permission_mode: permissionMode,
       ...(model ? { kickoff_model: model } : {}), ...(str(kickoff.agent) ? { kickoff_agent: str(kickoff.agent) } : {}),
@@ -915,13 +1067,18 @@ export async function create(d, args) {
     // The app opens a workspace's session only for its own window, so this client opens it.
     if (created.ok) {
       const workspace = isRecord(created.frame.workspace) ? created.frame.workspace : {};
+      const verify = receipt || folder || (!worktree && target.repo.workingDirectory);
+      if (verify && (workspace.repositoryId !== target.id || (workspace.hostId && workspace.hostId !== 'local'))) return { ok: false, created: false, ...receipt, error: 'The workspace did not confirm the requested local repository. Check the workspace in the app before retrying.' };
       const workspaceId = str(workspace.id);
-      const cwd = str(workspace.displayPath);
+      const inPlace = verify && !worktree;
+      const cwd = inPlace ? inPlaceDirectory(target, workspace.displayPath) : str(workspace.displayPath);
+      if (inPlace && !cwd) return { ok: false, created: false, ...receipt, error: 'The workspace did not confirm the requested directory. Check the checkout in the app before retrying.' };
       if (workspaceId && cwd) created = await ask(d, { type: 'create_session', workspace_id: workspaceId, cwd, ...sessionOpts, permission_mode: permissionMode }, settleCreate, CREATE_WAIT_MS);
+      if (verify && created.ok && (!workspaceId || !cwd || created.frame.workspace_id !== workspaceId)) return { ok: false, ...receipt, error: 'The session did not confirm the requested workspace. Check the app before retrying.' };
     }
   }
   const id = str(created.frame?.session_id);
-  if (!created.ok || !id) return { ok: false, created: false, error: created.error ?? 'the app did not name the session it made' };
+  if (!created.ok || !id) return { ok: false, created: false, ...receipt, error: created.error ?? 'the app did not name the session it made' };
   if (!SESSION_ID.test(id)) throw new ShepherdError({ code: 'bad-session-id', problem: `the app named '${id}', which is not a session id`, fix: 'open the session in the app and check it' });
   addProbe(d, id, name, d.now());
   // The app runs no kickoff for a client that is not its window, so the name, mode and first message are set here.
@@ -940,7 +1097,7 @@ export async function create(d, args) {
     ? `Run shepherd send ${id} --message <text> --why <reason> after fixing the reported error; do not create another session`
     : `Run shepherd messages ${id} before sending again; do not create another session`;
   const error = sent && (!sent.ok || sent.delivery_state !== 'accepted') ? `created, but the first message has delivery state ${sent.delivery_state}: ${sent.error}. ${next}` : null;
-  return compact({ ok: error === null, created: true, session_id: id, app_url: appUrl(id), kind: chat ? 'chat' : 'session', workspace_id: str(created.frame?.workspace_id), coordination: COORDINATION_NOTE, delivery_state: sent?.delivery_state, error });
+  return compact({ ok: error === null, created: true, ...receipt, session_id: id, app_url: appUrl(id), kind: chat ? 'chat' : 'session', workspace_id: str(created.frame?.workspace_id), coordination: COORDINATION_NOTE, delivery_state: sent?.delivery_state, error });
 }
 
 // Answers the question a session asked with ask_user. Only a question this agent heard asked can be answered: the app

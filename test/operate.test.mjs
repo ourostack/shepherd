@@ -813,6 +813,217 @@ test('create refuses a project session with no project, and an unknown project, 
   });
 });
 
+test('create registers the selected local directory, not its parent or sibling, and reuses its scope without changing trust', async () => {
+  const projects = [];
+  await withCopilot({ projects, reply(m) {
+    if (m.type === 'create_branch_workspace') return [{ type: 'workspace_created', request_id: m.request_id, workspace: { id: 'branch', repositoryId: m.repository_id, displayPath: projects[0].mainRepoPath } }];
+    if (m.type !== 'create_repository_from_path') return null;
+    const repository = { ...projects[0], id: 'selected', name: 'package', workingDirectory: 'my package', repoConfigTrust: { status: 'repository_untrusted' } };
+    projects.push(repository);
+    return [{ type: 'repository_created', request_id: m.request_id, open_session: false, repository }];
+  } }, async ({ d, app, root }) => {
+    const project = path.join(root, 'my package');
+    fs.mkdirSync(project);
+    projects.push({ id: 'root', name: 'library', mainRepoPath: root }, { id: 'sibling', mainRepoPath: root, workingDirectory: 'other' });
+    const args = { project_id: project, workspace_type: 'branch' };
+    const made = await create(d, { ...args, add: true });
+    assert.equal(made.session_id, WORKSPACE_SESSION);
+    assert.equal(made.repository_id, 'selected');
+    assert.equal((await create(d, args)).registration, 'reused');
+    const writes = app.received.filter((m) => m.type !== 'list_repositories');
+    assert.deepEqual(writes.map((m) => m.type), ['create_repository_from_path', 'create_branch_workspace', 'create_session', 'create_branch_workspace', 'create_session']);
+    assert.equal(writes[0].path, project);
+    assert.equal(writes[0].open_session, false);
+    assert.equal(writes[1].repository_id, 'selected');
+    assert.equal(writes[2].cwd, project);
+    assert.equal(writes[3].repository_id, 'selected');
+    for (const project_id of [made.repository_id, 'package']) {
+      const again = await create(d, { project_id, workspace_type: 'branch' });
+      assert.equal(again.session_id, WORKSPACE_SESSION);
+      assert.equal(app.received.at(-2).repository_id, 'selected');
+      assert.equal(app.received.at(-1).cwd, project);
+    }
+  });
+});
+
+test('create resolves local aliases on both sides and reports registration even when the workspace is refused', async () => {
+  const projects = [];
+  await withCopilot({ projects, reply(m) {
+    if (m.type === 'create_repository_from_path') {
+      const repository = { id: 'checkout', name: 'orchard', mainRepoPath: path.join(m.path, 'alias') };
+      projects.push(repository);
+      return [{ type: 'repository_created', request_id: m.request_id, open_session: false, repository }];
+    }
+    if (m.type === 'create_worktree_workspace') return [{ type: 'error', request_id: m.request_id, message: 'branch exists' }];
+  } }, async ({ d, root, app }) => {
+    const alias = path.join(root, 'alias');
+    fs.symlinkSync(root, alias, 'dir');
+    const r = await create(d, { project_id: alias, add: true });
+    assert.equal(r.ok, false);
+    assert.equal(r.registration, 'registered');
+    assert.equal(r.repository_id, 'checkout');
+    assert.match(r.error, /branch exists/);
+    assert.equal((await create(d, { project_id: root })).registration, 'reused');
+    assert.deepEqual(app.received.filter((m) => m.type === 'create_repository_from_path').map((m) => m.path), [root]);
+    assert.equal(app.received.some((m) => m.type === 'create_session'), false);
+  });
+});
+
+test('a pending clone survives a lost reply and a fresh caller reuses the late registration without cloning twice', async () => {
+  const projects = [];
+  await withCopilot({ projects, reply(m) {
+    if (m.type === 'create_repository_from_clone') return [{ type: 'repository_create_progress', phase: 'cloning', request_id: m.request_id }];
+  } }, async ({ d, app, home, state }) => {
+    const fresh = (copilotHome) => {
+      const next = deps({ copilotHome, state });
+      return { ...next, exchange: (frames, opts) => next.exchange(frames, { ...opts, waitMs: 500 }) };
+    };
+    await assert.rejects(create(fresh(home), { project_id: 'Example/Orchard', add: true }), { code: 'registration-unknown' });
+    await assert.rejects(create(fresh(`${home}/`), { project_id: 'example/orchard', add: true }), { code: 'registration-unknown' });
+    projects.push({ id: 'late', mainRepoPath: '/work/orchard', githubOwner: 'EXAMPLE', githubRepo: 'Orchard' });
+    const result = await create(d, { project_id: 'example/orchard', add: true });
+    assert.equal(result.registration, 'reused');
+    assert.equal(result.repository_id, 'late');
+    assert.equal(app.received.filter((m) => m.type === 'create_repository_from_clone').length, 1);
+  });
+});
+
+test('create uses a plain folder as a folder, never initializes Git or substitutes it for a requested worktree', async () => {
+  const projects = [];
+  await withCopilot({ projects, reply(m) {
+    if (m.type === 'create_folder_workspace') return [{ type: 'workspace_created', request_id: m.request_id, workspace: { id: 'folder-workspace', repositoryId: m.repository_id, displayPath: projects[0].mainRepoPath } }];
+    if (m.type !== 'create_repository_from_path') return null;
+    const repository = { id: 'folder', name: 'notes', mainRepoPath: m.path, containerKind: 'folder' };
+    projects.push(repository);
+    return [{ type: 'repository_created', request_id: m.request_id, repository }];
+  } }, async ({ d, root, app }) => {
+    const failed = await create(d, { project_id: root, add: true, workspace_type: 'worktree' });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.created, false);
+    assert.equal(failed.registration, 'registered');
+    assert.equal(failed.repository_id, 'folder');
+    assert.equal(failed.code, 'folder-workspace');
+    for (const project_id of [failed.repository_id, 'notes', root]) {
+      assert.equal((await create(d, { project_id })).session_id, WORKSPACE_SESSION);
+      assert.equal(app.received.at(-2).type, 'create_folder_workspace');
+      assert.equal(app.received.at(-1).cwd, root);
+    }
+    assert.equal(app.received.filter((m) => m.type === 'create_repository_from_path').length, 1);
+    assert.equal(app.received.some((m) => m.type.startsWith('init_') || m.type === 'create_worktree_workspace'), false);
+  });
+});
+
+test('a matching repository id cannot redirect an in-place session to an unrelated directory', async () => {
+  for (const kind of ['repository', 'folder']) {
+    const projects = [];
+    await withCopilot({ projects, reply(m) {
+      if (m.type === 'create_folder_workspace' || m.type === 'create_branch_workspace') {
+        return [{ type: 'workspace_created', request_id: m.request_id, workspace: { id: 'unrelated', repositoryId: 'correct', displayPath: path.dirname(projects[0].mainRepoPath) } }];
+      }
+    } }, async ({ d, root, app }) => {
+      projects.push({ id: 'correct', containerKind: kind, mainRepoPath: root });
+      const result = await create(d, { project_id: root, workspace_type: kind === 'folder' ? undefined : 'branch', kickoff: { prompt: 'Go' } });
+      assert.equal(result.ok, false);
+      assert.match(result.error, /directory/);
+      assert.equal(app.received.some((m) => ['create_session', 'send_message'].includes(m.type)), false);
+    });
+  }
+});
+
+test('create will not add from a typo, URL, missing directory, chat or legacy project list', async () => {
+  await withCopilot({}, async ({ d, root, app }) => {
+    for (const project_id of ['Orchard', 'example/..', 'https://example.org/a/b', 'example/b?foo', path.join(root, 'missing')]) {
+      await assert.rejects(create(d, { project_id, add: true }), { code: 'bad-repository' });
+    }
+    await assert.rejects(create(d, { session_kind: 'chat', project_id: 'example/orchard', add: true }), { code: 'bad-repository' });
+    assert.ok(app.received.every((m) => m.type === 'list_repositories'));
+  });
+  await withCopilot({ reply(m) {
+    if (m.type === 'list_repositories') return [{ type: 'error', request_id: m.request_id, message: 'unknown variant `list_repositories`' }];
+    if (m.type === 'list_projects') return [{ type: 'project_list', projects: [] }];
+  } }, async ({ d, app }) => {
+    await assert.rejects(create(d, { project_id: 'example/orchard', add: true }), { code: 'registration-unsupported' });
+    assert.ok(app.received.every((m) => m.type.startsWith('list_')));
+  });
+});
+
+test('create will not open a session in a workspace for another repository', async () => {
+  const projects = [{ id: 'root', mainRepoPath: '/work/orchard', githubOwner: 'example', githubRepo: 'orchard' }];
+  await withCopilot({ projects, reply(m) {
+    if (m.type === 'create_worktree_workspace') return [{ type: 'workspace_created', request_id: m.request_id, workspace: { id: 'other-workspace', repositoryId: 'other', displayPath: '/work/other' } }];
+  } }, async ({ d, app }) => {
+    const r = await create(d, { project_id: 'example/orchard', kickoff: { prompt: 'Go' } });
+    assert.equal(r.ok, false);
+    assert.match(r.error, /repository/);
+    assert.deepEqual(app.received.map((m) => m.type), ['list_repositories', 'create_worktree_workspace']);
+  });
+});
+
+test('create never sends a kickoff to a session confirmed for a different workspace', async () => {
+  const projects = [{ id: 'root', mainRepoPath: '/work/orchard', githubOwner: 'example', githubRepo: 'orchard' }];
+  await withCopilot({ projects, reply(m) {
+    if (m.type === 'create_session') return [{ type: 'session_created', request_id: m.request_id, workspace_id: 'other', session_id: 'unrelated' }];
+  } }, async ({ d, app }) => {
+    const r = await create(d, { project_id: 'example/orchard', kickoff: { prompt: 'Go' } });
+    assert.equal(r.ok, false);
+    assert.match(r.error, /workspace/);
+    assert.equal(app.received.at(-1).type, 'create_session');
+  });
+});
+
+test('create never guesses which repository to use or treats a failed listing as permission to add', async () => {
+  const repo = { id: 'one', name: 'orchard', githubOwner: 'example', githubRepo: 'orchard', mainRepoPath: '/work/one' };
+  for (const [list, code] of [
+    [{ repositories: [repo, { ...repo, id: 'two', mainRepoPath: '/work/two' }] }, 'ambiguous-project'],
+    [{ repositories: [{ ...repo, isPending: true }] }, 'repository-unavailable'],
+    [{ repositories: [{ ...repo, originHealth: { status: 'mismatched' } }] }, 'repository-unavailable'],
+    [{ repositories: [{ ...repo, githubHost: 42 }] }, 'projects-unlisted'],
+    [{ repositories: [repo, { ...repo, githubOwner: 'other' }] }, 'projects-unlisted'],
+    [{ repositories: [{ ...repo, mainRepoPath: 'remote://host/work' }] }, 'repository-unavailable'],
+    [{ repositories: [repo], hydration_complete: false }, 'projects-unlisted'],
+    [{ projects: [repo] }, 'projects-unlisted'],
+    [{ type: 'error', message: 'access denied' }, 'projects-unlisted'],
+  ]) {
+    await withCopilot({ reply: (m) => m.type === 'list_repositories' ? [{ type: 'repository_list', request_id: m.request_id, ...list }] : null }, async ({ d, app }) => {
+      await assert.rejects(create(d, { project_id: 'example/orchard', add: true }), { code });
+      assert.deepEqual(app.received.map((m) => m.type), ['list_repositories']);
+    });
+  }
+});
+
+test('create stops after a refused, mismatched, ambiguous or unanswered registration without retrying or sending a kickoff', async () => {
+  const repo = { id: 'new', name: 'orchard', githubOwner: 'example', githubRepo: 'orchard', mainRepoPath: '/work/orchard' };
+  for (const [reply, after, code] of [
+    [{ type: 'repository_create_failed', message: 'access denied' }, [repo], 'registration-failed'],
+    [{ type: 'repository_requires_init' }, [], 'registration-failed'],
+    [{ type: 'repository_created', repository: { ...repo, githubOwner: 'other' } }, [repo], 'registration-unknown'],
+    [{ type: 'repository_created', repository: repo }, [{ ...repo, id: 'different' }], 'registration-unknown'],
+    [{ type: 'repository_created', repository: { ...repo, isPending: true } }, [repo], 'registration-unknown'],
+    [{ type: 'repository_created', repository: repo }, null, 'registration-unknown'],
+    [{ type: 'repository_created', repository: repo }, [repo, { ...repo, id: 'duplicate' }], 'ambiguous-project'],
+    [{ type: 'repository_created', request_id: 'unrelated', repository: repo }, [repo], 'registration-unknown'],
+  ]) {
+    let attempted = false;
+    await withCopilot({ reply(m) {
+      if (m.type === 'list_repositories') return [{ type: 'repository_list', request_id: m.request_id, repositories: attempted ? after : [] }];
+      if (m.type === 'create_repository_from_clone') {
+        attempted = true;
+        return [{ request_id: m.request_id, ...reply }];
+      }
+      return null;
+    } }, async ({ d, app }) => {
+      const exchange = d.exchange;
+      d.exchange = (frames, opts) => exchange(frames, { ...opts, waitMs: 500 });
+      await assert.rejects(create(d, { project_id: 'example/orchard', add: true, kickoff: { prompt: 'Go' } }), (e) => {
+        assert.equal(e.code, code);
+        if (reply.message) assert.match(e.message, /access denied/);
+        return true;
+      });
+      assert.deepEqual(app.received.filter((m) => m.type !== 'list_repositories').map((m) => m.type), ['create_repository_from_clone']);
+    });
+  }
+});
+
 test('answer answers a question the tracker heard, with the request id, and refuses one it did not hear', async () => {
   await withCopilot({ workspaces: sidebar() }, async ({ d, app, home }) => {
     histories(d, home);
