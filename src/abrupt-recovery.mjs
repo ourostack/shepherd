@@ -2469,18 +2469,23 @@ function readDeliveryJournal(file, key) {
   return entry;
 }
 
-function reserveDelivery(file, entry) {
+function reserveDelivery(file, entry, prepare) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   let fd;
   try { fd = fs.openSync(file, 'wx', 0o600); } catch (error) {
     if (error.code === 'EEXIST') return false;
     throw error;
   }
+  let retain = false;
   try {
+    if (!prepare()) return false;
+    retain = true;
     fs.writeFileSync(fd, `${JSON.stringify(entry, null, 2)}\n`);
     fs.fsyncSync(fd);
   } finally {
-    fs.closeSync(fd);
+    try { fs.closeSync(fd); } finally {
+      if (!retain) fs.unlinkSync(file);
+    }
   }
   return true;
 }
@@ -2881,27 +2886,28 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       });
     }
 
+    const exhaustedBudget = (currentBudget) => held(
+      'budget-exhausted',
+      `recovery budget exhausted (${currentBudget.attempts}/${maxAttempts} attempt(s) used for scope "${scopeKey}")`,
+      {
+        budget: currentBudget,
+        receipt,
+        receiptPath,
+        predecessor_id: effectiveSessionId,
+        successor_id: selectedWorker.id,
+        selectedWorker,
+        card: auth.card,
+        leaseToken: auth.leaseToken,
+        fromToken: auth.fromToken,
+        recoveryToken: auth.recoveryToken,
+        effects: effectsSummary,
+        destinationOutcomes,
+        ...(diagnostics ? { diagnostics } : {}),
+      },
+    );
+
     // Gate 8: Persisted bounded recovery budget.
-    if (attempts >= maxAttempts) {
-      return held(
-        'budget-exhausted',
-        `recovery budget exhausted (${attempts}/${maxAttempts} attempt(s) used for scope "${scopeKey}")`,
-        {
-          receipt,
-          receiptPath,
-          predecessor_id: effectiveSessionId,
-          successor_id: selectedWorker.id,
-          selectedWorker,
-          card: auth.card,
-          leaseToken: auth.leaseToken,
-          fromToken: auth.fromToken,
-          recoveryToken: auth.recoveryToken,
-          effects: effectsSummary,
-          destinationOutcomes,
-          ...(diagnostics ? { diagnostics } : {}),
-        },
-      );
-    }
+    if (attempts >= maxAttempts) return exhaustedBudget(budget);
 
     // Plan mode: strictly read-only (0 sends, 0 spawns, 0 file writes).
     if (!apply) {
@@ -2958,9 +2964,36 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       probe: deliveryProbe,
     };
     if (!journalFile) return held('delivery-state-unavailable', 'a persistent state directory is required before delivering a recovery continuation');
+    let dispatchState;
+    let dispatchScopeState;
+    let updatedBudget;
+    let budgetHold;
     try {
       // Exclusive creation covers other processes and scope aliases; a killed sender leaves an uncertain intent.
-      if (!reserveDelivery(journalFile, intent)) {
+      if (!reserveDelivery(journalFile, intent, () => {
+        // A prior refusal may have spent the budget while this caller verified its worker.
+        let text;
+        try { text = fs.readFileSync(abruptRecoveryStateFile(stateDir), 'utf8'); } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+        }
+        dispatchState = text === undefined ? { scopes: {} } : JSON.parse(text);
+        if (!isRecord(dispatchState?.scopes)) throw new Error('abrupt recovery state has no valid scopes');
+        const current = dispatchState.scopes[scopeKey];
+        if (current !== undefined && (!isRecord(current) || !Number.isInteger(current.attempts) || current.attempts < 0)) {
+          throw new Error(`invalid recovery attempt state for scope "${scopeKey}"`);
+        }
+        dispatchScopeState = current ?? { attempts: 0, records: [], deliveries: {} };
+        const freshAttempts = dispatchScopeState.attempts;
+        const freshBudget = { attempts: freshAttempts, maxAttempts, remaining: Math.max(0, maxAttempts - freshAttempts) };
+        if (freshAttempts >= maxAttempts) {
+          budgetHold = exhaustedBudget(freshBudget);
+          return false;
+        }
+        const nextAttempts = freshAttempts + 1;
+        updatedBudget = { attempts: nextAttempts, maxAttempts, remaining: Math.max(0, maxAttempts - nextAttempts) };
+        return true;
+      })) {
+        if (budgetHold) return budgetHold;
         return writeResult({
           ok: false, admitted: true, applied: false, decision: 'held', code: 'delivery-uncertain', deliveryState: 'unknown',
           why: `another recovery caller reserved the continuation to ${selectedWorker.id.slice(0, 8)}; inspect its history before retrying`,
@@ -2971,8 +3004,6 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     }
 
     let sent = { deliveryState: 'unknown' };
-    const nextAttempts = attempts + 1;
-    const updatedBudget = { attempts: nextAttempts, maxAttempts, remaining: Math.max(0, maxAttempts - nextAttempts) };
     const persistDelivery = (outcome, extraEntry = {}, extraRecord = {}) => {
       const deliveryEntry = {
         ...intent,
@@ -2981,7 +3012,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
         ...extraEntry,
       };
       if (outcome !== 'failed') writeFileAtomic(journalFile, `${JSON.stringify(deliveryEntry, null, 2)}\n`, 0o600);
-      const nextRecords = [...(Array.isArray(prevScopeState.records) ? prevScopeState.records : []), {
+      const nextRecords = [...(Array.isArray(dispatchScopeState.records) ? dispatchScopeState.records : []), {
         at: sentAt,
         predecessorId: effectiveSessionId,
         successorId: selectedWorker.id,
@@ -2996,14 +3027,15 @@ async function evaluateAndMaybeApply(d, opts, apply) {
         fromToken: auth.fromToken,
         ...extraRecord,
       }].slice(-25);
-      recoveryState.scopes[scopeKey] = {
-        attempts: nextAttempts,
+      dispatchState.scopes[scopeKey] = {
+        ...dispatchScopeState,
+        attempts: updatedBudget.attempts,
         maxAttempts,
         lastAttemptAt: sentAt,
-        deliveries: { ...prevDeliveries, [dKey]: deliveryEntry },
+        deliveries: { ...(isRecord(dispatchScopeState.deliveries) ? dispatchScopeState.deliveries : {}), [dKey]: deliveryEntry },
         records: nextRecords,
       };
-      writeAbruptRecoveryState(stateDir, recoveryState);
+      writeAbruptRecoveryState(stateDir, dispatchState);
       if (outcome === 'failed') fs.unlinkSync(journalFile);
     };
 
