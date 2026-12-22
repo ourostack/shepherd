@@ -1,5 +1,10 @@
-// A slot is reserved before dispatch. A completed send is not a free slot:
-// the runtime may still be loading and not yet visible to the next caller.
+// A cold load is admitted on the kernel's memory pressure level, not on a free-memory floor: macOS fills free memory with
+// file cache it returns on demand, so a floor on free or free+inactive held healthy sends on a Mac at pressure normal.
+// A session whose runtime is loaded starts nothing and skips admission entirely. Messages someone sends on purpose are
+// admitted on pressure alone. Starts (new sessions, workflows, restores, catch-up) and unattended duties that send in
+// bursts (stuck resume, resume, health watch, wakes) are also paced: one cold load a minute within the session limit,
+// because pressure lags a runtime that balloons over about 90 seconds and a burst can load many before it moves.
+// Reservations expire SETTLE after they are made; a session already reserved inside that window is already paid for.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,7 +16,7 @@ const GiB = 1024 ** 3;
 const SLOT = 4 * GiB;
 const SPACING = 60_000;
 const SETTLE = 120_000;
-// kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical. Warning or worse holds every cold start.
+// kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical. Warning or worse holds every cold load.
 const PRESSURE_HOLD = 2;
 const PROBE_MS = 3000;
 
@@ -77,12 +82,14 @@ export function hostCapacity(copilotHome) {
   return { total: os.totalmem(), free: pages?.free ?? null, inactive: pages?.inactive ?? null, pressure, ...usage, running };
 }
 
-const gib = (bytes) => (bytes / GiB).toFixed(1);
 const hold = (why) => ({ ok: false, held: true, reply: 'capacity', delivery_state: 'not_sent', error: `held before dispatch: ${why}` });
 const reserved = Symbol('admitted session');
 
 // Only the immediate continuation of the same operation inherits its slot, never another target.
 export const admitted = (d, id) => ({ ...d, [reserved]: id });
+
+// Unattended duties that send in bursts mark their deps paced: their cold loads are spaced and counted like starts.
+export const paced = (d) => (d.paced ? d : { ...d, paced: true });
 
 // CLI calls, the resident duties and restart callers can be different processes.
 // Keep the measurement and the reservation in one short transaction, never across a socket await.
@@ -102,7 +109,7 @@ export async function admitMessage(d, id, relay) {
   if (!host.capacity) return { ok: true };
   const cold = [];
   for (const target of ids) if (!await loadedRuntime(d, target)) cold.push(target);
-  return cold.length ? reserve(d, cold, {}) : { ok: true, warm: true };
+  return cold.length ? reserve(d, cold, { message: !d.paced }) : { ok: true, warm: true };
 }
 
 async function loadedRuntime(d, id) {
@@ -123,7 +130,7 @@ export function reserveRestore(d) {
   return reserve(d, ['restore:last-route'], { restoring: true });
 }
 
-function reserve(d, ids, { anonymous = false, restoring = false }) {
+function reserve(d, ids, { anonymous = false, restoring = false, message = false }) {
   const host = d.capacity ? d : admissionFor(d.home);
   if (!host.capacity) return { ok: true };
   const targets = [...new Set(ids.filter(x => x && x !== d[reserved]))];
@@ -136,27 +143,28 @@ function reserve(d, ids, { anonymous = false, restoring = false }) {
     const file = path.join(dir, 'session-starts.db');
     db = new DatabaseSync(file);
     db.exec('PRAGMA busy_timeout=1000; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS starts (id TEXT PRIMARY KEY, at INTEGER NOT NULL)');
-    const { total, free, inactive = 0, pressure = null, live, running: reported, webBytes } = host.capacity();
+    const now = d.now();
+    // Expire reservations in code on every call, held or not, so none outlives SETTLE.
+    db.prepare('DELETE FROM starts WHERE at <= ?').run(now - SETTLE);
+    const { total, pressure = null, live, running: reported, webBytes } = host.capacity();
     const running = restoring ? [] : reported;
     if (!Array.isArray(running) || !running.every(x => typeof x === 'string' && x)) return hold('active sessions unknown');
-    const cold = targets.filter(target => !running.includes(target));
-    if (!cold.length) return { ok: true };
-    if (![total, free, inactive, live, webBytes].every(x => Number.isSafeInteger(x) && x >= 0) || !total || free + inactive > total) return hold('host capacity unknown');
+    const starts = db.prepare('SELECT id, at FROM starts').all();
+    // A session reserved inside the window is loading or loaded already: it needs no second slot and is never held for it.
+    const cold = targets.filter(target => !running.includes(target) && !starts.some(s => s.id === target));
+    if (!cold.length) { db.exec('COMMIT'); return { ok: true }; }
     if (pressure !== null && !(Number.isInteger(pressure) && pressure >= 0)) return hold('memory pressure unknown');
     if (pressure >= PRESSURE_HOLD) return hold(`memory pressure ${pressure === PRESSURE_HOLD ? 'warning' : 'critical'}`);
-    const now = d.now();
-    const starts = db.prepare('SELECT id, at FROM starts WHERE at > ?').all(now - SETTLE);
-    if (starts.some(s => s.at > now - SPACING)) return hold('another session just started');
-    const pending = starts.filter(s => !running.includes(s.id)).length;
-    const occupied = Math.max(live, running.length) + pending;
-    const reserve = Math.min(12 * GiB, total / 4);
-    const limit = Math.max(0, Math.floor((total - reserve - webBytes) / SLOT));
-    if (occupied + cold.length > limit) return hold(`${occupied} live or starting, limit ${limit}`);
-    const floor = reserve + SLOT * (pending + cold.length);
-    if (free + inactive < floor) return hold(`not enough free memory for another session (free+inactive ${gib(free + inactive)} GiB, needs ${gib(floor)} GiB)`);
-    if (starts.some(s => cold.includes(s.id))) return hold('this session is still starting');
-    db.prepare('DELETE FROM starts WHERE at <= ?').run(now - SETTLE);
-    const insert = db.prepare('INSERT INTO starts VALUES (?, ?)');
+    if (!message) {
+      if (![total, live, webBytes].every(x => Number.isSafeInteger(x) && x >= 0) || !total) return hold('host capacity unknown');
+      if (starts.some(s => s.at > now - SPACING)) return hold('another session just started');
+      const pending = starts.filter(s => !running.includes(s.id)).length;
+      const occupied = Math.max(live, running.length) + pending;
+      const reserve = Math.min(12 * GiB, total / 4);
+      const limit = Math.max(0, Math.floor((total - reserve - webBytes) / SLOT));
+      if (occupied + cold.length > limit) return hold(`${occupied} live or starting, limit ${limit}`);
+    }
+    const insert = db.prepare('INSERT OR REPLACE INTO starts VALUES (?, ?)');
     for (const target of cold) insert.run(target, now);
     db.exec('COMMIT');
     return anonymous ? { ok: true, bind: session => bindStart(d, file, targets[0], session) } : { ok: true };

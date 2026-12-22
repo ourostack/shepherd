@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { continuedSince, deadWork, tookTurnSince } from './history.mjs';
 import { sendTo } from './socket.mjs';
+import { paced } from './admission.mjs';
 import { stateDir } from './sessions.mjs';
 
 // grace: the wait the caller takes after the app is back, before its snapshot. The rest are used by resume().
@@ -98,7 +99,7 @@ export async function resume(deps, { targets, startedAt, restartedAt, why = null
     }
     for (let tries = 1; tries <= tt.tries; tries++) {
       const at = deps.now();
-      const s = await sendTo(deps, tg.id, text, tt.delivery);
+      const s = await sendTo(paced(deps), tg.id, text, tt.delivery);
       log(`${short(tg.id)}: send ${tries}: ${s.ok ? s.reply : `refused (${s.error || s.reply})`}`);
       if (!s.ok) {
         if (s.held) return { ...rec, outcome: `NOT RESUMED (${s.error})` };
