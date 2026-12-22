@@ -2472,6 +2472,7 @@ function resolveScopeSettings(opts) {
 }
 
 const deliveryStateKey = (card, leaseToken, selectedWorkerId) => `${card}|${leaseToken}|${selectedWorkerId}`;
+const continuationProbe = (card, leaseToken, selectedWorkerId) => `shepherd-recovery:${card}:${leaseToken.slice(0, 12)}:${selectedWorkerId.slice(0, 8)}`;
 const deliveryJournal = (stateDir, key) => path.join(stateDir, 'recovery-deliveries', `${sha256Hex(key)}.json`);
 
 function continuationBudget(state, scopeKey, key, maxAttempts) {
@@ -2489,8 +2490,11 @@ function continuationBudget(state, scopeKey, key, maxAttempts) {
 }
 
 function validContinuationEntry(entry, key, allowFailed = false) {
-  if (!isRecord(entry) || deliveryStateKey(entry.card, entry.leaseToken, entry.selectedWorkerId) !== key
-    || !str(entry.probe) || !Number.isFinite(entry.sentAtMs)) return false;
+  if (!isRecord(entry) || typeof entry.card !== 'string' || typeof entry.leaseToken !== 'string'
+    || typeof entry.selectedWorkerId !== 'string'
+    || deliveryStateKey(entry.card, entry.leaseToken, entry.selectedWorkerId) !== key
+    || entry.probe !== continuationProbe(entry.card, entry.leaseToken, entry.selectedWorkerId)
+    || !Number.isFinite(entry.sentAtMs)) return false;
   return (entry.outcome === 'uncertain' && entry.deliveryState === 'unknown')
     || (entry.outcome === 'delivered' && entry.deliveryState === 'accepted')
     || (allowFailed && entry.outcome === 'failed' && entry.deliveryState === 'not_sent');
@@ -2995,7 +2999,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     const where = selectedRow.branch
       ? `branch ${selectedRow.branch}${selectedRow.projectRepo ? ` (${selectedRow.projectRepo})` : ''}`
       : (selectedMeta.branch ? `branch ${selectedMeta.branch}${selectedMeta.projectRepo ? ` (${selectedMeta.projectRepo})` : ''}` : null);
-    const deliveryProbe = `shepherd-recovery:${auth.card}:${auth.leaseToken.slice(0, 12)}:${selectedWorker.id.slice(0, 8)}`;
+    const deliveryProbe = continuationProbe(auth.card, auth.leaseToken, selectedWorker.id);
     const prompt = abruptRecoveryPrompt({
       predecessorId: effectiveSessionId,
       selectedWorkerId: selectedWorker.id,
@@ -3320,7 +3324,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
         ...current,
         attempts: nextAttempts,
         maxAttempts,
-        lastAttemptAt: attemptAt,
+        lastAttemptAt: Date.parse(current.lastAttemptAt) > nowMs ? current.lastAttemptAt : attemptAt,
         records: [...(Array.isArray(current.records) ? current.records : []), record].slice(-25),
       };
     });

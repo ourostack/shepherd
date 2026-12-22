@@ -1022,6 +1022,48 @@ test('an unreadable or damaged recovery delivery journal holds without sending',
   assert.equal(sends, 1);
 });
 
+test('another recovery probe cannot reconcile an uncertain cache or journal', async (t) => {
+  for (const source of ['cache', 'journal']) {
+    await t.test(source, async (t) => {
+      const { home, state, d, opts } = deliveryCase(t);
+      let sends = 0;
+      const deliver = async () => { sends++; return { deliveryState: 'unknown' }; };
+      const first = await applyAbruptRecovery(d, { ...opts, deliver });
+      assert.equal(first.code, 'delivery-uncertain', JSON.stringify(first));
+
+      const stateFile = abruptRecoveryStateFile(state);
+      const stored = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      const [key, entry] = Object.entries(stored.scopes.worker.deliveries)[0];
+      const crossedProbe = `shepherd-recovery:${CARD_2}:${entry.leaseToken.slice(0, 12)}:${entry.selectedWorkerId.slice(0, 8)}`;
+      assert.notEqual(crossedProbe, entry.probe);
+      const journal = path.join(state, 'recovery-deliveries', `${crypto.createHash('sha256').update(key).digest('hex')}.json`);
+      if (source === 'cache') {
+        stored.scopes.legacy = stored.scopes.worker;
+        delete stored.scopes.worker;
+        stored.scopes.legacy.deliveries[key] = { ...entry, probe: crossedProbe };
+        fs.writeFileSync(stateFile, JSON.stringify(stored));
+        fs.unlinkSync(journal);
+      } else {
+        fs.writeFileSync(journal, JSON.stringify({ ...entry, probe: crossedProbe }));
+      }
+      writeHistory(home, SESSION_C, [{
+        type: 'user.message',
+        data: { content: `A different continuation: ${crossedProbe}` },
+        at: entry.sentAtMs + 1000,
+      }]);
+
+      const beforeState = fs.readFileSync(stateFile, 'utf8');
+      const beforeJournal = source === 'journal' ? fs.readFileSync(journal, 'utf8') : null;
+      const retry = await applyAbruptRecovery(d, { ...opts, deliver });
+      assert.equal(retry.code, 'delivery-state-unavailable', JSON.stringify(retry));
+      assert.equal(sends, 1, 'crossed evidence must neither confirm delivery nor authorize replay');
+      assert.equal(fs.readFileSync(stateFile, 'utf8'), beforeState);
+      if (source === 'journal') assert.equal(fs.readFileSync(journal, 'utf8'), beforeJournal);
+      else assert.equal(fs.existsSync(journal), false, 'must not repair a journal from crossed evidence');
+    });
+  }
+});
+
 test('a recovery capacity hold leaves its delivery and attempt budget unreserved', async (t) => {
   const { state, d, opts } = deliveryCase(t);
   const total = 16 * 1024 ** 3;
@@ -1843,6 +1885,57 @@ test('verified local hostRelease without Desk authority refuses write-resumption
   assert.equal(promoAttempt.decision, 'held');
   assert.equal(promoAttempt.code, 'selected-worker-read-only');
   assert.equal(promoSends, 0);
+});
+
+test('read-only recovery preserves the later attempt timestamp on reversed completions', async (t) => {
+  for (const outcome of ['success', 'failure']) {
+    await t.test(`earlier ${outcome} completes last`, async (t) => {
+      const home = mkTmp(t, 'shepherd-candidate-order-');
+      const state = path.join(home, 'state');
+      const { file: checkpoint } = makeCompleteCheckpoint(home, SESSION_B);
+      writeHistory(home, SESSION_B, [{ type: 'assistant.turn_start', data: {}, at: NOW - 5000 }], NOW);
+      const d = { ...testDeps(home, { state, now: NOW }), hostname: () => LOCAL_HOST };
+      const opts = {
+        scope: { name: 'worker', armed: true, maxAttempts: 2, card: CARD_1, leaseToken: LEASE_SHA_1 },
+        sessionId: SESSION_B,
+        writer: { pid: 55100, processGroup: 55100, processStartedAt: new Date(NOW - 60_000).toISOString(), host: LOCAL_HOST, exitSignal: 'SIGKILL' },
+        checkpoint,
+        effects: [],
+        listProcesses: async () => [],
+        openBy: async () => [],
+        listed: [],
+        authorityMode: 'read-only-candidate',
+      };
+      let release, entered;
+      const pending = new Promise((resolve) => { release = resolve; });
+      const creating = new Promise((resolve) => { entered = resolve; });
+      const older = applyAbruptRecovery(d, {
+        ...opts,
+        now: NOW,
+        createSession: async () => { entered(); return pending; },
+      });
+      let completed;
+      try {
+        await Promise.race([creating, older.then((result) => assert.fail(`earlier creation did not start: ${JSON.stringify(result)}`))]);
+        const newer = await applyAbruptRecovery(d, {
+          ...opts,
+          now: NOW + 1000,
+          createSession: async () => ({ ok: true, session_id: SESSION_D }),
+        });
+        assert.equal(newer.code, 'recovered', JSON.stringify(newer));
+      } finally {
+        release(outcome === 'success'
+          ? { ok: true, session_id: SESSION_C }
+          : { ok: false, error: 'creation refused' });
+        completed = await older;
+      }
+      assert.equal(completed.code, outcome === 'success' ? 'recovered' : 'spawn-failed', JSON.stringify(completed));
+      const current = readAbruptRecoveryState(state).scopes.worker;
+      assert.equal(current.attempts, 2);
+      assert.equal(current.lastAttemptAt, new Date(NOW + 1000).toISOString());
+      assert.equal(current.records.length, 2);
+    });
+  }
 });
 
 // ---------------------------------------------------------------------------
