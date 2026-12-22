@@ -1,5 +1,6 @@
 // The agent verbs of `shepherd`: their arguments (flags, or one JSON object on stdin), and one run per verb through the real CLI
 // against the pretend app, checking that --json prints one JSON result.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';

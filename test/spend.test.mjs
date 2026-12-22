@@ -1,4 +1,5 @@
 // `shepherd spend`: the model each lane ran on, from fixture histories and a fake sidebar.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

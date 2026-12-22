@@ -1,5 +1,6 @@
 // Repository trust, against a real SQLite file shaped like the app's tables: untrusted local repository projects get the three
 // rows, trusted and remote ones are left alone, and a second run changes nothing.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';

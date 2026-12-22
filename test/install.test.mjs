@@ -1,5 +1,6 @@
 // shepherd install: the launch agent's plist runs a valid `shepherd watch --every 60 --quiet`, and a dry run writes nothing. launchctl
 // is a fake here; nothing is loaded and no real ~/Library is touched (HOME is a temp folder).
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
