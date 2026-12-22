@@ -27,7 +27,7 @@ const lane = (id, sessionId, over = {}) => ({
 
 // The CLI as a child process (async, so the in-process app can answer it), with HOME in the test's folder for its state.
 const ACTIONS = ['send', 'create', 'answer', 'plan', 'archive', 'automation', 'run-workflow'];
-function cli(args, { home, stdin = null, why = true, env = {}, started } = {}) {
+function cli(args, { home, stdin = null, why = true, env = {}, started }) {
   const argv = why && ACTIONS.includes(args[0]) ? [...args, '--why', 'a test asked for it'] : args;
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [bin, ...argv], { env: { ...process.env, HOME: home, ...env } });
@@ -293,11 +293,17 @@ test('a fresh CLI can finish a late empty worktree by key, even with two concurr
   } });
 });
 
-test('a stopped create resumes after session creation, but never replays a kickoff with a lost acknowledgement', async () => {
+test('a stopped create resumes before or after session confirmation but never replays an unacknowledged kickoff', async () => {
   let caller;
-  let stopAt = 'rename_session';
+  let stopAt = 'create_session';
+  const workspaces = [];
   await withApp(async ({ appHome, home, app }) => {
     const run = () => cli(['create', '--project', 'proj-1', '--name', 'Review', '--prompt', 'A private brief', '--idempotency-key', 'review/2', '--json', '--copilot-home', appHome], { home, started: (child) => { caller = child; } });
+    assert.equal((await run()).signal, 'SIGTERM');
+    const pending = app.received.at(-1);
+    assert.equal(pending.type, 'create_session');
+    workspaces.push(lane(pending.workspace_id, WORKSPACE_SESSION));
+    stopAt = 'rename_session';
     assert.equal((await run()).signal, 'SIGTERM');
     stopAt = 'send_message';
     assert.equal((await run()).signal, 'SIGTERM');
@@ -315,6 +321,7 @@ test('a stopped create resumes after session creation, but never replays a kicko
       if (file.isFile()) assert.doesNotMatch(fs.readFileSync(path.join(file.parentPath, file.name), 'utf8'), /A private brief|review\/2/);
     }
   }, { reply(m) {
+    if (m.type === 'list_workspaces') return [{ type: 'workspace_list', workspaces }];
     if (m.type === stopAt) {
       caller.kill('SIGTERM');
       return [];
