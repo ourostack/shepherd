@@ -1,5 +1,6 @@
 // The agent operations over the app's socket: reading sessions, sending, creating, answering, archiving, automations and
 // workflows. Ported from the rules the app-sessions tools kept, against a pretend app (test/fake-app.mjs, test/fake-copilot.mjs).
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

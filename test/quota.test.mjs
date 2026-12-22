@@ -1,4 +1,5 @@
 // The quota balancer keeps every Copilot app session on an account with premium requests left.
+import './setup.mjs';
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

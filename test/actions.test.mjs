@@ -1,4 +1,5 @@
 // The vendored ouro-actions generator is the core release it names, and the generated projections are current.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

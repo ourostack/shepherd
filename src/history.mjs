@@ -158,6 +158,18 @@ export function loopDetails(lines) {
   return last ? { working: true, why: `mid-turn (last ${last})` } : { working: false, why: 'no agent activity' };
 }
 
+// Did the last message to the session get no answer at all? An app that quits just after a message lands closes the turn it
+// opened, so the turn looks finished although nothing was said in it.
+export function unanswered(lines) {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const e = lines[i] ? parse(lines[i]) : null;
+    if (!e || e.agentId !== undefined) continue;
+    if (e.type === 'user.message') return true;
+    if (e.type === 'assistant.message' || e.type === 'session.task_complete' || (e.type === 'abort' && (!e.data?.reason || e.data.reason === 'user_initiated'))) return false;
+  }
+  return false;
+}
+
 // The background work a session had running when its history stops: sub-agents started and not completed, and async shell
 // jobs started and not completed or stopped, counting only since its last start or resume (what an earlier run left is long
 // dead). Each is { name, what } so a resume message can name it.

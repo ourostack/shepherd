@@ -1,5 +1,6 @@
 // Retirement: a handed-off session is archived once its successor has taken a turn; an idle orphan after a day. Plus the plan
 // that changes nothing.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

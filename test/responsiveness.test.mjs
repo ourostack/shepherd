@@ -1,4 +1,5 @@
 // The responsiveness bar: readings are numbers only, judged at p95 against the targets.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

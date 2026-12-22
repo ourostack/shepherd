@@ -1,6 +1,7 @@
 // Wake runners, against fakes: the command's output is parsed, each wake goes to its session once the last one there has
 // landed, replaces takes back the queued ones, and the state and config are read and written. No app and no real command
 // is touched beyond a node one-liner.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
