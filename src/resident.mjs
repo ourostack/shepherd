@@ -6,7 +6,7 @@ import { deps } from './sessions.mjs';
 import { healthDeps, pass } from './health-watch.mjs';
 import { config as quotaConfig, listen as listenQuota, tick as quotaTick } from './quota.mjs';
 import { sidebarConfig, tidy as sidebarTidy } from './sidebar.mjs';
-import { actionLine, retireConfig, retireDeps, watchRetire } from './retire.mjs';
+import { actionLine, retireDeps, watchRetire } from './retire.mjs';
 import { rows as sessionRows } from './rows.mjs';
 import { runDueWakes, wakesConfig } from './wakes.mjs';
 import { resumeStuck, stuckResumeConfig } from './stuck-resume.mjs';
@@ -42,8 +42,8 @@ export async function runResident({ everyMs, duties, now = () => Date.now(), sle
 }
 
 // The duties of one pass, in order. The responsiveness reading goes second, so a slow pass shows in its own numbers. The prompt tracker's connection starts on the first pass. The balancer's listener starts on the first pass that finds the balancer enabled. The
-// sidebar tidy runs at most every everyMinutes (sidebar.json), and only when that config is enabled. The retire duty (hand-off
-// retirement, then the size watch) does nothing until its config file says "enabled": true. The wake runners and the stuck
+// sidebar tidy runs at most every everyMinutes (sidebar.json), and only when that config is enabled. The size watch asks
+// oversized sessions to hand off and hands off the ones nobody can ask. The wake runners and the stuck
 // resume are off until wakes.json and stuck-resume.json say so; a runner's own cadence is checked on each pass.
 export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = () => {}, makeDeps = deps, listen = listenQuota } = {}) {
   const health = healthDeps({ copilotHome });
@@ -113,14 +113,13 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
       },
     },
     {
-      name: 'retire',
+      name: 'size watch',
       run: async () => {
-        const cfg = retireConfig();
-        if (!cfg.enabled && !cfg.sizeWatch) return;
-        const r = await watchRetire(retireDeps({ copilotHome }), { apply: true, idleLanded: cfg.idleLanded, retire: cfg.enabled, sizeWatch: cfg.sizeWatch, autoHandoff: cfg.autoHandoff });
-        for (const err of r.errors) log(`shepherd: retire: ${err}`);
-        for (const s of r.unload?.stop ?? []) if (s.done && !quiet) say(`retire: stopped the idle runtime ${s.pid} (${s.sessions} session(s), ${s.footprintMb ?? s.rssMb} MB) under memory pressure; a message to a session loads it again`);
-        for (const e of [...r.retire, ...r.size]) if (e.done && e.what !== 'flag' && !quiet) say(`retire: ${actionLine(e)}`);
+        const d = retireDeps({ copilotHome });
+        if (!await appReady(d)) return;
+        const r = await watchRetire(d, { apply: true, autoHandoff: true });
+        for (const err of r.errors) log(`shepherd: size watch: ${err}`);
+        for (const e of r.size) if (e.done && e.what !== 'flag' && !quiet) say(`size watch: ${actionLine(e)}`);
       },
     },
     {

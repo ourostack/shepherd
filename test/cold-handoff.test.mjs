@@ -1,10 +1,10 @@
-// Cold hand-off, proactive soft rotation, decoupled sizeWatch config, and automatic oversize hand-off during resume().
+// Cold hand-off, proactive soft rotation, the size watch on its own, and automatic oversize hand-off during resume().
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { MAX_HISTORY_BYTES, SOFT_ROTATE_BYTES, coldHandoff, coldHandoffPrompt, latestCheckpoint, nextSessionName, noticeOversizedSessions, pickTargets, resume, retireConfig, tailSummary, watchRetire } from '../src/index.mjs';
+import { MAX_HISTORY_BYTES, SOFT_ROTATE_BYTES, coldHandoff, coldHandoffPrompt, latestCheckpoint, nextSessionName, noticeOversizedSessions, pickTargets, resume, tailSummary, watchRetire } from '../src/index.mjs';
 import { readLineage, readSuccessions } from '../src/handoff.mjs';
 import { readOversize } from '../src/size-watch.mjs';
 import { archiveRow, drainTargets, statePath, writeJson } from '../src/store.mjs';
@@ -202,24 +202,17 @@ test('size-watch proactively nudges running sessions past 300 MB once, and autoH
   fs.rmSync(home, { recursive: true, force: true });
 });
 
-test('retireConfig decouples sizeWatch and autoHandoff from enabled, and watchRetire respects retire=false', async () => {
-  const home = tmp('retire-cfg-');
-  const cfgFile = path.join(home, 'retire.json');
-  fs.writeFileSync(cfgFile, JSON.stringify({ enabled: false, idleLanded: false, sizeWatch: true, autoHandoff: true }));
-  assert.deepEqual(retireConfig(cfgFile), { enabled: false, idleLanded: false, sizeWatch: true, autoHandoff: true });
-
-  fs.writeFileSync(cfgFile, JSON.stringify({ enabled: true, idleLanded: false }));
-  assert.deepEqual(retireConfig(cfgFile), { enabled: true, idleLanded: false, sizeWatch: true, autoHandoff: false });
-
+test('watchRetire without retire runs the size watch alone', async () => {
+  const home = tmp('retire-size-only-');
   sparseHistory(home, SOFT, SOFT_ROTATE_BYTES + 10 * MB);
   const sent = [];
   const d = {
     ...testDeps(home, { app: fakeApp({ workspaces: [{ id: 'w-soft', name: 'Soft', session: { sessionId: SOFT, isRunning: true } }] }) }),
     send: async (id, text) => { sent.push({ id, text }); return { ok: true }; },
   };
-  const r = await watchRetire(d, { apply: true, retire: false, sizeWatch: true, autoHandoff: true });
+  const r = await watchRetire(d, { apply: true, autoHandoff: true });
   assert.deepEqual(r.retire, []);
-  assert.equal(r.unload, null);
+  assert.deepEqual(Object.keys(r).sort(), ['errors', 'retire', 'size']);
   assert.ok(r.size.some((a) => a.what === 'soft-ask' && a.id === SOFT && a.done === true));
   fs.rmSync(home, { recursive: true, force: true });
 });

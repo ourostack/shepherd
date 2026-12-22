@@ -12,39 +12,6 @@ import path from 'node:path';
 import { appReady } from './socket.mjs';
 
 export const TARGETS = { appMs: 2000, gitMs: 1000, pressure: 4, swapInsPerSec: 1000 };
-// When the Mac is short of memory right now, as the duties that shed load judge it (swap fullness is not a signal):
-// the pressure level is warning or critical, pages are swapped in at the bar's rate, or they are swapped in steadily
-// while the load is high.
-export const STRESS = { pressure: 2, swapInsPerSec: TARGETS.swapInsPerSec, busySwapIns: 200, loadPerCore: 1.5 };
-export function memoryStress({ pressure = null, swapInsPerSec = null, load1 = null, cores = 1 } = {}, t = STRESS) {
-  const p = Number.isFinite(pressure) ? pressure : null;
-  const sw = Number.isFinite(swapInsPerSec) ? swapInsPerSec : null;
-  const l1 = Number.isFinite(load1) ? load1 : null;
-  const c = Number.isFinite(cores) && cores > 0 ? cores : 1;
-  const why = [];
-  if (p !== null && p >= t.pressure) why.push(`memory pressure ${p === 2 ? 'warning' : 'critical'}`);
-  if (sw !== null && sw >= t.swapInsPerSec) why.push(`${sw} pages a second swapped in`);
-  else if (sw !== null && sw >= t.busySwapIns && l1 !== null && l1 / c >= t.loadPerCore) why.push(`${sw} pages a second swapped in under load ${l1} on ${c} cores`);
-  return { pressure: p, swapInsPerSec: sw, load1: l1, cores: c, stressed: why.length > 0, why: why.join(', ') };
-}
-
-// One live reading for the duties: the pressure level, the swap-in rate over `windowMs`, and the load. A probe that fails leaves its number unknown.
-export async function readStress(probes, windowMs = 2000, wait = (ms) => new Promise((r) => setTimeout(r, ms))) {
-  const rawPressure = await probes.pressure().catch(() => null);
-  const pressure = Number.isFinite(rawPressure) ? rawPressure : null;
-  const rawFirst = await probes.swapIns().catch(() => null);
-  const first = Number.isFinite(rawFirst) ? rawFirst : null;
-  let swapInsPerSec = null;
-  if (first !== null) {
-    await wait(windowMs);
-    const rawSecond = await probes.swapIns().catch(() => null);
-    const second = Number.isFinite(rawSecond) ? rawSecond : null;
-    if (second !== null && second >= first) swapInsPerSec = Math.round((second - first) / (windowMs / 1000));
-  }
-  const [load1] = probes.loadavg();
-  return memoryStress({ pressure, swapInsPerSec, load1: Number.isFinite(load1) ? Math.round(load1 * 10) / 10 : null, cores: probes.cores() });
-}
-
 export const KEEP_MS = 24 * 3600000;
 export const WORKTREES = 3;
 export const FILE = 'responsiveness.jsonl';

@@ -311,7 +311,7 @@ export interface RetireAction {
   what: 'archive' | 'hold' | 'land' | 'flag' | 'ask' | 'soft-ask' | 'handoff' | 'owner';
   id: string;
   name?: string;
-  reason?: 'handed-off' | 'finished' | 'idle-landed' | 'oversize-idle' | 'oversize-handoff' | 'memory-pressure' | 'drain-target' | 'unlanded' | 'landing' | 'archive-refused' | 'automation' | 'stopped' | 'successor-stopped';
+  reason?: 'handed-off' | 'finished' | 'oversize-handoff' | 'drain-target' | 'unlanded' | 'landing' | 'automation' | 'stopped' | 'successor-stopped';
   done: boolean;
   why: string;
   to?: string[];
@@ -329,20 +329,17 @@ export function rowIds(row: Pick<AppSessionRow, 'id' | 'workspaceId' | 'projectS
 export function rowMatchesId(row: Pick<AppSessionRow, 'id' | 'workspaceId' | 'projectSessionId' | 'aliases'>, value: string, opts?: { prefixMin?: number; exactOnly?: boolean }): boolean;
 export function rowsWithArchivedMeta(deps: Deps, now?: number): Promise<{ live: AppSessionRow[]; archived: Array<Pick<AppSessionRow, 'id' | 'name' | 'kind' | 'workspaceId' | 'projectSessionId' | 'aliases'> & { archived: true }> }>;
 export function lookupSessionIds(deps: Deps, value: string, opts?: { prefixMin?: number; exactOnly?: boolean }): Promise<Array<{ sessionId: string; projectSessionId: string | null; aliasId?: string | null; name: string | null; archived: boolean; matchedBy: 'project-session' | 'alias' | 'session'; exact: boolean }>>;
-/** The retire config from retire.json (SHEPHERD_RETIRE_CONFIG overrides the path). No file: { enabled: false }. */
-export function retireConfig(file?: string): { enabled: boolean; idleLanded: boolean; sizeWatch: boolean; autoHandoff: boolean };
-export function retireFile(env?: Record<string, string | undefined>, home?: string): string;
 export function retireSupersessionsFile(deps: Pick<Deps, 'state'>): string;
 export function readAutomationSupersessions(deps: Pick<Deps, 'state'>): Record<string, AutomationSupersession>;
 export function supersedeAutomation(deps: Pick<Deps, 'state'> & Partial<Pick<Deps, 'now'>>, opts: { predecessor: string; successor: string; why: string }): AutomationSupersession & { at: string };
 export function clearAutomationSupersession(deps: Pick<Deps, 'state'>, predecessor: string): { predecessor: string; cleared: boolean };
 export function retireDeps(opts?: { copilotHome?: string; base?: Deps }): Deps & { tell(text: string): Promise<{ ok: boolean; error: string | null }> };
 /** Hand-off and orphan retirement over the sidebar's sessions. apply false decides and changes nothing. */
-export function retireSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean; idleLanded?: boolean; stress?: unknown; superseded?: AutomationSupersession[] | Record<string, AutomationSupersession> | null }): Promise<RetireAction[]>;
-/** One pass of retirement then the size watch. apply false is a plan. */
-export function watchRetire(deps: Deps, opts?: { apply?: boolean; idleLanded?: boolean | 'plan' }): Promise<RetireResult>;
+export function retireSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean; superseded?: AutomationSupersession[] | Record<string, AutomationSupersession> | null }): Promise<RetireAction[]>;
+/** One pass of the size watch and, with retire, hand-off and orphan retirement. apply false is a plan. */
+export function watchRetire(deps: Deps, opts?: { apply?: boolean; retire?: boolean; autoHandoff?: boolean }): Promise<RetireResult>;
 /** Flags over-limit histories, asks for hand-offs, and archives idle giants. */
-export function noticeOversizedSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean }): Promise<{ nudged: number; archived: number; actions: RetireAction[] }>;
+export function noticeOversizedSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean; autoHandoff?: boolean }): Promise<{ nudged: number; archived: number; handedOff: number; actions: RetireAction[] }>;
 export function whereItLeftOff(row: { id: string; branch?: string | null; projectRepo?: string | null }, deps: Deps): string;
 
 export type WakeFallback = string | { session?: string; role?: string };
@@ -523,21 +520,17 @@ export function spend(deps: Deps, opts?: { days?: number; now?: number }): Promi
 export function renderSpend(report: Record<string, any>): string;
 export function tierOf(model: string): 'cheap' | 'expensive' | 'other';
 
-export const PLACE_LIMITS: { staleIntervals: number; defaultIntervalSec: number; admitFreshSec: number; pressureLevel: number; swapoutPerS: number; load5PerCore: number; blockMinutes: number; minDiskGb: number };
-export type LaptopReadinessStatus = 'ready' | 'unavailable' | 'unknown';
-export interface LaptopAdmission { at: string; ageMin: number; hold: boolean; why: string[]; pressure: number | null; swapoutPerSec: number | null; swapInsPerSec?: number; load1: number | null; load5: number | null; cores: number | null; busy?: number; source?: string }
-export interface LaptopState { ready: boolean; status: LaptopReadinessStatus; why: string; ageMin?: number; admission?: LaptopAdmission }
-export interface MiniState { pressure: number | null; swapInsPerSec: number | null; load1: number | null; cores: number; loaded: boolean; why: string }
+export const PLACE_LIMITS: { staleIntervals: number; defaultIntervalSec: number; blockMinutes: number };
+/** Whether the laptop answers, from its heartbeat alone. */
+export interface LaptopState { alive: boolean; why: string; ageMin?: number }
 export interface CloudState { blocked: boolean; until?: number; minutesLeft?: number }
-export interface PlaceResult { place: 'cloud' | 'mini' | 'laptop'; why: string; repo: string | null; local: boolean; miniOnly: boolean; mini: MiniState; laptop: LaptopState; cloud: CloudState; start?: { route: string; hub: string | null; command: string } }
-export function miniState(reading?: { pressure?: number | null; swapInsPerSec?: number | null; load1?: number | null; cores?: number }): MiniState;
-export function laptopState(beat: Record<string, any> | null | undefined, now: number, opts?: { admit?: Record<string, any> | null; admitFreshSec?: number }): LaptopState;
-export function laptopAdmit(deps: Pick<Deps, 'state'> & Partial<Pick<Deps, 'now'>>): Promise<Record<string, any> | null>;
-export function decidePlace(input: { local?: boolean; miniOnly?: boolean; mini: MiniState; laptop: LaptopState; cloud: CloudState }): { place: 'cloud' | 'mini' | 'laptop'; why: string };
+export interface PlaceResult { place: 'cloud' | 'mini'; why: string; fallback?: 'laptop'; repo: string | null; local: boolean; miniOnly: boolean; laptop: LaptopState; cloud: CloudState; start?: { route: string; hub: string | null; command: string } }
+export function laptopState(beat: Record<string, any> | null | undefined, now: number): LaptopState;
+export function decidePlace(input: { local?: boolean; miniOnly?: boolean; laptop?: LaptopState; cloud: CloudState }): { place: 'cloud' | 'mini'; why: string; fallback?: 'laptop' };
 export function cloudBlocks(deps: Pick<Deps, 'state' | 'now'>, now?: number): { until: number; repo: string | null }[];
 export function blockCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null; minutes?: number }): { until: number; repo: string | null };
 export function clearCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null }): { until: number; repo: string | null }[];
-export function place(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null; local?: boolean; miniOnly?: boolean }, probes?: { stress: () => Promise<Record<string, any>>; laptop: () => Promise<Record<string, any> | null>; laptopAdmit?: () => Promise<Record<string, any> | null> }): Promise<PlaceResult>;
+export function place(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null; local?: boolean; miniOnly?: boolean }, probes?: { laptop: () => Promise<Record<string, any> | null> }): Promise<PlaceResult>;
 export function placeReport(deps: Pick<Deps, 'sql' | 'historyPath' | 'state' | 'now'>, opts?: { days?: number }): Promise<Record<string, any>>;
 
 export type HostReleaseState = 'released' | 'incomplete' | 'unknown';
