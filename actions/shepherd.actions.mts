@@ -69,10 +69,10 @@ export const openSession = defineAction({
 
 export const sendMessage = defineAction({
   id: "send",
-  consent: "consequential",
+  consent: "write",
   label: "Message a session",
   description: "Send a message directly to a session.",
-  agent: "Send a message to a session, optionally waiting for its answer. Timeout never resends. A person says yes first.",
+  agent: "Send a message to a session, optionally waiting for its answer. Timeout never resends.",
   input: {
     id: session,
     message: field.string({ label: "Message", description: "The text to send." }),
@@ -87,10 +87,10 @@ export const sendMessage = defineAction({
 
 export const createSession = defineAction({
   id: "create",
-  consent: "consequential",
+  consent: "write",
   label: "Create a session",
   description: "Make a session on a project (or a chat), optionally with a first prompt.",
-  agent: "Create a session in the app, which its owner will see. A person says yes first.",
+  agent: "Create a session in the app, with an optional first prompt.",
   input: {
     project: field.string({ label: "Project", description: "The project, by id or name.", optional: true }),
     name: field.string({ label: "Name", description: "The title.", optional: true }),
@@ -102,10 +102,10 @@ export const createSession = defineAction({
 
 export const answerQuestion = defineAction({
   id: "answer_question",
-  consent: "consequential",
+  consent: "write",
   label: "Answer a session's question",
   description: "Answer a question the watch heard the session ask.",
-  agent: "Answer a question a session asked, as the session's owner would. A person says yes first.",
+  agent: "Send an answer to a waiting session's question.",
   input: {
     id: session,
     answer: field.string({ label: "Answer", description: "The answer." }),
@@ -116,10 +116,10 @@ export const answerQuestion = defineAction({
 
 export const decidePlan = defineAction({
   id: "plan",
-  consent: "consequential",
+  consent: "write",
   label: "Approve or reject a plan",
   description: "Approve or reject a plan the watch heard a session offer.",
-  agent: "Approve or reject a plan a session offered. A person says yes first.",
+  agent: "Approve or reject a plan a session offered.",
   input: {
     id: session,
     approved: field.boolean({ label: "Approved", description: "True to approve, false to reject." }),
@@ -146,10 +146,11 @@ export const archiveSession = defineAction({
 
 export const automationAction = defineAction({
   id: "automation",
-  consent: "consequential",
+  consent: "write",
+  destructive: true,
   label: "Read or change a session's automation",
   description: "A session's automations (with no fields), replace one, or clear it.",
-  agent: "Read, replace or clear a session's automation, which sends messages on a schedule. A person says yes first.",
+  agent: "Read, replace or clear a session's automation, which sends messages on a schedule.",
   input: {
     id: session,
     clear: field.boolean({ label: "Clear", description: "Remove the session's automation.", optional: true }),
@@ -161,10 +162,10 @@ export const automationAction = defineAction({
 
 export const runWorkflow = defineAction({
   id: "run_workflow",
-  consent: "consequential",
+  consent: "write",
   label: "Run a workflow",
   description: "Run one workflow now.",
-  agent: "Run one of the app's workflows now. A person says yes first.",
+  agent: "Run one of the app's workflows now.",
   input: { id: field.string({ label: "Workflow", description: "The workflow's id, from workflows.", arg: true }) },
   output: { ok },
   cli: "run-workflow",

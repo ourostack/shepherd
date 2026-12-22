@@ -117,7 +117,7 @@
     {
       "name": "send",
       "title": "Message a session",
-      "description": "Send a message to a session, optionally waiting for its answer. Timeout never resends. A person says yes first.",
+      "description": "Send a message to a session, optionally waiting for its answer. Timeout never resends.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -158,16 +158,13 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "consequentialHint": true
-      },
-      "_meta": {
-        "ouro.bot/confirm": "Send a message directly to a session."
+        "consequentialHint": false
       }
     },
     {
       "name": "create",
       "title": "Create a session",
-      "description": "Create a session in the app, which its owner will see. A person says yes first.",
+      "description": "Create a session in the app, with an optional first prompt.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -189,16 +186,13 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "consequentialHint": true
-      },
-      "_meta": {
-        "ouro.bot/confirm": "Make a session on a project (or a chat), optionally with a first prompt."
+        "consequentialHint": false
       }
     },
     {
       "name": "answer_question",
       "title": "Answer a session's question",
-      "description": "Answer a question a session asked, as the session's owner would. A person says yes first.",
+      "description": "Send an answer to a waiting session's question.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -219,16 +213,13 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "consequentialHint": true
-      },
-      "_meta": {
-        "ouro.bot/confirm": "Answer a question the watch heard the session ask."
+        "consequentialHint": false
       }
     },
     {
       "name": "plan",
       "title": "Approve or reject a plan",
-      "description": "Approve or reject a plan a session offered. A person says yes first.",
+      "description": "Approve or reject a plan a session offered.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -253,10 +244,7 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "consequentialHint": true
-      },
-      "_meta": {
-        "ouro.bot/confirm": "Approve or reject a plan the watch heard a session offer."
+        "consequentialHint": false
       }
     },
     {
@@ -288,7 +276,7 @@
     {
       "name": "automation",
       "title": "Read or change a session's automation",
-      "description": "Read, replace or clear a session's automation, which sends messages on a schedule. A person says yes first.",
+      "description": "Read, replace or clear a session's automation, which sends messages on a schedule.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -312,16 +300,13 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "consequentialHint": true
-      },
-      "_meta": {
-        "ouro.bot/confirm": "A session's automations (with no fields), replace one, or clear it."
+        "consequentialHint": false
       }
     },
     {
       "name": "run_workflow",
       "title": "Run a workflow",
-      "description": "Run one of the app's workflows now. A person says yes first.",
+      "description": "Run one of the app's workflows now.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -337,10 +322,7 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "consequentialHint": true
-      },
-      "_meta": {
-        "ouro.bot/confirm": "Run one workflow now."
+        "consequentialHint": false
       }
     }
   ],
