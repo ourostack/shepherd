@@ -208,7 +208,7 @@ async function sidebarItems(d) {
   return { workspaces: arr(workspaces.workspaces), chats: arr(chats.sessions) };
 }
 
-export function workspaceMeta(workspace) {
+function workspaceMeta(workspace) {
   const session = isRecord(workspace.session) ? workspace.session : {};
   const id = str(session.copilotSessionId) ?? str(session.sessionId) ?? str(workspace.activeSessionId) ?? str(workspace.sessionId);
   if (!id || !SESSION_ID.test(id)) return null;

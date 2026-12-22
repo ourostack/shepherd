@@ -3,6 +3,7 @@
 import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -421,6 +422,61 @@ test('create reports an unknown outcome before the late reply; retry finishes on
   });
 });
 
+test('late recovery refuses conflicting or shared session IDs but accepts explicit project IDs and aliases', async () => {
+  const workspaces = [];
+  await withCopilot({ projects: [{ id: 'p1' }], workspaces, reply(m) {
+    if (m.type === 'create_session') return [{ type: 'socket_error' }];
+  } }, async ({ d, app }) => {
+    const args = { project_id: 'p1', name: 'Review', kickoff: { prompt: 'Go' }, idempotency_key: 'owner' };
+    const first = await create(d, args);
+    const target = { id: first.workspace_id, session: { copilotSessionId: WORKSPACE_SESSION } };
+    for (const rows of [
+      [target, lane('other', WORKSPACE_SESSION)],
+      [target, lane('other', IDLE, { sessionAliases: [WORKSPACE_SESSION] })],
+      [{ ...target, activeSessionId: IDLE }],
+      [{ ...target, activeSessionId: IDLE, sessionIds: [WORKSPACE_SESSION, IDLE] }],
+      [{ ...target, session: { ...target.session, sessionId: IDLE } }],
+      [{ ...target, session: { id: 'existing', isRunning: true }, sessionId: WORKSPACE_SESSION }],
+      [{ ...target, session: null, sessionId: WORKSPACE_SESSION }],
+    ]) {
+      workspaces.splice(0, workspaces.length, ...rows);
+      assert.equal((await create(d, args)).created, 'unknown');
+    }
+    assert.ok(!app.received.some((m) => ['rename_session', 'set_session_mode', 'send_message'].includes(m.type)));
+    workspaces.splice(0, workspaces.length, {
+      ...target, projectSessionId: 'project-session', sessionAliases: ['former'],
+      session: { ...target.session, id: 'project-session', sessionId: 'project-session' }, activeSessionId: 'former',
+    });
+    const recovered = await create(d, args);
+    assert.equal(recovered.delivery_state, 'accepted', recovered.error);
+    assert.deepEqual(app.received.filter((m) => m.session_id).map((m) => [m.type, m.session_id]), [
+      ['rename_session', WORKSPACE_SESSION], ['set_session_mode', WORKSPACE_SESSION], ['send_message', WORKSPACE_SESSION],
+    ]);
+    assert.equal(app.received.filter((m) => m.type === 'create_session').length, 1);
+  });
+});
+
+test('a legacy short generated branch cannot by itself authorize recovery or a replacement create', async () => {
+  const workspaces = [];
+  await withCopilot({ projects: [{ id: 'p1' }], workspaces, reply(m) {
+    if (m.type === 'create_worktree_workspace') return [{ type: 'socket_error' }];
+  } }, async ({ d, app, state }) => {
+    const args = { project_id: 'p1', idempotency_key: 'legacy', kickoff: { prompt: 'Go' } };
+    const first = await create(d, args);
+    const dir = path.join(state, 'create-receipts');
+    const file = path.join(dir, fs.readdirSync(dir)[0], 'request.json');
+    const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+    record.data.branch_name = first.branch_name.slice(0, 'shepherd-'.length + 8);
+    record.check = createHash('sha256').update(JSON.stringify([record.fingerprint, 'request', record.data])).digest('hex');
+    fs.writeFileSync(file, JSON.stringify(record));
+    workspaces.push(lane('other', IDLE, { projectId: 'p1', branch: record.data.branch_name }));
+    const retry = await create(d, args);
+    assert.equal(retry.created, 'unknown');
+    assert.equal(retry.branch_name, record.data.branch_name);
+    assert.deepEqual(app.received.map((m) => m.type), ['list_repositories', 'create_worktree_workspace']);
+  });
+});
+
 test('an unkeyed timeout gives a recovery key for a unique generated worktree, never a caller-supplied branch', async () => {
   const workspaces = [];
   await withCopilot({ projects: [{ id: 'proj-1' }], workspaces, reply(m) {
@@ -802,7 +858,7 @@ test('create makes a project session in a worktree, finding the repository by na
     assert.equal(make.project_id, undefined);
     assert.equal(make.name, 'Lane');
     assert.equal(make.kickoff_context_tier, 'long_context');
-    assert.match(make.branch_name, /^shepherd-[0-9a-f]{8}$/);
+    assert.match(make.branch_name, /^shepherd-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     const open = app.received.find((m) => m.type === 'create_session' && m.workspace_id);
     assert.equal(open.cwd, '/work/new-lane');
     assert.equal(open.model, 'claude-opus-5.5');

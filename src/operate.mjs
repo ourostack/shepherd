@@ -15,7 +15,7 @@ import { landedGate } from './landed.mjs';
 import { addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, removeProbe, writeJson } from './store.mjs';
 import { archive } from './socket.mjs';
 import { formatForApp } from './format.mjs';
-import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsWithArchivedMeta, tailFacts, workspaceMeta } from './rows.mjs';
+import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsWithArchivedMeta, tailFacts } from './rows.mjs';
 
 const REQUEST_WAIT_MS = 30000;
 const CREATE_WAIT_MS = 300000;
@@ -1062,16 +1062,47 @@ async function askCreate(d, frame, success, waitMs) {
   }
 }
 
+// Old receipts used just eight hex digits. They still identify an acknowledged
+// workspace by ID, but a short branch alone cannot prove which workspace we made.
+const recoverableBranch = (request) => request.generated && /^shepherd-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(request.branch_name);
+
+// The sidebar treats conflicting current IDs as aliases for lookup. For delivery
+// only an explicitly identified project-session ID or alias explains a difference.
+function sessionEvidence(w) {
+  const s = w.session;
+  const current = [s?.copilotSessionId, s?.sessionId, w.activeSessionId, w.sessionId].filter((v) => v != null);
+  const related = [w.id, w.projectSessionId, s?.projectSessionId,
+    ...[w.sessionAliases, s?.sessionAliases, s?.aliases].filter(Array.isArray).flat()].filter(str);
+  const nested = s?.copilotSessionId ?? s?.sessionId;
+  if (nested && s?.id && s.id !== nested) related.push(s.id);
+  const id = s?.copilotSessionId ?? current.find((v) => !related.includes(v));
+  const disagrees = (value) => value !== id && !related.includes(value);
+  const conflict = current.length > 0 && ((s !== undefined && !isRecord(s)) || !str(id) || !SESSION_ID.test(id)
+    || current.some(disagrees) || (s?.id != null && disagrees(s.id)));
+  const ids = [...current, ...related, s?.id, ...(Array.isArray(w.sessionIds) ? w.sessionIds : [])].filter(str);
+  return { id, conflict, ids };
+}
+
 // A workspace can exist before it has a session, so it is not necessarily in rows() yet.
 async function lateWorkspace(d, request, workspaceId) {
-  if (!workspaceId && !request.generated) return null;
+  if (!workspaceId && !recoverableBranch(request)) return null;
   const listed = await ask(d, { type: 'list_workspaces' }, (reply, id) => (
     reply.type === 'workspace_list' && (!reply.request_id || reply.request_id === id) ? 'ok' : 'ignore'
   ), REQUEST_WAIT_MS);
   if (!listed.ok || !Array.isArray(listed.frame.workspaces) || listed.frame.partial || listed.frame.has_more || listed.frame.next_cursor) return null;
   const matches = listed.frame.workspaces.filter((w) => isRecord(w) && (workspaceId ? w.id === workspaceId
     : w.branch === request.branch_name && (w.repositoryId ?? w.projectId) === request.project_id && w.workspaceType === 'worktree'));
-  return matches.length === 1 ? matches[0] : null;
+  if (matches.length !== 1) return null;
+  const [workspace] = matches;
+  const others = new Set();
+  for (const row of listed.frame.workspaces) {
+    if (row === workspace) continue;
+    if (!isRecord(row) || row.id === workspace.id) return null;
+    for (const id of sessionEvidence(row).ids) others.add(id.toLowerCase());
+  }
+  const evidence = sessionEvidence(workspace);
+  if (evidence.conflict || (evidence.id && others.has(evidence.id.toLowerCase()))) return null;
+  return { workspace, evidence, others };
 }
 
 function matchesCreate(workspace, request) {
@@ -1120,12 +1151,12 @@ export async function create(d, args) {
     request = compact({
       request_id: randomUUID(), project_id: target?.id, options, generated, folder, worktree, verify,
       registration: target?.receipt,
-      branch_name: generated ? `shepherd-${randomUUID().slice(0, 8)}` : str(args.branch_name),
+      branch_name: generated ? `shepherd-${randomUUID()}` : str(args.branch_name),
     });
     if (receipt?.claim('request', request)) return create(d, args);
   }
   const unknown = (reason) => {
-    const canFind = open || request.generated;
+    const canFind = open || recoverableBranch(request);
     let key, warning;
     if (!receipt && canFind) {
       try {
@@ -1164,10 +1195,17 @@ export async function create(d, args) {
   };
   const { model, agent, reasoning_effort, context_tier } = request.options;
   const permissionMode = str(kickoff.permission_mode) ?? 'allow-all';
-  let workspace;
-  if (!session && reused) {
-    workspace = await lateWorkspace(d, request, open?.workspace_id);
-    if (!workspace) return unknown('the app did not identify one matching workspace');
+  let workspace, recovered;
+  if (reused && !chat) {
+    recovered = await lateWorkspace(d, request, open?.workspace_id);
+    workspace = recovered?.workspace;
+    if (session && (!workspace || !matchesCreate(workspace, request) || workspace.id !== session.workspace_id || recovered.evidence.id !== session.session_id)) {
+      const blocked = { ok: false, created: true, ...request.registration, ...session, error: 'The app did not confirm which workspace owns this session. Check shepherd sessions before retrying with the same --idempotency-key; do not create another session' };
+      return kickoff.prompt ? finish({ ...blocked, delivery_state: 'not_sent' }) : { ...blocked, reused: true };
+    }
+    if (!workspace) return unknown('the app did not confirm a unique workspace and session owner');
+  } else if (reused && !session) {
+    return unknown('the app did not confirm the chat id');
   } else if (!session && !chat) {
     const { folder, worktree } = request;
     const made = await askCreate(d, {
@@ -1190,7 +1228,9 @@ export async function create(d, args) {
       if (inPlace && !target) target = await projectTarget(d, project, false);
       cwd = inPlace ? inPlaceDirectory(target, workspace.displayPath) : str(workspace.displayPath);
       if (inPlace && (target.id !== request.project_id || !cwd)) return unknown('the workspace did not confirm the requested directory');
-      id = workspaceMeta(workspace)?.id;
+      const evidence = recovered?.evidence ?? sessionEvidence(workspace);
+      if (evidence.conflict) return unknown('the workspace reports conflicting session ids');
+      id = evidence.id;
       if (!id && (open || !emptyWorkspace(workspace, reused))) return unknown('the workspace has no confirmed session yet');
       if (!open) {
         if (!id && !cwd) return unknown('the workspace has no checkout path yet');
@@ -1210,6 +1250,7 @@ export async function create(d, args) {
       id = str(created.frame.session_id);
     }
     if (!id || !SESSION_ID.test(id)) return unknown('the app did not return a valid session id');
+    if (recovered?.others.has(id.toLowerCase())) return unknown('another workspace reports the same session id');
     session = compact({ session_id: id, workspace_id: open?.workspace_id });
     if (receipt?.claim('session', session)) return create(d, args);
   }

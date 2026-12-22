@@ -289,7 +289,7 @@ test('a fresh CLI can finish a late empty worktree by key, even with two concurr
       { type: 'socket_error', message: 'connection closed' },
     ];
     if (m.type === 'list_workspaces') return [{ type: 'workspace_list', workspaces }];
-    if (m.type === 'create_session') workspaces.find((w) => w.id === m.workspace_id).sessionId = WORKSPACE_SESSION;
+    if (m.type === 'create_session') workspaces.find((w) => w.id === m.workspace_id).session = { sessionId: WORKSPACE_SESSION };
   } });
 });
 
@@ -305,6 +305,12 @@ test('a stopped create resumes before or after session confirmation but never re
     workspaces.push(lane(pending.workspace_id, WORKSPACE_SESSION));
     stopAt = 'rename_session';
     assert.equal((await run()).signal, 'SIGTERM');
+    workspaces.push(lane('other', WORKSPACE_SESSION));
+    const blocked = await run();
+    assert.equal(blocked.status, 1);
+    assert.equal(json(blocked).delivery_state, 'not_sent');
+    assert.equal(app.received.at(-1).type, 'list_workspaces');
+    workspaces.pop();
     stopAt = 'send_message';
     assert.equal((await run()).signal, 'SIGTERM');
     stopAt = null;

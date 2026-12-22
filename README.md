@@ -133,7 +133,7 @@ The message goes straight into the session, under a line saying it comes from Ou
 
 For a create you may need to retry, pass `--idempotency-key <key>` (JSON `idempotency_key`) **before starting**. After an interruption, repeat the same command with the same key, inputs and app home. Shepherd checks its local `create-receipts` and finishes the original session without repeating a dispatched kickoff. `reused: true` marks a retry. Use a new key for a new session.
 
-If creation times out, `create` exits 1 with `created: "unknown"`, the request ID and any known branch or workspace ID. **Do not create another session.** If you started without a key, use the recovery key when the error supplies one. Shepherd looks for the exact workspace ID or a unique worktree on its generated branch in the requested project, never a title. If it cannot identify the session (for example, a chat with no confirmed ID), check `shepherd sessions`.
+If creation times out, `create` exits 1 with `created: "unknown"`, the request ID and any known branch or workspace ID. **Do not create another session.** If you started without a key, use the recovery key when the error supplies one. Shepherd looks for the exact workspace ID or a unique worktree on its generated UUID branch in the requested project, never a title. A legacy short branch alone is not enough. If session IDs conflict, more than one workspace claims the session, or a chat has no confirmed ID, check `shepherd sessions` before retrying.
 
 If a kickoff fails, `create` exits 1 with `created: true`, the session ID and the kickoff's delivery state. For `not_sent`, fix the error and repeat the keyed create to deliver the pending prompt. For `unknown`, check `shepherd messages <id>`; the same key will not send again.
 
