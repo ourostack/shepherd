@@ -318,6 +318,22 @@ Completion writes merge into freshly read JSON, preserving other scopes, deliver
 
 Types ship in `src/index.d.ts`.
 
+## When recovery keeps reporting `delivery-uncertain`
+
+**Missing history does not prove the continuation was never sent.** A sender can exit just after saving the journal, before dispatch, or after saving a refusal but before removing the journal. Both leave the same hold as a send whose reply was lost.
+
+1. **Stop all recovery writers that share the state directory**, including other scopes and hosts. Keep them stopped through verification. Run `shepherd recover plan --json` with the original scope, `--state`, authority, checkpoint and other recovery inputs. Read `decision` and `code`: a plan can exit successfully and still report `held`.
+2. **Identify and preserve the attempt.** Join the plan's `card`, full rotated `leaseToken` and `selectedWorker.id` with literal `|` separators, without spaces or a trailing newline. Hash this UTF-8 key with SHA-256. The journal is `<state>/recovery-deliveries/<lowercase hex digest>.json`. Make private copies of it and `<state>/abrupt-recovery.json` outside the active state directory. Check `scopes[name].deliveries[key]` in **every** scope. The first crash can leave no cache file or entry; the second can leave `failed`/`not_sent` beside an `uncertain`/`unknown` journal.
+3. **Check delivery.** Look for the actual continuation with the journal's `probe` in a `user.message` in the selected worker's `events.jsonl`. Compare the full identity, `sentAtMs` and `messageDigest` with the cached attempts and any durable transport result. A refusal from an earlier attempt with the same key proves nothing about this one.
+
+**Confirmed delivery:** If the same plan reports `already-delivered`, run `shepherd recover apply --json` with the same inputs and unchanged evidence. Pin `--selected-worker` to that worker and `currentLeaseToken` in `--input` to the full rotated token. Expect `already-delivered`, `applied: false` and the correct predecessor for that worker in both `lineage.json` and `successions.json`. Apply repairs those links without sending again. If the transport confirms delivery but the plan cannot confirm it, keep the hold and report the discrepancy. Never manufacture a history entry.
+
+**Proven unsent:** Only a definitive pre-dispatch refusal for this attempt or independent proof that the sender exited before dispatch permits a manual clear. With explicit authorization, record the operator, time, key, proof and before/after state in a private audit record. Keep any matching `failed`/`not_sent` entries. If the same proven-unsent attempt is cached as `uncertain`/`unknown`, change only its `outcome` and `deliveryState` to `failed` and `not_sent` in an atomic replacement of `abrupt-recovery.json`. Retain the key in each scope so its spent attempts still count. Move only that attempt's journal to the audit location last. Never reset counters, edit `records` or disturb other keys or holds.
+
+Repeat the plan and verify the original budget and unrelated entries before restarting writers. `budget-exhausted` stays held. Only `admitted` with attempts remaining permits a separately authorized retry; `apply` can now send.
+
+**Anything uncertain, conflicting or damaged:** Leave the hold in place and report the key and missing or conflicting evidence. Do not clear on a timeout, a missing probe or `delivery-state-unavailable`.
+
 ## Develop
 
 `npm test` runs every test against fakes. Nothing touches a real app.
