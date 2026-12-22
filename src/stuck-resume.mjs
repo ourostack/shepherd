@@ -1,7 +1,7 @@
-// Stuck resume: a session whose agent loop stopped (not running, its last turn called tools and no next turn started), or that
-// the app flags as interrupted (the "Session appears to have been interrupted" banner a restart or crash leaves, however its
-// last turn ended), gets one message to carry on, once per stop, every time it stops: there is no
-// daily count. Left alone: a session idle over a day, one whose history is
+// Stuck resume: a session with work waiting gets one message to carry on, once per stop, every time it stops: there is no
+// daily count. Its own history says whether work waits: its agent loop stopped (its last turn called tools and no next turn
+// started), or the app flags it as interrupted and it was cut off with work running or a message unanswered. The flag alone is
+// not work: a restart flags sessions that had finished. Left alone: one a live session has taken over (Succeeds:), a session idle over a day, one whose history is
 // over 500 MB (the app loads all of it on resume), a remote one, and one that waits on a person. Nothing runs until
 // ~/.config/shepherd/stuck-resume.json (or SHEPHERD_STUCK_RESUME_CONFIG) says "enabled": true. The record of what it resumed
 // is <state>/stuck-resume.json, by session.
@@ -9,7 +9,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ShepherdError } from './error.mjs';
-import { deadWork } from './history.mjs';
+import { allSuccessions, liveSuccessorOf, verifySuccessionChain } from './handoff.mjs';
+import { deadWork, loopState, unanswered } from './history.mjs';
 import { deadNote } from './resume.mjs';
 import { sendTo } from './socket.mjs';
 import { readJson, writeJson } from './store.mjs';
@@ -21,9 +22,19 @@ export const RESUME_TEXT = 'Your loop stopped: your last turn ended without fini
 export const INTERRUPTED_TEXT = 'The app stopped while you were working (a restart or a crash) and flagged this session as interrupted: nobody has to press Resume, carry on where you left off. Anything that was in flight when it stopped (a shell command, a subagent, a send or a push) was interrupted: re-check its real state before relying on it, and redo it if it did not finish.';
 const DAY = 24 * 3600000;
 
-// A session that needs this duty: its loop stopped, or the app shows it on the interrupted banner and it is idle.
+// A session that needs this duty: its loop stopped, or the app shows it on the interrupted banner with work still waiting.
 const banner = (row) => row.wasInterrupted === true && row.state === 'idle';
-const needs = (row) => row.state === 'stuck' || banner(row);
+const waits = (lines) => loopState(lines).working || unanswered(lines);
+const needs = (row, d) => row.state === 'stuck' || (banner(row) && waits(d.history(row.id).lines));
+
+// The live session that took over a row's job, or null.
+function successors(rows, d) {
+  const live = new Set(rows.map((row) => row.id)), table = allSuccessions(d);
+  return (id) => {
+    const next = liveSuccessorOf(id, live, table);
+    return next && verifySuccessionChain(id, next, table, { liveIds: live }).ok ? next : null;
+  };
+}
 const textFor = (row, d) => {
   if (!banner(row)) return RESUME_TEXT;
   let dead = null;
@@ -63,7 +74,7 @@ function pruned(record, now) {
 }
 
 // Why a stuck session is not resumed now, or null when it is.
-function holdReason(row, resumed, now, d) {
+function holdReason(row, resumed, now, d, successor) {
   if (row.isRunning) return 'it is running';
   if (row.remote) return 'it is remote';
   if (row.awaiting) return 'it waits on a person';
@@ -71,6 +82,8 @@ function holdReason(row, resumed, now, d) {
   if (Number.isNaN(last)) return 'its last activity is not known';
   if (now - last > RESUME_MAX_IDLE_MS) return 'it has been idle over a day';
   if (d.historySize(row.id) > RESUME_MAX_LOG_BYTES) return 'its history is over 500 MB';
+  const next = successor(row.id);
+  if (next) return `session ${next.slice(0, 8)} took over its work`;
   const before = resumed[row.id];
   if (before?.lastActivity === row.lastActivity) return 'it was already resumed for this stop';
   return null;
@@ -79,20 +92,21 @@ function holdReason(row, resumed, now, d) {
 // Every stuck session with what a resume would do now: { id, name, resume, why }. Changes nothing.
 export function stuckPlan(rows, d, now = d.now()) {
   const resumed = pruned(readJson(statePath(d), {}), now);
-  return rows.filter(needs).map((row) => {
-    const hold = holdReason(row, resumed, now, d);
+  const successor = successors(rows, d);
+  return rows.filter((row) => needs(row, d)).map((row) => {
+    const hold = holdReason(row, resumed, now, d, successor);
     return { id: row.id, name: row.name, resume: hold === null, why: hold ?? row.detail };
   });
 }
 
-// Resumes every session whose loop stopped since it was last resumed. Returns how many resumes the app took.
+// Resumes every session with work waiting that was not yet resumed for this stop. Returns how many resumes the app took.
 export async function resumeStuck(rows, d, now = d.now(), { send = (id, text) => sendTo(d, id, text, RESUME_SEND_MS) } = {}) {
   const resumed = pruned(readJson(statePath(d), {}), now);
+  const successor = successors(rows, d);
   let count = 0;
   for (const row of rows) {
-    if (!needs(row) || holdReason(row, resumed, now, d) !== null) continue;
+    if (!needs(row, d) || holdReason(row, resumed, now, d, successor) !== null) continue;
     const asked = await send(row.id, textFor(row, d)).catch((error) => ({ ok: false, error: error.message }));
-    if (asked.held) { (d.log ?? console.error)(`stuck resume: ${asked.error}`); break; }
     const at = new Date(now).toISOString();
     const times = [...(resumed[row.id]?.times ?? []), at];
     resumed[row.id] = { name: row.name, lastActivity: row.lastActivity, at, ok: asked.ok, times };

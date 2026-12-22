@@ -144,3 +144,37 @@ test('an idle session on the interrupted banner is resumed once, and the message
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('a session the app only flags as interrupted is resumed when work waits in it, and left alone when it had finished', async () => {
+  const home = tmp();
+  try {
+    const app = fakeApp();
+    const d = testDeps(home, { app });
+    const done = [{ type: 'user.message', data: { content: 'go' } }, { type: 'assistant.message', data: { content: 'done', toolRequests: [] } }, { type: 'assistant.turn_end', data: {} }];
+    writeHistory(home, SMALL, done);
+    // The app quit just after the message landed: the turn was closed with nothing said in it.
+    writeHistory(home, TRACKER, [...done, { type: 'user.message', data: { content: 'next' } }, { type: 'assistant.turn_start', data: {} }, { type: 'assistant.turn_end', data: {} }, { type: 'session.shutdown', data: {} }]);
+    const rows = [SMALL, TRACKER].map((id) => row(id, { state: 'idle', wasInterrupted: true, lastActivity: STOPPED }));
+    assert.deepEqual(stuckPlan(rows, d).map((r) => r.id), [TRACKER]);
+    assert.equal(await resumeStuck(rows, d), 1);
+    assert.deepEqual(app.sent.map((m) => m.id), [TRACKER]);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// 2026-12-21: a session replaced two days earlier was resumed after every stop of the app, next to the session doing its job.
+test('a session a live one has taken over is not resumed; it is when the successor is gone', async () => {
+  const home = tmp();
+  try {
+    const app = fakeApp();
+    const d = testDeps(home, { app });
+    fs.mkdirSync(d.state, { recursive: true });
+    fs.writeFileSync(path.join(d.state, 'successions.json'), JSON.stringify({ sessions: { [SMALL]: { predecessor: TRACKER, marker: 'structured', at: STOPPED, turned: true, offset: 1 } } }));
+    assert.deepEqual(stuckPlan([stuck(TRACKER), row(SMALL)], d).map((r) => [r.resume, r.why]), [[false, `session ${SMALL.slice(0, 8)} took over its work`]]);
+    assert.equal(await resumeStuck([stuck(TRACKER), row(SMALL)], d), 0);
+    assert.equal(await resumeStuck([stuck(TRACKER)], d), 1);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
