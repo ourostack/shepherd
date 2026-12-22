@@ -12,7 +12,7 @@ import { runCli } from '../lib/ouro-ui/registry/ouro/ax/cli.ts';
 import { AxError } from '../lib/ouro-ui/registry/ouro/ax/problem.ts';
 import { outcome } from '../lib/ouro-ui/registry/ouro/ax/outcome.ts';
 import { ShepherdError, abruptRecoveryConfig, abruptRecoveryFile, applyAbruptRecovery, deps, inboxConfig, inboxFile, inboxStatus, inspectHostRelease, pollInboxes, renderAbruptRecovery, renderInbox, planAbruptRecovery, planWakes, quotaConfig, quotaRead, quotaStatus, quotaTick, readWakeDecisions, readWakeStates, rows, restoreHistory, runWakeRunners, runnerDeps, sidebarConfig, sidebarFile, sidebarTidy, renderSidebar, snapshot, stateDir, stuckPlan, stuckResumeConfig, stuckResumeFile, trustAll, trustConfig, trustFile, untrusted, verifyHostReleaseReceipt, wakeStatusLines, wakesConfig, wakesFile } from './index.mjs';
-import { judge as judgeResponsiveness, readReadings as readResponsiveness, render as renderResponsiveness, sample as sampleResponsiveness } from './responsiveness.mjs';
+import { render as renderResponsiveness, status as responsivenessStatus } from './responsiveness.mjs';
 import { clearAutomationSupersession, renderRetire, retireDeps, supersedeAutomation, watchRetire } from './retire.mjs';
 import { healthDeps, pass, renderWatch, watchStatus } from './health-watch.mjs';
 import * as signin from './signin.mjs';
@@ -111,10 +111,10 @@ export const COMMANDS = [
     flags: {
       ...WAIT_FLAGS,
       quiet: { type: 'boolean', description: 'print nothing unless something needs saying' },
-      status: { type: 'boolean', description: 'what the health watch is following: healthy, waiting, asked again, broken' },
+      status: { type: 'boolean', description: 'what the health watch is following: healthy, waiting, asked again, broken; latest Copilot RSS including WebKit on macOS' },
       every: { type: 'number', min: 1, placeholder: '<seconds>', description: 'stay resident: follow health, move sessions off retired models (model_fallback in create.json), and run configured duties' },
     },
-    output: 'with a session: a wait (wait/1); --status: { watch, last_pass, counts, signin?, models? }; a pass: { action, counts }',
+    output: 'with a session: a wait (wait/1); --status: { watch, last_pass, counts, signin?, models?, appMemory? }; a pass: { action, counts }',
     exit: () => 'ok',
     text: (r, input) => (r === null ? '' : isWait(r) ? waitText(r) : r.watch !== undefined ? renderWatch(r) : !input.quiet && r.action === 'none' ? 'health watch: nothing to follow yet' : ''),
     async run(input) {
@@ -408,16 +408,14 @@ export const COMMANDS = [
     },
   }),
   command({
-    name: 'responsiveness', summary: 'is the Mac still answering: load, memory pressure, swap-ins, git and app answer times at p95 over the last day against the targets (app under 2 s, git under 1 s, pressure below critical, swap-ins under 1,000 pages a second); read takes a reading first', effect: 'private',
+    name: 'responsiveness', summary: 'is the Mac still answering: load, memory pressure, swap-ins, git and app answer times at p95 over the last day against the targets (app under 2 s, git under 1 s, pressure below critical, swap-ins under 1,000 pages a second); latest Copilot RSS including WebKit for context only; read takes a reading first', effect: 'private',
     args: [sub('responsiveness', ['status', 'read'], 'status')],
-    output: '{ samples, appP95Ms, gitP95Ms, loadP95, pressureP95, swapInsP95PerSec, swapP95Pct, ok, misses, reading }',
+    output: '{ samples, appP95Ms, gitP95Ms, loadP95, pressureP95, swapInsP95PerSec, swapP95Pct, ok, misses, reading, appMemory?: { at, rssKiB, webKitKiB, estimatedKiB, unmatchedKiB } | null }',
     exit: () => 'ok',
     text: (r) => renderResponsiveness(r),
     async run(input) {
       takes('responsiveness', ['status', 'read'], input.action, 'shepherd responsiveness status');
-      const d = deps({ copilotHome: copilotHome(input) });
-      const reading = input.action === 'read' ? await sampleResponsiveness(d) : null;
-      return { ...judgeResponsiveness(readResponsiveness(d)), reading };
+      return responsivenessStatus(deps({ copilotHome: copilotHome(input) }), input.action === 'read');
     },
   }),
   command({

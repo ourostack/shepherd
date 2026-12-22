@@ -23,6 +23,8 @@ import { sendTo } from './socket.mjs';
 import { hhmm, resumeText, short } from './resume.mjs';
 import { findOuro } from './store.mjs';
 import { ouroSender, signinConfig, signinFile, undeliveredMorning } from './signin.mjs';
+import { readReadings } from './responsiveness.mjs';
+import { latestAppMemory, renderAppMemory } from './app-memory.mjs';
 
 export { findOuro };
 
@@ -281,7 +283,7 @@ export function readWatch(state = stateDir(), { now = Date.now(), signinCfg } = 
   const w = readJson(path.join(state, 'health-watch.json'), {});
   const signin = undeliveredMorning({ state, now: () => now }, signinCfg ?? signinConfig());
   const models = readJson(path.join(state, 'model-fallback.json'));
-  return { watch: w.roster || null, last_pass: w.last_pass || null, ...(signin ? { signin } : {}),
+  return { watch: w.roster || null, last_pass: w.last_pass || null, ...latestAppMemory(readReadings({ state }, now)), ...(signin ? { signin } : {}),
     ...(models?.failures?.length || models?.deferred?.length || models?.error ? { models } : {}) };
 }
 
@@ -301,6 +303,7 @@ export function renderWatch(r, now = Date.now()) {
     L.push(`health watch: ${Object.keys(w.sessions).length} session(s) resumed after ${w.why} at ${hhmm(w.since)}: ${c.ok} healthy, ${c.pending} waiting, ${c['asked-again']} asked again, ${c.broken} BROKEN${c.gone ? `, ${c.gone} gone` : ''}; ${over ? 'the six hours ended ' : 'following until '}${hhmm(Date.parse(w.until))}`);
     for (const [id, s] of Object.entries(w.sessions)) if (s.status !== 'ok' && s.status !== 'gone') L.push(`  ${s.status} ${short(id)} ${s.title || ''}${s.problem ? `: ${s.problem}` : ''}`);
   }
+  if (r.appMemory !== undefined) L.push(renderAppMemory(r.appMemory));
   if (r.signin?.broken) {
     const s = r.signin;
     L.push(`broken morning sign-ins: ${s.count} item(s) undelivered for ${formatDuration(s.undeliveredMs)} (since ${s.dueAt}); last error: ${s.lastError} (check: shepherd signin preview)`);
