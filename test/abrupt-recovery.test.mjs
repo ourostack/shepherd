@@ -914,11 +914,12 @@ function deliveryCase(t) {
   const home = mkTmp(t, 'shepherd-delivery-intent-');
   const state = path.join(home, 'state');
   const repoDir = path.join(home, 'authority.git');
-  buildDeskLeaseChain(repoDir, { stateDir: state, nowMs: Date.now() });
+  const { leaseToken } = buildDeskLeaseChain(repoDir, { stateDir: state, nowMs: Date.now() });
   const { file: checkpoint } = makeCompleteCheckpoint(home, SESSION_B);
   return {
     home,
     state,
+    key: `${CARD_1}|${leaseToken}|${SESSION_C}`,
     d: { ...testDeps(home, { state }), hostname: () => LOCAL_HOST, now: () => Date.now() },
     opts: {
       scope: { name: 'worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: repoDir },
@@ -927,6 +928,96 @@ function deliveryCase(t) {
       listed: [row(SESSION_C, { mode: 'autopilot', permissionMode: 'allow-all' })],
     },
   };
+}
+
+const journalPath = (state, key) => path.join(state, 'recovery-deliveries', `${crypto.createHash('sha256').update(key).digest('hex')}.json`);
+
+function exitDuringRecovery({ home, state, opts, key }, point) {
+  // Interrupt the real writes in a disposable sender, never the test runner.
+  const source = `
+    import fs from 'node:fs';
+    import { deps, applyAbruptRecovery } from './src/index.mjs';
+    const { home, state, opts, host, journal, point } = JSON.parse(process.argv[1]);
+    const { fsyncSync, unlinkSync } = fs;
+    fs.fsyncSync = (fd) => {
+      fsyncSync(fd);
+      if (point === 'journal' && fs.fstatSync(fd).ino === fs.statSync(journal).ino) process.exit(71);
+    };
+    fs.unlinkSync = (file) => {
+      if (point === 'refusal' && file === journal) process.exit(72);
+      return unlinkSync(file);
+    };
+    const deliver = async () => {
+      if (point === 'journal') process.exit(73);
+      return { deliveryState: 'not_sent', error: 'refused before dispatch' };
+    };
+    const d = { ...deps({ copilotHome: home, state }), sql: async () => [], hostname: () => host };
+    await applyAbruptRecovery(d, { ...opts, deliver });
+  `;
+  const input = { home, state, opts, host: LOCAL_HOST, journal: journalPath(state, key), point };
+  const sender = spawnSync(process.execPath, ['--input-type=module', '-e', source, JSON.stringify(input)], {
+    cwd: path.join(import.meta.dirname, '..'), encoding: 'utf8', timeout: 10_000,
+  });
+  assert.equal(sender.status, point === 'journal' ? 71 : 72, sender.error?.message ?? sender.stderr);
+}
+
+for (const [point, when] of [['journal', 'after journal sync before dispatch'], ['refusal', 'after refusal persistence before unlink']]) {
+  test(`recovery exit ${when} holds until the proven-unsent journal is set aside`, async (t) => {
+    const fixture = deliveryCase(t);
+    const { home, state, opts, key, d } = fixture;
+    const other = { ...opts, scope: { ...opts.scope, card: CARD_2 } };
+    buildDeskLeaseChain(other.scope.authorityRepo, { card: CARD_2, stateDir: state, nowMs: Date.now() });
+    const held = await applyAbruptRecovery(d, { ...other, deliver: async () => ({ deliveryState: 'unknown' }) });
+    assert.equal(held.code, 'delivery-uncertain');
+    const [otherKey, otherEntry] = Object.entries(readAbruptRecoveryState(state).scopes.worker.deliveries)[0];
+    const otherJournal = fs.readFileSync(journalPath(state, otherKey), 'utf8');
+
+    exitDuringRecovery(fixture, point);
+    const journal = journalPath(state, key);
+    const rawJournal = fs.readFileSync(journal, 'utf8');
+    const intent = JSON.parse(rawJournal);
+    const before = fs.readFileSync(abruptRecoveryStateFile(state), 'utf8');
+    const worker = JSON.parse(before).scopes.worker;
+    const spent = point === 'journal' ? 1 : 2;
+    assert.equal(intent.outcome, 'uncertain');
+    assert.equal(intent.deliveryState, 'unknown');
+    assert.equal(worker.attempts, spent);
+    if (point === 'journal') assert.equal(worker.deliveries[key], undefined);
+    else {
+      assert.equal(worker.deliveries[key].outcome, 'failed');
+      assert.equal(worker.deliveries[key].deliveryState, 'not_sent');
+      assert.equal(worker.deliveries[key].sentAtMs, intent.sentAtMs);
+      assert.equal(worker.deliveries[key].messageDigest, intent.messageDigest);
+    }
+
+    const plan = runCli(['recover', 'plan', '--json', '--state', state, '--copilot-home', home,
+      '--input', JSON.stringify({ ...opts, localHost: LOCAL_HOST })], { SHEPHERD_NO_SERVE: '1' });
+    assert.equal(plan.status, 0, plan.stderr);
+    const report = JSON.parse(plan.stdout);
+    assert.equal(report.decision, 'held');
+    assert.equal(report.code, 'delivery-uncertain');
+    assert.equal(`${report.card}|${report.leaseToken}|${report.selectedWorker.id}`, key);
+    let sends = 0;
+    const deliver = async () => { sends++; return { ok: true }; };
+    const retry = await applyAbruptRecovery(d, { ...opts, deliver });
+    assert.equal(retry.code, 'delivery-uncertain');
+    assert.equal(sends, 0);
+    assert.equal(fs.readFileSync(abruptRecoveryStateFile(state), 'utf8'), before);
+    assert.equal(fs.readFileSync(journal, 'utf8'), rawJournal);
+
+    // The injected pre-dispatch exit or the matching refusal proves no send. Missing history cannot.
+    fs.renameSync(journal, path.join(home, 'proven-unsent.json'));
+    const after = await planAbruptRecovery(d, opts);
+    assert.equal(after.code, 'admitted');
+    assert.deepEqual(after.budget, { attempts: spent, maxAttempts: 3, remaining: 3 - spent });
+    assert.equal((await applyAbruptRecovery(d, { ...opts, deliver })).code, 'recovered');
+    assert.equal((await applyAbruptRecovery(d, { ...other, deliver })).code, 'delivery-uncertain');
+    assert.equal(sends, 1);
+    const final = readAbruptRecoveryState(state).scopes.worker;
+    assert.equal(final.attempts, spent + 1);
+    assert.deepEqual(final.deliveries[otherKey], otherEntry);
+    assert.equal(fs.readFileSync(journalPath(state, otherKey), 'utf8'), otherJournal);
+  });
 }
 
 test('recovery sender killed after dispatch cannot replay the continuation, even through another scope', async (t) => {
@@ -970,8 +1061,14 @@ test('recovery sender killed after dispatch cannot replay the continuation, even
 
   const prompt = app.received.find((m) => m.type === 'send_message').prompt;
   writeHistory(home, SESSION_C, [{ type: 'user.message', data: { content: prompt }, at: Date.now() }]);
+  assert.equal((await planAbruptRecovery(d, retryOpts)).code, 'already-delivered');
+  assert.equal(readLineage(d)[SESSION_C], undefined);
+  assert.equal(readSuccessions(d)[SESSION_C], undefined);
   const reconciled = await applyAbruptRecovery(d, retryOpts);
   assert.equal(reconciled.code, 'already-delivered', JSON.stringify(reconciled));
+  assert.equal(reconciled.budget.attempts, 1);
+  assert.equal(readLineage(d)[SESSION_C]?.predecessor, SESSION_B);
+  assert.equal(readSuccessions(d)[SESSION_C]?.predecessor, SESSION_B);
   assert.equal(retries, 0);
 });
 
@@ -1036,7 +1133,7 @@ test('another recovery probe cannot reconcile an uncertain cache or journal', as
       const [key, entry] = Object.entries(stored.scopes.worker.deliveries)[0];
       const crossedProbe = `shepherd-recovery:${CARD_2}:${entry.leaseToken.slice(0, 12)}:${entry.selectedWorkerId.slice(0, 8)}`;
       assert.notEqual(crossedProbe, entry.probe);
-      const journal = path.join(state, 'recovery-deliveries', `${crypto.createHash('sha256').update(key).digest('hex')}.json`);
+      const journal = journalPath(state, key);
       if (source === 'cache') {
         stored.scopes.legacy = stored.scopes.worker;
         delete stored.scopes.worker;
