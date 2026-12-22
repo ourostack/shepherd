@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { judge, percentile, readReadings, realProbes, render, sample } from '../src/responsiveness.mjs';
+import { judge, percentile, readReadings, realProbes, render, sample, status } from '../src/responsiveness.mjs';
 import { renderWatch, watchStatus } from '../src/health-watch.mjs';
 
 const probes = (over = {}) => ({
@@ -78,6 +78,18 @@ test('a shared launch window, older helper or late restart is reported separatel
   assert.match(render(judge([r])), /at least 569 MiB.*9627 MiB.*unmatched/i);
   assert.equal((await sample(d, mac([table[1]]))).appMemory, null);
   assert.equal((await sample(d, mac([app, app.replace('100 ', '120 ')]))).appMemory, null);
+});
+
+test('a fresh read reports its own result even if the watch cannot save it', async () => {
+  const d = fresh();
+  d.state = path.join(d.state, 'not-a-directory');
+  fs.writeFileSync(d.state, '');
+  const report = await status(d, true, mac(table));
+  assert.equal(report.appMemory?.rssKiB, 10451558);
+  assert.match(render(report), /10207 MiB/);
+  const failed = await status(d, true, probes({ appMemory: async () => { throw new Error('ps failed'); } }));
+  assert.equal(failed.appMemory, null);
+  assert.match(render(failed), /RSS unavailable/);
 });
 
 test('percentile picks the nearest rank and ignores missing values', () => {

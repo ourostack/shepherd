@@ -61,6 +61,14 @@ export async function sample(d, probes = realProbes(d)) {
   return reading;
 }
 
+export async function status(d, read, probes) {
+  const readings = readReadings(d);
+  const reading = read ? await sample(d, probes) : null;
+  // A fresh reading is still useful if the cache is unwritable.
+  if (reading) readings.push(reading);
+  return { ...judge(readings), reading };
+}
+
 // The verdict over the readings kept: p95 of git and app answer times, the worst recent load, memory pressure and swap-in rate, and which targets are missed.
 export function judge(readings, targets = TARGETS) {
   const git = percentile(readings.flatMap((r) => r.gitMs || []), 95);

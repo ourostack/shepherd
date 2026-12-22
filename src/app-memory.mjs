@@ -59,7 +59,8 @@ export function latestAppMemory(readings) {
 export function renderAppMemory(m) {
   if (!m) return 'Copilot RSS unavailable; check that the app is running and try shepherd responsiveness read';
   const mib = (kb) => `${Math.round(kb / 1024)} MiB`;
-  const estimate = m.estimatedKiB ? `, ${mib(m.estimatedKiB)} estimated by start time` : '';
+  const estimate = m.estimatedKiB === m.webKitKiB ? 'estimated by start time' : `${mib(m.estimatedKiB)} estimated by start time`;
+  const web = m.webKitKiB ? ` (includes ${mib(m.webKitKiB)} WebKit${m.estimatedKiB ? `, ${estimate}` : ''})` : '';
   const unmatched = m.unmatchedKiB ? `; ${mib(m.unmatchedKiB)} WebKit unmatched, not included` : '';
-  return `Copilot RSS: ${m.unmatchedKiB ? 'at least ' : ''}${mib(m.rssKiB)} (includes ${mib(m.webKitKiB)} WebKit${estimate})${unmatched} at ${new Date(m.at).toISOString()}`;
+  return `Copilot RSS: ${m.unmatchedKiB ? 'at least ' : ''}${mib(m.rssKiB)}${web}${unmatched} at ${new Date(m.at).toISOString()}`;
 }
