@@ -873,10 +873,12 @@ extension SendButton where Label == Text {
 
 public struct CreateInput: Codable, Sendable, Hashable {
     public var project: String?
+    public var add: Bool?
     public var name: String?
     public var prompt: String?
-    public init(project: String? = nil, name: String? = nil, prompt: String? = nil) {
+    public init(project: String? = nil, add: Bool? = nil, name: String? = nil, prompt: String? = nil) {
         self.project = project
+        self.add = add
         self.name = name
         self.prompt = prompt
     }
@@ -889,7 +891,7 @@ public struct CreateOutput: Codable, Sendable, Hashable {
     }
 }
 
-/// Create a session: Make a session on a project (or a chat), optionally with a first prompt.
+/// Create a session: Start a session in a repository or folder, or a standalone chat.
 @MainActor
 public enum CreateAction {
     public static let id = "create"
@@ -929,10 +931,12 @@ public enum CreateAction {
 
 public struct CreateIntent: AppIntent {
     public static let title: LocalizedStringResource = "Create a session"
-    public static let description = IntentDescription("Make a session on a project (or a chat), optionally with a first prompt.")
+    public static let description = IntentDescription("Start a session in a repository or folder, or a standalone chat.")
 
-    @Parameter(title: "Project", description: "The project, by id or name.")
+    @Parameter(title: "Repository", description: "Repository id, name, local path (/path or ./path), or GitHub owner/repo.")
     public var project: String?
+    @Parameter(title: "Add if missing", description: "Register the directory or clone owner/repo from GitHub.com only with permission. Trust stays in the app.")
+    public var add: Bool?
     @Parameter(title: "Name", description: "The title.")
     public var name: String?
     @Parameter(title: "Prompt", description: "The first prompt.")
@@ -943,12 +947,13 @@ public struct CreateIntent: AppIntent {
     public init(_ input: CreateInput) {
         self.init()
         self.project = input.project
+        self.add = input.add
         self.name = input.name
         self.prompt = input.prompt
     }
 
     public var input: CreateInput {
-        CreateInput(project: project, name: name, prompt: prompt)
+        CreateInput(project: project, add: add, name: name, prompt: prompt)
     }
 
     @MainActor
@@ -982,7 +987,7 @@ public struct CreateButton<Label: View>: View {
             label
         }
         .accessibilityAction { Task { await press(.assistiveTechnology) } }
-        .accessibilityHint(Text(verbatim: "Make a session on a project (or a chat), optionally with a first prompt."))
+        .accessibilityHint(Text(verbatim: "Start a session in a repository or folder, or a standalone chat."))
     }
 
     /// One press, from any origin, with this button's input. A failure goes to CreateAction.failed.
