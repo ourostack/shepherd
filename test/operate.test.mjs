@@ -805,33 +805,26 @@ test('plan backstop approves for autopilot a plan an agent-started session has w
   });
 });
 
-test('archive takes only what this agent created, or what the owner asked for, or an oversize session a newer one handed off', async () => {
-  await withCopilot({ workspaces: [lane('w-old', OLD), lane('w-newer', NEWER), lane('w-mine', IDLE)] }, async ({ d, state }) => {
-    // Not created here, not asked for, not handed off: refused, and nothing is archived.
-    await assert.rejects(archiveSession(d, { session_id: OLD }), (e) => e.code === 'not-created-here' && /was not created by this agent/.test(e.problem));
-    // Created here: archived, and its probe is cleared.
-    await create(d, { name: 'mine', session_kind: 'chat', kickoff: {} });
-    const made = JSON.parse(fs.readFileSync(path.join(state, 'probes.json'), 'utf8'));
-    assert.ok(made[CHAT_SESSION]);
-    // The owner asked for OLD: archived, and logged as owner-asked.
-    const asked = await archiveSession(d, { session_id: OLD, owner_asked: true });
-    assert.deepEqual(asked, { ok: true, session_id: OLD });
-    const log = fs.readFileSync(path.join(state, 'retire-log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-    assert.equal(log.at(-1).id, OLD);
-    assert.equal(log.at(-1).reason, 'owner-asked');
+test('archive takes the named session without a creation record and logs the supplied reason', async () => {
+  await withCopilot({ workspaces: [lane('w-old', OLD)] }, async ({ d, state, app }) => {
+    assert.equal(fs.existsSync(path.join(state, 'probes.json')), false);
+    const clean = { ...d, checkLanded: async () => ({ outcome: 'clean' }) };
+    assert.deepEqual(await archiveSession(clean, { session_id: OLD, why: 'the work is finished' }), { ok: true, session_id: OLD });
+    assert.equal(app.received.find((m) => m.type === 'archive_workspace').delete_worktree, true);
+    const entry = JSON.parse(fs.readFileSync(path.join(state, 'retire-log.jsonl'), 'utf8').trim());
+    assert.equal(entry.id, OLD);
+    assert.equal(entry.why, 'the work is finished');
   });
 });
 
-test('archive takes an oversize session that a newer session names as handed off, and nothing else', async () => {
-  await withCopilot({ workspaces: [lane('w-old', OLD), lane('w-newer', NEWER)] }, async ({ d, state }) => {
-    fs.mkdirSync(state, { recursive: true });
-    fs.writeFileSync(path.join(state, 'oversize.json'), JSON.stringify({ sessions: { [OLD]: { reason: 'oversize' } } }));
-    fs.writeFileSync(path.join(state, 'successions.json'), JSON.stringify({ sessions: { [NEWER]: { predecessor: OLD, at: new Date().toISOString(), turned: true, offset: 0 } } }));
-    const r = await archiveSession(d, { session_id: OLD });
-    assert.equal(r.ok, true);
-    const log = fs.readFileSync(path.join(state, 'retire-log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-    assert.equal(log.at(-1).reason, 'handed-off');
-    await assert.rejects(archiveSession(d, { session_id: NEWER }), (e) => e.code === 'not-created-here');
+test('archive reports running turns and worktree changes before dispatch, and can keep the worktree', async () => {
+  await withCopilot({ workspaces: [lane('w-old', OLD), lane('w-working', WORKING, { session: { sessionId: WORKING, isRunning: true } })] }, async ({ d, app }) => {
+    await assert.rejects(archiveSession(d, { session_id: WORKING, keep_worktree: true }), (e) => e.code === 'session-running' && /let the turn finish/.test(e.fix));
+    const dirty = { ...d, checkLanded: async () => ({ outcome: 'hold', why: 'uncommitted changes and 2 unpushed commits' }) };
+    await assert.rejects(archiveSession(dirty, { session_id: OLD }), (e) => e.code === 'worktree-not-safe' && /uncommitted changes and 2 unpushed commits/.test(e.problem) && /--keep-worktree/.test(e.fix));
+    assert.equal(app.received.some((m) => m.type === 'archive_workspace'), false);
+    assert.equal((await archiveSession(dirty, { session_id: OLD, keep_worktree: true })).ok, true);
+    assert.equal(app.received.find((m) => m.type === 'archive_workspace').delete_worktree, false);
   });
 });
 
@@ -940,7 +933,7 @@ test('send and all session verbs resolve project-session ids (full, 8-char prefi
     // Drain protection recognizes a drain configured by project-session id.
     const dProtected = { ...d, drainTargets: () => new Set([ARCHIVE_PS]) };
     await assert.rejects(archiveSession(dProtected, { session_id: ARCHIVE_PS }), (e) => e.code === 'drain-target');
-    const arch = await archiveSession(d, { session_id: ARCHIVE_PS.slice(0, 8), owner_asked: true });
+    const arch = await archiveSession(d, { session_id: ARCHIVE_PS.slice(0, 8), keep_worktree: true });
     assert.equal(arch.ok, true);
     assert.equal(arch.session_id, ARCHIVE_SESS);
   });
@@ -978,7 +971,7 @@ test('archived or non-live project-session ids follow a live hand-off successor,
     );
     // archive never follows hand-offs and also names the archived matching session.
     await assert.rejects(
-      archiveSession(d, { session_id: OLD_PS, owner_asked: true }),
+      archiveSession(d, { session_id: OLD_PS }),
       (e) => e.code === 'no-session' && e.problem.includes('project-session id of archived session "Drain 3"') && e.problem.includes(OLD_SESS),
     );
 

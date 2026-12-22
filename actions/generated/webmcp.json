@@ -262,7 +262,7 @@
     {
       "name": "archive",
       "title": "Archive a session",
-      "description": "Archive a session. A person says yes first.",
+      "description": "Archive the named session without following a successor.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -270,9 +270,9 @@
             "type": "string",
             "description": "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it."
           },
-          "ownerAsked": {
+          "keepWorktree": {
             "type": "boolean",
-            "description": "The owner asked for this archive, so a session this agent did not create may go."
+            "description": "Archive without deleting the worktree."
           }
         },
         "required": [
@@ -282,10 +282,7 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "consequentialHint": true
-      },
-      "_meta": {
-        "ouro.bot/confirm": "Archive a session this agent created, or one the owner asked to archive."
+        "consequentialHint": false
       }
     },
     {

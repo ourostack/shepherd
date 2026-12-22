@@ -42,7 +42,7 @@ extension PlanInput: ReinsInput {
 }
 
 extension ArchiveInput: ReinsInput {
-    public static var reinsSchema: ReinsSchema { .object(properties: ["id": .string, "ownerAsked": .boolean], required: ["id"]) }
+    public static var reinsSchema: ReinsSchema { .object(properties: ["id": .string, "keepWorktree": .boolean], required: ["id"]) }
 }
 
 extension AutomationInput: ReinsInput {
@@ -99,7 +99,7 @@ extension ReinsAction {
         ReinsAction("plan", "Approve or reject a plan", input: PlanInput.self) { input in _ = try await PlanAction.run(input) }
     }
 
-    /// Archive a session: Archive a session this agent created, or one the owner asked to archive.
+    /// Archive a session: Archive the named session.
     public static func archive() -> ReinsAction {
         ReinsAction("archive", "Archive a session", input: ArchiveInput.self) { input in _ = try await ArchiveAction.run(input) }
     }

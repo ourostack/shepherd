@@ -474,7 +474,7 @@ export function createConfig(deps?: Partial<Deps> & { home?: string; createConfi
 export function create(deps: Deps, args: { name?: string; project_id?: string; session_kind?: 'chat' | 'project'; workspace_type?: 'worktree' | 'branch'; branch_name?: string; as_user?: boolean; allow_blocked_model?: boolean; kickoff?: { prompt?: string; mode?: 'interactive' | 'plan' | 'autopilot'; model?: string; agent?: string; reasoning_effort?: string; context_tier?: string; permission_mode?: 'allow-all' | 'manual' }; }): Promise<AgentOperation>;
 export function answer(deps: Deps, args: { session_id: string; answer: string }): Promise<AgentOperation>;
 export function plan(deps: Deps, args: { session_id: string; approved: boolean; selected_action?: string; feedback?: string }): Promise<AgentOperation>;
-export function archiveSession(deps: Deps, args: { session_id: string; owner_asked?: boolean }): Promise<AgentOperation>;
+export function archiveSession(deps: Deps, args: { session_id: string; keep_worktree?: boolean; why?: string }): Promise<AgentOperation>;
 export function show(deps: Deps, id: string): Promise<AgentOperation>;
 export function automation(deps: Deps, args: { session_id: string; clear?: boolean; prompt?: string; interval?: string; run_at?: string; every_minutes?: number; schedule_hour?: number; schedule_minute?: number; schedule_day?: number; cron_expression?: string; name?: string }): Promise<AgentOperation>;
 export function automationOf(deps: Deps, id: string): Promise<AgentOperation>;

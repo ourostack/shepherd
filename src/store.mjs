@@ -140,7 +140,7 @@ export async function archiveRow(d, row, reason, note) {
   return r.ok;
 }
 
-// The sessions this agent created with `shepherd create`, by id: the only ones it may archive without the owner's word.
+// The sessions this agent created with `shepherd create`, by id.
 export const readProbes = (d) => readJson(statePath(d, 'probes'), {});
 export function addProbe(d, id, name, now) {
   writeJson(statePath(d, 'probes'), { ...readProbes(d), [id]: { name, at: new Date(now).toISOString() } });

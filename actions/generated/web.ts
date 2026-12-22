@@ -15,7 +15,7 @@ export const componentAx = {
     { id: "create", summary: "Make a session on a project (or a chat), optionally with a first prompt.", effect: "others", agent: true },
     { id: "answer-question", summary: "Answer a question the watch heard the session ask.", effect: "others", agent: true },
     { id: "plan", summary: "Approve or reject a plan the watch heard a session offer.", effect: "others", agent: true },
-    { id: "archive", summary: "Archive a session this agent created, or one the owner asked to archive.", effect: "others", agent: true },
+    { id: "archive", summary: "Archive the named session.", effect: "private", agent: true },
     { id: "automation", summary: "A session's automations (with no fields), replace one, or clear it.", effect: "others", agent: true },
     { id: "run-workflow", summary: "Run one workflow now.", effect: "others", agent: true },
   ],
@@ -50,7 +50,7 @@ export const controls = {
   "create": { label: "Create a session", description: "Make a session on a project (or a chat), optionally with a first prompt.", consent: "consequential", confirm: "Make a session on a project (or a chat), optionally with a first prompt.", props: { "data-ax-action": "create" } },
   "answer-question": { label: "Answer a session's question", description: "Answer a question the watch heard the session ask.", consent: "consequential", confirm: "Answer a question the watch heard the session ask.", props: { "data-ax-action": "answer-question" } },
   "plan": { label: "Approve or reject a plan", description: "Approve or reject a plan the watch heard a session offer.", consent: "consequential", confirm: "Approve or reject a plan the watch heard a session offer.", props: { "data-ax-action": "plan" } },
-  "archive": { label: "Archive a session", description: "Archive a session this agent created, or one the owner asked to archive.", consent: "consequential", confirm: "Archive a session this agent created, or one the owner asked to archive.", props: { "data-ax-action": "archive" } },
+  "archive": { label: "Archive a session", description: "Archive the named session.", consent: "write", props: { "data-ax-action": "archive" } },
   "automation": { label: "Read or change a session's automation", description: "A session's automations (with no fields), replace one, or clear it.", consent: "consequential", confirm: "A session's automations (with no fields), replace one, or clear it.", props: { "data-ax-action": "automation" } },
   "run-workflow": { label: "Run a workflow", description: "Run one workflow now.", consent: "consequential", confirm: "Run one workflow now.", props: { "data-ax-action": "run-workflow" } },
 } as const;
@@ -59,7 +59,7 @@ export const controls = {
 // name (canEdit). fromCli renames them, so a command's run() calls the same handler as MCP, WebMCP and Apple.
 export const cliInput: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   "send": { "idempotency-key": "idempotencyKey" },
-  "archive": { "owner-asked": "ownerAsked" },
+  "archive": { "keep-worktree": "keepWorktree" },
 };
 
 // A list, group or one-of field comes in on the CLI as one JSON string; fromCli parses it.
