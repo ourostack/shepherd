@@ -259,7 +259,7 @@ Every pass of `shepherd watch --every` takes one reading with no model turns: th
 
 ## Stuck resume
 
-A session whose agent loop stopped (not running, its last turn called tools and no next turn started) is sent one message to carry on, once per stop, every time it stops; there is no daily count. Sessions left alone: idle for over a day, a history over 500 MB (the app loads all of it on resume), remote, or waiting on a person. It does nothing until `~/.config/shepherd/stuck-resume.json` says `{ "enabled": true }` (`SHEPHERD_STUCK_RESUME_CONFIG` overrides the file). `shepherd stuck` lists the stopped sessions and what a resume would do, and changes nothing.
+A session with work waiting is sent one message to carry on, once per stop, every time it stops; there is no daily count. Its own history decides: its agent loop stopped (its last turn called tools and no next turn started), or the app flags it as interrupted and it was cut off with work running or a message unanswered. Sessions left alone: one a live session has taken over (`Succeeds:`), idle for over a day, a history over 500 MB (the app loads all of it on resume), remote, or waiting on a person. It does nothing until `~/.config/shepherd/stuck-resume.json` says `{ "enabled": true }` (`SHEPHERD_STUCK_RESUME_CONFIG` overrides the file). `shepherd stuck` lists the stopped sessions and what a resume would do, and changes nothing.
 
 ## Quota balancing
 
