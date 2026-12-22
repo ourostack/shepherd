@@ -80,8 +80,8 @@
     },
     {
       "name": "send",
-      "summary": "Send a message to a session, optionally waiting for its answer. Timeout never resends. A person says yes first.",
-      "effect": "others",
+      "summary": "Send a message to a session, optionally waiting for its answer. Timeout never resends.",
+      "effect": "private",
       "args": [
         {
           "name": "id",
@@ -120,8 +120,8 @@
     },
     {
       "name": "create",
-      "summary": "Create a session in the app, which its owner will see. A person says yes first.",
-      "effect": "others",
+      "summary": "Create a session in the app, with an optional first prompt.",
+      "effect": "private",
       "flags": {
         "project": {
           "type": "string",
@@ -140,8 +140,8 @@
     },
     {
       "name": "answer",
-      "summary": "Answer a question a session asked, as the session's owner would. A person says yes first.",
-      "effect": "others",
+      "summary": "Send an answer to a waiting session's question.",
+      "effect": "private",
       "args": [
         {
           "name": "id",
@@ -160,8 +160,8 @@
     },
     {
       "name": "plan",
-      "summary": "Approve or reject a plan a session offered. A person says yes first.",
-      "effect": "others",
+      "summary": "Approve or reject a plan a session offered.",
+      "effect": "private",
       "args": [
         {
           "name": "id",
@@ -203,8 +203,8 @@
     },
     {
       "name": "automation",
-      "summary": "Read, replace or clear a session's automation, which sends messages on a schedule. A person says yes first.",
-      "effect": "others",
+      "summary": "Read, replace or clear a session's automation, which sends messages on a schedule.",
+      "effect": "private",
       "args": [
         {
           "name": "id",
@@ -226,8 +226,8 @@
     },
     {
       "name": "run-workflow",
-      "summary": "Run one of the app's workflows now. A person says yes first.",
-      "effect": "others",
+      "summary": "Run one of the app's workflows now.",
+      "effect": "private",
       "args": [
         {
           "name": "id",

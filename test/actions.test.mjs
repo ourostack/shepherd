@@ -27,3 +27,8 @@ test('every action runs a command the CLI has', { skip: !typeStripping }, async 
   const commands = new Set(cli.commands.map((c) => c.name));
   for (const a of actions.actions) assert.ok(commands.has(a.cli), `${a.id} names the command ${a.cli}, which shepherd does not have`);
 });
+
+test('session operations do not generate App Intent confirmation prompts', () => {
+  const swift = fs.readFileSync(new URL('../actions/generated/OuroActions.swift', import.meta.url), 'utf8');
+  assert.doesNotMatch(swift, /requestConfirmation\(/);
+});

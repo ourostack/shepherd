@@ -126,10 +126,10 @@
     },
     {
       "id": "send",
-      "consent": "consequential",
+      "consent": "write",
       "label": "Message a session",
       "description": "Send a message directly to a session.",
-      "agent": "Send a message to a session, optionally waiting for its answer. Timeout never resends. A person says yes first.",
+      "agent": "Send a message to a session, optionally waiting for its answer. Timeout never resends.",
       "input": {
         "id": {
           "label": "Session",
@@ -183,10 +183,10 @@
     },
     {
       "id": "create",
-      "consent": "consequential",
+      "consent": "write",
       "label": "Create a session",
       "description": "Make a session on a project (or a chat), optionally with a first prompt.",
-      "agent": "Create a session in the app, which its owner will see. A person says yes first.",
+      "agent": "Create a session in the app, with an optional first prompt.",
       "input": {
         "project": {
           "label": "Project",
@@ -218,10 +218,10 @@
     },
     {
       "id": "answer_question",
-      "consent": "consequential",
+      "consent": "write",
       "label": "Answer a session's question",
       "description": "Answer a question the watch heard the session ask.",
-      "agent": "Answer a question a session asked, as the session's owner would. A person says yes first.",
+      "agent": "Send an answer to a waiting session's question.",
       "input": {
         "id": {
           "label": "Session",
@@ -246,10 +246,10 @@
     },
     {
       "id": "plan",
-      "consent": "consequential",
+      "consent": "write",
       "label": "Approve or reject a plan",
       "description": "Approve or reject a plan the watch heard a session offer.",
-      "agent": "Approve or reject a plan a session offered. A person says yes first.",
+      "agent": "Approve or reject a plan a session offered.",
       "input": {
         "id": {
           "label": "Session",
@@ -310,10 +310,11 @@
     },
     {
       "id": "automation",
-      "consent": "consequential",
+      "consent": "write",
+      "destructive": true,
       "label": "Read or change a session's automation",
       "description": "A session's automations (with no fields), replace one, or clear it.",
-      "agent": "Read, replace or clear a session's automation, which sends messages on a schedule. A person says yes first.",
+      "agent": "Read, replace or clear a session's automation, which sends messages on a schedule.",
       "input": {
         "id": {
           "label": "Session",
@@ -345,10 +346,10 @@
     },
     {
       "id": "run_workflow",
-      "consent": "consequential",
+      "consent": "write",
       "label": "Run a workflow",
       "description": "Run one workflow now.",
-      "agent": "Run one of the app's workflows now. A person says yes first.",
+      "agent": "Run one of the app's workflows now.",
       "input": {
         "id": {
           "label": "Workflow",

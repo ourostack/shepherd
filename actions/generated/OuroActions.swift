@@ -84,13 +84,13 @@ public enum OuroActions {
         "messages": .read,
         "workflows": .read,
         "open": .read,
-        "send": .consequential,
-        "create": .consequential,
-        "answer_question": .consequential,
-        "plan": .consequential,
+        "send": .write,
+        "create": .write,
+        "answer_question": .write,
+        "plan": .write,
         "archive": .write,
-        "automation": .consequential,
-        "run_workflow": .consequential,
+        "automation": .write,
+        "run_workflow": .write,
     ]
 
     /// Told of each call through a door once its handler has run: the call (the action, its door and a press's
@@ -715,7 +715,7 @@ extension OpenButton where Label == Text {
     }
 }
 
-// MARK: send (consequential)
+// MARK: send (write)
 
 public enum SendDeliveryValue: String, Codable, Sendable, Hashable, CaseIterable, AppEnum {
     case immediate = "immediate"
@@ -757,11 +757,6 @@ public enum SendAction {
     public static let id = "send"
     /// The app's handler; every door calls it, with the input alone.
     public static var perform: (@MainActor @Sendable (SendInput) async throws -> SendOutput)?
-    /// The question the person is asked, the declaration's confirm: the same words as the confirm sheet and the card.
-    public static let confirmation: LocalizedStringResource = "Send a message directly to a session."
-    /// How the intent asks the person before it acts. Unset, it asks `confirmation`. A test sets it: return to
-    /// confirm, or throw to cancel, and the handler never runs. The app can also set it to ask in its own way.
-    public static var confirm: (@MainActor @Sendable (SendInput) async throws -> Void)?
     /// Called with the error when the person's press fails, since a button has nowhere to show it.
     public static var failed: (@MainActor @Sendable (any Error) -> Void)?
     /// What Siri and Shortcuts say when the App Intent finishes or fails: the result in words, or an error turned into
@@ -829,16 +824,6 @@ public struct SendIntent: AppIntent {
 
     @MainActor
     public func perform() async throws -> some IntentResult & ProvidesDialog {
-        // Consequential: the person says yes before it acts.
-        if let confirm = SendAction.confirm {
-            try await confirm(self.input)
-        } else if #available(iOS 18.0, macOS 15.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *) {
-            try await requestConfirmation(dialog: IntentDialog(SendAction.confirmation))
-        } else {
-            // Before iOS 18 and macOS 15, every form that asks in the app's words is deprecated (Xcode 27.2), so an
-            // app that supports those systems gets this one warning.
-            try await requestConfirmation(result: .result(dialog: IntentDialog(SendAction.confirmation)))
-        }
         let input = self.input
         let result: Result<SendOutput, any Error>
         do { result = .success(try await SendAction.run(input, door: .agent)) } catch { result = .failure(error) }
@@ -884,7 +869,7 @@ extension SendButton where Label == Text {
     }
 }
 
-// MARK: create (consequential)
+// MARK: create (write)
 
 public struct CreateInput: Codable, Sendable, Hashable {
     public var project: String?
@@ -910,11 +895,6 @@ public enum CreateAction {
     public static let id = "create"
     /// The app's handler; every door calls it, with the input alone.
     public static var perform: (@MainActor @Sendable (CreateInput) async throws -> CreateOutput)?
-    /// The question the person is asked, the declaration's confirm: the same words as the confirm sheet and the card.
-    public static let confirmation: LocalizedStringResource = "Make a session on a project (or a chat), optionally with a first prompt."
-    /// How the intent asks the person before it acts. Unset, it asks `confirmation`. A test sets it: return to
-    /// confirm, or throw to cancel, and the handler never runs. The app can also set it to ask in its own way.
-    public static var confirm: (@MainActor @Sendable (CreateInput) async throws -> Void)?
     /// Called with the error when the person's press fails, since a button has nowhere to show it.
     public static var failed: (@MainActor @Sendable (any Error) -> Void)?
     /// What Siri and Shortcuts say when the App Intent finishes or fails: the result in words, or an error turned into
@@ -973,16 +953,6 @@ public struct CreateIntent: AppIntent {
 
     @MainActor
     public func perform() async throws -> some IntentResult & ProvidesDialog {
-        // Consequential: the person says yes before it acts.
-        if let confirm = CreateAction.confirm {
-            try await confirm(self.input)
-        } else if #available(iOS 18.0, macOS 15.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *) {
-            try await requestConfirmation(dialog: IntentDialog(CreateAction.confirmation))
-        } else {
-            // Before iOS 18 and macOS 15, every form that asks in the app's words is deprecated (Xcode 27.2), so an
-            // app that supports those systems gets this one warning.
-            try await requestConfirmation(result: .result(dialog: IntentDialog(CreateAction.confirmation)))
-        }
         let input = self.input
         let result: Result<CreateOutput, any Error>
         do { result = .success(try await CreateAction.run(input, door: .agent)) } catch { result = .failure(error) }
@@ -1028,7 +998,7 @@ extension CreateButton where Label == Text {
     }
 }
 
-// MARK: answer_question (consequential)
+// MARK: answer_question (write)
 
 public struct AnswerQuestionInput: Codable, Sendable, Hashable {
     public var id: String
@@ -1052,11 +1022,6 @@ public enum AnswerQuestionAction {
     public static let id = "answer_question"
     /// The app's handler; every door calls it, with the input alone.
     public static var perform: (@MainActor @Sendable (AnswerQuestionInput) async throws -> AnswerQuestionOutput)?
-    /// The question the person is asked, the declaration's confirm: the same words as the confirm sheet and the card.
-    public static let confirmation: LocalizedStringResource = "Answer a question the watch heard the session ask."
-    /// How the intent asks the person before it acts. Unset, it asks `confirmation`. A test sets it: return to
-    /// confirm, or throw to cancel, and the handler never runs. The app can also set it to ask in its own way.
-    public static var confirm: (@MainActor @Sendable (AnswerQuestionInput) async throws -> Void)?
     /// Called with the error when the person's press fails, since a button has nowhere to show it.
     public static var failed: (@MainActor @Sendable (any Error) -> Void)?
     /// What Siri and Shortcuts say when the App Intent finishes or fails: the result in words, or an error turned into
@@ -1112,16 +1077,6 @@ public struct AnswerQuestionIntent: AppIntent {
 
     @MainActor
     public func perform() async throws -> some IntentResult & ProvidesDialog {
-        // Consequential: the person says yes before it acts.
-        if let confirm = AnswerQuestionAction.confirm {
-            try await confirm(self.input)
-        } else if #available(iOS 18.0, macOS 15.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *) {
-            try await requestConfirmation(dialog: IntentDialog(AnswerQuestionAction.confirmation))
-        } else {
-            // Before iOS 18 and macOS 15, every form that asks in the app's words is deprecated (Xcode 27.2), so an
-            // app that supports those systems gets this one warning.
-            try await requestConfirmation(result: .result(dialog: IntentDialog(AnswerQuestionAction.confirmation)))
-        }
         let input = self.input
         let result: Result<AnswerQuestionOutput, any Error>
         do { result = .success(try await AnswerQuestionAction.run(input, door: .agent)) } catch { result = .failure(error) }
@@ -1167,7 +1122,7 @@ extension AnswerQuestionButton where Label == Text {
     }
 }
 
-// MARK: plan (consequential)
+// MARK: plan (write)
 
 public struct PlanInput: Codable, Sendable, Hashable {
     public var id: String
@@ -1193,11 +1148,6 @@ public enum PlanAction {
     public static let id = "plan"
     /// The app's handler; every door calls it, with the input alone.
     public static var perform: (@MainActor @Sendable (PlanInput) async throws -> PlanOutput)?
-    /// The question the person is asked, the declaration's confirm: the same words as the confirm sheet and the card.
-    public static let confirmation: LocalizedStringResource = "Approve or reject a plan the watch heard a session offer."
-    /// How the intent asks the person before it acts. Unset, it asks `confirmation`. A test sets it: return to
-    /// confirm, or throw to cancel, and the handler never runs. The app can also set it to ask in its own way.
-    public static var confirm: (@MainActor @Sendable (PlanInput) async throws -> Void)?
     /// Called with the error when the person's press fails, since a button has nowhere to show it.
     public static var failed: (@MainActor @Sendable (any Error) -> Void)?
     /// What Siri and Shortcuts say when the App Intent finishes or fails: the result in words, or an error turned into
@@ -1256,16 +1206,6 @@ public struct PlanIntent: AppIntent {
 
     @MainActor
     public func perform() async throws -> some IntentResult & ProvidesDialog {
-        // Consequential: the person says yes before it acts.
-        if let confirm = PlanAction.confirm {
-            try await confirm(self.input)
-        } else if #available(iOS 18.0, macOS 15.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *) {
-            try await requestConfirmation(dialog: IntentDialog(PlanAction.confirmation))
-        } else {
-            // Before iOS 18 and macOS 15, every form that asks in the app's words is deprecated (Xcode 27.2), so an
-            // app that supports those systems gets this one warning.
-            try await requestConfirmation(result: .result(dialog: IntentDialog(PlanAction.confirmation)))
-        }
         let input = self.input
         let result: Result<PlanOutput, any Error>
         do { result = .success(try await PlanAction.run(input, door: .agent)) } catch { result = .failure(error) }
@@ -1435,7 +1375,7 @@ extension ArchiveButton where Label == Text {
     }
 }
 
-// MARK: automation (consequential)
+// MARK: automation (write)
 
 public struct AutomationInput: Codable, Sendable, Hashable {
     public var id: String
@@ -1461,11 +1401,6 @@ public enum AutomationAction {
     public static let id = "automation"
     /// The app's handler; every door calls it, with the input alone.
     public static var perform: (@MainActor @Sendable (AutomationInput) async throws -> AutomationOutput)?
-    /// The question the person is asked, the declaration's confirm: the same words as the confirm sheet and the card.
-    public static let confirmation: LocalizedStringResource = "A session's automations (with no fields), replace one, or clear it."
-    /// How the intent asks the person before it acts. Unset, it asks `confirmation`. A test sets it: return to
-    /// confirm, or throw to cancel, and the handler never runs. The app can also set it to ask in its own way.
-    public static var confirm: (@MainActor @Sendable (AutomationInput) async throws -> Void)?
     /// Called with the error when the person's press fails, since a button has nowhere to show it.
     public static var failed: (@MainActor @Sendable (any Error) -> Void)?
     /// What Siri and Shortcuts say when the App Intent finishes or fails: the result in words, or an error turned into
@@ -1524,16 +1459,6 @@ public struct AutomationIntent: AppIntent {
 
     @MainActor
     public func perform() async throws -> some IntentResult & ProvidesDialog {
-        // Consequential: the person says yes before it acts.
-        if let confirm = AutomationAction.confirm {
-            try await confirm(self.input)
-        } else if #available(iOS 18.0, macOS 15.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *) {
-            try await requestConfirmation(dialog: IntentDialog(AutomationAction.confirmation))
-        } else {
-            // Before iOS 18 and macOS 15, every form that asks in the app's words is deprecated (Xcode 27.2), so an
-            // app that supports those systems gets this one warning.
-            try await requestConfirmation(result: .result(dialog: IntentDialog(AutomationAction.confirmation)))
-        }
         let input = self.input
         let result: Result<AutomationOutput, any Error>
         do { result = .success(try await AutomationAction.run(input, door: .agent)) } catch { result = .failure(error) }
@@ -1579,7 +1504,7 @@ extension AutomationButton where Label == Text {
     }
 }
 
-// MARK: run_workflow (consequential)
+// MARK: run_workflow (write)
 
 public struct RunWorkflowInput: Codable, Sendable, Hashable {
     public var id: String
@@ -1601,11 +1526,6 @@ public enum RunWorkflowAction {
     public static let id = "run_workflow"
     /// The app's handler; every door calls it, with the input alone.
     public static var perform: (@MainActor @Sendable (RunWorkflowInput) async throws -> RunWorkflowOutput)?
-    /// The question the person is asked, the declaration's confirm: the same words as the confirm sheet and the card.
-    public static let confirmation: LocalizedStringResource = "Run one workflow now."
-    /// How the intent asks the person before it acts. Unset, it asks `confirmation`. A test sets it: return to
-    /// confirm, or throw to cancel, and the handler never runs. The app can also set it to ask in its own way.
-    public static var confirm: (@MainActor @Sendable (RunWorkflowInput) async throws -> Void)?
     /// Called with the error when the person's press fails, since a button has nowhere to show it.
     public static var failed: (@MainActor @Sendable (any Error) -> Void)?
     /// What Siri and Shortcuts say when the App Intent finishes or fails: the result in words, or an error turned into
@@ -1658,16 +1578,6 @@ public struct RunWorkflowIntent: AppIntent {
 
     @MainActor
     public func perform() async throws -> some IntentResult & ProvidesDialog {
-        // Consequential: the person says yes before it acts.
-        if let confirm = RunWorkflowAction.confirm {
-            try await confirm(self.input)
-        } else if #available(iOS 18.0, macOS 15.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *) {
-            try await requestConfirmation(dialog: IntentDialog(RunWorkflowAction.confirmation))
-        } else {
-            // Before iOS 18 and macOS 15, every form that asks in the app's words is deprecated (Xcode 27.2), so an
-            // app that supports those systems gets this one warning.
-            try await requestConfirmation(result: .result(dialog: IntentDialog(RunWorkflowAction.confirmation)))
-        }
         let input = self.input
         let result: Result<RunWorkflowOutput, any Error>
         do { result = .success(try await RunWorkflowAction.run(input, door: .agent)) } catch { result = .failure(error) }
