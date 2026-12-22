@@ -1,4 +1,5 @@
 // The sidebar tidy: a project shows when it is a home or holds an unarchived session (local or cloud), and only the changes are sent.
+import './setup.mjs';
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

@@ -1,4 +1,5 @@
 // Cold hand-off, proactive soft rotation, the size watch on its own, and automatic oversize hand-off during resume().
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

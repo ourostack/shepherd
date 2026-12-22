@@ -1,5 +1,6 @@
 // Stuck resume, against fakes: a stopped session is resumed once per stop, every time it stops, and the sessions it leaves
 // alone are left alone. The app is the fake socket; histories are temp files.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

@@ -1,4 +1,5 @@
 // A session id that names an archived session follows the hand-off chain (`Succeeds: <id>`) to the newest live successor.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

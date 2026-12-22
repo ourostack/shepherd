@@ -1,12 +1,15 @@
 // resume(): the one resume message per session after a restart, the turn each must take, and the record the health watch
 // follows. Runs against the pretend app's socket and temp histories; nothing touches a real app.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { MAX_HISTORY_BYTES, deps, pickTargets, resume, resumeText } from '../src/index.mjs';
+import { randomUUID } from 'node:crypto';
+import { MAX_HISTORY_BYTES, deps, pickTargets, resume, resumeText, stateDir } from '../src/index.mjs';
 import { startFakeApp, writeHistory } from './fake-app.mjs';
+import { realHomes } from './setup.mjs';
 
 const A = 'aaaaaaaa-0000-4000-8000-000000000001', B = 'bbbbbbbb-0000-4000-8000-000000000002', C = 'cccccccc-0000-4000-8000-000000000003', BIG = 'eeeeeeee-0000-4000-8000-000000000005';
 const ev = (type, data = {}, at = Date.now()) => [type, data, at];
@@ -80,6 +83,32 @@ test('resume: a session something already continued is not messaged twice, and o
     assert.deepEqual(rec.resumed, [A, B], 'already continued counts as resumed for the health watch');
   } finally {
     await app.close();
+    w.cleanup();
+  }
+});
+
+test('resume: without deps.state, a test fixture\'s ids never reach the default state folder, and a real id goes to the (sandboxed) default', async () => {
+  const w = world();
+  const { state: _, ...noState } = w.d;
+  const app = await startFakeApp(w.home, { turns: true });
+  const record = path.join(stateDir(), 'resume-last.json');
+  try {
+    assert.ok(!realHomes.some((h) => record.startsWith(h + path.sep)), 'the default state folder is under the test home');
+    const REAL = randomUUID();
+    const startedAt = Date.now() - 10000;
+    for (const id of [B, REAL]) writeHistory(w.home, id, [ev('user.message', {}, startedAt + 5000), ev('assistant.turn_start', {}, startedAt + 5001)]);
+    const target = (id) => ({ id, why: 'was working', known: true, title: 'small', oversize: null, sizeWhy: null });
+    const fixture = await resume(noState, {
+      targets: [{ ...target(A), title: 'big', oversize: MAX_HISTORY_BYTES + 1, sizeWhy: 'its history is 500 MB, over the 500 MB resume cap' }, target(B)],
+      startedAt: 0, restartedAt: 0, why: 'freeze', t: FAST, handoff: async () => ({ ok: true, successor_id: C }),
+    });
+    assert.deepEqual(fixture.map((r) => r.outcome), ['handed off', 'already continued']);
+    assert.equal(fs.existsSync(record), false, 'fixture ids are not written where the real health watch would follow them');
+    await resume(noState, { targets: [target(REAL)], startedAt, restartedAt: startedAt, t: FAST });
+    assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8')).resumed, [REAL]);
+  } finally {
+    await app.close();
+    fs.rmSync(stateDir(), { recursive: true, force: true });
     w.cleanup();
   }
 });

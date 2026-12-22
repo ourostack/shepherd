@@ -1,4 +1,5 @@
 // The morning sign-in queue, against fakes: items queue without prompting, go out as one message once each morning, and resume.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

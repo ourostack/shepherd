@@ -1,4 +1,5 @@
 // A message to a session goes out as a peer message from Ouroboros' own chat, formatted so a `~` never strikes text through.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

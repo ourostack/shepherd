@@ -1,4 +1,5 @@
 // The size watch: over-limit histories are flagged and their coordinators asked to hand off. It never archives an idle giant.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

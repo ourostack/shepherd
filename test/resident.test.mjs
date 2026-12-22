@@ -1,4 +1,5 @@
 // `shepherd watch --every`: passes run on a fake clock, never overlap, and one duty's failure does not stop the others.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

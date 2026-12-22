@@ -1,4 +1,5 @@
 // Shepherd holds no work for memory, counts or spacing: every send, start, restore and duty goes to the app.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

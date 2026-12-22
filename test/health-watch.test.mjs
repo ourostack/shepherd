@@ -1,5 +1,6 @@
 // The six-hour health watch: which resumed sessions are healthy, asked again once, reported once when still broken; the
 // roster it follows; and the agent notice. Fakes only: the pretend app's socket, temp folders, and a fake ouro.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

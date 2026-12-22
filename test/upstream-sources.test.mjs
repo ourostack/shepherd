@@ -1,4 +1,5 @@
 // Every file the lock names is the file it pins: a hand edit to the vendored Ouro AX kit fails here.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

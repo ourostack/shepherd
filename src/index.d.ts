@@ -221,7 +221,7 @@ export function listenQuota(deps: Deps, opts?: { log?: (line: string) => void; f
 
 export function pickTargets(o: { before: Snapshot[]; after: Snapshot[]; also?: string[] }): ResumeTarget[];
 export function resumeText(o: { at: number; why?: string | null; lanes?: { lanes?: number; minutes?: number | null } | null }): string;
-/** Sends one resume message to each target and waits for a turn. Writes <state>/resume-last.json when anything resumed. */
+/** Sends one resume message to each target and waits for a turn. Writes <state>/resume-last.json when anything resumed (deps.state, else the default state folder, which never takes a test fixture's ids). */
 export function resume(
   deps: Deps & {
     heldBack?: (held: { id: string; title: string | null; bytes: number }[]) => void;

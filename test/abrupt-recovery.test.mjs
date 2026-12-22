@@ -10,6 +10,7 @@
 // - Ed25519 receipt provenance (shepherd-ed25519-v1), anti-forgery, anti-tampering, and cross-card/leaseToken replay rejection
 // - Every fail-closed hold control (unarmed, remote, unknown, live writer, live descendant, explicit stop, clean stop,
 //   missing heartbeat, size/silence alone, incomplete checkpoint, unresolved effects, exhausted budget, PID reuse).
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
