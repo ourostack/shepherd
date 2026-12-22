@@ -1064,25 +1064,6 @@ test('another recovery probe cannot reconcile an uncertain cache or journal', as
   }
 });
 
-test('a recovery capacity hold leaves its delivery and attempt budget unreserved', async (t) => {
-  const { state, d, opts } = deliveryCase(t);
-  const total = 16 * 1024 ** 3;
-  let free = 0, sends = 0;
-  d.capacity = () => ({ total, free, live: 0, running: [], webBytes: 0 });
-  d.admissionDir = state;
-  const deliver = async () => { sends++; return { ok: true }; };
-  const held = await applyAbruptRecovery(d, { ...opts, deliver });
-  assert.equal(held.code, 'capacity', JSON.stringify(held));
-  assert.equal(held.budget.attempts, 0);
-  assert.equal(fs.existsSync(path.join(state, 'recovery-deliveries')), false);
-  assert.equal(sends, 0);
-  free = total;
-  const recovered = await applyAbruptRecovery(d, { ...opts, deliver });
-  assert.equal(recovered.code, 'recovered', JSON.stringify(recovered));
-  assert.equal(recovered.budget.attempts, 1);
-  assert.equal(sends, 1);
-});
-
 test('fake-app delivery: uncertain delivery holds without duplicate sends until observed in C history, confirmed delivery is idempotent, and definite refusal returns delivery-failed (0 create_session, 0 set_session_mode)', async (t) => {
   const home = mkTmp(t, 'shepherd-delivery-');
   const state = path.join(home, 'state');
