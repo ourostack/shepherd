@@ -1039,7 +1039,15 @@ function createReceipt(d, args, key) {
     }
     return null;
   }
-  return { read, claim };
+  // Racing callers compete for the same decision. Only a later call, seeing proof
+  // that nothing was sent, can start the next attempt.
+  let kickoffStage = 'kickoff';
+  let previous = read('result') ?? read(kickoffStage);
+  for (let n = 1; previous?.delivery_state === 'not_sent'; n++) {
+    kickoffStage = `kickoff-${n}`;
+    previous = read(kickoffStage);
+  }
+  return { read, claim, kickoffStage, previous };
 }
 
 async function askCreate(d, frame, success, waitMs) {
@@ -1063,11 +1071,26 @@ async function lateWorkspace(d, request, workspaceId) {
   if (!listed.ok || !Array.isArray(listed.frame.workspaces) || listed.frame.partial || listed.frame.has_more || listed.frame.next_cursor) return null;
   const matches = listed.frame.workspaces.filter((w) => isRecord(w) && (workspaceId ? w.id === workspaceId
     : w.branch === request.branch_name && (w.repositoryId ?? w.projectId) === request.project_id && w.workspaceType === 'worktree'));
-  if (matches.length !== 1) return null;
-  const [workspace] = matches;
-  if (workspace.archivedAt || workspace.session?.archivedAt || (workspace.hostId && workspace.hostId !== 'local') || workspace.session?.executionLocation === 'remote') return null;
-  const project = workspace.repositoryId ?? workspace.projectId;
-  return project && project !== request.project_id ? null : workspace;
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function matchesCreate(workspace, request) {
+  if (request.verify && workspace.repositoryId !== request.project_id) return false;
+  for (const item of [workspace, workspace.session]) {
+    if (!item) continue;
+    if (item.archivedAt || item.archived || item.isArchived) return false;
+    if ([item.hostId, item.executionLocation].some((value) => value != null && value !== 'local')) return false;
+    if ([item.repositoryId, item.projectId].some((value) => value != null && value !== request.project_id)) return false;
+  }
+  return true;
+}
+
+function emptyWorkspace(workspace, recovered) {
+  // A new workspace reply can omit session entirely. In a later listing, omission
+  // can mean the session has not been hydrated, not that it is safe to create one.
+  if (workspace.session != null || (recovered && workspace.session !== null)) return false;
+  if (workspace.sessionId != null || workspace.activeSessionId != null || workspace.projectSessionId != null) return false;
+  return [workspace.sessionIds, workspace.sessionAliases].every((ids) => ids == null || (Array.isArray(ids) && !ids.length));
 }
 
 // Starts a session or resumes the same create. Never open a second session to resolve a missing reply.
@@ -1079,8 +1102,7 @@ export async function create(d, args) {
   if (chat && args.add === true) throw badRepository('a standalone chat cannot add a repository');
   if (!chat && !project) throw new ShepherdError({ code: 'no-project', problem: 'a session needs a project (its id or name; shepherd sessions shows project_id on its sessions)', fix: 'pass --project <id or name>, or --session-kind chat for a standalone chat' });
   const receipt = args.idempotency_key === undefined ? null : createReceipt(d, args, args.idempotency_key);
-  const previous = receipt?.read('result') ?? receipt?.read('kickoff');
-  if (previous) return { ...previous, reused: true };
+  if (receipt?.previous) return { ...receipt.previous, reused: true };
   let session = receipt?.read('session');
   let open = receipt?.read('open');
   let request = receipt?.read('request');
@@ -1129,9 +1151,10 @@ export async function create(d, args) {
   const finish = (result) => {
     if (!receipt || result.reused) return result;
     // The app can echo the prompt in an error. Keep the dispatch reservation, not its error text.
-    if (result.delivery_state === 'unknown' && receipt.read('kickoff')) return { ...result, ...(reused ? { reused: true } : {}) };
-    const existing = receipt.claim('result', result);
-    return { ...(existing ?? result), ...(reused || existing ? { reused: true } : {}) };
+    if (result.delivery_state === 'unknown') return { ...result, ...(reused ? { reused: true } : {}) };
+    const existing = receipt.claim(result.delivery_state === 'not_sent' ? receipt.kickoffStage : 'result', result);
+    if (existing) return { ...(receipt.read('result') ?? existing), reused: true };
+    return reused ? { ...result, reused: true } : result;
   };
   const failed = (reply, requestId) => {
     if (reply.frame?.request_id === requestId && /^(error|session_creation_failed|workspace_creation_failed)$/.test(reply.frame.type)) {
@@ -1162,13 +1185,13 @@ export async function create(d, args) {
     if (!chat) {
       const workspaceId = str(workspace?.id);
       if (!workspaceId) return unknown('the app did not name the workspace');
-      if (request.verify && (workspace.repositoryId !== request.project_id || (workspace.hostId && workspace.hostId !== 'local'))) return unknown('the workspace did not confirm the requested local repository');
+      if (!matchesCreate(workspace, request)) return unknown('the workspace did not confirm an active session or checkout in the requested local repository');
       const inPlace = request.verify && !request.worktree;
       if (inPlace && !target) target = await projectTarget(d, project, false);
       cwd = inPlace ? inPlaceDirectory(target, workspace.displayPath) : str(workspace.displayPath);
       if (inPlace && (target.id !== request.project_id || !cwd)) return unknown('the workspace did not confirm the requested directory');
       id = workspaceMeta(workspace)?.id;
-      if (!id && (open || workspace.sessionId || workspace.activeSessionId || workspace.session?.copilotSessionId || workspace.session?.sessionId)) return unknown('the workspace has no confirmed session yet');
+      if (!id && (open || !emptyWorkspace(workspace, reused))) return unknown('the workspace has no confirmed session yet');
       if (!open) {
         if (!id && !cwd) return unknown('the workspace has no checkout path yet');
         open = { workspace_id: workspaceId, request_id: randomUUID() };
@@ -1207,11 +1230,17 @@ async function finishCreate(d, args, session, registration, receipt) {
   if (mode && mode !== 'interactive') await ask(d, { type: 'set_session_mode', session_id: id, mode }, (reply) => (reply.type === 'session_mode_result' && reply.session_id === id ? 'ok' : 'ignore'), REQUEST_WAIT_MS);
   let sent = null;
   if (prompt) {
-    let concurrent;
+    let concurrent, reserved = false;
+    const reserve = () => {
+      concurrent = receipt.claim(receipt.kickoffStage, { ...result, ok: false, delivery_state: 'unknown', error: `Kickoff delivery is unknown. Run shepherd messages ${id} before sending again; do not create another session` });
+      reserved = !concurrent;
+      return reserved;
+    };
     const sending = receipt ? { ...d, exchange(frames, options) {
       if (frames[0].type === 'send_message') {
-        concurrent = receipt.claim('kickoff', { ...result, ok: false, delivery_state: 'unknown', error: `Kickoff delivery is unknown. Run shepherd messages ${id} before sending again; do not create another session` });
-        if (concurrent) return [];
+        if (d.exchange.supportsBeforeSend) return d.exchange(frames, { ...options, beforeSend: reserve });
+        // An injected transport may dispatch as soon as it receives the frames.
+        if (!reserve()) return [];
       }
       return d.exchange(frames, options);
     } } : d;
@@ -1221,10 +1250,15 @@ async function finishCreate(d, args, session, registration, receipt) {
       sent = { ok: false, delivery_state: 'unknown', error: `kickoff failed (${error.code ?? error.message}); dispatch could not be confirmed` };
     }
     if (concurrent) return { ...(receipt.read('result') ?? concurrent), reused: true };
+    if (receipt && !reserved && sent.delivery_state !== 'not_sent') {
+      sent = { ok: false, delivery_state: 'not_sent', error: sent.frame?.message ?? 'the app socket did not open' };
+    }
   }
-  const next = sent?.delivery_state === 'not_sent'
-    ? `Run shepherd send ${id} --message <text> --why <reason> after fixing the reported error; do not create another session`
-    : `Run shepherd messages ${id} before sending again; do not create another session`;
+  let next = `Run shepherd messages ${id} before sending again; do not create another session`;
+  if (sent?.delivery_state === 'not_sent') {
+    next = receipt ? 'After fixing the error, repeat shepherd create with the same inputs and the same --idempotency-key; do not create another session'
+      : `Run shepherd send ${id} --message <text> --why <reason> after fixing the reported error; do not create another session`;
+  }
   const error = sent && (!sent.ok || sent.delivery_state !== 'accepted') ? `created, but the first message has delivery state ${sent.delivery_state}: ${sent.error}. ${next}` : null;
   return compact({ ok: error === null, ...result, delivery_state: sent?.delivery_state, error });
 }

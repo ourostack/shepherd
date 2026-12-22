@@ -19,20 +19,33 @@ export function socketUrl(copilotHome) {
 }
 
 // Send `messages`, then collect what the app says until done(message) or waitMs passes. keep filters what is collected.
-export function exchange(copilotHome, messages, { done = () => false, waitMs = 10000, keep = () => true } = {}) {
+export function exchange(copilotHome, messages, { done = () => false, waitMs = 10000, keep = () => true, beforeSend } = {}) {
   let url;
   try { url = socketUrl(copilotHome); } catch {
     return Promise.resolve([{ type: 'socket_error', message: `no ws.port or ws.token in ${path.join(copilotHome, 'run')}: the app is not serving. Fix: ${APP_DOWN}.` }]);
   }
   if (typeof WebSocket !== 'function') throw new ShepherdError({ code: 'node-too-old', problem: 'this Node has no global WebSocket', fix: 'run it on Node 22.18 or newer' });
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const got = [];
     let ws;
     try { ws = new WebSocket(url); } catch { resolve([{ type: 'socket_error' }]); return; }
     let over = false;
-    const finish = () => { if (over) return; over = true; clearTimeout(timer); try { ws.close(); } catch { /* closed */ } resolve(got); };
+    const finish = (error) => {
+      if (over) return;
+      over = true;
+      clearTimeout(timer);
+      try { ws.close(); } catch { /* closed */ }
+      if (error) reject(error);
+      else resolve(got);
+    };
     const timer = setTimeout(finish, waitMs);
-    ws.addEventListener('open', () => { for (const m of messages) ws.send(JSON.stringify(m)); });
+    ws.addEventListener('open', () => {
+      if (over) return;
+      try {
+        if (beforeSend && !beforeSend()) return finish();
+        for (const m of messages) ws.send(JSON.stringify(m));
+      } catch (error) { finish(error); }
+    });
     ws.addEventListener('message', (e) => {
       let j; try { j = JSON.parse(String(e.data)); } catch { return; }
       if (!keep(j)) return;

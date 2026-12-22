@@ -135,7 +135,7 @@ For a create you may need to retry, pass `--idempotency-key <key>` (JSON `idempo
 
 If creation times out, `create` exits 1 with `created: "unknown"`, the request ID and any known branch or workspace ID. **Do not create another session.** If you started without a key, use the recovery key when the error supplies one. Shepherd looks for the exact workspace ID or a unique worktree on its generated branch in the requested project, never a title. If it cannot identify the session (for example, a chat with no confirmed ID), check `shepherd sessions`.
 
-If a kickoff fails, `create` exits 1 and returns `created: true`, its new session id and the kickoff's delivery state. Keep the created session instead of creating another; the error names the command to run next.
+If a kickoff fails, `create` exits 1 with `created: true`, the session ID and the kickoff's delivery state. For `not_sent`, fix the error and repeat the keyed create to deliver the pending prompt. For `unknown`, check `shepherd messages <id>`; the same key will not send again.
 
 Read-only except `restore-history`, `watch`, `install`, an applied quota tick, `sidebar apply`, `retire apply` and `wakes poll` (their own state, log and waiting files, the app's sidebar, the archive log, and, for `wakes poll`, the wakes it sends only when `wakes.json` enables them). `quota read`, `quota plan`, `quota status`, `sidebar` (plan), `retire plan`, `wakes` (status) and `stuck` (plan) change nothing. Exit codes: 0 ok, 1 the app's data could not be read, the history could not be restored, the agent could not load, or the app refused a sidebar change, 2 usage.
 

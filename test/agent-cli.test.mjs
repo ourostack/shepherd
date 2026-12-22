@@ -269,7 +269,7 @@ test('a fresh CLI can finish a late empty worktree by key, even with two concurr
     assert.match(unknown.error, /do not create another session/);
 
     const retry = () => cli(['create', '--name', input.name, '--project', input.project_id, '--prompt', input.kickoff.prompt, '--idempotency-key', input.idempotency_key, ...flags], { home });
-    const late = { id: 'w-late', projectId: 'proj-1', workspaceType: 'worktree', branch: request.branch_name, displayPath: '/work/late' };
+    const late = { id: 'w-late', projectId: 'proj-1', workspaceType: 'worktree', branch: request.branch_name, displayPath: '/work/late', session: null };
     workspaces.push({ ...late, id: 'w-other', projectId: 'other', sessionId: IDLE }, late, { ...late, id: 'w-ambiguous', sessionId: WORKING });
     assert.equal(json(await retry()).created, 'unknown');
     assert.equal(app.received.some((m) => m.type === 'create_session' || m.type === 'send_message'), false);

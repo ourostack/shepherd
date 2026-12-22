@@ -480,6 +480,97 @@ test('only the refusal of this create is definitive, and a keyed retry returns i
   });
 });
 
+test('a matched workspace reply cannot redirect an ordinary create to another repository, host or archived session', async () => {
+  let evidence;
+  await withCopilot({ projects: [{ id: 'p1' }], reply(m) {
+    if (m.type === 'create_worktree_workspace') return [{
+      type: 'workspace_created', request_id: m.request_id,
+      workspace: { id: 'other', repositoryId: 'p1', displayPath: '/work/other', session: { sessionId: IDLE }, ...evidence },
+    }];
+  } }, async ({ d, app }) => {
+    for (evidence of [{ repositoryId: 'p2' }, { projectId: 'p2' }, { hostId: 'remote' }, { archivedAt: 'yesterday' },
+      { session: { sessionId: IDLE, archivedAt: 'yesterday' } }, { session: { sessionId: IDLE, executionLocation: 'remote' } }]) {
+      const result = await create(d, { project_id: 'p1', name: 'Review', kickoff: { prompt: 'Go' } });
+      assert.equal(result.created, 'unknown');
+    }
+    assert.ok(app.received.every((m) => ['list_repositories', 'create_worktree_workspace'].includes(m.type)));
+  });
+});
+
+test('recovery requires positive evidence of an empty workspace before opening its first session', async () => {
+  const workspaces = [];
+  await withCopilot({ projects: [{ id: 'p1' }], workspaces, reply(m) {
+    if (m.type === 'create_worktree_workspace') return [{ type: 'socket_error' }];
+  } }, async ({ d, app }) => {
+    const args = { project_id: 'p1', idempotency_key: 'late', kickoff: { prompt: 'Go' } };
+    const { branch_name } = await create(d, args);
+    const workspace = { id: 'late', branch: branch_name, workspaceType: 'worktree', repositoryId: 'p1', displayPath: '/work/late' };
+    for (const partial of [{ session: { id: 'existing', isRunning: true } }, {}, { session: null, sessionIds: ['existing'] }]) {
+      workspaces[0] = { ...workspace, ...partial };
+      assert.equal((await create(d, args)).created, 'unknown');
+    }
+    assert.ok(app.received.every((m) => ['list_repositories', 'create_worktree_workspace', 'list_workspaces'].includes(m.type)));
+    workspaces[0] = { ...workspace, session: null };
+    assert.equal((await create(d, args)).delivery_state, 'accepted');
+    assert.equal(app.received.filter((m) => m.type === 'create_session').length, 1);
+  });
+});
+
+test('a failed model preflight and an overlapping create cannot disagree about whether the kickoff was sent', async () => {
+  await withCopilot({ reply(m) {
+    if (m.type === 'list_models') return [{ type: 'models', request_id: m.request_id, models: ['available'] }];
+  } }, async ({ d, app }) => {
+    const args = { session_kind: 'chat', idempotency_key: 'model', kickoff: { prompt: 'Go', mode: 'interactive' } };
+    const { promise: checking, resolve: started } = Promise.withResolvers();
+    const { promise: resume, resolve: release } = Promise.withResolvers();
+    const slow = create({ ...d, sql: async () => { started(); await resume; return []; } }, args);
+    await checking;
+    const failed = await create({ ...d, sql: async () => [{ id: CHAT_SESSION, model: 'retired' }] }, args);
+    release();
+    const other = await slow;
+    assert.equal(failed.delivery_state, 'not_sent');
+    assert.equal(other.delivery_state, failed.delivery_state);
+    assert.equal(app.received.some((m) => m.type === 'send_message'), false);
+    assert.equal((await create(d, args)).delivery_state, 'accepted');
+    assert.equal((await create(d, args)).delivery_state, 'accepted');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('a saved session can retry a provably unsent kickoff after the socket returns', async () => {
+  await withCopilot({}, async ({ d, app, home }) => {
+    const args = { name: 'Review', idempotency_key: 'offline', kickoff: { prompt: 'Go' } };
+    await assert.rejects(create({ ...d, exchange(frames, opts) {
+      if (frames[0].type === 'rename_session') throw new Error('interrupted');
+      return d.exchange(frames, opts);
+    } }, args), /interrupted/);
+    const port = path.join(home, 'run', 'ws.port');
+    fs.renameSync(port, `${port}.offline`);
+    const offline = await create(d, args);
+    assert.equal(offline.created, true);
+    assert.equal(offline.delivery_state, 'not_sent');
+    assert.match(offline.error, /same --idempotency-key/);
+    fs.renameSync(`${port}.offline`, port);
+    assert.equal((await create(d, args)).delivery_state, 'accepted');
+    assert.equal((await create(d, args)).delivery_state, 'accepted');
+    assert.deepEqual(app.received.filter((m) => ['create_session', 'send_message'].includes(m.type)).map((m) => m.type), ['create_session', 'send_message']);
+  });
+});
+
+test('a socket error after the kickoff write never permits another dispatch', async () => {
+  await withCopilot({ reply(m) {
+    if (m.type === 'send_message') return [{ type: 'socket_error', message: 'connection lost' }];
+  } }, async ({ d, app }) => {
+    const args = { idempotency_key: 'disconnect', kickoff: { prompt: 'Go' } };
+    const first = await create(d, args);
+    const retry = await create(d, args);
+    assert.equal(first.delivery_state, 'unknown');
+    assert.equal(retry.delivery_state, 'unknown');
+    assert.equal(retry.session_id, CHAT_SESSION);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
 test('formatForApp wraps paths and commands in code and escapes a stray tilde', () => {
   assert.equal(formatForApp('See ~/Library/Caches/x, then /usr/local/bin/node.'), 'See `~/Library/Caches/x`, then `/usr/local/bin/node`.');
   assert.equal(formatForApp('Run:\n$ npm test'), 'Run:\n`npm test`');
