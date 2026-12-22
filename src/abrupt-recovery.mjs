@@ -291,7 +291,7 @@ export function abruptRecoveryConfig(file = abruptRecoveryFile()) {
       if (selectedWorker !== undefined && !str(selectedWorker)) {
         throw bad(`scopes.${name}.selectedWorkerId must be a non-empty session id`);
       }
-      scopes[name.trim()] = {
+      Object.defineProperty(scopes, name.trim(), { enumerable: true, writable: true, configurable: true, value: {
         name: name.trim(),
         armed: entry.armed === true && entry.disarmed !== true,
         disarmed: entry.disarmed === true,
@@ -303,7 +303,7 @@ export function abruptRecoveryConfig(file = abruptRecoveryFile()) {
         ...(entry.authorityMode ? { authorityMode: entry.authorityMode } : {}),
         ...(entry.authorityRepo ? { authorityRepo: entry.authorityRepo.trim() } : {}),
         ...(selectedWorker ? { selectedWorkerId: selectedWorker.trim() } : {}),
-      };
+      } });
     }
   }
   return { enabled: raw.enabled === true, scopes };
@@ -315,7 +315,8 @@ export function readAbruptRecoveryState(stateDir) {
   return { scopes: isRecord(parsed?.scopes) ? parsed.scopes : {} };
 }
 
-function writeAbruptRecoveryState(stateDir, state) {
+function writeAbruptRecoveryScope(stateDir, state, scopeKey, scopeState) {
+  state.scopes = { ...state.scopes, [scopeKey]: scopeState };
   if (!stateDir) return;
   writeFileAtomic(abruptRecoveryStateFile(stateDir), `${JSON.stringify(state, null, 2)}\n`);
 }
@@ -2408,7 +2409,7 @@ function recordRecoveryLineage(d, stateDir, predecessorId, successorId) {
 function resolveScopeSettings(opts) {
   const cfg = isRecord(opts.config) ? opts.config : null;
   const scopeName = str(opts.scopeName ?? (typeof opts.scope === 'string' ? opts.scope : opts.scope?.name));
-  const cfgScope = cfg && scopeName && isRecord(cfg.scopes?.[scopeName]) ? cfg.scopes[scopeName] : null;
+  const cfgScope = cfg && scopeName && isRecord(cfg.scopes) && Object.hasOwn(cfg.scopes, scopeName) && isRecord(cfg.scopes[scopeName]) ? cfg.scopes[scopeName] : null;
   const inlineScope = isRecord(opts.scope) ? opts.scope : null;
 
   const sessionId = str(opts.sessionId ?? opts.row?.id ?? inlineScope?.session ?? cfgScope?.session) ?? '';
@@ -2527,7 +2528,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   const scheduleCheck = validateSchedule(schedule);
 
   const recoveryState = readAbruptRecoveryState(stateDir);
-  const prevScopeState = isRecord(recoveryState.scopes[scopeKey]) ? recoveryState.scopes[scopeKey] : { attempts: 0, records: [], deliveries: {} };
+  const prevScopeState = Object.hasOwn(recoveryState.scopes, scopeKey) && isRecord(recoveryState.scopes[scopeKey]) ? recoveryState.scopes[scopeKey] : { attempts: 0, records: [], deliveries: {} };
   const prevDeliveries = isRecord(prevScopeState.deliveries) ? prevScopeState.deliveries : {};
   const attempts = Number.isInteger(prevScopeState.attempts) ? prevScopeState.attempts : 0;
   const budget = { attempts, maxAttempts, remaining: Math.max(0, maxAttempts - attempts) };
@@ -2869,14 +2870,13 @@ async function evaluateAndMaybeApply(d, opts, apply) {
             leaseToken: auth.leaseToken,
             fromToken: auth.fromToken,
           }].slice(-25);
-          recoveryState.scopes[scopeKey] = {
+          writeAbruptRecoveryScope(stateDir, recoveryState, scopeKey, {
             ...prevScopeState,
             attempts,
             maxAttempts,
             deliveries: { ...prevDeliveries, [dKey]: reconciledDelivery },
             records: nextRecords,
-          };
-          writeAbruptRecoveryState(stateDir, recoveryState);
+          });
           recordRecoveryLineage(d, stateDir, effectiveSessionId, selectedWorker.id);
         }
         return writeResult({
@@ -2994,7 +2994,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
         }
         dispatchState = text === undefined ? { scopes: {} } : JSON.parse(text);
         if (!isRecord(dispatchState?.scopes)) throw new Error('abrupt recovery state has no valid scopes');
-        const current = dispatchState.scopes[scopeKey];
+        const current = Object.hasOwn(dispatchState.scopes, scopeKey) ? dispatchState.scopes[scopeKey] : undefined;
         dispatchScopeState = current ?? { attempts: 0, records: [], deliveries: {} };
         const freshBudget = continuationBudget(dispatchState, scopeKey, dKey, maxAttempts);
         if (freshBudget.attempts >= maxAttempts) {
@@ -3040,15 +3040,14 @@ async function evaluateAndMaybeApply(d, opts, apply) {
         fromToken: auth.fromToken,
         ...extraRecord,
       }].slice(-25);
-      dispatchState.scopes[scopeKey] = {
+      writeAbruptRecoveryScope(stateDir, dispatchState, scopeKey, {
         ...dispatchScopeState,
         attempts: dispatchScopeState.attempts + 1,
         maxAttempts,
         lastAttemptAt: sentAt,
         deliveries: { ...(isRecord(dispatchScopeState.deliveries) ? dispatchScopeState.deliveries : {}), [dKey]: deliveryEntry },
         records: nextRecords,
-      };
-      writeAbruptRecoveryState(stateDir, dispatchState);
+      });
       if (outcome === 'failed') fs.unlinkSync(journalFile);
     };
 
@@ -3271,14 +3270,13 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       ...(cardCheck.value ? { card: cardCheck.value } : {}),
       ...(leaseCheck.value ? { leaseToken: leaseCheck.value } : {}),
     }].slice(-25);
-    recoveryState.scopes[scopeKey] = {
+    writeAbruptRecoveryScope(stateDir, recoveryState, scopeKey, {
       attempts: nextAttempts,
       maxAttempts,
       lastAttemptAt: attemptAt,
       deliveries: prevDeliveries,
       records: nextRecords,
-    };
-    writeAbruptRecoveryState(stateDir, recoveryState);
+    });
     return {
       ok: false,
       admitted: true,
@@ -3318,14 +3316,13 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     ...(cardCheck.value ? { card: cardCheck.value } : {}),
     ...(leaseCheck.value ? { leaseToken: leaseCheck.value } : {}),
   }].slice(-25);
-  recoveryState.scopes[scopeKey] = {
+  writeAbruptRecoveryScope(stateDir, recoveryState, scopeKey, {
     attempts: nextAttempts,
     maxAttempts,
     lastAttemptAt: attemptAt,
     deliveries: prevDeliveries,
     records: nextRecords,
-  };
-  writeAbruptRecoveryState(stateDir, recoveryState);
+  });
 
   return {
     ok: true,
