@@ -2455,6 +2455,20 @@ function resolveScopeSettings(opts) {
 const deliveryStateKey = (card, leaseToken, selectedWorkerId) => `${card}|${leaseToken}|${selectedWorkerId}`;
 const deliveryJournal = (stateDir, key) => path.join(stateDir, 'recovery-deliveries', `${sha256Hex(key)}.json`);
 
+function continuationBudget(state, scopeKey, key, maxAttempts) {
+  let attempts = 0;
+  for (const [name, scope] of Object.entries(state.scopes)) {
+    if (name !== scopeKey && !(isRecord(scope?.deliveries) && Object.hasOwn(scope.deliveries, key))) continue;
+    if (!isRecord(scope) || !Number.isSafeInteger(scope.attempts) || scope.attempts < 0) {
+      throw new Error(`invalid recovery attempt state for scope "${name}"`);
+    }
+    // Each counter contains only that scope's debits; aliases must not receive a fresh allowance.
+    attempts += scope.attempts;
+    if (!Number.isSafeInteger(attempts)) throw new Error('continuation attempt total exceeds the supported range');
+  }
+  return { attempts, maxAttempts, remaining: Math.max(0, maxAttempts - attempts) };
+}
+
 function readDeliveryJournal(file, key) {
   let text;
   try { text = fs.readFileSync(file, 'utf8'); } catch (error) {
@@ -2785,10 +2799,12 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     const dKey = deliveryStateKey(auth.card, auth.leaseToken, selectedWorker.id);
     const journalFile = stateDir ? deliveryJournal(stateDir, dKey) : null;
     let prevDelivery = isRecord(prevDeliveries[dKey]) ? prevDeliveries[dKey] : null;
+    let writeBudget;
     try {
       if (journalFile) prevDelivery = readDeliveryJournal(journalFile, dKey) ?? prevDelivery;
+      writeBudget = continuationBudget(recoveryState, scopeKey, dKey, maxAttempts);
     } catch (error) {
-      return held('delivery-state-unavailable', `cannot read continuation delivery journal ${journalFile}: ${error.message}; inspect the journal and selected worker's history before retrying`);
+      return held('delivery-state-unavailable', `cannot read continuation delivery state: ${error.message}; inspect the recovery state, journal and selected worker's history before retrying`);
     }
 
     const writeResult = (over) => ({
@@ -2807,7 +2823,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       loss: receipt.loss,
       receiptPath,
       receipt,
-      budget,
+      budget: writeBudget,
       checkpoint: buildCheckpointSummary(cp),
       effects: effectsSummary,
       destinationOutcomes,
@@ -2907,7 +2923,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     );
 
     // Gate 8: Persisted bounded recovery budget.
-    if (attempts >= maxAttempts) return exhaustedBudget(budget);
+    if (writeBudget.attempts >= maxAttempts) return exhaustedBudget(writeBudget);
 
     // Plan mode: strictly read-only (0 sends, 0 spawns, 0 file writes).
     if (!apply) {
@@ -2979,17 +2995,14 @@ async function evaluateAndMaybeApply(d, opts, apply) {
         dispatchState = text === undefined ? { scopes: {} } : JSON.parse(text);
         if (!isRecord(dispatchState?.scopes)) throw new Error('abrupt recovery state has no valid scopes');
         const current = dispatchState.scopes[scopeKey];
-        if (current !== undefined && (!isRecord(current) || !Number.isInteger(current.attempts) || current.attempts < 0)) {
-          throw new Error(`invalid recovery attempt state for scope "${scopeKey}"`);
-        }
         dispatchScopeState = current ?? { attempts: 0, records: [], deliveries: {} };
-        const freshAttempts = dispatchScopeState.attempts;
-        const freshBudget = { attempts: freshAttempts, maxAttempts, remaining: Math.max(0, maxAttempts - freshAttempts) };
-        if (freshAttempts >= maxAttempts) {
+        const freshBudget = continuationBudget(dispatchState, scopeKey, dKey, maxAttempts);
+        if (freshBudget.attempts >= maxAttempts) {
           budgetHold = exhaustedBudget(freshBudget);
           return false;
         }
-        const nextAttempts = freshAttempts + 1;
+        const nextAttempts = freshBudget.attempts + 1;
+        if (!Number.isSafeInteger(nextAttempts)) throw new Error('continuation attempt total exceeds the supported range');
         updatedBudget = { attempts: nextAttempts, maxAttempts, remaining: Math.max(0, maxAttempts - nextAttempts) };
         return true;
       })) {
@@ -3029,7 +3042,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       }].slice(-25);
       dispatchState.scopes[scopeKey] = {
         ...dispatchScopeState,
-        attempts: updatedBudget.attempts,
+        attempts: dispatchScopeState.attempts + 1,
         maxAttempts,
         lastAttemptAt: sentAt,
         deliveries: { ...(isRecord(dispatchScopeState.deliveries) ? dispatchScopeState.deliveries : {}), [dKey]: deliveryEntry },
