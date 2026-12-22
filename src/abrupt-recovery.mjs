@@ -21,7 +21,7 @@ import { execFileGroup as execFile } from './group-exec.mjs';
 import { nextSessionName, predecessorMeta } from './cold-handoff.mjs';
 import { restoreHistory } from './compress.mjs';
 import { ShepherdError } from './error.mjs';
-import { allSuccessions, liveSuccessorOf, readLineage, readSuccessions } from './handoff.mjs';
+import { allSuccessions, liveSuccessorOf } from './handoff.mjs';
 import { loopState, readFrom, readTail } from './history.mjs';
 import { plain } from './notice.mjs';
 import { create } from './operate.mjs';
@@ -2359,19 +2359,34 @@ function recordRecoveryLineage(d, stateDir, predecessorId, successorId) {
   if (!effectiveState) return;
   const ctx = { ...d, state: effectiveState };
   const at = new Date((d?.now?.() ?? Date.now())).toISOString();
-  const lineage = readLineage(ctx);
-  lineage[successorId] = { predecessor: predecessorId, marker: 'structured', at };
-  writeJson(statePath(ctx, 'lineage'), { sessions: lineage });
-  const successions = readSuccessions(ctx);
+  const readLinks = (name) => {
+    let text;
+    try { text = fs.readFileSync(statePath(ctx, name), 'utf8'); } catch (error) {
+      if (error.code === 'ENOENT') return {};
+      throw error;
+    }
+    const parsed = JSON.parse(text);
+    if (!isRecord(parsed?.sessions)) throw new Error(`invalid recovery ${name} state`);
+    return parsed.sessions;
+  };
+  const lineage = readLinks('lineage');
+  const previous = lineage[successorId];
+  lineage[successorId] = {
+    predecessor: predecessorId,
+    marker: 'structured',
+    at: previous?.predecessor === predecessorId ? previous.at ?? at : at,
+  };
+  writeJson(statePath(ctx, 'lineage'), { sessions: lineage }, { strict: true });
+  const successions = readLinks('successions');
   const prev = successions[successorId];
   successions[successorId] = {
     predecessor: predecessorId,
     marker: 'structured',
     offset: Number.isInteger(prev?.offset) ? prev.offset : 0,
     ...(prev?.turned ? { turned: true } : {}),
-    at,
+    at: prev?.predecessor === predecessorId ? prev.at ?? at : at,
   };
-  writeJson(statePath(ctx, 'successions'), { sessions: successions });
+  writeJson(statePath(ctx, 'successions'), { sessions: successions }, { strict: true });
 }
 
 // ---------- Core admission & execution (`planAbruptRecovery` / `applyAbruptRecovery`) ----------
@@ -2786,6 +2801,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
 
     // Gate 7: Check persisted delivery / uncertain-delivery state BEFORE budget or sending (zero duplicates!).
     if (prevDelivery?.outcome === 'delivered') {
+      if (apply) recordRecoveryLineage(d, stateDir, effectiveSessionId, selectedWorker.id);
       return writeResult({
         ok: true,
         admitted: true,
