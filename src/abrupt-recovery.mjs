@@ -315,10 +315,28 @@ export function readAbruptRecoveryState(stateDir) {
   return { scopes: isRecord(parsed?.scopes) ? parsed.scopes : {} };
 }
 
-function writeAbruptRecoveryScope(stateDir, state, scopeKey, scopeState) {
-  state.scopes = { ...state.scopes, [scopeKey]: scopeState };
-  if (!stateDir) return;
-  writeFileAtomic(abruptRecoveryStateFile(stateDir), `${JSON.stringify(state, null, 2)}\n`);
+function readRecoveryStateForWrite(stateDir) {
+  if (!stateDir) return { scopes: {} };
+  let text;
+  try { text = fs.readFileSync(abruptRecoveryStateFile(stateDir), 'utf8'); } catch (error) {
+    if (error.code === 'ENOENT') return { scopes: {} };
+    throw error;
+  }
+  const state = JSON.parse(text);
+  if (!isRecord(state?.scopes)) throw new Error('abrupt recovery state has no valid scopes');
+  return state;
+}
+
+function updateRecoveryScope(stateDir, scopeKey, update) {
+  // Refresh after awaited work; this read/rename is not a cross-process compare-and-swap.
+  const state = readRecoveryStateForWrite(stateDir);
+  const current = Object.hasOwn(state.scopes, scopeKey) ? state.scopes[scopeKey] : undefined;
+  if (current !== undefined && (!isRecord(current) || !Number.isSafeInteger(current.attempts) || current.attempts < 0)) {
+    throw new Error(`invalid recovery attempt state for scope "${scopeKey}"`);
+  }
+  state.scopes = { ...state.scopes, [scopeKey]: update(current ?? { attempts: 0, records: [], deliveries: {} }, state) };
+  if (stateDir) writeFileAtomic(abruptRecoveryStateFile(stateDir), `${JSON.stringify(state, null, 2)}\n`);
+  return state;
 }
 
 // ---------- Host OS process table inspection (macOS + Linux) ----------
@@ -2470,14 +2488,21 @@ function continuationBudget(state, scopeKey, key, maxAttempts) {
   return { attempts, maxAttempts, remaining: Math.max(0, maxAttempts - attempts) };
 }
 
+function validContinuationEntry(entry, key, allowFailed = false) {
+  if (!isRecord(entry) || deliveryStateKey(entry.card, entry.leaseToken, entry.selectedWorkerId) !== key
+    || !str(entry.probe) || !Number.isFinite(entry.sentAtMs)) return false;
+  return (entry.outcome === 'uncertain' && entry.deliveryState === 'unknown')
+    || (entry.outcome === 'delivered' && entry.deliveryState === 'accepted')
+    || (allowFailed && entry.outcome === 'failed' && entry.deliveryState === 'not_sent');
+}
+
 function cachedContinuations(state, key) {
   const entries = [];
   for (const scope of Object.values(state.scopes)) {
     if (!isRecord(scope?.deliveries) || !Object.hasOwn(scope.deliveries, key)) continue;
     const entry = scope.deliveries[key];
-    if (!isRecord(entry) || deliveryStateKey(entry.card, entry.leaseToken, entry.selectedWorkerId) !== key
-      || !['uncertain', 'delivered', 'failed'].includes(entry.outcome)) {
-      throw new Error('cached continuation delivery does not match the recovery');
+    if (!validContinuationEntry(entry, key, true)) {
+      throw new Error('cached continuation delivery is incomplete or inconsistent with the recovery');
     }
     entries.push(entry);
   }
@@ -2491,8 +2516,7 @@ function readDeliveryJournal(file, key) {
     throw error;
   }
   const entry = JSON.parse(text);
-  if (!isRecord(entry) || deliveryStateKey(entry.card, entry.leaseToken, entry.selectedWorkerId) !== key
-    || !['uncertain', 'delivered'].includes(entry.outcome) || !str(entry.probe) || !Number.isFinite(entry.sentAtMs)) {
+  if (!validContinuationEntry(entry, key)) {
     throw new Error('continuation delivery journal is incomplete or does not match the recovery');
   }
   return entry;
@@ -2543,7 +2567,6 @@ async function evaluateAndMaybeApply(d, opts, apply) {
 
   const recoveryState = readAbruptRecoveryState(stateDir);
   const prevScopeState = Object.hasOwn(recoveryState.scopes, scopeKey) && isRecord(recoveryState.scopes[scopeKey]) ? recoveryState.scopes[scopeKey] : { attempts: 0, records: [], deliveries: {} };
-  const prevDeliveries = isRecord(prevScopeState.deliveries) ? prevScopeState.deliveries : {};
   const attempts = Number.isInteger(prevScopeState.attempts) ? prevScopeState.attempts : 0;
   const budget = { attempts, maxAttempts, remaining: Math.max(0, maxAttempts - attempts) };
 
@@ -2817,7 +2840,8 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     let observedPriorDelivery = false;
     let writeBudget;
     try {
-      const entries = cachedContinuations(recoveryState, dKey);
+      const currentState = readRecoveryStateForWrite(stateDir);
+      const entries = cachedContinuations(currentState, dKey);
       const journalEntry = journalFile ? readDeliveryJournal(journalFile, dKey) : null;
       if (journalEntry) entries.push(journalEntry);
       prevDelivery = entries.find((entry) => entry.outcome === 'delivered') ?? null;
@@ -2830,7 +2854,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
           observedPriorDelivery = Boolean(observed);
         }
       }
-      writeBudget = continuationBudget(recoveryState, scopeKey, dKey, maxAttempts);
+      writeBudget = continuationBudget(currentState, scopeKey, dKey, maxAttempts);
     } catch (error) {
       return held('delivery-state-unavailable', `cannot read continuation delivery state: ${error.message}; inspect the recovery state, journal and selected worker's history before retrying`);
     }
@@ -2883,7 +2907,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
           const reconciledAt = new Date(nowMs).toISOString();
           const reconciledDelivery = { ...prevDelivery, outcome: 'delivered', deliveryState: 'accepted', reconciledAt };
           writeFileAtomic(journalFile, `${JSON.stringify(reconciledDelivery, null, 2)}\n`, 0o600);
-          const nextRecords = [...(Array.isArray(prevScopeState.records) ? prevScopeState.records : []), {
+          const record = {
             at: reconciledAt,
             predecessorId: effectiveSessionId,
             successorId: selectedWorker.id,
@@ -2895,14 +2919,14 @@ async function evaluateAndMaybeApply(d, opts, apply) {
             card: auth.card,
             leaseToken: auth.leaseToken,
             fromToken: auth.fromToken,
-          }].slice(-25);
-          writeAbruptRecoveryScope(stateDir, recoveryState, scopeKey, {
-            ...prevScopeState,
-            attempts,
+          };
+          const state = updateRecoveryScope(stateDir, scopeKey, (current) => ({
+            ...current,
             maxAttempts,
-            deliveries: { ...prevDeliveries, [dKey]: reconciledDelivery },
-            records: nextRecords,
-          });
+            deliveries: { ...(isRecord(current.deliveries) ? current.deliveries : {}), [dKey]: reconciledDelivery },
+            records: [...(Array.isArray(current.records) ? current.records : []), record].slice(-25),
+          }));
+          writeBudget = continuationBudget(state, scopeKey, dKey, maxAttempts);
           recordRecoveryLineage(d, stateDir, effectiveSessionId, selectedWorker.id);
         }
         return writeResult({
@@ -3006,22 +3030,13 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       probe: deliveryProbe,
     };
     if (!journalFile) return held('delivery-state-unavailable', 'a persistent state directory is required before delivering a recovery continuation');
-    let dispatchState;
-    let dispatchScopeState;
     let updatedBudget;
     let budgetHold;
     try {
       // Exclusive creation covers other processes and scope aliases; a killed sender leaves an uncertain intent.
       if (!reserveDelivery(journalFile, intent, () => {
         // A prior refusal may have spent the budget while this caller verified its worker.
-        let text;
-        try { text = fs.readFileSync(abruptRecoveryStateFile(stateDir), 'utf8'); } catch (error) {
-          if (error.code !== 'ENOENT') throw error;
-        }
-        dispatchState = text === undefined ? { scopes: {} } : JSON.parse(text);
-        if (!isRecord(dispatchState?.scopes)) throw new Error('abrupt recovery state has no valid scopes');
-        const current = Object.hasOwn(dispatchState.scopes, scopeKey) ? dispatchState.scopes[scopeKey] : undefined;
-        dispatchScopeState = current ?? { attempts: 0, records: [], deliveries: {} };
+        const dispatchState = readRecoveryStateForWrite(stateDir);
         const freshBudget = continuationBudget(dispatchState, scopeKey, dKey, maxAttempts);
         if (freshBudget.attempts >= maxAttempts) {
           budgetHold = exhaustedBudget(freshBudget);
@@ -3043,69 +3058,86 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     }
 
     let sent = { deliveryState: 'unknown' };
-    const persistDelivery = (outcome, extraEntry = {}, extraRecord = {}) => {
-      const deliveryEntry = {
-        ...intent,
-        outcome,
-        deliveryState: sent.deliveryState,
-        ...extraEntry,
-      };
-      if (outcome !== 'failed') writeFileAtomic(journalFile, `${JSON.stringify(deliveryEntry, null, 2)}\n`, 0o600);
-      const nextRecords = [...(Array.isArray(dispatchScopeState.records) ? dispatchScopeState.records : []), {
-        at: sentAt,
-        predecessorId: effectiveSessionId,
-        successorId: selectedWorker.id,
-        selectedWorkerId: selectedWorker.id,
-        outcome,
-        deliveryState: sent.deliveryState,
-        authorityMode: 'write-resumption',
-        writeAuthorized: true,
-        receiptPath,
-        card: auth.card,
-        leaseToken: auth.leaseToken,
-        fromToken: auth.fromToken,
-        ...extraRecord,
-      }].slice(-25);
-      writeAbruptRecoveryScope(stateDir, dispatchState, scopeKey, {
-        ...dispatchScopeState,
-        attempts: dispatchScopeState.attempts + 1,
-        maxAttempts,
-        lastAttemptAt: sentAt,
-        deliveries: { ...(isRecord(dispatchScopeState.deliveries) ? dispatchScopeState.deliveries : {}), [dKey]: deliveryEntry },
-        records: nextRecords,
+    let reservedLocalAttempts = 0;
+    const persistDelivery = (outcome, extraEntry = {}, extraRecord = {}, debit = false) => {
+      let deliveryEntry;
+      const state = updateRecoveryScope(stateDir, scopeKey, (current, latestState) => {
+        const journalEntry = readDeliveryJournal(journalFile, dKey);
+        if (!journalEntry) throw new Error('continuation delivery intent is missing');
+        const confirmed = [...cachedContinuations(latestState, dKey), journalEntry].find((entry) => entry.outcome === 'delivered');
+        deliveryEntry = confirmed ?? { ...intent, outcome, deliveryState: sent.deliveryState, ...extraEntry };
+        if (!validContinuationEntry(deliveryEntry, dKey, true)) throw new Error('continuation delivery outcome is incomplete or inconsistent');
+        const charge = debit && !confirmed;
+        const nextAttempts = charge ? current.attempts + 1 : Math.max(current.attempts, reservedLocalAttempts);
+        if (!Number.isSafeInteger(nextAttempts)) throw new Error('recovery attempt count exceeds the supported range');
+        if (deliveryEntry.outcome !== 'failed') writeFileAtomic(journalFile, `${JSON.stringify(deliveryEntry, null, 2)}\n`, 0o600);
+        const record = {
+          at: deliveryEntry.reconciledAt ?? deliveryEntry.sentAt,
+          predecessorId: effectiveSessionId,
+          successorId: selectedWorker.id,
+          selectedWorkerId: selectedWorker.id,
+          outcome: deliveryEntry.outcome,
+          deliveryState: deliveryEntry.deliveryState,
+          authorityMode: 'write-resumption',
+          writeAuthorized: true,
+          receiptPath,
+          card: auth.card,
+          leaseToken: auth.leaseToken,
+          fromToken: auth.fromToken,
+          ...(confirmed ? {} : extraRecord),
+        };
+        const records = Array.isArray(current.records) ? [...current.records] : [];
+        const pending = debit ? -1 : records.findLastIndex((entry) => entry?.outcome === 'uncertain'
+          && entry.at === sentAt && entry.card === auth.card && entry.leaseToken === auth.leaseToken && entry.selectedWorkerId === selectedWorker.id);
+        if (pending >= 0) records[pending] = record;
+        else records.push(record);
+        return {
+          ...current,
+          attempts: nextAttempts,
+          maxAttempts,
+          ...(charge ? { lastAttemptAt: sentAt } : {}),
+          deliveries: { ...(isRecord(current.deliveries) ? current.deliveries : {}), [dKey]: deliveryEntry },
+          records: records.slice(-25),
+        };
       });
-      if (outcome === 'failed') fs.unlinkSync(journalFile);
+      reservedLocalAttempts = state.scopes[scopeKey].attempts;
+      updatedBudget = continuationBudget(state, scopeKey, dKey, maxAttempts);
+      if (deliveryEntry.outcome === 'failed') fs.unlinkSync(journalFile);
+      return deliveryEntry;
     };
-
-    persistDelivery('uncertain');
-    sent = await deliverContinuation(d, selectedWorker.id, prompt, deliveryMode, {
-      deliver: opts.deliver,
-      waitMs: opts.sendWaitMs,
-    });
-
-    if (sent.deliveryState === 'accepted') {
-      persistDelivery(
-        'delivered',
-        sent.messageId ? { messageId: sent.messageId } : {},
-        { hostRelease: receipt.hostRelease, loss: receipt.loss, checkpointGeneration: cp.generation },
-      );
+    const deliveredResult = (entry, applied) => {
       recordRecoveryLineage(d, stateDir, effectiveSessionId, selectedWorker.id);
       return writeResult({
         ok: true,
         admitted: true,
-        applied: true,
-        alreadyRecovered: false,
-        decision: 'recovered',
-        code: 'recovered',
-        why: `delivered verified continuation to Desk-selected worker "${selectedWorker.name ?? selectedWorker.id}" (${selectedWorker.id.slice(0, 8)})`,
+        applied,
+        alreadyRecovered: !applied,
+        decision: applied ? 'recovered' : 'already-delivered',
+        code: applied ? 'recovered' : 'already-delivered',
+        why: applied
+          ? `delivered verified continuation to Desk-selected worker "${selectedWorker.name ?? selectedWorker.id}" (${selectedWorker.id.slice(0, 8)})`
+          : `verified continuation to Desk-selected worker ${selectedWorker.id.slice(0, 8)} was already delivered`,
         deliveryState: 'accepted',
-        ...(sent.messageId ? { messageId: sent.messageId } : {}),
+        ...(entry.messageId ? { messageId: entry.messageId } : {}),
         budget: updatedBudget,
       });
-    }
+    };
 
-    if (sent.deliveryState === 'unknown') {
-      persistDelivery('uncertain', { error: sent.error }, { error: sent.error });
+    const reserved = persistDelivery('uncertain', {}, {}, true);
+    if (reserved.outcome === 'delivered') return deliveredResult(reserved, false);
+    sent = await deliverContinuation(d, selectedWorker.id, prompt, deliveryMode, {
+      deliver: opts.deliver,
+      waitMs: opts.sendWaitMs,
+    });
+    const accepted = sent.deliveryState === 'accepted';
+    const completed = persistDelivery(
+      accepted ? 'delivered' : sent.deliveryState === 'unknown' ? 'uncertain' : 'failed',
+      accepted ? (sent.messageId ? { messageId: sent.messageId } : {}) : { error: sent.error },
+      accepted ? { hostRelease: receipt.hostRelease, loss: receipt.loss, checkpointGeneration: cp.generation } : { error: sent.error },
+    );
+    if (completed.outcome === 'delivered') return deliveredResult(completed, accepted);
+
+    if (completed.outcome === 'uncertain') {
       return writeResult({
         ok: false,
         admitted: true,
@@ -3121,7 +3153,6 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     }
 
     // Definite pre-dispatch refusal (`deliveryState === 'not_sent'`).
-    persistDelivery('failed', { error: sent.error }, { error: sent.error });
     return writeResult({
       ok: false,
       admitted: true,
@@ -3280,12 +3311,25 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   }
   if (created?.held && !created.created) return held('capacity', created.error, { receipt, receiptPath, budget });
 
-  const nextAttempts = attempts + 1;
-  const updatedBudget = { attempts: nextAttempts, maxAttempts, remaining: Math.max(0, maxAttempts - nextAttempts) };
   const attemptAt = new Date(nowMs).toISOString();
+  const persistCandidate = (record) => {
+    const state = updateRecoveryScope(stateDir, scopeKey, (current) => {
+      const nextAttempts = current.attempts + 1;
+      if (!Number.isSafeInteger(nextAttempts)) throw new Error('recovery attempt count exceeds the supported range');
+      return {
+        ...current,
+        attempts: nextAttempts,
+        maxAttempts,
+        lastAttemptAt: attemptAt,
+        records: [...(Array.isArray(current.records) ? current.records : []), record].slice(-25),
+      };
+    });
+    const used = state.scopes[scopeKey].attempts;
+    return { attempts: used, maxAttempts, remaining: Math.max(0, maxAttempts - used) };
+  };
 
   if (!created?.ok || !created?.session_id) {
-    const nextRecords = [...(Array.isArray(prevScopeState.records) ? prevScopeState.records : []), {
+    const updatedBudget = persistCandidate({
       at: attemptAt,
       predecessorId: effectiveSessionId,
       successorId: created?.session_id ?? null,
@@ -3295,13 +3339,6 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       receiptPath,
       ...(cardCheck.value ? { card: cardCheck.value } : {}),
       ...(leaseCheck.value ? { leaseToken: leaseCheck.value } : {}),
-    }].slice(-25);
-    writeAbruptRecoveryScope(stateDir, recoveryState, scopeKey, {
-      attempts: nextAttempts,
-      maxAttempts,
-      lastAttemptAt: attemptAt,
-      deliveries: prevDeliveries,
-      records: nextRecords,
     });
     return {
       ok: false,
@@ -3328,7 +3365,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   const successorId = created.session_id;
   recordRecoveryLineage(d, stateDir, effectiveSessionId, successorId);
 
-  const nextRecords = [...(Array.isArray(prevScopeState.records) ? prevScopeState.records : []), {
+  const updatedBudget = persistCandidate({
     at: attemptAt,
     predecessorId: effectiveSessionId,
     successorId,
@@ -3341,13 +3378,6 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     checkpointGeneration: cp.generation,
     ...(cardCheck.value ? { card: cardCheck.value } : {}),
     ...(leaseCheck.value ? { leaseToken: leaseCheck.value } : {}),
-  }].slice(-25);
-  writeAbruptRecoveryScope(stateDir, recoveryState, scopeKey, {
-    attempts: nextAttempts,
-    maxAttempts,
-    lastAttemptAt: attemptAt,
-    deliveries: prevDeliveries,
-    records: nextRecords,
   });
 
   return {
