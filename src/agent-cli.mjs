@@ -17,7 +17,7 @@ const TYPES = {
   delivery_mode: ENUM(['immediate', 'enqueue']), name: { kind: 'string' }, project_id: { kind: 'string' }, session_kind: ENUM(['chat', 'project']),
   workspace_type: ENUM(['worktree', 'branch']), branch_name: { kind: 'string' }, answer: { kind: 'string' }, approved: { kind: 'bool' },
   selected_action: { kind: 'string' }, feedback: { kind: 'string' }, keep_worktree: { kind: 'bool' }, as_user: { kind: 'bool' }, clear: { kind: 'bool' }, prompt: { kind: 'string' },
-  wait: { kind: 'bool' }, timeout_ms: { kind: 'duration' }, idempotency_key: { kind: 'string' },
+  wait: { kind: 'bool' }, add: { kind: 'bool' }, timeout_ms: { kind: 'duration' }, idempotency_key: { kind: 'string' },
   interval: ENUM(['once', 'minutes', 'daily', 'weekly', 'cron']), run_at: { kind: 'string' }, every_minutes: { kind: 'number' }, schedule_hour: { kind: 'number' },
   schedule_minute: { kind: 'number' }, schedule_day: { kind: 'number' }, cron_expression: { kind: 'string' },
   'kickoff.prompt': { kind: 'string' }, 'kickoff.mode': ENUM(['interactive', 'plan', 'autopilot']), 'kickoff.model': { kind: 'string' }, 'kickoff.agent': { kind: 'string' },
@@ -40,9 +40,9 @@ export const AGENT_VERBS = {
     switches: [AS_USER, ['wait', 'wait', 'Wait for the session to finish and return its answer. Timeout exits 1 without resending.']],
   },
   create: {
-    summary: 'Make a session on a project (or a chat), optionally with a kickoff prompt.',
-    options: [['project', 'project_id', 'The project, by id or name.'], ['session-kind', 'session_kind', 'chat, for a session with no project.'], NAME, ['workspace-type', 'workspace_type', 'worktree or branch.'], ['branch', 'branch_name', 'The branch to work on.'], ['prompt', 'kickoff.prompt', 'The first prompt.'], ['mode', 'kickoff.mode', 'How the session runs its first prompt (default autopilot when there is a prompt).'], ['model', 'kickoff.model', 'The model. When create.json sets require_model, pass the caller’s model or the user’s explicit choice.'], ['agent', 'kickoff.agent', 'The agent.'], ['reasoning-effort', 'kickoff.reasoning_effort', 'The reasoning effort.'], ['context-tier', 'kickoff.context_tier', 'The context window tier (for example, default or long_context).'], ['permission-mode', 'kickoff.permission_mode', 'allow-all or manual.']],
-    switches: [AS_USER],
+    summary: 'Start a session in a repository or folder, or a standalone chat.',
+    options: [['project', 'project_id', 'Repository id, name, local path (/path or ./path), or GitHub owner/repo.'], ['session-kind', 'session_kind', 'chat, for a session with no project.'], NAME, ['workspace-type', 'workspace_type', 'worktree or branch.'], ['branch', 'branch_name', 'The branch to work on.'], ['prompt', 'kickoff.prompt', 'The first prompt.'], ['mode', 'kickoff.mode', 'How the session runs its first prompt (default autopilot when there is a prompt).'], ['model', 'kickoff.model', 'The model. When create.json sets require_model, pass the caller’s model or the user’s explicit choice.'], ['agent', 'kickoff.agent', 'The agent.'], ['reasoning-effort', 'kickoff.reasoning_effort', 'The reasoning effort.'], ['context-tier', 'kickoff.context_tier', 'The context window tier (for example, default or long_context).'], ['permission-mode', 'kickoff.permission_mode', 'allow-all or manual.']],
+    switches: [['add', 'add', 'If missing, register the directory or clone owner/repo from GitHub.com. Use only with permission. Trust stays with you in the app.'], AS_USER],
   },
   answer: { summary: 'Answer a question this watch heard the session ask.', positional: 'session_id', options: [['answer', 'answer', 'The answer.']] },
   plan: {
@@ -178,7 +178,7 @@ export function agentCommands({ guard, copilotHome }) {
         state: 'planned',
         effect: 'others',
         audience: { only: false, who: AUDIENCE },
-        summary: `Would run shepherd ${verb}${input.id ? ` on ${input.id}` : ''}: ${spec.summary} Nothing was sent. ${AUDIENCE[0].toUpperCase()}${AUDIENCE.slice(1)} will see it.`,
+        summary: `Would run shepherd ${verb}${input.id ? ` on ${input.id}` : ''}: ${spec.summary}${verb === 'create' && toolArgs(verb, input).add ? ' If missing, register the directory or clone the repository from GitHub.com.' : ''} Nothing was sent. ${AUDIENCE[0].toUpperCase()}${AUDIENCE.slice(1)} will see it.`,
       }),
       async run(input, ctx) {
         const args = toolArgs(verb, input);
