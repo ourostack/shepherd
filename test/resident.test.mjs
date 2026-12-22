@@ -43,24 +43,19 @@ test('a duty that throws is logged, and the other duties of that pass still run'
   assert.deepEqual(logged, ['shepherd: health watch failed: the app is not serving']);
 });
 
-test('the retire duty does nothing with no retire.json, and a bad one fails that duty alone', async () => {
+test('the size watch runs with no config file, and waits quietly while the app is not serving', async () => {
   const { watchDuties } = await import('../src/resident.mjs');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-retire-'));
-  const was = process.env.SHEPHERD_RETIRE_CONFIG;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-size-'));
   try {
-    process.env.SHEPHERD_RETIRE_CONFIG = path.join(dir, 'retire.json');
-    const retire = watchDuties({ copilotHome: dir }).find((d) => d.name === 'retire');
-    await retire.run();
-    fs.writeFileSync(process.env.SHEPHERD_RETIRE_CONFIG, '{ not json');
+    const names = watchDuties({ copilotHome: dir }).map((d) => d.name);
+    assert.ok(names.includes('size watch') && !names.includes('retire'), names.join(', '));
     const ran = [];
     const logged = [];
-    const duties = [retire, { name: 'quota balancer', run: async () => { ran.push('quota'); } }];
-    await runResident({ everyMs: 60000, duties, now: () => 0, sleep: async () => {}, stop: () => ran.length >= 1, log: (line) => logged.push(line) });
+    const size = watchDuties({ copilotHome: dir, log: (line) => logged.push(line) }).find((d) => d.name === 'size watch');
+    await runResident({ everyMs: 60000, duties: [size, { name: 'quota balancer', run: async () => { ran.push('quota'); } }], now: () => 0, sleep: async () => {}, stop: () => ran.length >= 1, log: (line) => logged.push(line) });
     assert.deepEqual(ran, ['quota']);
-    assert.match(logged[0], /^shepherd: retire failed: .*is not valid JSON/);
+    assert.deepEqual(logged, []);
   } finally {
-    if (was === undefined) delete process.env.SHEPHERD_RETIRE_CONFIG;
-    else process.env.SHEPHERD_RETIRE_CONFIG = was;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

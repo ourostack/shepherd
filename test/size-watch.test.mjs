@@ -1,30 +1,27 @@
-// The size watch: over-limit histories are flagged, their coordinators asked to hand off, and idle giants archived.
+// The size watch: over-limit histories are flagged and their coordinators asked to hand off. It never archives an idle giant.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { IDLE_ARCHIVE_MS, OVERSIZE_BYTES, archivedNote, handoffNudge, noticeOversizedSessions, readMemory, readOversize, shortOfMemory, whereItLeftOff } from '../src/size-watch.mjs';
+import { OVERSIZE_BYTES, handoffNudge, noticeOversizedSessions, readOversize, whereItLeftOff } from '../src/size-watch.mjs';
 import { fakeApp, NOW, row, sparseHistory, testDeps, working } from './fake-sidebar.mjs';
 
 const MB = 1024 ** 2;
 const GB = 1024 ** 3;
-const CALM = { swapUsedBytes: 0, freeBytes: 16 * GB };
-const SWAMPED = { swapUsedBytes: 37 * GB, freeBytes: 278 * MB };
 const COORDINATOR = '66666666-0000-4000-8000-000000000000';
 const GIANT = '55555555-0000-4000-8000-000000000001';
 const COLD = '77777777-0000-4000-8000-000000000003';
 const tmp = (name) => fs.mkdtempSync(path.join(os.tmpdir(), name));
 
 // A test deps whose asks, owner notices and archives are recorded here, with the archive faked (no giant is compressed).
-function watchDeps(home, { memory = CALM, tell = async () => ({ ok: true, error: null }), send, archive } = {}) {
+function watchDeps(home, { tell = async () => ({ ok: true, error: null }), send, archive } = {}) {
   const sent = [];
   const archived = [];
   const d = testDeps(home, { app: fakeApp() });
   return {
     d: {
       ...d,
-      memory: () => memory,
       tell,
       send: send ?? (async (id, text) => { sent.push({ id, text }); return { ok: true, error: null }; }),
       archive: archive ?? (async (r, reason, note) => { archived.push({ id: r.id, reason, note }); return true; }),
@@ -55,7 +52,8 @@ test('a running giant and its smaller coordinator are asked at once, and again o
   const first = await noticeOversizedSessions(rows, d);
   assert.deepEqual([first.nudged, first.archived], [1, 0]);
   assert.deepEqual(sent.map((m) => m.id), [COORDINATOR, GIANT]);
-  assert.match(sent[0].text, /514 MB history[\s\S]*checkpoint[\s\S]*archive[\s\S]*Keep images out of chat/);
+  assert.match(sent[0].text, /514 MB history[\s\S]*checkpoint[\s\S]*Succeeds: [\s\S]*Keep images out of chat/);
+  assert.doesNotMatch(sent[0].text, /archived for you/);
   assert.equal(readOversize(d)[GIANT].nudges, 1);
   sparseHistory(home, GIANT, Math.floor(514 * MB * 1.49));
   await noticeOversizedSessions(rows, d);
@@ -85,43 +83,21 @@ test('a giant with no coordinator it can reach is put to the owner once, and tri
   fs.rmSync(home, { recursive: true, force: true });
 });
 
-test('an idle giant asked more than 30 minutes ago is archived, worktree kept, and its coordinator is told where it left off', async () => {
-  const home = tmp('size-archive-');
-  const askedAt = NOW - 40 * 60_000;
-  sparseHistory(home, GIANT, 600 * MB, '{"command":"git push -q -u origin HEAD:skills-fix"}\n{"content":"https://github.com/example/project/pull/412"}\n');
+test('an idle giant is never archived, however long after the ask, and the Mac\'s memory is never read', async () => {
+  const home = tmp('size-keep-');
+  sparseHistory(home, GIANT, 1_097 * MB);
   const iso = (ms) => new Date(ms).toISOString();
-  const rows = (lastActivity) => [row(GIANT, { name: 'Lane', state: 'idle', isRunning: false, coordinatingCreatorSessionId: COORDINATOR, lastActivity: iso(lastActivity) }), row(COORDINATOR)];
-  const { d, sent, archived } = watchDeps(home);
+  const { d, archived } = watchDeps(home);
   fs.mkdirSync(path.join(home, 'state'), { recursive: true });
-  fs.writeFileSync(path.join(home, 'state', 'oversize.json'), JSON.stringify({ sessions: { [GIANT]: { bytes: 600 * MB, name: 'Lane', nudgedAt: iso(askedAt), nudgedBytes: 600 * MB, nudges: 1, to: COORDINATOR } } }));
-  const at = (ms) => ({ ...d, now: () => ms });
-  assert.equal((await noticeOversizedSessions(rows(askedAt + 5 * 60_000), at(askedAt + IDLE_ARCHIVE_MS + 60_000))).archived, 0, 'active after the ask');
-  assert.equal((await noticeOversizedSessions(rows(askedAt - 60_000), at(askedAt + IDLE_ARCHIVE_MS - 1))).archived, 0, 'not yet 30 minutes');
-  assert.equal((await noticeOversizedSessions(rows(askedAt - 60_000), at(askedAt + IDLE_ARCHIVE_MS))).archived, 1);
-  const where = 'branch work in example/project; last push `git push -q -u origin HEAD:skills-fix`; last pull request https://github.com/example/project/pull/412';
-  assert.deepEqual(archived, [{ id: GIANT, reason: 'oversize-idle', note: `600 MB; ${where}` }]);
-  assert.equal(sent.at(-1).id, COORDINATOR);
-  assert.equal(sent.at(-1).text, archivedNote('Lane', GIANT, 600 * MB, where));
+  fs.writeFileSync(path.join(home, 'state', 'oversize.json'), JSON.stringify({ sessions: { [GIANT]: { bytes: 1_097 * MB, name: 'Lane', nudgedAt: iso(NOW - 3 * 86_400_000), nudgedBytes: 1_097 * MB, nudges: 1, to: COORDINATOR } } }));
+  const r = await noticeOversizedSessions([row(GIANT, { name: 'Lane', state: 'idle', isRunning: false, coordinatingCreatorSessionId: COORDINATOR, lastActivity: iso(NOW - 3 * 86_400_000) }), row(COORDINATOR)], { ...d, memory: () => { throw new Error('memory was read'); } });
+  assert.equal(r.archived, 0);
+  assert.deepEqual(archived, []);
+  assert.deepEqual(r.actions.map((a) => a.what), ['flag']);
   fs.rmSync(home, { recursive: true, force: true });
 });
 
-test('under memory pressure the idle giants go at once, largest first, and a running or waiting one never does', async () => {
-  const home = tmp('size-pressure-');
-  sparseHistory(home, 'big', 1_097 * MB);
-  sparseHistory(home, 'mid', 565 * MB);
-  sparseHistory(home, 'run', 742 * MB);
-  sparseHistory(home, 'wait', 900 * MB);
-  const order = [];
-  const { d, sent } = watchDeps(home, { memory: SWAMPED, archive: async (r) => { order.push(r.id); return true; } });
-  const rows = [row('mid', { state: 'idle', isRunning: false }), row('big', { state: 'idle', isRunning: false }), row('run', working), row('wait', { state: 'waiting', isRunning: false, awaiting: 'input' })];
-  const r = await noticeOversizedSessions(rows, d);
-  assert.equal(r.archived, 2);
-  assert.deepEqual(order, ['big', 'mid']);
-  assert.ok(sent.every((m) => m.id === 'run'), 'only the running giant is asked');
-  fs.rmSync(home, { recursive: true, force: true });
-});
-
-test('a plan reports the flags, asks and archives it would make and changes nothing', async () => {
+test('a plan reports the flags and asks it would make and changes nothing', async () => {
   const home = tmp('size-plan-');
   sparseHistory(home, GIANT, 600 * MB);
   const { d, sent, archived } = watchDeps(home);
@@ -140,16 +116,6 @@ test('where a session left off names its branch, cuts credentials from a push UR
   assert.equal(whereItLeftOff({ id: 'ws', branch: 'home', projectRepo: 'example/website' }, d), 'branch home in example/website; last push `git push -q https://github.com/example/website.git feature/x`');
   assert.equal(whereItLeftOff({ id: 'missing', branch: null, projectRepo: null }, d), 'no push or pull request in the end of its history');
   fs.rmSync(home, { recursive: true, force: true });
-});
-
-test('memory is read from sysctl on macOS and from meminfo elsewhere, and an unreadable swap counts as none', () => {
-  assert.equal(readMemory('darwin', () => 'total = 26624.00M  used = 25629.12M  free = 994.88M  (encrypted)\n').swapUsedBytes, 25629.12 * MB);
-  assert.equal(readMemory('linux', () => 'MemTotal: 100 kB\nSwapTotal:     4096 kB\nSwapFree:      1024 kB\n').swapUsedBytes, 3072 * 1024);
-  assert.equal(readMemory('linux', () => 'MemTotal: 100 kB\n').swapUsedBytes, 0);
-  assert.equal(readMemory('darwin', () => { throw new Error('no sysctl'); }).swapUsedBytes, 0);
-  assert.equal(shortOfMemory(SWAMPED), true);
-  assert.equal(shortOfMemory({ swapUsedBytes: 9 * GB, freeBytes: 16 * GB }), true);
-  assert.equal(shortOfMemory({ swapUsedBytes: 7 * GB, freeBytes: 2 * GB }), false);
 });
 
 test('the hand-off ask says the size in MB, and counts asks', () => {

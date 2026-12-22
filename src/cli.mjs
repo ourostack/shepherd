@@ -13,7 +13,7 @@ import { AxError } from '../lib/ouro-ui/registry/ouro/ax/problem.ts';
 import { outcome } from '../lib/ouro-ui/registry/ouro/ax/outcome.ts';
 import { ShepherdError, abruptRecoveryConfig, abruptRecoveryFile, applyAbruptRecovery, deps, inboxConfig, inboxFile, inboxStatus, inspectHostRelease, pollInboxes, renderAbruptRecovery, renderInbox, planAbruptRecovery, planWakes, quotaConfig, quotaRead, quotaStatus, quotaTick, readWakeDecisions, readWakeStates, rows, restoreHistory, runWakeRunners, runnerDeps, sidebarConfig, sidebarFile, sidebarTidy, renderSidebar, snapshot, stateDir, stuckPlan, stuckResumeConfig, stuckResumeFile, trustAll, trustConfig, trustFile, untrusted, verifyHostReleaseReceipt, wakeStatusLines, wakesConfig, wakesFile } from './index.mjs';
 import { judge as judgeResponsiveness, readReadings as readResponsiveness, render as renderResponsiveness, sample as sampleResponsiveness } from './responsiveness.mjs';
-import { clearAutomationSupersession, renderRetire, retireConfig, retireDeps, retireFile, supersedeAutomation, watchRetire } from './retire.mjs';
+import { clearAutomationSupersession, renderRetire, retireDeps, supersedeAutomation, watchRetire } from './retire.mjs';
 import { healthDeps, pass, renderWatch, watchStatus } from './health-watch.mjs';
 import * as signin from './signin.mjs';
 import { install, installCli, renderCliInstall } from './install.mjs';
@@ -180,7 +180,7 @@ export const COMMANDS = [
     },
   }),
   command({
-    name: 'retire', summary: 'hand-off retirement and the size watch: plan changes nothing; apply archives when retire.json enables it; supersede and clear-supersede manage automation hand-offs', effect: 'private',
+    name: 'retire', summary: 'hand-off retirement and the size watch: plan changes nothing; apply archives handed-off and finished sessions; supersede and clear-supersede manage automation hand-offs', effect: 'private',
     args: [
       sub('retire', ['plan', 'apply', 'supersede', 'clear-supersede'], 'plan'),
       { name: 'id', description: 'supersede and clear-supersede: predecessor session id', required: false },
@@ -212,17 +212,7 @@ export const COMMANDS = [
       if (input.id !== undefined || input.to !== undefined || input.why !== undefined) {
         throw usage('retire', `${action} does not take a session id, --to or --why`, `shepherd retire ${action}`);
       }
-      const apply = action === 'apply';
-      const file = retireFile();
-      const cfg = retireConfig(file);
-      if (apply && !cfg.enabled && !cfg.sizeWatch) throw usage('retire', `apply is off, because ${file} does not say "enabled": true`, `set "enabled": true (or "sizeWatch": true) in ${file}, or run shepherd retire plan`);
-      return watchRetire(retireDeps({ copilotHome: copilotHome(input) }), {
-        apply,
-        idleLanded: apply ? cfg.idleLanded : cfg.idleLanded || 'plan',
-        retire: apply ? cfg.enabled : true,
-        sizeWatch: apply ? cfg.sizeWatch : true,
-        autoHandoff: cfg.autoHandoff,
-      });
+      return watchRetire(retireDeps({ copilotHome: copilotHome(input) }), { apply: action === 'apply', retire: true });
     },
   }),
   command({
@@ -468,7 +458,7 @@ export const COMMANDS = [
     },
   }),
   command({
-    name: 'place', summary: 'where a lane should run: cloud, mini or laptop, with a one-line reason; report counts where the last days\' lanes ran; cloud-blocked and cloud-open record a cloud 403 window', effect: 'private',
+    name: 'place', summary: 'where a lane should run: cloud or the mini, with a live laptop as the fallback, and a one-line reason; report counts where the last days\' lanes ran; cloud-blocked and cloud-open record a cloud 403 window', effect: 'private',
     args: [sub('place', ['ask', 'report', 'cloud-blocked', 'cloud-open'], 'ask')],
     flags: {
       repo: { type: 'string', placeholder: '<owner/name>', description: 'the lane\'s repository (for a repository\'s cloud 403 window)' },
@@ -477,7 +467,7 @@ export const COMMANDS = [
       minutes: { type: 'number', min: 1, placeholder: '<minutes>', description: 'cloud-blocked: how long the 403 window lasts (60 by default)' },
       days: { type: 'number', min: 1, placeholder: '<days>', description: 'report: how many days back (7 by default)' },
     },
-    output: 'ask: { place, why, repo, local, miniOnly, mini, laptop: { ready, status: "ready"|"unavailable"|"unknown", why, ageMin?, admission? }, cloud, start (laptop only: { route, hub, command }) }; report: { days, lanes, cloud, mini, remote, neededLocal, couldCloud, noHistory, byCoordinator, placements }; cloud-blocked: { until, repo }',
+    output: 'ask: { place: "cloud"|"mini", why, fallback?: "laptop", repo, local, miniOnly, laptop: { alive, why, ageMin? }, cloud, start (with fallback: { route, hub, command }) }; report: { days, lanes, cloud, mini, remote, neededLocal, couldCloud, noHistory, byCoordinator, placements }; cloud-blocked: { until, repo }',
     exit: () => 'ok',
     text: (r) => textOf(r),
     async run(input) {

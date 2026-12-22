@@ -396,7 +396,7 @@ test('the identity chat is never archived, and the retire watch leaves it out', 
     fs.mkdirSync(d.state, { recursive: true });
     fs.writeFileSync(path.join(d.state, 'identity.json'), JSON.stringify({ session_id: CHAT_SESSION }));
     assert.deepEqual(await archive(d, { id: CHAT_SESSION }), { ok: false, error: "Ouroboros' own chat is the sender of its peer messages and is never archived" });
-    const out = await watchRetire(d, { apply: true });
+    const out = await watchRetire(d, { apply: true, retire: true });
     assert.deepEqual(out.retire.filter((e) => e.id === CHAT_SESSION), []);
   });
 });

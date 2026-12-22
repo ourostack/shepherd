@@ -11,7 +11,7 @@ export { lookupSessionIds, rowIds, rowMatchesId, rows, rowsWithArchivedMeta } fr
 export { SERVED_VERBS, heldExchange, readViaWatch, servePath, startReadServer } from './serve.mjs';
 export { applyFrame, listenPrompts } from './prompts.mjs';
 export { SESSION_STATES, answer, archiveSession, automation, automationOf, create, createConfig, createFile, deliver, findSession, followSession, messages, plan, readMessages, resolveRoleSession, resolveSession, runOperation, runWorkflow, send, session, sessions, show, workflows } from './operate.mjs';
-export { clearAutomationSupersession, readAutomationSupersessions, retireConfig, retireDeps, retireFile, retireSessions, retireSupersessionsFile, supersedeAutomation, watchRetire } from './retire.mjs';
+export { clearAutomationSupersession, readAutomationSupersessions, retireDeps, retireSessions, retireSupersessionsFile, supersedeAutomation, watchRetire } from './retire.mjs';
 export { SOFT_ROTATE_BYTES, noticeOversizedSessions, softRotateNudge, whereItLeftOff } from './size-watch.mjs';
 export { coldHandoff, coldHandoffPrompt, latestCheckpoint, nextSessionName, predecessorMeta, tailSummary } from './cold-handoff.mjs';
 export { MAX_WAKE_DECISIONS, UNANSWERED, WAKE_DECISIONS, explicitStopReason, formatFallbackMessage, formatWakeDecision, planWakes, readWakeDecisions, readWakeStates, recordWakeDecisions, resolveWakeTarget, runDueWakes, runWakeRunners, runnerDeps, stoppedReason, unansweredWakes, wakeDecisionsFile, wakeStatusLines, wakesConfig, wakesFile } from './wakes.mjs';
@@ -19,7 +19,7 @@ export { verifySuccessionChain } from './handoff.mjs';
 export { resumeStuck, stuckPlan, stuckResumeConfig, stuckResumeFile } from './stuck-resume.mjs';
 export { trustAll, trustConfig, trustFile, untrusted } from './trust.mjs';
 export { TARGETS as RESPONSIVENESS_TARGETS, judge as judgeResponsiveness, percentile, readReadings as readResponsiveness, render as renderResponsiveness, sample as sampleResponsiveness } from './responsiveness.mjs';
-export { LIMITS as PLACE_LIMITS, blockCloud, clearCloud, cloudBlocks, decide as decidePlace, laptopAdmit, laptopState, miniState, place, report as placeReport } from './place.mjs';
+export { LIMITS as PLACE_LIMITS, blockCloud, clearCloud, cloudBlocks, decide as decidePlace, laptopState, place, report as placeReport } from './place.mjs';
 export { AUTO_REASONS as INBOX_REASONS, classify as classifyInboxActor, inboxConfig, inboxFile, inboxStatus, judge as judgeInbox, pollInbox, pollInboxes, renderInbox } from './inbox.mjs';
 export { renderSpend, spend, tierOf } from './spend.mjs';
 export {
