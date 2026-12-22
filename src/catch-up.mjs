@@ -1,9 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { reserveRestore, reserveStart } from './admission.mjs';
 
 export function hasCatchUp(d) {
-  if (!d.capacity) return false;
+  if (!d.admissionDir) return false;
   const file = path.join(d.admissionDir ?? d.state, 'catch-up.db');
   if (!fs.existsSync(file)) return false;
   const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
@@ -55,7 +54,7 @@ function withSchedules(d, work) {
 // The app can dispatch its own overdue timers before accepting socket commands.
 // The opener calls this while the app is down, before starting the process.
 export function stageCatchUp(d, { ready = false, resume = false } = {}) {
-  if (!d.capacity) return { held: 0 };
+  if (!d.admissionDir) return { held: 0 };
   return withSchedules(d, db => {
     const now = d.now();
     const stamp = new Date(now).toISOString();
@@ -88,40 +87,33 @@ export function stageCatchUp(d, { ready = false, resume = false } = {}) {
       defer.run(row.id);
     }
     const route = db.prepare("SELECT 1 FROM app_state WHERE key = 'lastRoutePath' AND length(value) > 0").get();
-    if (route) {
-      const slot = reserveRestore(d);
-      if (!slot.ok) throw new Error(slot.error);
-    }
     return { held, restoring: route ? 1 : 0, interrupted, deferred: opened.length };
   });
 }
 
-// Let the native scheduler deliver the original occurrence. It still owns
-// recurrence, one-shot completion, and recording whether the run started.
+// Let the native scheduler deliver the original occurrences. It still owns recurrence, one-shot completion, and recording
+// whether each run started. Everything due is released at once, with every saved workspace preference: nothing is paced.
 export function releaseDue(d) {
-  if (!d.capacity || !fs.existsSync(path.join(d.admissionDir ?? d.state, 'catch-up.db'))) return { released: 0 };
+  if (!d.admissionDir || !fs.existsSync(path.join(d.admissionDir, 'catch-up.db'))) return { released: 0 };
   return withSchedules(d, db => {
-    // A release stays outstanding until the native scheduler advances the
-    // occurrence. Even a slow or suspended scheduler can only owe one launch.
-    if (db.prepare('SELECT 1 FROM queue.held WHERE stamp IS NULL').get()) return { released: 0, reason: 'waiting for the previous schedule to advance' };
-    const timer = db.prepare('SELECT * FROM queue.held ORDER BY julianday(due), id LIMIT 1').get();
-    if (!timer || Date.parse(timer.due) > d.now()) {
-      const row = db.prepare('SELECT * FROM queue.opened ORDER BY id LIMIT 1').get();
-      if (!row) return { released: 0 };
-      // Restore the saved preference only. Navigating to an idle workspace
-      // would take over the user's window and is not a work-resume receipt.
+    const unpause = db.prepare('UPDATE session_automations SET paused_at = NULL WHERE id = ? AND paused_at = ?');
+    const sent = db.prepare('UPDATE queue.held SET stamp = NULL WHERE id = ?');
+    let released = 0;
+    for (const timer of db.prepare('SELECT * FROM queue.held WHERE stamp IS NOT NULL AND julianday(due) <= julianday(?)').all(new Date(d.now()).toISOString())) {
+      if (unpause.run(timer.id, timer.stamp).changes !== 1) throw new Error('schedule changed during catch-up');
+      sent.run(timer.id);
+      released++;
+    }
+    let restored = 0;
+    for (const row of db.prepare('SELECT * FROM queue.opened ORDER BY id').all()) {
+      // Restore the saved preference only. Navigating to an idle workspace would take over the user's window.
       db.prepare('UPDATE workspaces SET explicitly_opened = 1 WHERE id = ?').run(row.id);
       if (!db.prepare('SELECT 1 FROM workspaces WHERE id = ? AND session_id = ? AND explicitly_opened = 1').get(row.id, row.session)) {
         throw new Error('workspace preference restoration was not confirmed');
       }
       db.prepare('DELETE FROM queue.opened WHERE id = ?').run(row.id);
-      return { released: 0, workspaceRestored: true };
+      restored++;
     }
-    const slot = reserveStart(d, timer.session);
-    if (!slot.ok) return { released: 0, reason: slot.error };
-    const changed = db.prepare('UPDATE session_automations SET paused_at = NULL WHERE id = ? AND paused_at = ?').run(timer.id, timer.stamp);
-    if (changed.changes !== 1) throw new Error('schedule changed during catch-up');
-    db.prepare('UPDATE queue.held SET stamp = NULL WHERE id = ?').run(timer.id);
-    return { released: 1 };
+    return { released, ...(restored ? { workspaceRestored: true, restored } : {}) };
   });
 }

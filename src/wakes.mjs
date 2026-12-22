@@ -46,7 +46,6 @@ import { ShepherdError } from './error.mjs';
 import { allSuccessions, successorOf, verifySuccessionChain } from './handoff.mjs';
 import { loopState, readTail } from './history.mjs';
 import { sendTo } from './socket.mjs';
-import { admitMessage, admitted, paced } from './admission.mjs';
 import { followSession, resolveRoleSession, resolveSession } from './operate.mjs';
 import { lookupSessionIds, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
 import { isOversizeSession, readJson, writeJson } from './store.mjs';
@@ -825,13 +824,11 @@ export const wakeSender = (d) => async (session, message, delivery, replaces, op
     return { ok: false, error: lookupError.problem, refused: true };
   }
   const target = found?.row?.id ?? session;
-  const slot = await admitMessage(paced(d), target);
-  if (!slot.ok) return slot;
   if (replaces) {
     const withdrawIds = new Set([target, ...(Array.isArray(opts?.withdrawFrom) ? opts.withdrawFrom : [])]);
     for (const wid of withdrawIds) await withdrawQueued(d, wid, replaces).catch(() => 0);
   }
-  const sent = await sendTo(admitted(d, target), target, message, WAKE_SEND_MS, delivery);
+  const sent = await sendTo(d, target, message, WAKE_SEND_MS, delivery);
   if (sent.ok) return { ok: true, error: null, ...(found?.from ? { note: found.note } : {}) };
   return {
     ok: false,

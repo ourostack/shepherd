@@ -47,11 +47,11 @@ const sidebar = () => [
   lane('w-plan', PLANNING),
 ];
 
-test('opening a cold session at capacity leaves the window alone', async () => {
+test('opening a cold session is never held for memory: the window shows it', async () => {
   await withCopilot({ workspaces: sidebar() }, async ({ d, app }) => {
-    d.capacity = () => ({ total: 16 * 1024 ** 3, free: 0, webBytes: 0, live: 3, running: [] });
-    assert.equal((await show(d, IDLE)).held, true);
-    assert.equal(app.received.some(frame => frame.type === 'handle_deep_link'), false);
+    const shown = await show(d, IDLE);
+    assert.notEqual(shown.held, true);
+    assert.equal(app.received.some(frame => frame.type === 'handle_deep_link'), true);
   });
 });
 

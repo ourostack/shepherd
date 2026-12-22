@@ -1,6 +1,7 @@
 // Stuck resume: a session whose agent loop stopped (not running, its last turn called tools and no next turn started), or that
 // the app flags as interrupted (the "Session appears to have been interrupted" banner a restart or crash leaves, however its
-// last turn ended), gets one message to carry on, once per stop and at most three times a day. Left alone: a session idle over a day, one whose history is
+// last turn ended), gets one message to carry on, once per stop, every time it stops: there is no
+// daily count. Left alone: a session idle over a day, one whose history is
 // over 500 MB (the app loads all of it on resume), a remote one, and one that waits on a person. Nothing runs until
 // ~/.config/shepherd/stuck-resume.json (or SHEPHERD_STUCK_RESUME_CONFIG) says "enabled": true. The record of what it resumed
 // is <state>/stuck-resume.json, by session.
@@ -11,12 +12,10 @@ import { ShepherdError } from './error.mjs';
 import { deadWork } from './history.mjs';
 import { deadNote } from './resume.mjs';
 import { sendTo } from './socket.mjs';
-import { paced } from './admission.mjs';
 import { readJson, writeJson } from './store.mjs';
 
 export const RESUME_MAX_IDLE_MS = 24 * 3600000;
 export const RESUME_MAX_LOG_BYTES = 500 * 1024 * 1024;
-export const RESUMES_PER_DAY = 3;
 export const RESUME_SEND_MS = 120000;
 export const RESUME_TEXT = 'Your loop stopped: your last turn ended without finishing and no next turn started. Carry on where you left off. Re-check anything that was in flight (a shell command, a subagent, a send or a push) before relying on it.';
 export const INTERRUPTED_TEXT = 'The app stopped while you were working (a restart or a crash) and flagged this session as interrupted: nobody has to press Resume, carry on where you left off. Anything that was in flight when it stopped (a shell command, a subagent, a send or a push) was interrupted: re-check its real state before relying on it, and redo it if it did not finish.';
@@ -74,7 +73,6 @@ function holdReason(row, resumed, now, d) {
   if (d.historySize(row.id) > RESUME_MAX_LOG_BYTES) return 'its history is over 500 MB';
   const before = resumed[row.id];
   if (before?.lastActivity === row.lastActivity) return 'it was already resumed for this stop';
-  if ((before?.times.length ?? 0) >= RESUMES_PER_DAY) return `it was resumed ${RESUMES_PER_DAY} times today`;
   return null;
 }
 
@@ -88,7 +86,7 @@ export function stuckPlan(rows, d, now = d.now()) {
 }
 
 // Resumes every session whose loop stopped since it was last resumed. Returns how many resumes the app took.
-export async function resumeStuck(rows, d, now = d.now(), { send = (id, text) => sendTo(paced(d), id, text, RESUME_SEND_MS) } = {}) {
+export async function resumeStuck(rows, d, now = d.now(), { send = (id, text) => sendTo(d, id, text, RESUME_SEND_MS) } = {}) {
   const resumed = pruned(readJson(statePath(d), {}), now);
   let count = 0;
   for (const row of rows) {

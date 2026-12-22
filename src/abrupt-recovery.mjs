@@ -20,7 +20,6 @@ import path from 'node:path';
 import { execFileGroup as execFile } from './group-exec.mjs';
 import { nextSessionName, predecessorMeta } from './cold-handoff.mjs';
 import { restoreHistory } from './compress.mjs';
-import { reserveStart } from './admission.mjs';
 import { ShepherdError } from './error.mjs';
 import { allSuccessions, liveSuccessorOf, readLineage, readSuccessions } from './handoff.mjs';
 import { loopState, readFrom, readTail } from './history.mjs';
@@ -2877,8 +2876,6 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     const sentAtMs = nowMs;
     const sentAt = new Date(sentAtMs).toISOString();
 
-    const slot = reserveStart(d, selectedWorker.id);
-    if (!slot.ok) return writeResult({ ok: false, admitted: false, applied: false, decision: 'held', code: 'capacity', why: slot.error, deliveryState: 'not_sent' });
     const sent = await deliverContinuation(d, selectedWorker.id, prompt, deliveryMode, {
       deliver: opts.deliver,
       waitMs: opts.sendWaitMs,

@@ -3,7 +3,6 @@
 // peer message (its send_session_message is a tool a session's agent calls), so that chat's agent makes the call: Shepherd
 // asks it to, then reads its history to see that the call went out with exactly the text it was given.
 import { APP_DOWN, ShepherdError } from './error.mjs';
-import { admitMessage, admitted } from './admission.mjs';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -408,8 +407,6 @@ export async function sendAsPeer(d, id, message, mode, { rows, create, deliver, 
     return { ok: false, ...base, delivery_state: 'unknown', error: `delivery is unknown: ${error}; the request may still run. ${inspect}. No automatic retry was made. Unresolved request: ${pending}.${recordError}` };
   };
   try {
-    const slot = await admitMessage(d, to, from.id);
-    if (!slot.ok) return notSent(slot.error);
     const since = d.now();
     const file = d.historyPath(from.id);
     const history = fs.statSync(file, { throwIfNoEntry: false });
@@ -423,7 +420,7 @@ export async function sendAsPeer(d, id, message, mode, { rows, create, deliver, 
     const calls = new Map();
     const deadline = since + (d.relayWaitMs ?? RELAY_WAIT_MS);
     dispatched = true;
-    const asked = await deliver({ ...admitted(d, from.id), sendWaitMs: Math.min(d.sendWaitMs ?? RELAY_WAIT_MS, d.relayWaitMs ?? RELAY_WAIT_MS) }, from.id, request.prompt, 'immediate');
+    const asked = await deliver({ ...d, sendWaitMs: Math.min(d.sendWaitMs ?? RELAY_WAIT_MS, d.relayWaitMs ?? RELAY_WAIT_MS) }, from.id, request.prompt, 'immediate');
     let error = asked.ok ? null : `the relay request was not confirmed: ${asked.error}`;
     if (!asked.ok) countStartFailure(d, from.id, asked.error);
     while (!error) {

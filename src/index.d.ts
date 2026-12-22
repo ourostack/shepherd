@@ -95,9 +95,8 @@ export interface Reply {
 }
 
 export interface Deps {
-  /** Enrolled clients share reservations independently of the calling duty's state folder. */
+  /** Enrolled clients keep the automation catch-up queue here, whatever state folder the calling duty uses. */
   admissionDir?: string;
-  capacity?(): { total: number; free: number | null; inactive?: number | null; pressure?: number | null; live: number; webBytes: number; running: string[] };
   /** The GitHub Copilot app's home folder (data.db, session-state, run/, logs/). */
   copilotHome: string;
   /** Shepherd's own records (the last resume, the health watch): ~/Library/Caches/shepherd by default. */
@@ -159,7 +158,7 @@ export function lastReply(lines: string[], since: number): Reply | null;
 
 export function deps(options?: { copilotHome?: string; ledger?: string; state?: string }): Deps;
 export function stageCatchUp(deps: Deps, options?: { ready: boolean; resume?: boolean }): { held: number; restoring?: number; interrupted?: number; deferred?: number };
-export function releaseDue(deps: Deps): { released: number; workspaceRestored?: boolean; reason?: string };
+export function releaseDue(deps: Deps): { released: number; workspaceRestored?: boolean; restored?: number };
 export function stateDir(home?: string): string;
 export function historyFile(copilotHome: string, id: string): string;
 export function snapshot(deps: Deps, now?: number, skip?: string[]): Promise<Snapshot[]>;
