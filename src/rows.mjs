@@ -7,7 +7,7 @@ import { readTail } from './history.mjs';
 
 export const HUNG_MS = 30 * 60000;
 const STUCK_GRACE_MS = 120000;
-const STATUS_TAIL_BYTES = 512 * 1024;
+export const STATUS_TAIL_BYTES = 512 * 1024;
 const REQUEST_WAIT_MS = 30000;
 const SESSION_ID = /^[A-Za-z0-9-]+$/;
 const ASK_TOOLS = new Set(['ask_user', 'ask_followup_question', 'request_user_input']);

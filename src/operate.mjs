@@ -15,7 +15,7 @@ import { landedGate } from './landed.mjs';
 import { addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, removeProbe, writeJson } from './store.mjs';
 import { archive } from './socket.mjs';
 import { formatForApp } from './format.mjs';
-import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsWithArchivedMeta, tailFacts } from './rows.mjs';
+import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsWithArchivedMeta, STATUS_TAIL_BYTES, tailFacts } from './rows.mjs';
 
 const REQUEST_WAIT_MS = 30000;
 const CREATE_WAIT_MS = 300000;
@@ -559,6 +559,37 @@ function busyAtSend(d, row, now) {
 
 const historyIdentity = (stat) => stat ? `${stat.dev}:${stat.ino}` : null;
 
+// The permission may have appeared or cleared during dispatch. Never ask the unresponsive socket again,
+// or let a slow, partial or changing history obscure the original timeout.
+async function permissionAfterTimeout(d, id, cursor) {
+  const read = async () => {
+    const file = d.historyPath(id);
+    const handle = await fs.promises.open(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
+    try {
+      const before = await handle.stat();
+      if (!before.isFile() || !before.size || (cursor?.identity && (cursor.identity !== historyIdentity(before) || before.size < cursor.offset))) return false;
+      const length = Math.min(before.size, STATUS_TAIL_BYTES);
+      const buffer = Buffer.alloc(length);
+      const { bytesRead } = await handle.read(buffer, 0, length, before.size - length);
+      const after = await fs.promises.lstat(file);
+      if (bytesRead !== length || historyIdentity(before) !== historyIdentity(after) || before.size !== after.size || before.mtimeMs !== after.mtimeMs) return false;
+      const lines = buffer.toString('utf8').split('\n');
+      if (length < before.size) lines.shift();
+      const events = parseLines(lines);
+      if (events.length !== lines.filter(Boolean).length) return false;
+      if (events.some((e) => !e.agentId && e.type === 'session.start' && e.data?.sessionId && e.data.sessionId !== id)) return false;
+      return tailFacts(events).awaiting === 'permission';
+    } finally { await handle.close(); }
+  };
+  let timer;
+  try {
+    return await Promise.race([read(), new Promise((resolve) => { timer = setTimeout(() => resolve(false), 250); })]);
+  } catch (error) {
+    if (error.code !== 'ENOENT') d.log?.(`could not check permission after send timeout (${error.code ?? 'history unavailable'})`);
+    return false;
+  } finally { clearTimeout(timer); }
+}
+
 // Feeds a session's history to find the answer to `prompt`: the closing words of the run that took it, which is a turn that called no
 // further tools, or its task_complete summary. The app gives a run one interactionId, on the prompt too, also when the prompt joined a
 // run under way; so an earlier run's answer never counts, and neither does a progress note.
@@ -760,6 +791,11 @@ export async function send(d, args) {
     sent = { ok: false, delivery_state: requestId ? 'unknown' : 'not_sent', error: `${error.code ?? error.message}; run shepherd messages ${row.id} before retrying; no automatic resend was made` };
   }
   const result = { ...deliveryResult(row, sent), ...context, ...(requestId ? { request_id: requestId } : {}) };
+  const timedOut = requestId && (sent.frame === null || sent.frame?.type === 'session_dispatch_state');
+  if (timedOut && await permissionAfterTimeout(d, row.id, cursor)) {
+    result.awaiting_permission = true;
+    result.error += '. After the timeout, Shepherd saw the session waiting for permission. Review the request in the Copilot app. If the message is missing, do not resend: it may still arrive.';
+  }
   if (receipt && requestId) {
     try { receipt.save(result, cursor); }
     catch (error) { return { ...result, ok: false, error: `delivery is ${result.delivery_state}; could not save the receipt (${error.message}). Run shepherd messages ${row.id} before sending again` }; }

@@ -451,6 +451,8 @@ export interface AgentOperation {
   /** The socket request ID. A repeated idempotency key checks the original request without dispatching again. */
   request_id?: string;
   reused?: boolean;
+  /** Permission wait observed after dispatch timed out, not proof of non-delivery or a live status on reuse. */
+  awaiting_permission?: true;
   busy_at_send?: boolean;
   /** Unknown onset is null; incoming peer messages do not reset this clock. */
   busy_since?: string | null;
