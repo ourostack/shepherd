@@ -145,6 +145,23 @@ test('a message to a session whose runtime is loaded needs no slot; one without 
   assert.deepEqual(w.app.sent.map(s => s.id), [first, first, first]);
 });
 
+test('a relayed send reserves only the sessions whose runtimes are not loaded', async (t) => {
+  const probe = (status) => async ([m]) => m.type === 'probe_session_liveness'
+    ? [{ type: 'session_liveness_result', session_id: m.session_id, status: status[m.session_id] ?? 'idle_without_runtime', request_id: m.request_id }]
+    : [];
+  // 17 GiB free+inactive on 64 GiB covers one cold start (16 GiB) but not two (20 GiB).
+  const reading = { total: 64 * GiB, free: 1 * GiB, inactive: 16 * GiB, pressure: 1 };
+  const both = world(t);
+  Object.assign(both.sample, reading);
+  const cold = { ...both.client(), exchange: probe({}) };
+  assert.match((await admitMessage(cold, first, second)).error, /not enough free memory .*needs 20\.0 GiB/);
+  const warmRelay = world(t);
+  Object.assign(warmRelay.sample, reading);
+  const d = { ...warmRelay.client(), exchange: probe({ [second]: 'responsive' }) };
+  assert.deepEqual(await admitMessage(d, first, second), { ok: true });
+  assert.deepEqual(await admitMessage({ ...d, exchange: probe({ [first]: 'responsive', [second]: 'responsive' }) }, first, second), { ok: true, warm: true });
+});
+
 test('WebContent reduces the total session budget without subtracting its memory from free pages twice', (t) => {
   const w = world(t);
   const lines = ['  4194304 /System/WebKit/com.apple.WebKit.WebContent', '1468007 com.apple.WebKit.WebContent', '20 webview-helper', ...Array(11).fill('100 /Applications/An App/copilot-runtime')];
