@@ -46,7 +46,7 @@ import { ShepherdError } from './error.mjs';
 import { allSuccessions, successorOf, verifySuccessionChain } from './handoff.mjs';
 import { loopState, readTail } from './history.mjs';
 import { sendTo } from './socket.mjs';
-import { admitMessage, admitted } from './admission.mjs';
+import { admitMessage, admitted, paced } from './admission.mjs';
 import { followSession, resolveRoleSession, resolveSession } from './operate.mjs';
 import { lookupSessionIds, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
 import { isOversizeSession, readJson, writeJson } from './store.mjs';
@@ -825,7 +825,7 @@ export const wakeSender = (d) => async (session, message, delivery, replaces, op
     return { ok: false, error: lookupError.problem, refused: true };
   }
   const target = found?.row?.id ?? session;
-  const slot = await admitMessage(d, target);
+  const slot = await admitMessage(paced(d), target);
   if (!slot.ok) return slot;
   if (replaces) {
     const withdrawIds = new Set([target, ...(Array.isArray(opts?.withdrawFrom) ? opts.withdrawFrom : [])]);

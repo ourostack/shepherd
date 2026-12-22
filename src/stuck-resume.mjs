@@ -11,6 +11,7 @@ import { ShepherdError } from './error.mjs';
 import { deadWork } from './history.mjs';
 import { deadNote } from './resume.mjs';
 import { sendTo } from './socket.mjs';
+import { paced } from './admission.mjs';
 import { readJson, writeJson } from './store.mjs';
 
 export const RESUME_MAX_IDLE_MS = 24 * 3600000;
@@ -87,7 +88,7 @@ export function stuckPlan(rows, d, now = d.now()) {
 }
 
 // Resumes every session whose loop stopped since it was last resumed. Returns how many resumes the app took.
-export async function resumeStuck(rows, d, now = d.now(), { send = (id, text) => sendTo(d, id, text, RESUME_SEND_MS) } = {}) {
+export async function resumeStuck(rows, d, now = d.now(), { send = (id, text) => sendTo(paced(d), id, text, RESUME_SEND_MS) } = {}) {
   const resumed = pruned(readJson(statePath(d), {}), now);
   let count = 0;
   for (const row of rows) {

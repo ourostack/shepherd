@@ -8,7 +8,7 @@ import { create, deliver, runWorkflow } from '../src/operate.mjs';
 import { resumeStuck } from '../src/stuck-resume.mjs';
 import { wakeSender } from '../src/wakes.mjs';
 import { fakeApp, NOW, row, testDeps } from './fake-sidebar.mjs';
-import { admitMessage, pressureLevel, reserveStart, residents, vmPages } from '../src/admission.mjs';
+import { admitMessage, paced, pressureLevel, reserveStart, residents, vmPages } from '../src/admission.mjs';
 import { deps } from '../src/sessions.mjs';
 import { stageCatchUp, releaseDue } from '../src/catch-up.mjs';
 
@@ -56,22 +56,49 @@ test('a burst of stopped sessions drains gradually and a fresh client counts the
   assert.deepEqual(w.app.sent.map(s => s.id), ['work-0', 'work-1', 'work-2']);
 });
 
-test('independent callers cannot spend the last slot twice while the host is still loading the first session', async (t) => {
+test('independent unattended callers cannot spend the last slot twice while the host is still loading the first session', async (t) => {
   const w = world(t);
   w.sample.live = 2;
-  const sent = await Promise.all([sendTo(w.client(), first, 'one'), deliver(w.client(), second, 'two', 'immediate')]);
+  const sent = await Promise.all([sendTo(paced(w.client()), first, 'one'), deliver(paced(w.client()), second, 'two', 'immediate')]);
   assert.equal(sent.filter(s => s.ok).length, 1);
   w.advance(60000);
-  assert.equal((await sendTo(w.client(), 'third', 'three')).ok, false);
+  assert.equal((await sendTo(paced(w.client()), 'third', 'three')).ok, false);
   assert.equal(w.app.sent.length, 1);
 });
 
-test('low or unknown capacity holds cold work before side effects; a running session can still receive messages', async (t) => {
+test('a message sent on purpose is admitted on pressure alone: no floor, no spacing, no session limit', async (t) => {
+  const w = world(t);
+  Object.assign(w.sample, { free: 0, inactive: 0, pressure: 1, live: 40 });
+  const sent = await Promise.all([sendTo(w.client(), first, 'one'), deliver(w.client(), second, 'two', 'enqueue'), sendTo(w.client(), 'third', 'three')]);
+  assert.deepEqual(sent.map(s => s.ok), [true, true, true]);
+  w.sample.pressure = 2;
+  assert.match((await deliver(w.client(), 'fourth', 'four', 'enqueue')).error, /memory pressure warning/);
+});
+
+test('a session reserved moments ago is not held as still starting, and reservations expire in code', async (t) => {
+  const w = world(t);
+  Object.assign(w.sample, { pressure: 1 });
+  const relay = 'relay-0000';
+  assert.equal((await admitMessage(w.client(), first, relay)).ok, true);
+  w.advance(70000);
+  const again = await admitMessage(w.client(), second, relay);
+  assert.equal(again.ok, true, again.error);
+  assert.equal(reserveStart(paced(w.client()), relay).ok, true, 'a reserved session is already paid for');
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  const file = path.join(w.client().admissionDir ?? w.client().state, 'session-starts.db');
+  w.advance(121000);
+  assert.equal(reserveStart(w.client(), 'later').ok, true);
+  const db = new DatabaseSync(file, { readOnly: true });
+  t.after(() => db.close());
+  assert.deepEqual(db.prepare('SELECT id FROM starts').all().map(r => r.id), ['later'], 'expired rows are gone');
+});
+
+test('memory pressure, or unknown pressure, holds cold work before side effects; a running session can still receive messages', async (t) => {
   const w = world(t);
   const d = w.client();
   w.sample.running = [first];
-  for (const free of [0, null, NaN, 128 * 1024 ** 2]) {
-    w.sample.free = free;
+  for (const pressure of [2, 4, NaN, -1]) {
+    w.sample.pressure = pressure;
     assert.equal((await deliver(d, second, 'new', 'immediate')).delivery_state, 'not_sent');
     assert.equal((await create(d, { name: 'new' })).created, false);
     assert.equal((await runWorkflow(d, 'nightly')).ok, false);
@@ -95,25 +122,23 @@ test('the host reads free and inactive pages at the reported page size, and the 
 
 // A 64 GiB host: a quarter of RAM capped at 12 GiB stays with the system, so one cold start needs 16 GiB of free+inactive.
 test('a filled file cache does not hold a start: tonight\'s readings at pressure 1 are admitted', (t) => {
-  for (const [free, inactive] of [[0.1, 31], [0.1, 20], [7.1, 31], [15, 20], [15.4, 19.9]]) {
+  for (const [free, inactive] of [[0.1, 31], [0.1, 20], [7.1, 31], [15, 20], [15.4, 19.9], [0.1, 3], [0, 0]]) {
     const w = world(t);
     Object.assign(w.sample, { total: 64 * GiB, free: Math.round(free * GB), inactive: Math.round(inactive * GB), pressure: 1, live: 4 });
     assert.equal(reserveStart(w.client(), first).ok, true, `free ${free} GB, inactive ${inactive} GB`);
   }
 });
 
-test('a balloon holds: pressure warning or critical, or too little free+inactive, whatever raw free says', (t) => {
+test('a balloon holds: pressure warning or critical, whatever free memory says', (t) => {
   const cases = [
     [{ free: 0.125 * GB, inactive: 3 * GB, pressure: 2 }, /memory pressure warning/],
     [{ free: 20 * GB, inactive: 20 * GB, pressure: 2 }, /memory pressure warning/],
     [{ free: 20 * GB, inactive: 20 * GB, pressure: 4 }, /memory pressure critical/],
-    [{ free: 0.125 * GB, inactive: 9 * GB, pressure: 1 }, /not enough free memory .*needs 16\.0 GiB/],
     [{ free: 20 * GB, inactive: 20 * GB, pressure: NaN }, /memory pressure unknown/],
-    [{ free: 20 * GB, inactive: null, pressure: 1 }, /host capacity unknown/],
   ];
   for (const [reading, why] of cases) {
     const w = world(t);
-    Object.assign(w.sample, { total: 64 * GiB, live: 8 }, reading, { free: Math.round(reading.free), inactive: reading.inactive === null ? null : Math.round(reading.inactive) });
+    Object.assign(w.sample, { total: 64 * GiB, live: 8 }, reading, { free: Math.round(reading.free), inactive: Math.round(reading.inactive) });
     const slot = reserveStart(w.client(), first);
     assert.equal(slot.held, true, JSON.stringify(reading));
     assert.match(slot.error, why);
@@ -149,12 +174,15 @@ test('a relayed send reserves only the sessions whose runtimes are not loaded', 
   const probe = (status) => async ([m]) => m.type === 'probe_session_liveness'
     ? [{ type: 'session_liveness_result', session_id: m.session_id, status: status[m.session_id] ?? 'idle_without_runtime', request_id: m.request_id }]
     : [];
-  // 17 GiB free+inactive on 64 GiB covers one cold start (16 GiB) but not two (20 GiB).
-  const reading = { total: 64 * GiB, free: 1 * GiB, inactive: 16 * GiB, pressure: 1 };
+  // Little free memory at pressure normal admits both cold loads; pressure warning holds them.
+  const reading = { total: 64 * GiB, free: 1 * GiB, inactive: 1 * GiB, pressure: 1 };
   const both = world(t);
   Object.assign(both.sample, reading);
   const cold = { ...both.client(), exchange: probe({}) };
-  assert.match((await admitMessage(cold, first, second)).error, /not enough free memory .*needs 20\.0 GiB/);
+  assert.deepEqual(await admitMessage(cold, first, second), { ok: true });
+  const pressed = world(t);
+  Object.assign(pressed.sample, reading, { pressure: 2 });
+  assert.match((await admitMessage({ ...pressed.client(), exchange: probe({}) }, first, second)).error, /memory pressure warning/);
   const warmRelay = world(t);
   Object.assign(warmRelay.sample, reading);
   const d = { ...warmRelay.client(), exchange: probe({ [second]: 'responsive' }) };
@@ -238,10 +266,10 @@ test('an over-cap cold opener admits the last route alone and retains interrupte
     INSERT INTO sessions VALUES ('one', 'local', NULL, 1, 0), ('two', 'local', NULL, 0, 0), ('three', 'local', NULL, 1, 0), ('away', 'cloud', NULL, 1, 0);
     INSERT INTO workspaces VALUES ('a', 'one', NULL, 1, 'local', 'v1'), ('b', 'two', NULL, 1, 'local', 'v1'), ('c', 'three', NULL, 0, 'local', 'v1'), ('d', 'away', NULL, 1, 'cloud', 'v1')`);
   w.sample.running = ['one', 'three'];
-  w.sample.free = 0;
-  assert.throws(() => stageCatchUp(w.client(), { ready: true, resume: true }), /free memory/);
+  w.sample.pressure = 2;
+  assert.throws(() => stageCatchUp(w.client(), { ready: true, resume: true }), /memory pressure/);
   assert.equal(db.prepare('SELECT count(*) n FROM sessions WHERE is_running=1').get().n, 3);
-  w.sample.free = 12 * GiB;
+  w.sample.pressure = 1;
   assert.throws(() => stageCatchUp(w.client()), /resident watch/);
   assert.throws(() => stageCatchUp(w.client(), { ready: true }), /interrupted-session recovery/);
   assert.equal(stageCatchUp(w.client(), { ready: true, resume: true }).restoring, 1);
@@ -279,14 +307,14 @@ test('native backlog is held before open, then shares the host budget without li
   assert.equal(stageCatchUp(w.client(), { ready: true }).held, 24);
   assert.deepEqual(enabled(), ['later', 'remote']);
   assert.equal(stageCatchUp(w.client(), { ready: true }).held, 0, 'a second launch retains the same holds');
-  w.sample.free = 0;
+  w.sample.pressure = 2;
   assert.equal(releaseDue(w.client()).released, 0);
   assert.deepEqual(enabled(), ['later', 'remote']);
-  w.sample.free = 12 * GiB;
+  w.sample.pressure = 1;
   assert.equal(releaseDue(w.client()).released, 1);
   assert.equal(releaseDue(w.client()).released, 0);
   assert.deepEqual(enabled(), ['later', 'remote', 'timer-0']);
-  assert.equal((await sendTo(w.client(), first, 'another duty')).held, true);
+  assert.equal((await sendTo(paced(w.client()), first, 'another duty')).held, true);
   db.exec("UPDATE session_automations SET paused_at = 'another pause' WHERE id = 'timer-1'; DELETE FROM session_automations WHERE id = 'timer-2'");
   w.advance(180000);
   assert.equal(releaseDue(w.client()).released, 0, 'a late native scheduler cannot accumulate a second burst');
