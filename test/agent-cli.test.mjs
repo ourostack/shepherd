@@ -218,6 +218,9 @@ test('shepherd create --project owner/repo asks before cloning, then starts work
     assert.ok(app.received.every((m) => m.type === 'list_repositories'));
     app.received.length = 0;
     assert.equal((await cli([...args, '--add'], { home, why: false })).status, 2);
+    const blank = await cli([...args, '--add', '--why', '   '], { home, why: false });
+    assert.equal(blank.status, 2);
+    assert.match(blank.stderr, /--why/);
     const plan = await cli([...args, '--add', '--dry-run'], { home });
     assert.equal(plan.status, 0, plan.stderr);
     assert.match(plan.stdout, /clone/i);

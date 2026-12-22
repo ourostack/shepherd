@@ -789,16 +789,20 @@ function validRepository(repo) {
     && ['githubOwner', 'githubRepo', 'githubHost', 'workingDirectory'].every((key) => repo[key] == null || typeof repo[key] === 'string');
 }
 
+function canonicalDirectory(directory) {
+  if (!str(directory) || !path.isAbsolute(directory)) return null;
+  try { return fs.realpathSync.native(directory); }
+  catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null;
+    throw badRepository(`cannot verify a registered directory (${error.code})`);
+  }
+}
+
 function matchesRepository(repo, source) {
   if (source.path) {
     const scope = repo.workingDirectory ?? '';
     if (!path.isAbsolute(repo.mainRepoPath) || path.isAbsolute(scope) || scope.split(path.sep).includes('..')) return false;
-    const directory = path.resolve(repo.mainRepoPath, scope);
-    try { return fs.realpathSync.native(directory) === source.path; }
-    catch (error) {
-      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return false;
-      throw badRepository(`cannot verify a registered directory (${error.code})`);
-    }
+    return canonicalDirectory(path.resolve(repo.mainRepoPath, scope)) === source.path;
   }
   return !repo.workingDirectory && (repo.githubHost ?? 'github.com').toLowerCase() === 'github.com'
     && str(repo.githubOwner)?.toLowerCase() === source.github_owner.toLowerCase()
@@ -874,8 +878,10 @@ async function registerRepository(d, value, source, request_id) {
 // A socket clone can outlive its caller. Only its owner may release this reservation, on confirmation or explicit refusal.
 async function addMissing(d, value, source) {
   const requestId = randomUUID();
-  const file = path.join(d.state, 'pending-registrations', digest([d.copilotHome, source.path ?? source.url.toLowerCase()]));
+  let file;
   try {
+    const home = fs.realpathSync.native(d.copilotHome);
+    file = path.join(d.state, 'pending-registrations', digest([home, source.path ?? source.url.toLowerCase()]));
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     fs.writeFileSync(file, requestId, { flag: 'wx', mode: 0o600 });
   } catch (error) {
@@ -910,10 +916,22 @@ async function projectTarget(d, value, add) {
       throw new ShepherdError({ code: 'registration-required', problem: `'${value}' is not in the Copilot app`, fix: `only with permission to ${action}, rerun shepherd create with --add` });
     }
     const { repo, registration } = found ? { repo: found, registration: 'reused' } : await addMissing(d, value, source);
-    return { id: repo.id, key, folder: repo.containerKind === 'folder', receipt: { repository: value, repository_id: repo.id, registration } };
+    return { id: repo.id, key, repo, directory: source.path, receipt: { repository: value, repository_id: repo.id, registration } };
   }
   if (!found) throw new ShepherdError({ code: 'no-project', problem: `no project '${value}' in the Copilot app${projects.length ? ` (it has: ${projects.map((p) => str(p.name) ?? '?').join(', ')})` : ''}`, fix: 'pass a project id or name from shepherd sessions' });
-  return { id: found.id, key };
+  return { id: found.id, key, repo: found };
+}
+
+// A scoped checkout can be displayed at its Git root. Only the selected subdirectory may become the session's cwd.
+function inPlaceDirectory(target, displayed) {
+  const root = canonicalDirectory(target.repo.mainRepoPath);
+  const directory = target.directory ?? root;
+  const actual = canonicalDirectory(displayed);
+  if (!actual || !directory || !root) return null;
+  if (actual === directory) return directory;
+  const scope = str(target.repo.workingDirectory);
+  if (actual !== root || !scope || !directory.startsWith(root + path.sep)) return null;
+  return canonicalDirectory(path.join(root, scope)) === directory ? directory : null;
 }
 
 // Default model settings for `shepherd create`: ~/.config/shepherd/create.json (or SHEPHERD_CREATE_CONFIG), falling back to
@@ -997,11 +1015,12 @@ export async function create(d, args) {
   } else {
     const target = await projectTarget(d, project, args.add === true);
     receipt = target.receipt;
-    if (target.folder && (args.workspace_type || args.branch_name)) throw new ShepherdError({ code: 'folder-workspace', problem: `'${project}' is a plain folder and has no branches or worktrees`, fix: 'run shepherd create without --workspace-type or --branch, or choose a Git checkout' });
-    const worktree = !target.folder && args.workspace_type !== 'branch';
+    const folder = target.repo.containerKind === 'folder';
+    if (folder && (args.workspace_type || args.branch_name)) return { ok: false, created: false, ...receipt, code: 'folder-workspace', error: `'${project}' is a plain folder. Run shepherd create without --workspace-type or --branch, or choose a Git checkout.` };
+    const worktree = !folder && args.workspace_type !== 'branch';
     const permissionMode = str(kickoff.permission_mode) ?? 'allow-all';
     created = await ask(d, {
-      type: target.folder ? 'create_folder_workspace' : worktree ? 'create_worktree_workspace' : 'create_branch_workspace', [target.key]: target.id,
+      type: folder ? 'create_folder_workspace' : worktree ? 'create_worktree_workspace' : 'create_branch_workspace', [target.key]: target.id,
       ...(worktree ? { branch_name: str(args.branch_name) ?? `shepherd-${randomUUID().slice(0, 8)}`, checkout_existing_branch: false } : (str(args.branch_name) ? { branch: str(args.branch_name) } : {})),
       ...(name ? { name } : {}), kickoff_permission_mode: permissionMode,
       ...(model ? { kickoff_model: model } : {}), ...(str(kickoff.agent) ? { kickoff_agent: str(kickoff.agent) } : {}),
@@ -1011,11 +1030,13 @@ export async function create(d, args) {
     // The app opens a workspace's session only for its own window, so this client opens it.
     if (created.ok) {
       const workspace = isRecord(created.frame.workspace) ? created.frame.workspace : {};
-      if (receipt && workspace.repositoryId !== target.id) return { ok: false, created: false, ...receipt, error: 'The workspace did not confirm the requested repository. Check the workspace in the app before retrying.' };
+      if ((receipt || folder) && (workspace.repositoryId !== target.id || (workspace.hostId && workspace.hostId !== 'local'))) return { ok: false, created: false, ...receipt, error: 'The workspace did not confirm the requested local repository. Check the workspace in the app before retrying.' };
       const workspaceId = str(workspace.id);
-      const cwd = str(workspace.displayPath);
+      const inPlace = folder || (receipt && !worktree);
+      const cwd = inPlace ? inPlaceDirectory(target, workspace.displayPath) : str(workspace.displayPath);
+      if (inPlace && !cwd) return { ok: false, created: false, ...receipt, error: 'The workspace did not confirm the requested directory. Check the checkout in the app before retrying.' };
       if (workspaceId && cwd) created = await ask(d, { type: 'create_session', workspace_id: workspaceId, cwd, ...sessionOpts, permission_mode: permissionMode }, settleCreate, CREATE_WAIT_MS);
-      if (receipt && created.ok && (!workspaceId || !cwd || created.frame.workspace_id !== workspaceId)) return { ok: false, ...receipt, error: 'The session did not confirm the requested workspace. Check the app before retrying.' };
+      if ((receipt || folder) && created.ok && (!workspaceId || !cwd || created.frame.workspace_id !== workspaceId)) return { ok: false, ...receipt, error: 'The session did not confirm the requested workspace. Check the app before retrying.' };
     }
   }
   const id = str(created.frame?.session_id);

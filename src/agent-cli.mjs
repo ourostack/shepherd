@@ -182,6 +182,9 @@ export function agentCommands({ guard, copilotHome }) {
       }),
       async run(input, ctx) {
         const args = toolArgs(verb, input);
+        if (verb === 'create' && args.add && !input.why?.trim()) {
+          throw new AxError({ code: 'needs-why', exit: 2, thing: verb, problem: '--add needs a nonblank --why', fix: 'use --why to say who asked to register or clone this repository' });
+        }
         // Checked here, after --why, so a call without both is told about --why first.
         if (spec.positional && args[spec.positional] === undefined) {
           const source = spec.positional === 'session_id' ? 'sessions' : 'workflows';

@@ -759,6 +759,7 @@ test('create refuses a project session with no project, and an unknown project, 
 test('create registers the selected local directory, not its parent or sibling, and reuses its scope without changing trust', async () => {
   const projects = [];
   await withCopilot({ projects, reply(m) {
+    if (m.type === 'create_branch_workspace') return [{ type: 'workspace_created', request_id: m.request_id, workspace: { id: 'branch', repositoryId: m.repository_id, displayPath: projects[0].mainRepoPath } }];
     if (m.type !== 'create_repository_from_path') return null;
     const repository = { ...projects[0], id: 'selected', workingDirectory: 'my package', repoConfigTrust: { status: 'repository_untrusted' } };
     projects.push(repository);
@@ -777,6 +778,7 @@ test('create registers the selected local directory, not its parent or sibling, 
     assert.equal(writes[0].path, project);
     assert.equal(writes[0].open_session, false);
     assert.equal(writes[1].repository_id, 'selected');
+    assert.equal(writes[2].cwd, project);
     assert.equal(writes[3].repository_id, 'selected');
   });
 });
@@ -809,12 +811,12 @@ test('a pending clone survives a lost reply and a fresh caller reuses the late r
   await withCopilot({ projects, reply(m) {
     if (m.type === 'create_repository_from_clone') return [{ type: 'repository_create_progress', phase: 'cloning', request_id: m.request_id }];
   } }, async ({ d, app, home, state }) => {
-    const fresh = () => {
-      const next = deps({ copilotHome: home, state });
+    const fresh = (copilotHome) => {
+      const next = deps({ copilotHome, state });
       return { ...next, exchange: (frames, opts) => next.exchange(frames, { ...opts, waitMs: 500 }) };
     };
-    await assert.rejects(create(fresh(), { project_id: 'Example/Orchard', add: true }), { code: 'registration-unknown' });
-    await assert.rejects(create(fresh(), { project_id: 'example/orchard', add: true }), { code: 'registration-unknown' });
+    await assert.rejects(create(fresh(home), { project_id: 'Example/Orchard', add: true }), { code: 'registration-unknown' });
+    await assert.rejects(create(fresh(`${home}/`), { project_id: 'example/orchard', add: true }), { code: 'registration-unknown' });
     projects.push({ id: 'late', mainRepoPath: '/work/orchard', githubOwner: 'EXAMPLE', githubRepo: 'Orchard' });
     const result = await create(d, { project_id: 'example/orchard', add: true });
     assert.equal(result.registration, 'reused');
@@ -826,15 +828,43 @@ test('a pending clone survives a lost reply and a fresh caller reuses the late r
 test('create uses a plain folder as a folder, never initializes Git or substitutes it for a requested worktree', async () => {
   const projects = [];
   await withCopilot({ projects, reply(m) {
+    if (m.type === 'create_folder_workspace') return [{ type: 'workspace_created', request_id: m.request_id, workspace: { id: 'folder-workspace', repositoryId: m.repository_id, displayPath: projects[0].mainRepoPath } }];
     if (m.type !== 'create_repository_from_path') return null;
     const repository = { id: 'folder', name: 'notes', mainRepoPath: m.path, containerKind: 'folder' };
     projects.push(repository);
     return [{ type: 'repository_created', request_id: m.request_id, repository }];
   } }, async ({ d, root, app }) => {
-    assert.equal((await create(d, { project_id: root, add: true })).session_id, WORKSPACE_SESSION);
-    await assert.rejects(create(d, { project_id: root, workspace_type: 'worktree' }), { code: 'folder-workspace' });
-    assert.deepEqual(app.received.filter((m) => m.type !== 'list_repositories').map((m) => m.type), ['create_repository_from_path', 'create_folder_workspace', 'create_session']);
+    const failed = await create(d, { project_id: root, add: true, workspace_type: 'worktree' });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.created, false);
+    assert.equal(failed.registration, 'registered');
+    assert.equal(failed.repository_id, 'folder');
+    assert.equal(failed.code, 'folder-workspace');
+    for (const project_id of [failed.repository_id, 'notes', root]) {
+      assert.equal((await create(d, { project_id })).session_id, WORKSPACE_SESSION);
+      assert.equal(app.received.at(-2).type, 'create_folder_workspace');
+      assert.equal(app.received.at(-1).cwd, root);
+    }
+    assert.equal(app.received.filter((m) => m.type === 'create_repository_from_path').length, 1);
+    assert.equal(app.received.some((m) => m.type.startsWith('init_') || m.type === 'create_worktree_workspace'), false);
   });
+});
+
+test('a matching repository id cannot redirect an in-place session to an unrelated directory', async () => {
+  for (const kind of ['repository', 'folder']) {
+    const projects = [];
+    await withCopilot({ projects, reply(m) {
+      if (m.type === 'create_folder_workspace' || m.type === 'create_branch_workspace') {
+        return [{ type: 'workspace_created', request_id: m.request_id, workspace: { id: 'unrelated', repositoryId: 'correct', displayPath: path.dirname(projects[0].mainRepoPath) } }];
+      }
+    } }, async ({ d, root, app }) => {
+      projects.push({ id: 'correct', containerKind: kind, mainRepoPath: root });
+      const result = await create(d, { project_id: root, workspace_type: kind === 'folder' ? undefined : 'branch', kickoff: { prompt: 'Go' } });
+      assert.equal(result.ok, false);
+      assert.match(result.error, /directory/);
+      assert.equal(app.received.some((m) => ['create_session', 'send_message'].includes(m.type)), false);
+    });
+  }
 });
 
 test('create will not add from a typo, URL, missing directory, chat or legacy project list', async () => {
