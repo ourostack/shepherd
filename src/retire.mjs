@@ -264,7 +264,7 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
       entries.push({ what: 'hold', id: row.id, name: row.name, reason: 'handed-off', done: false, why: `held while sessions it coordinates still work: ${busy.map((c) => short(c.id)).join(', ')}` });
       continue;
     }
-    const gate = await landedGate(row, d, apply, 'handed-off');
+    const gate = await landedGate(row, d);
     if (gate) { entries.push(gate); gated.add(row.id); continue; }
     const why = matchedSupersession
       ? `succeeded by "${plain(heir.name, 60)}" (${short(successor)}); automation superseded (${plain(matchedSupersession.why, 160)}); ${whereItLeftOff(row, d)}`
@@ -288,7 +288,7 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
     const live = coordinatorOf(row, listed, { d, successorOf: (id) => successorOf(id, successions) });
     if (live && 'id' in live && !gone.has(live.id)) continue;
     if (now - quietSince(row) < FINISHED_IDLE_MS || busyChildren(row.id, null).length) continue;
-    const gate = row.remote ? null : await landedGate(row, d, apply, 'finished');
+    const gate = row.remote ? null : await landedGate(row, d);
     if (gate) { entries.push(gate); continue; }
     const why = `${row.detail || 'idle'}; ${whereItLeftOff(row, d)}`;
     if (apply && !(await doArchive(d, row, 'finished', why))) continue;

@@ -1,11 +1,10 @@
 // Is a session's work on main? Retirement archives a session only when nothing in its working folder is lost by it. For a
 // workspace session this inspects its folder: uncommitted changes, commits not pushed, and a branch with no merged pull request.
 //
-//   clean   nothing to land: no changes, nothing unpushed, and the branch is merged (or has nothing beyond the default branch)
-//   land    finished work that is not on main: commit what is uncommitted, push the branch, open a pull request with auto-merge
-//   hold    anything ambiguous, or work already in flight (an open pull request): not archived, and the reason is given
+//   clean   nothing to lose: no changes, nothing unpushed, no stash on it, and the branch is merged (or adds nothing to main)
+//   hold    anything else, or anything that cannot be read: not archived, and the reason says what to do
 //
-// `check` only reads. `land` writes: it commits, pushes and opens the pull request, then holds the archive until it merges.
+// It only reads. Shepherd never commits, pushes or opens a pull request for a session: unlanded work is held for its owner.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -51,6 +50,11 @@ export async function checkLanded(row, d) {
   const branch = out(head);
   const sha = out(await ld.git(cwd, ['rev-parse', 'HEAD']));
   const dirty = out(await ld.git(cwd, ['status', '--porcelain'])).length > 0;
+  // Stashes are shared by every worktree of a repository; one made on this branch, or on a detached HEAD, may be this work.
+  const stashes = await ld.git(cwd, ['stash', 'list', '--format=%gs']);
+  if (stashes.code !== 0) return hold('git could not list its stashes');
+  const stashedOn = out(stashes).split('\n').filter(Boolean).map((l) => /^(?:WIP on|On) ([^:]+):/.exec(l)?.[1]);
+  if (stashedOn.some((b) => b === undefined || b === branch || b === '(no branch)')) return hold(`a stash may hold its work: apply or drop it, then retire`);
   if (!branch) {
     // A detached HEAD loses nothing when the tree is clean and some branch on origin already contains the commit.
     const on = dirty ? '' : out(await ld.git(cwd, ['branch', '-r', '--contains', 'HEAD']));
@@ -83,43 +87,14 @@ export async function checkLanded(row, d) {
     if (open) return { ...base, ...hold(`pull request #${open.number} is open and has not merged yet (${open.url})`), pr: open.url };
     if (prs.some((p) => p.state === 'CLOSED')) return { ...base, ...hold(`its branch ${branch} has a pull request that was closed without merging`) };
   }
-  return { ...base, outcome: 'land', open: open?.url ?? null, why: `${[dirty && 'uncommitted changes', unpushed > 0 && `${unpushed} unpushed commit(s)`, !dirty && unpushed === 0 && 'a pushed branch with no pull request'].filter(Boolean).join(' and ')} on ${branch}` };
-}
-
-// Lands what `check` found: commit, push, pull request, auto-merge. Returns { ok, url } or { ok: false, why }.
-export async function land(found, d) {
-  const raw = d.landDeps ?? landDeps();
-  const ld = { ...raw, git: (c, a) => raw.git(c, a, found.account), gh: (c, a) => raw.gh(c, a, found.account) };
-  const { cwd, branch } = found;
-  const fail = (why) => ({ ok: false, why });
-  if (found.dirty) {
-    if ((await ld.git(cwd, ['add', '-A'])).code !== 0) return fail('git could not stage its changes');
-    if ((await ld.git(cwd, ['commit', '-q', '-m', `Save the work in progress on ${branch}`])).code !== 0) return fail('git could not commit its changes');
-  }
-  if ((await ld.git(cwd, ['push', '-u', 'origin', 'HEAD'])).code !== 0) return fail(`git could not push ${branch}`);
-  let url = found.open;
-  if (!url) {
-    const title = out(await ld.git(cwd, ['log', '-1', '--format=%s'])) || `Land ${branch}`;
-    const made = await ld.gh(cwd, ['pr', 'create', '--head', branch, '--base', found.def, '--title', title, '--body', `Lands the finished work from the branch ${branch}.`]);
-    if (made.code !== 0) return fail(`the branch was pushed, but the pull request could not be opened: ${made.stderr.trim().slice(0, 120)}`);
-    url = out(made).split('\n').at(-1);
-  }
-  const auto = await ld.gh(cwd, ['pr', 'merge', url, '--auto', '--squash']);
-  if (auto.code !== 0) return { ok: false, url, why: `pull request ${url} is open, but auto-merge could not be turned on: ${auto.stderr.trim().slice(0, 120)}` };
-  return { ok: true, url };
+  return { ...base, ...hold(`${[dirty && 'uncommitted changes', unpushed > 0 && `${unpushed} unpushed commit(s)`, !dirty && unpushed === 0 && 'a pushed branch with no merged pull request'].filter(Boolean).join(' and ')} on ${branch}: land it, then retire`), pr: open?.url };
 }
 
 // The gate in front of every archive: only a session whose work is on main goes. Returns null to go ahead, or the entry that
-// says why it stays. In a plan, unlanded work is reported as `land` (what apply would do); in apply it is landed and held.
-export async function landedGate(row, d, apply, reason, { land: mayLand = true } = {}) {
+// says why it stays.
+export async function landedGate(row, d) {
   let found;
   try { found = await (d.checkLanded ? d.checkLanded(row, d) : checkLanded(row, d)); } catch (e) { found = { outcome: 'hold', why: `its work could not be checked (${e.message})` }; }
   if (found.outcome === 'clean') return null;
-  const entry = (what, why, over = {}) => ({ what, id: row.id, name: row.name, reason, done: false, why, ...over });
-  if (found.outcome === 'hold') return entry('hold', found.why, { reason: 'unlanded', pr: found.pr, ...(found.onDefault ? { onDefault: true } : {}) });
-  if (!mayLand) return entry('hold', found.why, { reason: 'unlanded' });
-  if (!apply) return entry('land', `${found.why}: would commit, push and open a pull request with auto-merge, and archive once it merges`, { reason: 'unlanded' });
-  const r = await (d.land ? d.land(found, d) : land(found, d));
-  if (!r.ok) return entry('hold', r.why, { reason: 'unlanded', pr: r.url });
-  return entry('hold', `landing ${found.why} through ${r.url}; archived once it merges`, { reason: 'landing', pr: r.url });
+  return { what: 'hold', id: row.id, name: row.name, reason: 'unlanded', done: false, why: found.why, pr: found.pr, ...(found.onDefault ? { onDefault: true } : {}) };
 }

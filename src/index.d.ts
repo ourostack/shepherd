@@ -308,10 +308,10 @@ export interface AutomationSupersession {
 
 /** One decision of the retire duties or the size watch. done is false in a plan. */
 export interface RetireAction {
-  what: 'archive' | 'hold' | 'land' | 'flag' | 'ask' | 'soft-ask' | 'handoff' | 'owner';
+  what: 'archive' | 'hold' | 'flag' | 'ask' | 'soft-ask' | 'handoff' | 'owner';
   id: string;
   name?: string;
-  reason?: 'handed-off' | 'finished' | 'oversize-handoff' | 'drain-target' | 'unlanded' | 'landing' | 'automation' | 'stopped' | 'successor-stopped';
+  reason?: 'handed-off' | 'finished' | 'oversize-handoff' | 'drain-target' | 'unlanded' | 'automation' | 'stopped' | 'successor-stopped';
   done: boolean;
   why: string;
   to?: string[];
