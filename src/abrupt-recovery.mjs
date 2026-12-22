@@ -2370,22 +2370,36 @@ function recordRecoveryLineage(d, stateDir, predecessorId, successorId) {
     return parsed.sessions;
   };
   const lineage = readLinks('lineage');
+  const successions = readLinks('successions');
   const previous = lineage[successorId];
+  const prev = successions[successorId];
+  for (const entry of [previous, prev]) {
+    if (entry != null && !isRecord(entry)) throw new Error(`invalid recovery lineage entry for ${successorId}`);
+    if (entry?.predecessor != null && entry.predecessor !== predecessorId) {
+      throw new Error(`recovery lineage for ${successorId} already names a different predecessor`);
+    }
+  }
+  const matchingLineage = previous?.predecessor === predecessorId ? previous : null;
+  const matchingSuccession = prev?.predecessor === predecessorId ? prev : null;
+  const matching = [matchingLineage, matchingSuccession];
+  const turned = matching.some((entry) => entry?.turned === true);
+  const offsets = matching.map((entry) => entry?.offset).filter((offset) => Number.isInteger(offset) && offset >= 0);
+  const offset = Math.max(0, ...offsets);
   lineage[successorId] = {
     predecessor: predecessorId,
     marker: 'structured',
-    at: previous?.predecessor === predecessorId ? previous.at ?? at : at,
+    ...(offsets.length ? { offset } : {}),
+    ...(turned ? { turned: true } : {}),
+    at: matchingLineage?.at ?? matchingSuccession?.at ?? at,
   };
-  writeJson(statePath(ctx, 'lineage'), { sessions: lineage }, { strict: true });
-  const successions = readLinks('successions');
-  const prev = successions[successorId];
   successions[successorId] = {
     predecessor: predecessorId,
     marker: 'structured',
-    offset: Number.isInteger(prev?.offset) ? prev.offset : 0,
-    ...(prev?.turned ? { turned: true } : {}),
-    at: prev?.predecessor === predecessorId ? prev.at ?? at : at,
+    offset,
+    ...(turned ? { turned: true } : {}),
+    at: matchingSuccession?.at ?? matchingLineage?.at ?? at,
   };
+  writeJson(statePath(ctx, 'lineage'), { sessions: lineage }, { strict: true });
   writeJson(statePath(ctx, 'successions'), { sessions: successions }, { strict: true });
 }
 
