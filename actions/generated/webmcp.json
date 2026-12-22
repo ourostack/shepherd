@@ -144,6 +144,10 @@
           "timeout": {
             "type": "string",
             "description": "With wait, how long to wait, such as 90s or 5m. Defaults to 2m."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "description": "Reuse the key and inputs to check the original request without resending. Use a new key for a new send."
           }
         },
         "required": [

@@ -17,7 +17,7 @@ const TYPES = {
   delivery_mode: ENUM(['immediate', 'enqueue']), name: { kind: 'string' }, project_id: { kind: 'string' }, session_kind: ENUM(['chat', 'project']),
   workspace_type: ENUM(['worktree', 'branch']), branch_name: { kind: 'string' }, answer: { kind: 'string' }, approved: { kind: 'bool' },
   selected_action: { kind: 'string' }, feedback: { kind: 'string' }, owner_asked: { kind: 'bool' }, as_user: { kind: 'bool' }, clear: { kind: 'bool' }, prompt: { kind: 'string' },
-  wait: { kind: 'bool' }, timeout_ms: { kind: 'duration' },
+  wait: { kind: 'bool' }, timeout_ms: { kind: 'duration' }, idempotency_key: { kind: 'string' },
   interval: ENUM(['once', 'minutes', 'daily', 'weekly', 'cron']), run_at: { kind: 'string' }, every_minutes: { kind: 'number' }, schedule_hour: { kind: 'number' },
   schedule_minute: { kind: 'number' }, schedule_day: { kind: 'number' }, cron_expression: { kind: 'string' },
   'kickoff.prompt': { kind: 'string' }, 'kickoff.mode': ENUM(['interactive', 'plan', 'autopilot']), 'kickoff.model': { kind: 'string' }, 'kickoff.agent': { kind: 'string' },
@@ -36,7 +36,7 @@ export const AGENT_VERBS = {
   messages: { summary: 'Recent messages, keeping assistant replies visible, oldest first.', read: true, positional: 'session_id', options: [['count', 'count', 'At most this many messages (default 6), with half reserved for recent assistant replies.']] },
   send: {
     summary: 'Send a message to a session, as a peer message from Ouroboros\' own chat.', positional: 'session_id',
-    options: [['message', 'message', 'The text to send.'], ['delivery', 'delivery_mode', 'immediate, or enqueue behind what the session is doing.'], ['timeout', 'timeout_ms', 'With --wait, wait for a reply up to this duration (default 2m; e.g. 90s or 5m).']],
+    options: [['message', 'message', 'The text to send.'], ['delivery', 'delivery_mode', 'immediate, or enqueue behind what the session is doing.'], ['timeout', 'timeout_ms', 'With --wait, wait for a reply up to this duration (default 2m; e.g. 90s or 5m).'], ['idempotency-key', 'idempotency_key', 'Peer messages only. Reuse the key and inputs to check the original request without resending. Use a new key for a new send.']],
     switches: [AS_USER, ['wait', 'wait', 'Wait for the first new top-level assistant reply. Timeout exits 1 without resending.']],
   },
   create: {

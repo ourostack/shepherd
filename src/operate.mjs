@@ -14,7 +14,7 @@ import { restoreHistory } from './compress.mjs';
 import { prepareSend } from './model-fallback.mjs';
 import { addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, readProbes, removeProbe } from './store.mjs';
 import { archive } from './socket.mjs';
-import { relayTarget, sendAsPeer } from './peer.mjs';
+import { peerKey, priorPeerSend, relayTarget, rememberReplyHistory, sendAsPeer } from './peer.mjs';
 import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsWithArchivedMeta, tailFacts } from './rows.mjs';
 
 const REQUEST_WAIT_MS = 30000;
@@ -540,12 +540,12 @@ export const RELAYED_LABEL = '[Relayed by Ouroboros at the owner\'s request]';
 
 // A message to a session, from Ouroboros as a peer (the session sees Ouroboros' own chat as the sender). With asUser it goes in
 // as the owner's own prompt instead, which only a message the owner asked Ouroboros to relay may do, and it says so.
-async function tell(d, id, message, mode, asUser, listed, { requested = id, follow = true } = {}) {
+async function tell(d, id, message, mode, asUser, listed, { requested = id, follow = true, key } = {}) {
   if (asUser) return deliver(d, id, `${RELAYED_LABEL}\n${message}`, mode);
   const error = await prepareSend(d, id);
   if (error) return { ok: false, delivery_state: 'not_sent', error };
   try {
-    const sent = await sendAsPeer(d, id, message, mode, { rows: listed ? async () => listed : rows, create, deliver, requested, follow });
+    const sent = await sendAsPeer(d, id, message, mode, { rows: listed ? async () => listed : rows, create, deliver, requested, follow, key });
     return { ok: sent.ok, frame: { type: 'peer_message_sent' }, delivery_state: sent.delivery_state, error: sent.error, peer: sent };
   } catch (error) {
     if (!(error instanceof ShepherdError) || !['sidebar-unlisted', 'no-identity'].includes(error.code)) throw error;
@@ -568,7 +568,7 @@ function busyAtSend(d, row, now) {
 
 const historyIdentity = (stat) => stat ? `${stat.dev}:${stat.ino}` : null;
 
-async function waitForReply(d, row, result, cursor, since, timeoutMs) {
+async function waitForReply(d, row, result, cursor, since, timeoutMs, key) {
   const file = d.historyPath(row.id);
   const deadline = since + timeoutMs;
   let offset = cursor.offset, identity = cursor.identity, snapshotEnd = null;
@@ -580,7 +580,10 @@ async function waitForReply(d, row, result, cursor, since, timeoutMs) {
     try {
       const before = fs.statSync(file, { throwIfNoEntry: false });
       if ((identity && historyIdentity(before) !== identity) || (before && before.size < offset)) return fail('unavailable', 'the target history was replaced or truncated while waiting');
-      identity ??= historyIdentity(before);
+      if (!identity && before) {
+        identity = historyIdentity(before);
+        if (key) rememberReplyHistory(d, key, result.request_id, identity);
+      }
       if (d.now() >= deadline) {
         snapshotEnd ??= before?.size ?? offset;
         if (snapshotEnd - offset > MESSAGE_WINDOWS.at(-1)) return fail('unavailable', 'the unread reply backlog exceeds the 64 MiB search limit');
@@ -612,6 +615,17 @@ export async function send(d, args) {
   if ((args.timeout_ms !== undefined && !wait) || (wait && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647))) {
     throw new ShepherdError({ code: 'bad-wait', problem: '--timeout needs --wait and a positive duration of at most 2147483647 ms', fix: 'shepherd send <id> --message <text> --wait --timeout 2m' });
   }
+  const key = peerKey(args);
+  const prior = () => priorPeerSend(d, key, args.session_id, message);
+  const reuse = ({ cursor, ...result }) => {
+    if (!wait) return result;
+    if (!result.ok || !cursor || cursor.id !== result.session_id) {
+      return { ...result, ok: false, reply_state: 'unavailable', error: result.error ?? `no reply cursor for this request. Run shepherd messages ${result.session_id}; nothing was resent` };
+    }
+    return waitForReply(d, { id: result.session_id }, result, cursor, Date.parse(result.sent_at), timeoutMs, key);
+  };
+  const saved = prior();
+  if (saved) return reuse(saved);
   let found;
   try { found = await resolved(d, args.session_id); }
   catch (error) {
@@ -639,6 +653,7 @@ export async function send(d, args) {
     }
   }
   const since = d.now();
+  if (key) key.context = { ...busy, ...(wait ? { sent_at: new Date(since).toISOString(), cursor: { ...cursor, id: row.id } } : {}) };
   let dispatched = false;
   const sending = wait ? {
     ...d, sendWaitMs: Math.min(d.sendWaitMs ?? SEND_WAIT_MS, timeoutMs), relayWaitMs: Math.min(d.relayWaitMs ?? SEND_WAIT_MS, timeoutMs),
@@ -651,18 +666,24 @@ export async function send(d, args) {
     },
   } : d;
   let sent;
-  try { sent = await tell(sending, row.id, message, args.delivery_mode === 'enqueue' ? 'enqueue' : 'immediate', args.as_user === true, found.listed, { requested }); }
+  try { sent = await tell(sending, row.id, message, args.delivery_mode === 'enqueue' ? 'enqueue' : 'immediate', args.as_user === true, found.listed, { requested, key }); }
   catch (error) {
     if (!wait) throw error;
     sent = { ok: false, delivery_state: dispatched ? 'unknown' : 'not_sent', error: `${error.code ?? error.message}; run shepherd messages ${row.id} before retrying; no automatic resend was made` };
   }
+  if (key && sent.delivery_state === 'not_sent') {
+    const concurrent = prior();
+    if (concurrent) return reuse(concurrent);
+  }
+  const actual = sent.peer?.session_id ?? row.id;
   const result = sent.peer
-    ? compact({ ok: sent.ok, status: sent.ok ? 'sent' : 'failed', delivery_state: sent.delivery_state, session_id: row.id, name: row.name, from: sent.peer.from, from_session_id: sent.peer.from_session_id, message: sent.peer.message, error: sent.error })
+    ? compact({ ok: sent.ok, status: sent.ok ? 'sent' : 'failed', request_id: sent.peer.request_id, delivery_state: sent.delivery_state, session_id: actual, name: actual === row.id ? row.name : found.listed?.find((r) => r.id === actual)?.name, from: sent.peer.from, from_session_id: sent.peer.from_session_id, message: sent.peer.message, error: sent.error })
     : deliveryResult(row, sent);
   const delivered = { ...result, ...(sent.peer?.note ? { note: sent.peer.note } : {}), ...via, ...busy, ...(wait ? { sent_at: new Date(since).toISOString() } : {}) };
   if (!wait) return delivered;
   if (!sent.ok) return { ...delivered, reply_state: d.now() >= since + timeoutMs ? 'timed_out' : 'unavailable' };
-  return waitForReply(d, row, delivered, cursor, since, timeoutMs);
+  if (actual !== row.id) return { ...delivered, ok: false, reply_state: 'unavailable', error: `the relay sent to a successor. Run shepherd messages ${actual} to see the reply` };
+  return waitForReply(d, row, delivered, cursor, since, timeoutMs, key);
 }
 
 // The repository/project a create request names: its id, or its name, as the app lists it.

@@ -733,12 +733,14 @@ public struct SendInput: Codable, Sendable, Hashable {
     public var delivery: SendDeliveryValue?
     public var wait: Bool?
     public var timeout: String?
-    public init(id: String, message: String, delivery: SendDeliveryValue? = nil, wait: Bool? = nil, timeout: String? = nil) {
+    public var idempotencyKey: String?
+    public init(id: String, message: String, delivery: SendDeliveryValue? = nil, wait: Bool? = nil, timeout: String? = nil, idempotencyKey: String? = nil) {
         self.id = id
         self.message = message
         self.delivery = delivery
         self.wait = wait
         self.timeout = timeout
+        self.idempotencyKey = idempotencyKey
     }
 }
 
@@ -806,6 +808,8 @@ public struct SendIntent: AppIntent {
     public var wait: Bool?
     @Parameter(title: "Reply timeout", description: "With wait, how long to wait, such as 90s or 5m. Defaults to 2m.")
     public var timeout: String?
+    @Parameter(title: "Idempotency key", description: "Reuse the key and inputs to check the original request without resending. Use a new key for a new send.")
+    public var idempotencyKey: String?
 
     public init() {}
 
@@ -816,10 +820,11 @@ public struct SendIntent: AppIntent {
         self.delivery = input.delivery
         self.wait = input.wait
         self.timeout = input.timeout
+        self.idempotencyKey = input.idempotencyKey
     }
 
     public var input: SendInput {
-        SendInput(id: id, message: message, delivery: delivery, wait: wait, timeout: timeout)
+        SendInput(id: id, message: message, delivery: delivery, wait: wait, timeout: timeout, idempotencyKey: idempotencyKey)
     }
 
     @MainActor

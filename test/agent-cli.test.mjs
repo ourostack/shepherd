@@ -83,9 +83,50 @@ test('toolArgs reads one JSON object from --input, and a flag wins over the inpu
 test('toolArgs refuses what it cannot read, with the verb\'s help as the fix', () => {
   const bad = (verb, input, problem) => assert.throws(() => toolArgs(verb, input), (e) => e.exit === 2 && e.shape.problem === problem && e.shape.fix === `shepherd ${verb} --help`);
   bad('send', { id: IDLE, delivery: 'sometimes' }, '--delivery takes immediate|enqueue');
-  bad('send', { input: JSON.stringify({ bogus: 1 }) }, 'unknown input key "bogus" for send; it takes session_id, message, delivery_mode, timeout_ms, as_user, wait');
+  bad('send', { input: JSON.stringify({ bogus: 1 }) }, 'unknown input key "bogus" for send; it takes session_id, message, delivery_mode, timeout_ms, idempotency_key, as_user, wait');
   bad('send', { input: JSON.stringify({ delivery: 'enqueue', delivery_mode: 'immediate' }) }, '"delivery" and "delivery_mode" are the same input; give one');
   bad('send', { input: '[1]' }, '--input needs one JSON object on stdin');
+});
+
+test('send --input and a later CLI retry share one peer receipt across unrelated sends', async () => {
+  const prompts = [];
+  await withApp(async ({ appHome, home }) => {
+    const state = path.join(home, 'Library', 'Caches', 'shepherd');
+    fs.writeFileSync(path.join(state, 'identity.json'), JSON.stringify({ session_id: IDLE }));
+    const args = ['--json', '--copilot-home', appHome];
+    const input = { session_id: WORKING, message: 'The brief', delivery_mode: 'enqueue', idempotency_key: 'brief/1' };
+    const first = await cli(['send', '--input', '-', ...args], { home, stdin: JSON.stringify(input) });
+    assert.equal(first.status, 0, first.stderr);
+    const original = json(first);
+    assert.equal(original.delivery_state, 'accepted');
+    assert.ok(original.request_id && prompts[0].includes(original.request_id));
+    const again = (key, message = input.message) => cli(['send', WORKING, '--message', message, '--delivery', 'enqueue', '--idempotency-key', key, ...args], { home });
+    const other = json(await again('brief/2'));
+    assert.equal(other.delivery_state, 'accepted');
+    assert.notEqual(other.request_id, original.request_id);
+    const retry = json(await again(input.idempotency_key));
+    assert.equal(retry.request_id, original.request_id);
+    assert.equal(retry.delivery_state, 'accepted');
+    assert.equal(retry.session_id, WORKING);
+    assert.equal(retry.message, input.message);
+    assert.equal(retry.reused, true);
+    const conflict = await again(input.idempotency_key, 'Changed brief');
+    assert.equal(conflict.status, 1);
+    assert.equal(json(conflict).delivery_state, 'not_sent');
+    assert.match(json(conflict).error, /different.*key|new.*key/);
+    assert.equal(prompts.length, 2);
+  }, { reply: (m, home) => {
+    if (m.type !== 'send_message') return;
+    prompts.push(m.prompt);
+    const args = JSON.parse(m.prompt.split('\n').at(-1));
+    const file = path.join(home, 'session-state', IDLE, 'events.jsonl');
+    for (const [type, data] of [
+      ['user.message', { content: m.prompt }],
+      ['assistant.turn_start', {}],
+      ['tool.execution_start', { toolName: 'send_session_message', toolCallId: 'send', arguments: args }],
+      ['tool.execution_complete', { toolCallId: 'send', success: true }],
+    ]) fs.appendFileSync(file, `${JSON.stringify({ type, data, timestamp: new Date().toISOString() })}\n`);
+  } });
 });
 
 test('shepherd send --wait returns one JSON reply and timeout preserves accepted delivery with exit 1', async () => {

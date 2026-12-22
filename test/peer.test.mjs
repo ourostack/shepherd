@@ -282,6 +282,125 @@ test('concurrent sends cannot share a receipt, and a confirmed receipt releases 
   });
 });
 
+test('overlapping retries stay unknown until their exact receipt arrives, even if another key goes next', async () => {
+  await withRelay('ok', async ({ d, app }) => {
+    fs.mkdirSync(d.state, { recursive: true });
+    fs.writeFileSync(path.join(d.state, 'identity.json'), JSON.stringify({ session_id: CHAT_SESSION }));
+    const input = { session_id: TARGET, message: 'The brief', idempotency_key: 'brief' };
+    const prompts = () => app.received.filter((m) => m.type === 'send_message');
+    let now = Date.now(), concurrent;
+    d.now = () => now;
+    d.sleep = async () => {
+      now += d.relayWaitMs;
+      concurrent = await send({ ...d }, input);
+    };
+    const first = await send(d, input);
+    assert.equal(first.delivery_state, 'unknown');
+    assert.equal(concurrent.delivery_state, 'unknown');
+    assert.equal(concurrent.request_id, first.request_id);
+    assert.match(concurrent.error, /same.*key/);
+    assert.equal(prompts().length, 1);
+    const directory = path.dirname(d.historyPath(CHAT_SESSION));
+    fs.mkdirSync(directory, { recursive: true });
+    const append = (type, data) => fs.appendFileSync(d.historyPath(CHAT_SESSION), `${JSON.stringify({ type, timestamp: new Date(now).toISOString(), data })}\n`);
+    const accept = (frame) => {
+      append('user.message', { content: frame.prompt });
+      append('assistant.turn_start', {});
+      append('tool.execution_start', { toolCallId: 'receipt', toolName: 'send_session_message', arguments: JSON.parse(frame.prompt.split('\n').at(-1)) });
+      append('tool.execution_complete', { toolCallId: 'receipt', success: true });
+    };
+    accept(prompts()[0]);
+    assert.equal((await send({ ...d }, input)).delivery_state, 'accepted');
+    fs.renameSync(d.historyPath(CHAT_SESSION), `${d.historyPath(CHAT_SESSION)}.old`);
+    d.sleep = async () => { accept(prompts().at(-1)); now += 1; };
+    const next = await send({ ...d }, { ...input, idempotency_key: 'intentional' });
+    assert.equal(next.delivery_state, 'accepted', next.error);
+    assert.notEqual(next.request_id, first.request_id);
+    assert.equal(prompts().length, 2);
+    fs.rmSync(d.historyPath(CHAT_SESSION));
+    const again = await send({ ...d }, input);
+    assert.equal(again.delivery_state, 'accepted', again.error);
+    assert.equal(again.request_id, first.request_id);
+    assert.equal(prompts().length, 2);
+  }, (m) => [{ type: 'session_message_queued', request_id: m.request_id, session_id: m.session_id }]);
+});
+
+test('a storage failure after the tool accepted the message never downgrades that receipt', async (t) => {
+  await withRelay('ok', async ({ d, app }) => {
+    fs.mkdirSync(d.state, { recursive: true });
+    fs.writeFileSync(path.join(d.state, 'identity.json'), JSON.stringify({ session_id: CHAT_SESSION }));
+    const rename = fs.renameSync;
+    t.mock.method(fs, 'renameSync', (a, b) => {
+      if (path.dirname(b) === path.join(d.state, 'peer-receipts')) throw new Error('disk full');
+      return rename(a, b);
+    });
+    const input = { session_id: TARGET, message: 'The brief', idempotency_key: 'brief' };
+    const first = await send(d, input);
+    assert.equal(first.delivery_state, 'accepted');
+    assert.match(first.error, /disk full/);
+    assert.equal((await send({ ...d }, input)).request_id, first.request_id);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('a keyed retry waits from the original send and never borrows a later reply', async () => {
+  await withRelay('ok', async ({ d, app }) => {
+    fs.mkdirSync(d.state, { recursive: true });
+    fs.writeFileSync(path.join(d.state, 'identity.json'), JSON.stringify({ session_id: CHAT_SESSION }));
+    const input = { session_id: TARGET, message: 'A question', idempotency_key: 'question', wait: true, timeout_ms: 500 };
+    let now = Date.now();
+    d.now = () => now;
+    const reply = (content) => {
+      const file = d.historyPath(TARGET);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.appendFileSync(file, `${JSON.stringify({ type: 'assistant.message', data: { content }, timestamp: new Date(++now).toISOString() })}\n`);
+    };
+    d.sleep = async () => reply('First answer');
+    const first = await send(d, input);
+    assert.equal(first.reply?.text, 'First answer');
+    reply('Later answer');
+    const retry = await send({ ...d }, input);
+    assert.equal(retry.reply?.text, 'First answer');
+    assert.equal(retry.sent_at, first.sent_at);
+    fs.renameSync(d.historyPath(TARGET), `${d.historyPath(TARGET)}.old`);
+    reply('Replacement history');
+    const replaced = await send({ ...d }, input);
+    assert.equal(replaced.reply_state, 'unavailable');
+    assert.equal(replaced.delivery_state, 'accepted');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('a deadline that expires before dispatch does not consume the retry key', async () => {
+  await withRelay('ok', async ({ d, app }) => {
+    fs.mkdirSync(d.state, { recursive: true });
+    fs.writeFileSync(path.join(d.state, 'identity.json'), JSON.stringify({ session_id: CHAT_SESSION }));
+    const input = { session_id: TARGET, message: 'Question', idempotency_key: 'first' };
+    let now = Date.now();
+    d.now = () => now;
+    d.sql = async () => { now += 20; return []; };
+    const first = await send(d, { ...input, wait: true, timeout_ms: 10 });
+    assert.equal(first.delivery_state, 'not_sent');
+    assert.equal(app.received.some((m) => m.type === 'send_message'), false);
+    assert.equal((await send({ ...d }, input)).delivery_state, 'accepted');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('a keyed lookup keeps the relay tool refusal until the run settles', async () => {
+  await withRelay('refused', async ({ d, app }) => {
+    fs.mkdirSync(d.state, { recursive: true });
+    fs.writeFileSync(path.join(d.state, 'identity.json'), JSON.stringify({ session_id: CHAT_SESSION }));
+    const input = { session_id: TARGET, message: 'Question', idempotency_key: 'question' };
+    const first = await send(d, input);
+    const again = await send({ ...d }, input);
+    assert.equal(again.request_id, first.request_id);
+    assert.equal(again.delivery_state, 'unknown');
+    assert.match(again.error, /session is archived/);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
 test('a dispatch exception preserves delivery uncertainty and the duplicate guard', async () => {
   await withPeer(async ({ d, operations }) => {
     operations.deliver = async () => { throw new Error('connection lost'); };
@@ -528,6 +647,78 @@ test('a relay prompt queued behind a running turn is confirmed by its own later 
       assert.equal(sends(), 0);
     });
   }
+});
+
+test('a queued brief gets its own receipt, even when the earlier sender takes another step', async () => {
+  for (const recovery of [false, true]) for (const tagged of [true, false]) {
+    await withPeer(async ({ d, append, start, end, operations }) => {
+      const watcher = { session_id: TARGET, message: 'A question' };
+      const brief = { session_id: TARGET, message: 'The brief' };
+      const step = (interactionId) => append('assistant.turn_start', { interactionId });
+      append('user.message', { content: relayRequest(watcher, 'earlier'), interactionId: 'watcher' });
+      step('watcher');
+      let request;
+      operations.deliver = async (_d, _id, prompt) => {
+        request = relayRecord(d);
+        append('user.message', { content: prompt, ...(tagged ? { interactionId: 'brief' } : {}) });
+        append('assistant.turn_end', {});
+        step('watcher');
+        start('old', watcher);
+        end('old');
+        append('assistant.turn_end', {});
+        step('watcher');
+        append('assistant.turn_end', {});
+        if (tagged) append('abort', { interactionId: 'watcher' });
+        return { ok: true, frame: { type: 'session_message_queued' } };
+      };
+      const own = () => { step('brief'); start('own', brief); end('own'); };
+      const sendBrief = () => sendAsPeer({ ...d }, TARGET, brief.message, 'enqueue', operations);
+      if (recovery) {
+        const first = await sendBrief();
+        assert.equal(first.delivery_state, 'unknown');
+        assert.doesNotMatch(first.error, /different message/);
+        own();
+        operations.deliver = async () => assert.fail('the brief was already submitted');
+      } else {
+        const sleep = d.sleep;
+        d.sleep = async (ms) => { own(); await sleep(ms); };
+      }
+      const result = await sendBrief();
+      assert.equal(result.delivery_state, 'accepted', result.error);
+      assert.equal(result.request_id, request.requestId);
+      assert.equal(result.message, brief.message);
+    });
+  }
+});
+
+test('an earlier interaction cannot lend an identical receipt to a queued prompt', async () => {
+  await withPeer(async ({ d, append, start, end, operations }) => {
+    operations.deliver = async (_d, _id, prompt) => {
+      append('user.message', { content: prompt, interactionId: 'mine' });
+      append('assistant.turn_start', { interactionId: 'earlier' });
+      start('other');
+      end('other');
+      append('assistant.turn_end', {});
+      return { ok: true };
+    };
+    const result = await sendAsPeer(d, TARGET, 'hello', 'enqueue', operations);
+    assert.equal(result.delivery_state, 'unknown');
+    assert.equal(result.request_id, relayRecord(d).requestId);
+  });
+});
+
+test('a completion tagged with a different interaction cannot finish the current call', async () => {
+  await withPeer(async ({ d, append, start, operations }) => {
+    operations.deliver = async (_d, _id, prompt) => {
+      append('user.message', { content: prompt, interactionId: 'mine' });
+      append('assistant.turn_start', { interactionId: 'mine' });
+      start('shared');
+      append('tool.execution_complete', { toolCallId: 'shared', interactionId: 'earlier', success: true });
+      return { ok: true };
+    };
+    const result = await sendAsPeer(d, TARGET, 'hello', 'immediate', operations);
+    assert.equal(result.delivery_state, 'unknown');
+  });
 });
 
 test('an exact call in the turn that was running when the prompt was queued does not confirm it', async () => {

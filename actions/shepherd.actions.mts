@@ -79,6 +79,7 @@ export const sendMessage = defineAction({
     delivery: field.enum({ label: "Delivery", description: "Now, or behind what the session is doing.", values: ["immediate", "enqueue"], optional: true }),
     wait: field.boolean({ label: "Wait for reply", description: "Wait for the first new top-level assistant reply; timeout exits 1 without resending.", optional: true }),
     timeout: field.string({ label: "Reply timeout", description: "With wait, how long to wait, such as 90s or 5m. Defaults to 2m.", optional: true }),
+    idempotencyKey: field.string({ label: "Idempotency key", description: "Reuse the key and inputs to check the original request without resending. Use a new key for a new send.", wire: "idempotency_key", optional: true }),
   },
   output: { ok },
   cli: "send",

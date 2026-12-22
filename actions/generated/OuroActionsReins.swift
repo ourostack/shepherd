@@ -26,7 +26,7 @@ extension OpenInput: ReinsInput {
 }
 
 extension SendInput: ReinsInput {
-    public static var reinsSchema: ReinsSchema { .object(properties: ["id": .string, "message": .string, "delivery": .oneOf(["immediate", "enqueue"]), "wait": .boolean, "timeout": .string], required: ["id", "message"]) }
+    public static var reinsSchema: ReinsSchema { .object(properties: ["id": .string, "message": .string, "delivery": .oneOf(["immediate", "enqueue"]), "wait": .boolean, "timeout": .string, "idempotencyKey": .string], required: ["id", "message"]) }
 }
 
 extension CreateInput: ReinsInput {

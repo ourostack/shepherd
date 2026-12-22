@@ -58,6 +58,7 @@ export const controls = {
 // Web's CLI hands run() its flags by name, which are kebab-case (--can-edit); every other door uses the field's
 // name (canEdit). fromCli renames them, so a command's run() calls the same handler as MCP, WebMCP and Apple.
 export const cliInput: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  "send": { "idempotency-key": "idempotencyKey" },
   "archive": { "owner-asked": "ownerAsked" },
 };
 

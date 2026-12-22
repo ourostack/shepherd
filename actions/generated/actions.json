@@ -163,6 +163,13 @@
           "description": "With wait, how long to wait, such as 90s or 5m. Defaults to 2m.",
           "optional": true,
           "kind": "string"
+        },
+        "idempotencyKey": {
+          "label": "Idempotency key",
+          "description": "Reuse the key and inputs to check the original request without resending. Use a new key for a new send.",
+          "wire": "idempotency_key",
+          "optional": true,
+          "kind": "string"
         }
       },
       "output": {
