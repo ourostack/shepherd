@@ -97,7 +97,7 @@ test('shepherd send --wait returns one JSON reply and timeout preserves accepted
   }, { reply: (m, home) => {
     if (m.type === 'send_message') {
       const file = path.join(home, 'session-state', m.session_id, 'events.jsonl');
-      fs.appendFileSync(file, JSON.stringify({ type: 'assistant.message', timestamp: new Date(Date.now() + 1).toISOString(), data: { content: 'New answer' } }) + '\n');
+      for (const [type, content] of [['user.message', m.prompt], ['assistant.message', 'New answer'], ['assistant.turn_end']]) fs.appendFileSync(file, JSON.stringify({ type, timestamp: new Date().toISOString(), data: { content } }) + '\n');
     }
     return null;
   } });
@@ -111,34 +111,6 @@ test('shepherd send --wait returns one JSON reply and timeout preserves accepted
     assert.equal(invalid.status, 1);
     assert.equal(json(invalid).code, 'bad-wait');
     assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
-  });
-});
-
-test('create --prompt exits 1 and preserves the created id when state writes fail with EPERM', async () => {
-  await withApp(async ({ appHome, home, app }) => {
-    const state = path.join(home, 'Library', 'Caches', 'shepherd');
-    fs.writeFileSync(path.join(state, 'identity.json'), JSON.stringify({ session_id: IDLE }));
-    const preload = path.join(home, 'deny-state.mjs');
-    fs.writeFileSync(preload, `import fs from 'node:fs';
-const mkdir = fs.mkdirSync;
-fs.mkdirSync = function(file, ...args) {
-  if (file === ${JSON.stringify(state)}) {
-    const error = new Error('operation not permitted'); error.code = 'EPERM'; throw error;
-  }
-  return mkdir.call(this, file, ...args);
-};
-`);
-    const r = await cli(['create', '--session-kind', 'chat', '--name', 'Notes', '--prompt', 'Start', '--json', '--copilot-home', appHome], { home, env: { NODE_OPTIONS: `--import=${preload}` } });
-    assert.equal(r.status, 1, r.stdout + r.stderr);
-    const result = json(r);
-    assert.equal(result.ok, false);
-    assert.equal(result.created, true);
-    assert.equal(result.session_id, CHAT_SESSION);
-    assert.equal(result.delivery_state, 'not_sent');
-    assert.match(result.error, /EPERM/);
-    assert.match(result.error, new RegExp(`shepherd send ${CHAT_SESSION}`));
-    assert.equal(app.received.filter((m) => m.type === 'create_session').length, 1);
-    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 0);
   });
 });
 

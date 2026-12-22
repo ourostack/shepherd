@@ -457,7 +457,7 @@ export interface AgentOperation {
   busy_for_ms?: number | null;
   sent_at?: string;
   reply_state?: 'replied' | 'timed_out' | 'unavailable';
-  /** First top-level assistant text after sent_at; full text, without the messages command's truncation. */
+  /** The closing words of the run that took the message, or its task_complete summary; whole, without the messages command's truncation. */
   reply?: { at: string; role: 'assistant'; text: string };
   [key: string]: unknown;
 }

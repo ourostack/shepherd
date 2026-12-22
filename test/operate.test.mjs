@@ -7,7 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { deps } from '../src/index.mjs';
 import { approveStalePlans } from '../src/plan-backstop.mjs';
-import { answer, archiveSession, automation, automationOf, create, findSession, messages, plan, readMessages, RELAYED_LABEL, runWorkflow, send, session, sessions, show, workflows } from '../src/operate.mjs';
+import { AGENT_LABEL, answer, archiveSession, automation, automationOf, create, deliver, findSession, messages, plan, readMessages, RELAYED_LABEL, runWorkflow, send, session, sessions, show, workflows } from '../src/operate.mjs';
+import { formatForApp } from '../src/format.mjs';
 import { writePending } from '../src/store.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { CHAT_SESSION, WORKSPACE_SESSION, copilotReplies } from './fake-copilot.mjs';
@@ -174,29 +175,112 @@ test('messages keeps recent replies visible through a peer flood and widens past
   });
 });
 
-test('send --wait returns an early full assistant reply, excluding old, peer, and nested messages', async () => {
-  let file;
-  const now = Date.parse('2026-12-01T12:00:00Z');
-  await withCopilot({ workspaces: [lane('w-idle', IDLE)], reply: (m) => {
-    if (m.type !== 'send_message') return null;
-    const event = (type, content, timestamp, extra = {}) => JSON.stringify({ type, timestamp, data: { content }, ...extra }) + '\n';
-    fs.appendFileSync(file, event('user.message', 'Inbound peer', new Date(now + 1).toISOString()));
-    fs.appendFileSync(file, event('assistant.message', 'Nested', new Date(now + 2).toISOString(), { agentId: 'child' }));
-    fs.appendFileSync(file, event('assistant.message', 'Equal timestamp', new Date(now).toISOString()));
-    fs.appendFileSync(file, event('assistant.message', 'Invalid timestamp', 'invalid'));
-    fs.appendFileSync(file, event('assistant.message', '', new Date(now + 3).toISOString()));
-    fs.appendFileSync(file, event('assistant.message', 'Answer '.repeat(1000), new Date(now + 4).toISOString()));
-    return null;
-  } }, async ({ d, home, app }) => {
-    file = writeHistory(home, IDLE, [{ type: 'assistant.message', data: { content: 'Old answer' }, at: now - 1 }]);
-    d.now = () => now;
-    const r = await send(d, { session_id: IDLE, message: 'Question', as_user: true, wait: true, timeout_ms: 100 });
+// The app's record of a run, as real histories have it: the prompt, each turn and its words, and a task_complete summary.
+const entry = (type, data = {}, at = Date.now(), extra = {}) => JSON.stringify({ type, timestamp: new Date(at).toISOString(), data, ...extra }) + '\n';
+const turn = (interactionId, text, { tools = [], summary, at } = {}) => entry('assistant.turn_start', { interactionId }, at)
+  + entry('assistant.message', { interactionId, content: text, toolRequests: tools.map((name) => ({ name })) }, at)
+  + (summary ? entry('session.task_complete', { summary, success: true }, at) : '') + entry('assistant.turn_end', {}, at);
+
+test('send --wait returns the answer of the run that took the message, whole', async () => {
+  const long = 'Answer '.repeat(1000);
+  const cases = {
+    'after progress notes and a nested agent': [(p) => entry('user.message', { content: p, interactionId: 'r1' })
+      + turn('r1', 'Let me check.', { tools: ['bash'] }) + entry('assistant.message', { content: 'Nested' }, undefined, { agentId: 'child' }) + turn('r1', long), long],
+    'as a task_complete summary': [(p) => entry('user.message', { content: p, interactionId: 'r1' }) + turn('r1', '', { tools: ['task_complete'], summary: 'Merged.' }), 'Merged.'],
+    'not the earlier run that ends after the message was queued': [(p) => entry('user.message', { content: p, interactionId: 'r2' }) + turn('r1', 'Earlier work is done.') + turn('r2', 'Yours.'), 'Yours.'],
+    'when it joined a turn under way': [(p) => entry('assistant.turn_start', { interactionId: 'r1' }) + entry('user.message', { content: p, interactionId: 'r1' })
+      + entry('assistant.message', { interactionId: 'r1', content: 'Steered.' }) + entry('assistant.turn_end'), 'Steered.'],
+    'not a reply to another message': [(p) => entry('user.message', { content: 'Other', interactionId: 'r1' }) + turn('r1', 'To another.') + entry('user.message', { content: p, interactionId: 'r2' }) + turn('r2', 'To you.'), 'To you.'],
+    'not a turn whose tools come in a later chunk': [(p) => entry('user.message', { content: p, interactionId: 'r1' }) + entry('assistant.message', { interactionId: 'r1', content: 'Looking' })
+      + entry('assistant.message', { interactionId: 'r1', content: '', toolRequests: [{ name: 'bash' }] }) + entry('assistant.turn_end') + turn('r1', 'Found it.'), 'Found it.'],
+  };
+  for (const [name, [history, answer]] of Object.entries(cases)) {
+    for (const as_user of [true, false]) {
+      let file;
+      await withCopilot({ workspaces: [lane('w-idle', IDLE)], reply: (m) => { if (m.type === 'send_message') fs.appendFileSync(file, history(m.prompt)); return null; } }, async ({ d, home, app }) => {
+        file = writeHistory(home, IDLE, [{ type: 'assistant.message', data: { content: 'Old answer' }, at: at(1000) }]);
+        const r = await send(d, { session_id: IDLE, message: 'Question', as_user, wait: true, timeout_ms: 1000 });
+        assert.equal(r.ok, true, `${name}: ${r.error}`);
+        assert.equal(r.reply_state, 'replied');
+        assert.equal(r.reply.text, answer, name);
+        assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+      });
+    }
+  }
+});
+
+test('messages shows what a session said only in its task_complete summary', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, home }) => {
+    fs.appendFileSync(writeHistory(home, IDLE, []), entry('user.message', { content: 'Question' }) + turn('r1', '', { tools: ['task_complete'], summary: 'Merged.' }));
+    assert.deepEqual((await messages(d, IDLE)).messages.map((m) => [m.role, m.text]), [['user', 'Question'], ['assistant', 'Merged.']]);
+  });
+});
+
+test('send puts the message in the session itself, labelled as the agent\'s, and says where the reply will be', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, app }) => {
+    const r = await send(d, { session_id: IDLE, message: 'It\u2019s in ~/Library/Logs' });
     assert.equal(r.ok, true, r.error);
-    assert.equal(r.reply_state, 'replied');
-    assert.equal(r.sent_at, new Date(now).toISOString());
-    assert.deepEqual(r.reply, { at: new Date(now + 4).toISOString(), role: 'assistant', text: 'Answer '.repeat(1000) });
+    assert.equal(r.next, `shepherd messages ${IDLE}`);
+    const sent = app.received.filter((m) => m.type === 'send_message');
+    assert.deepEqual(sent.map((m) => [m.session_id, m.prompt]), [[IDLE, `${AGENT_LABEL}\nIt\u2019s in \`~/Library/Logs\``]]);
+    assert.equal(app.received.some((m) => m.type.startsWith('create_')), false, 'no session is made to carry it');
+  });
+});
+
+test('a message to a handed-off session goes to its newest live successor', async () => {
+  await withCopilot({ workspaces: [lane('w-old', OLD), lane('w-new', NEWER)] }, async ({ d, app, state }) => {
+    fs.mkdirSync(state, { recursive: true });
+    fs.writeFileSync(path.join(state, 'lineage.json'), JSON.stringify({ sessions: { [NEWER]: { predecessor: OLD, marker: 'structured', at: new Date().toISOString() } } }));
+    const r = await send(d, { session_id: OLD, message: 'hello' });
+    assert.deepEqual([r.ok, r.session_id, r.followed_from, r.next], [true, NEWER, OLD, `shepherd messages ${NEWER}`]);
+    assert.match(r.note, /successor/);
+    assert.equal(app.received.find((m) => m.type === 'send_message').session_id, NEWER);
+  });
+});
+
+test('history_preserved leaves delivery unknown and says how to inspect it, without retrying', async () => {
+  const reply = (m) => (m.type === 'send_message' ? [{ type: 'error', request_id: m.request_id, error: 'history_preserved' }] : null);
+  await withCopilot({ workspaces: sidebar(), reply }, async ({ d, app }) => {
+    const r = await send(d, { session_id: IDLE, message: 'hello' });
+    assert.deepEqual([r.ok, r.delivery_state], [false, 'unknown']);
+    assert.match(r.error, new RegExp(`shepherd messages ${IDLE}, then shepherd open ${IDLE}`));
     assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
   });
+});
+
+test('a send whose sidebar lookup fails was not sent', async () => {
+  await withCopilot({}, async ({ d }) => {
+    d.exchange = async (frames) => { assert.ok(frames.every((f) => f.type.startsWith('list_'))); return [{ type: 'socket_error', message: 'app unavailable' }]; };
+    const r = await send(d, { session_id: IDLE, message: 'hello' });
+    assert.deepEqual([r.ok, r.delivery_state], [false, 'not_sent']);
+    assert.match(r.error, /sidebar-unlisted/);
+  });
+});
+
+test('deliver ignores another request\'s error and accepts only its own acknowledgement', async () => {
+  await withCopilot({}, async ({ d }) => {
+    d.exchange = async ([frame], opts) => [
+      { type: 'error', request_id: 'another-request', message: 'unrelated error' },
+      { type: 'session_message_sent', request_id: frame.request_id, session_id: frame.session_id },
+    ].filter(opts.keep);
+    assert.equal((await deliver(d, IDLE, 'hello', 'immediate')).ok, true);
+  });
+});
+
+test('a failed kickoff keeps the new session\'s id and says delivery is unknown', async () => {
+  await withCopilot({ refuse: [CHAT_SESSION] }, async ({ d }) => {
+    const r = await create(d, { session_kind: 'chat', kickoff: { prompt: 'hello' } });
+    assert.deepEqual([r.ok, r.created, r.session_id, r.delivery_state], [false, true, CHAT_SESSION, 'unknown']);
+    assert.match(r.error, /do not create another session/);
+  });
+});
+
+test('formatForApp wraps paths and commands in code and escapes a stray tilde', () => {
+  assert.equal(formatForApp('See ~/Library/Caches/x, then /usr/local/bin/node.'), 'See `~/Library/Caches/x`, then `/usr/local/bin/node`.');
+  assert.equal(formatForApp('Run:\n$ npm test'), 'Run:\n`npm test`');
+  assert.equal(formatForApp('already `~/a` and https://x.test/~u stay'), 'already `~/a` and https://x.test/~u stay');
+  assert.equal(formatForApp('about ~5 minutes'), 'about \\~5 minutes');
+  assert.equal(formatForApp('```\n~/a\n```'), '```\n~/a\n```');
 });
 
 test('send --wait times out without resending and reports busy age unaffected by inbound peers', async () => {
@@ -246,8 +330,9 @@ test('send --wait drains an already-appended reply behind a multi-batch inbound 
   const since = now;
   await withCopilot({ workspaces: [lane('w-idle', IDLE)], reply: (m) => {
     if (m.type === 'send_message') {
+      fs.appendFileSync(file, entry('user.message', { content: m.prompt }, since));
       for (let n = 0; n < 6; n++) fs.appendFileSync(file, JSON.stringify({ type: 'user.message', timestamp: new Date(since + 1).toISOString(), data: { source: 'agent-peer', content: 'x'.repeat(400_000) } }) + '\n');
-      fs.appendFileSync(file, JSON.stringify({ type: 'assistant.message', timestamp: new Date(since + 2).toISOString(), data: { content: 'Already answered' } }) + '\n');
+      fs.appendFileSync(file, JSON.stringify({ type: 'assistant.message', timestamp: new Date(since + 2).toISOString(), data: { content: 'Already answered' } }) + '\n' + entry('assistant.turn_end', {}, since + 2));
       now += 100;
     }
     return null;
@@ -292,13 +377,13 @@ test('send --wait detects replaced history and does not attribute its contents t
   });
 });
 
-test('send --wait carries a split UTF-8 reply line across polls and excludes replies beyond the deadline', async () => {
+test('send --wait carries a split UTF-8 reply line across polls', async () => {
   let file, remaining;
   let now = Date.parse('2026-12-01T12:00:00Z');
   await withCopilot({ workspaces: [lane('w-idle', IDLE)], reply: (m) => {
     if (m.type !== 'send_message') return null;
-    fs.appendFileSync(file, JSON.stringify({ type: 'assistant.message', timestamp: new Date(now + 1000).toISOString(), data: { content: 'Too late' } }) + '\n');
-    const line = Buffer.from(JSON.stringify({ type: 'assistant.message', timestamp: new Date(now + 1).toISOString(), data: { content: 'Reply \u2014 complete' } }) + '\n');
+    fs.appendFileSync(file, entry('user.message', { content: m.prompt }, now));
+    const line = Buffer.from(JSON.stringify({ type: 'assistant.message', timestamp: new Date(now + 1).toISOString(), data: { content: 'Reply \u2014 complete' } }) + '\n' + entry('assistant.turn_end', {}, now + 1));
     const split = line.indexOf(Buffer.from('\u2014')) + 1;
     fs.appendFileSync(file, line.subarray(0, split));
     remaining = line.subarray(split);
@@ -345,7 +430,7 @@ test('send delivers immediately by default, queues when asked, and reports a ref
     assert.equal(ok.busy_at_send, true);
     assert.ok(ok.busy_for_ms >= 20_000);
     const { busy_since, busy_for_ms, busy_at_send, ...receipt } = ok;
-    assert.deepEqual(receipt, { ok: true, status: 'accepted', delivery_state: 'accepted', session_id: WORKING, name: 'Lane w-work', message_id: 'msg-1' });
+    assert.deepEqual(receipt, { ok: true, status: 'accepted', delivery_state: 'accepted', session_id: WORKING, name: 'Lane w-work', message_id: 'msg-1', next: `shepherd messages ${WORKING}` });
     assert.equal(app.received.at(-1).delivery_mode, 'immediate');
     const queued = await send(d, { session_id: WORKING, message: 'after', delivery_mode: 'enqueue', as_user: true });
     assert.equal(queued.ok, true);

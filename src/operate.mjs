@@ -14,7 +14,7 @@ import { restoreHistory } from './compress.mjs';
 import { prepareSend } from './model-fallback.mjs';
 import { addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, readProbes, removeProbe } from './store.mjs';
 import { archive } from './socket.mjs';
-import { relayTarget, sendAsPeer } from './peer.mjs';
+import { formatForApp } from './format.mjs';
 import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsWithArchivedMeta, tailFacts } from './rows.mjs';
 
 const REQUEST_WAIT_MS = 30000;
@@ -25,7 +25,7 @@ export const SEND_WAIT_MS = 120000;
 export const PREFIX_MIN = 8;
 const SESSION_ID = /^[A-Za-z0-9-]+$/;
 const MESSAGE_WINDOWS = [TAIL_BYTES, 16 * 1024 * 1024, 64 * 1024 * 1024];
-const COORDINATION_NOTE = 'an outside client cannot be a session\'s coordinator, so the app will not report back: read the session with shepherd session or shepherd messages to see its replies';
+const COORDINATION_NOTE = 'an outside client cannot be a session\'s coordinator, so the app will not report back: its replies stay in the session, where send --wait and shepherd messages read them';
 const STATE_OF = { busy: 'working', idle: 'idle', waiting: 'waiting', stuck: 'stuck' };
 export const SESSION_STATES = Object.keys(STATE_OF);
 
@@ -537,21 +537,11 @@ const deliveryResult = (row, sent) => compact({
 });
 
 export const RELAYED_LABEL = '[Relayed by Ouroboros at the owner\'s request]';
+export const AGENT_LABEL = '[From Ouroboros, another agent, not the owner. Answer here, in this session; do not message another session with the answer.]';
 
-// A message to a session, from Ouroboros as a peer (the session sees Ouroboros' own chat as the sender). With asUser it goes in
-// as the owner's own prompt instead, which only a message the owner asked Ouroboros to relay may do, and it says so.
-async function tell(d, id, message, mode, asUser, listed, { requested = id, follow = true } = {}) {
-  if (asUser) return deliver(d, id, `${RELAYED_LABEL}\n${message}`, mode);
-  const error = await prepareSend(d, id);
-  if (error) return { ok: false, delivery_state: 'not_sent', error };
-  try {
-    const sent = await sendAsPeer(d, id, message, mode, { rows: listed ? async () => listed : rows, create, deliver, requested, follow });
-    return { ok: sent.ok, frame: { type: 'peer_message_sent' }, delivery_state: sent.delivery_state, error: sent.error, peer: sent };
-  } catch (error) {
-    if (!(error instanceof ShepherdError) || !['sidebar-unlisted', 'no-identity'].includes(error.code)) throw error;
-    return { ok: false, delivery_state: 'not_sent', error: `not sent: ${error.code}: ${error.message}` };
-  }
-}
+// The exact text a session is given: the message, under a line saying whose words they are. Only a message the owner asked Ouroboros
+// to relay goes as the owner's (asUser). The reply comes back from the session itself, so there is no sender session to answer to.
+const labelled = (message, asUser) => (asUser ? `${RELAYED_LABEL}\n${message}` : `${AGENT_LABEL}\n${formatForApp(message)}`);
 
 function busyAtSend(d, row, now) {
   if (!row.isRunning && row.state !== 'working') return { busy_at_send: false };
@@ -568,13 +558,44 @@ function busyAtSend(d, row, now) {
 
 const historyIdentity = (stat) => stat ? `${stat.dev}:${stat.ino}` : null;
 
-async function waitForReply(d, row, result, cursor, since, timeoutMs) {
+// Feeds a session's history to find the answer to `prompt`: the closing words of the run that took it, which is a turn that called no
+// further tools, or its task_complete summary. The app gives a run one interactionId, on the prompt too, also when the prompt joined a
+// run under way; so an earlier run's answer never counts, and neither does a progress note.
+function answerReader(prompt) {
+  let run, turn = null;
+  return (events) => {
+    for (const { type, timestamp, agentId, data } of events) {
+      if (agentId !== undefined || !isRecord(data)) continue;
+      if (run === undefined) {
+        if (type === 'user.message' && str(data.content)?.trim() === prompt.trim()) run = data.interactionId ?? null;
+        continue;
+      }
+      const ours = run === null || data.interactionId === run;
+      if (type === 'assistant.turn_start') turn = null;
+      if (type === 'assistant.message' && ours) {
+        turn ??= { text: '', summary: '', tools: false };
+        turn.text += str(data.content) ?? '';
+        turn.tools ||= (data.toolRequests ?? []).some((call) => call?.name !== 'task_complete');
+      }
+      if (type === 'session.task_complete' && turn) turn.summary = str(data.summary) ?? '';
+      if (type === 'assistant.turn_end' && turn) {
+        const text = turn.text.trim() ? turn.text : turn.summary;
+        if (!turn.tools && text.trim()) return { at: timestamp, role: 'assistant', text };
+        turn = null;
+      }
+    }
+    return null;
+  };
+}
+
+async function waitForReply(d, row, result, cursor, since, timeoutMs, prompt) {
+  const answerIn = answerReader(prompt);
   const file = d.historyPath(row.id);
   const deadline = since + timeoutMs;
   let offset = cursor.offset, identity = cursor.identity, snapshotEnd = null;
   const fail = (state, error) => ({
     ...result, ok: false, reply_state: state,
-    error: `${error}; delivery remains ${result.delivery_state}. Run shepherd messages ${row.id} before sending again; no automatic resend was made`,
+    error: `${error}; delivery remains ${result.delivery_state}. A later answer will be in shepherd messages ${row.id}; read it before sending again. No automatic resend was made`,
   });
   while (true) {
     try {
@@ -591,8 +612,8 @@ async function waitForReply(d, row, result, cursor, since, timeoutMs) {
       if (before && (historyIdentity(after) !== identity || after.size < next.offset)) return fail('unavailable', 'the target history was replaced or truncated while reading');
       if (skipped) return fail('unavailable', 'the target history skipped an oversized event while waiting');
       offset = next.offset;
-      const reply = messagesIn(parseLines(next.lines), { maxChars: Infinity }).find((m) => m.role === 'assistant' && Date.parse(m.at ?? '') > since && Date.parse(m.at ?? '') <= deadline);
-      if (reply) return { ...result, reply_state: 'replied', reply };
+      const reply = answerIn(parseLines(next.lines));
+      if (reply && Date.parse(reply.at) <= deadline) return { ...result, reply_state: 'replied', reply };
       if (snapshotEnd !== null) {
         if (offset >= snapshotEnd || !next.lines.length) return fail('timed_out', `no assistant reply within ${timeoutMs / 1000} s`);
         continue;
@@ -620,13 +641,11 @@ export async function send(d, args) {
   }
   let row = found.row;
   let via = followed(found);
-  const requested = row.id;
-  // A relay goes to the newest listed successor Shepherd has recorded, so the busy check and the reply wait follow it too.
-  const to = args.as_user === true || !found.listed ? row.id : relayTarget(d, row.id, found.listed);
-  const successor = to === row.id ? null : found.listed.find((r) => r.id === to);
-  if (successor) {
-    via = { followed_from: found.from ?? row.id, note: `${row.id.slice(0, 8)} has been handed off: relayed to its successor ${successor.name} (${successor.id.slice(0, 8)})` };
-    row = successor;
+  // The agent's own message goes to whoever holds the job now, so the busy check and the reply wait follow the hand-off too.
+  const heir = args.as_user !== true && found.listed ? followChain(row.id, found.listed, allSuccessions(d)) : null;
+  if (heir) {
+    via = followed({ ...heir, from: found.from ?? row.id });
+    row = heir.row;
   }
   const busy = busyAtSend(d, row, d.now());
   let cursor;
@@ -641,8 +660,7 @@ export async function send(d, args) {
   const since = d.now();
   let dispatched = false;
   const sending = wait ? {
-    ...d, sendWaitMs: Math.min(d.sendWaitMs ?? SEND_WAIT_MS, timeoutMs), relayWaitMs: Math.min(d.relayWaitMs ?? SEND_WAIT_MS, timeoutMs),
-    sleep: (ms) => d.sleep(Math.max(0, Math.min(ms, since + timeoutMs - d.now()))),
+    ...d, sendWaitMs: Math.min(d.sendWaitMs ?? SEND_WAIT_MS, timeoutMs),
     exchange(frames, options = {}) {
       const remaining = since + timeoutMs - d.now();
       if (remaining <= 0) throw new ShepherdError({ code: 'reply-timeout', problem: 'the reply deadline passed before dispatch', fix: `shepherd messages ${row.id}` });
@@ -650,19 +668,17 @@ export async function send(d, args) {
       return d.exchange(frames, { ...options, waitMs: Math.min(options.waitMs ?? REQUEST_WAIT_MS, remaining) });
     },
   } : d;
+  const prompt = labelled(message, args.as_user === true);
   let sent;
-  try { sent = await tell(sending, row.id, message, args.delivery_mode === 'enqueue' ? 'enqueue' : 'immediate', args.as_user === true, found.listed, { requested }); }
+  try { sent = await deliver(sending, row.id, prompt, args.delivery_mode === 'enqueue' ? 'enqueue' : 'immediate'); }
   catch (error) {
     if (!wait) throw error;
     sent = { ok: false, delivery_state: dispatched ? 'unknown' : 'not_sent', error: `${error.code ?? error.message}; run shepherd messages ${row.id} before retrying; no automatic resend was made` };
   }
-  const result = sent.peer
-    ? compact({ ok: sent.ok, status: sent.ok ? 'sent' : 'failed', delivery_state: sent.delivery_state, session_id: row.id, name: row.name, from: sent.peer.from, from_session_id: sent.peer.from_session_id, message: sent.peer.message, error: sent.error })
-    : deliveryResult(row, sent);
-  const delivered = { ...result, ...(sent.peer?.note ? { note: sent.peer.note } : {}), ...via, ...busy, ...(wait ? { sent_at: new Date(since).toISOString() } : {}) };
-  if (!wait) return delivered;
+  const delivered = { ...deliveryResult(row, sent), ...via, ...busy, ...(wait ? { sent_at: new Date(since).toISOString() } : {}) };
+  if (!wait) return { ...delivered, ...(sent.ok ? { next: `shepherd messages ${row.id}` } : {}) };
   if (!sent.ok) return { ...delivered, reply_state: d.now() >= since + timeoutMs ? 'timed_out' : 'unavailable' };
-  return waitForReply(d, row, delivered, cursor, since, timeoutMs);
+  return waitForReply(d, row, delivered, cursor, since, timeoutMs, prompt);
 }
 
 // The repository/project a create request names: its id, or its name, as the app lists it.
@@ -793,7 +809,7 @@ export async function create(d, args) {
   if (mode && mode !== 'interactive') await ask(d, { type: 'set_session_mode', session_id: id, mode }, (reply) => (reply.type === 'session_mode_result' && reply.session_id === id ? 'ok' : 'ignore'), REQUEST_WAIT_MS);
   let sent = null;
   if (prompt) {
-    try { sent = await tell(d, id, prompt, 'immediate', args.as_user === true); }
+    try { sent = await deliver(d, id, labelled(prompt, args.as_user === true), 'immediate'); }
     catch (error) {
       sent = { ok: false, delivery_state: 'unknown', error: `kickoff failed (${error.code ?? error.message}); dispatch could not be confirmed` };
     }
@@ -828,7 +844,7 @@ export async function plan(d, args) {
     (reply) => (reply.request_id === request.requestId ? (reply.type === 'exit_plan_mode_resolved' ? 'ok' : reply.type === 'exit_plan_mode_response_failed' ? 'fail' : 'ignore') : 'ignore'), ANSWER_WAIT_MS);
   const feedback = str(args.feedback);
   // Feedback belongs with the session that presented the plan, never a successor of it.
-  const told = responded.ok && feedback ? await tell(d, row.id, feedback, 'immediate', args.as_user === true, undefined, { follow: false }) : null;
+  const told = responded.ok && feedback ? await deliver(d, row.id, labelled(feedback, args.as_user === true), 'immediate') : null;
   return compact({ ok: responded.ok, approved, session_id: row.id, feedback_sent: told ? told.ok : undefined, error: responded.error });
 }
 
