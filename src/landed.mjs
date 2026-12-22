@@ -49,7 +49,9 @@ export async function checkLanded(row, d) {
   const head = await ld.git(cwd, ['symbolic-ref', '--short', '-q', 'HEAD']);
   const branch = out(head);
   const sha = out(await ld.git(cwd, ['rev-parse', 'HEAD']));
-  const dirty = out(await ld.git(cwd, ['status', '--porcelain'])).length > 0;
+  const status = await ld.git(cwd, ['status', '--porcelain']);
+  if (status.code !== 0) return hold('git could not check for uncommitted changes');
+  const dirty = out(status).length > 0;
   // Stashes are shared by every worktree of a repository; one made on this branch, or on a detached HEAD, may be this work.
   const stashes = await ld.git(cwd, ['stash', 'list', '--format=%gs']);
   if (stashes.code !== 0) return hold('git could not list its stashes');

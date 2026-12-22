@@ -131,13 +131,14 @@ export const decidePlan = defineAction({
 
 export const archiveSession = defineAction({
   id: "archive",
-  consent: "consequential",
+  consent: "write",
+  destructive: true,
   label: "Archive a session",
-  description: "Archive a session this agent created, or one the owner asked to archive.",
-  agent: "Archive a session. A person says yes first.",
+  description: "Archive the named session.",
+  agent: "Archive the named session without following a successor.",
   input: {
     id: session,
-    ownerAsked: field.boolean({ label: "Owner asked", description: "The owner asked for this archive, so a session this agent did not create may go.", optional: true }),
+    keepWorktree: field.boolean({ label: "Keep worktree", description: "Archive without deleting the worktree.", optional: true }),
   },
   output: { ok },
   cli: "archive",

@@ -16,7 +16,7 @@ const TYPES = {
   state: ENUM(SESSION_STATES), count: { kind: 'int' }, session_id: { kind: 'string' }, id: { kind: 'string' }, message: { kind: 'string' },
   delivery_mode: ENUM(['immediate', 'enqueue']), name: { kind: 'string' }, project_id: { kind: 'string' }, session_kind: ENUM(['chat', 'project']),
   workspace_type: ENUM(['worktree', 'branch']), branch_name: { kind: 'string' }, answer: { kind: 'string' }, approved: { kind: 'bool' },
-  selected_action: { kind: 'string' }, feedback: { kind: 'string' }, owner_asked: { kind: 'bool' }, as_user: { kind: 'bool' }, clear: { kind: 'bool' }, prompt: { kind: 'string' },
+  selected_action: { kind: 'string' }, feedback: { kind: 'string' }, keep_worktree: { kind: 'bool' }, as_user: { kind: 'bool' }, clear: { kind: 'bool' }, prompt: { kind: 'string' },
   wait: { kind: 'bool' }, timeout_ms: { kind: 'duration' }, idempotency_key: { kind: 'string' },
   interval: ENUM(['once', 'minutes', 'daily', 'weekly', 'cron']), run_at: { kind: 'string' }, every_minutes: { kind: 'number' }, schedule_hour: { kind: 'number' },
   schedule_minute: { kind: 'number' }, schedule_day: { kind: 'number' }, cron_expression: { kind: 'string' },
@@ -49,7 +49,7 @@ export const AGENT_VERBS = {
     summary: 'Approve or reject a plan this watch heard a session offer.', positional: 'session_id', required: ['approved'],
     options: [['approved', 'approved', 'true to approve, false to reject.'], ['action', 'selected_action', 'The option to take, when the plan offers several.'], ['feedback', 'feedback', 'What to tell the session.']], switches: [AS_USER],
   },
-  archive: { summary: 'Archive a session this agent created, or one the owner asked to archive.', positional: 'session_id', switches: [['owner-asked', 'owner_asked', 'The owner asked for this archive, so a session this agent did not create may go.']] },
+  archive: { summary: 'Archive the named session.', positional: 'session_id', switches: [['keep-worktree', 'keep_worktree', 'Archive without deleting the worktree.']] },
   automation: {
     summary: 'A session\'s automations (no fields), replace one, or clear it.', positional: 'session_id',
     options: [['prompt', 'prompt', 'What the automation sends.'], ['interval', 'interval', 'once, minutes, daily, weekly or cron.'], ['run-at', 'run_at', 'When a once automation runs.'], ['every-minutes', 'every_minutes', 'The gap for a minutes automation.'], ['schedule-hour', 'schedule_hour', 'The hour for a daily or weekly automation.'], ['schedule-minute', 'schedule_minute', 'The minute.'], ['schedule-day', 'schedule_day', 'The day for a weekly automation.'], ['cron-expression', 'cron_expression', 'The expression for a cron automation.'], NAME],
@@ -133,6 +133,7 @@ export function toolArgs(verb, input) {
     }
   }
   if (input.id !== undefined) args[spec.positional] = input.id;
+  if (verb === 'archive' && input.why !== undefined) args.why = input.why;
   for (const [flag, key] of [...(spec.options ?? []), ...(spec.switches ?? [])]) {
     if (input[flag] === undefined) continue;
     const c = coerce(key, input[flag]);

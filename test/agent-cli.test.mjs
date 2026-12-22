@@ -229,15 +229,17 @@ test('shepherd plan <id> --approved --json approves the plan and sends its feedb
   });
 });
 
-test('shepherd archive --json archives a session the owner asked for, and refuses one nobody asked for', async () => {
-  await withApp(async ({ appHome, home }) => {
+test('shepherd archive --json reports the worktree check and can archive while keeping the worktree', async () => {
+  await withApp(async ({ appHome, home, app }) => {
     const refused = await cli(['archive', IDLE, '--json', '--copilot-home', appHome], { home });
     assert.equal(refused.status, 1);
     assert.equal(json(refused).ok, false);
-    assert.equal(json(refused).code, 'not-created-here');
-    const asked = await cli(['archive', IDLE, '--owner-asked', '--json', '--copilot-home', appHome], { home });
+    assert.equal(json(refused).code, 'worktree-not-safe');
+    assert.match(refused.stderr, /--keep-worktree/);
+    const asked = await cli(['archive', IDLE, '--keep-worktree', '--json', '--copilot-home', appHome], { home });
     assert.equal(asked.status, 0, asked.stderr);
     assert.deepEqual(json(asked), { ok: true, session_id: IDLE });
+    assert.equal(app.received.find((m) => m.type === 'archive_workspace').delete_worktree, false);
   });
 });
 

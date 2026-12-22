@@ -1,7 +1,6 @@
 // The GitHub Copilot app's sessions, operated the way a coordinating session uses the app's client tools: each function is one
-// request (or a few) on the app's local socket, answered in the app's shapes, with the rules the tools kept: who may be
-// archived, how a message is confirmed, and which question or plan may be answered. Reads come from rows.mjs and the
-// session's own history; the state the rules need (what this agent created, what the app announced) lives in the state folder.
+// request (or a few) on the app's local socket, answered in the app's shapes. Reads come from rows.mjs and the
+// session's own history; what the app announced lives in the state folder.
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -12,7 +11,8 @@ import { allSuccessions, claimants, liveRivalClaimants, liveSuccessorOf, mergeSu
 import { messagesIn, readFrom, readTail, TAIL_BYTES } from './history.mjs';
 import { restoreHistory } from './compress.mjs';
 import { prepareSend } from './model-fallback.mjs';
-import { addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, readProbes, removeProbe, writeJson } from './store.mjs';
+import { landedGate } from './landed.mjs';
+import { addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, removeProbe, writeJson } from './store.mjs';
 import { archive } from './socket.mjs';
 import { formatForApp } from './format.mjs';
 import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsWithArchivedMeta, tailFacts } from './rows.mjs';
@@ -935,29 +935,28 @@ export async function plan(d, args) {
 }
 
 // A session whose successor (a later session's first message says `Succeeds:` it) is listed, and which is flagged oversize.
-function handedOff(d, row, listed) {
-  if (!isOversizeSession(d, row.id)) return false;
-  const liveIds = listed.map((r) => r.id);
-  return liveSuccessorOf(row.id, liveIds, allSuccessions(d, liveIds, { write: false })) !== null;
-}
-
-// Archives a session. A session this agent did not create is archived only when the owner asked for it (owner_asked) or it is
-// oversize and a newer session names it as handed off. Archiving a workspace deletes its worktree.
+// Archives the named session, not a successor. Only delete a worktree after checking its work.
 export async function archiveSession(d, args) {
   const { row, listed } = await resolveSession(d, args.session_id, { follow: false });
-  const made = readProbes(d);
-  if (args.owner_asked !== true && await isDrainProtected(d, row.id, { listed })) throw new ShepherdError({ code: 'drain-target', problem: `session ${row.id} is where an issue drain sends its wakes, so it will not archive it`, fix: 'pass --owner-asked only when the owner asked for this session in this conversation' });
-  let reason = null;
-  if (!made[row.id]) {
-    reason = args.owner_asked === true ? 'owner-asked' : handedOff(d, row, listed) ? 'handed-off' : null;
-    if (!reason) throw new ShepherdError({ code: 'not-created-here', problem: `session ${row.id} was not created by this agent, so it will not archive it unless the owner asked for it or it is oversize and a newer session names it as handed off (yours: ${Object.keys(made).join(', ') || 'none'})`, fix: 'pass --owner-asked only when the owner asked for this session in this conversation' });
+  const retry = `shepherd archive ${row.id} --why "<reason>"`;
+  const checkRunning = (current) => {
+    if (current.isRunning || current.state === 'working') throw new ShepherdError({ code: 'session-running', problem: `session ${row.id} has a running turn`, fix: `let the turn finish or stop it in the app, then run ${retry}` });
+  };
+  checkRunning(row);
+  if (await isDrainProtected(d, row.id, { listed })) throw new ShepherdError({ code: 'drain-target', problem: `session ${row.id} is where an issue drain sends its wakes`, fix: `move the drain to its replacement session, then run ${retry}` });
+  const keepWorktree = args.keep_worktree === true;
+  if (row.workspaceType === 'worktree' && !keepWorktree) {
+    const hold = await landedGate(row, d);
+    if (hold) throw new ShepherdError({ code: 'worktree-not-safe', problem: hold.why, fix: `run ${retry} --keep-worktree to archive without deleting the worktree` });
+    const current = (await resolveSession(d, row.id, { follow: false })).row;
+    checkRunning(current);
   }
   // Compressed in the same pass, like every Shepherd archive: a finished history loses nothing, and sendTo or restore-history
   // brings it back if the session is ever restored.
-  const archived = await archive(d, row, { waitMs: ARCHIVE_WAIT_MS });
+  const archived = await archive(d, row, { keepWorktree, waitMs: ARCHIVE_WAIT_MS });
   if (archived.ok) {
+    logArchive(d, compact({ id: row.id, name: row.name, reason: 'requested', why: str(args.why), kept_worktree: keepWorktree }));
     removeProbe(d, row.id);
-    if (reason) logArchive(d, { id: row.id, name: row.name, reason });
   }
   return compact({ ok: archived.ok, session_id: row.id, error: archived.error });
 }

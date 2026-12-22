@@ -184,8 +184,8 @@
     },
     {
       "name": "archive",
-      "summary": "Archive a session. A person says yes first.",
-      "effect": "others",
+      "summary": "Archive the named session without following a successor.",
+      "effect": "private",
       "args": [
         {
           "name": "id",
@@ -194,9 +194,9 @@
         }
       ],
       "flags": {
-        "owner-asked": {
+        "keep-worktree": {
           "type": "boolean",
-          "description": "The owner asked for this archive, so a session this agent did not create may go."
+          "description": "Archive without deleting the worktree."
         }
       },
       "output": "{ ok }"

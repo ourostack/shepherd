@@ -88,7 +88,7 @@ public enum OuroActions {
         "create": .consequential,
         "answer_question": .consequential,
         "plan": .consequential,
-        "archive": .consequential,
+        "archive": .write,
         "automation": .consequential,
         "run_workflow": .consequential,
     ]
@@ -1311,14 +1311,14 @@ extension PlanButton where Label == Text {
     }
 }
 
-// MARK: archive (consequential)
+// MARK: archive (write)
 
 public struct ArchiveInput: Codable, Sendable, Hashable {
     public var id: String
-    public var ownerAsked: Bool?
-    public init(id: String, ownerAsked: Bool? = nil) {
+    public var keepWorktree: Bool?
+    public init(id: String, keepWorktree: Bool? = nil) {
         self.id = id
-        self.ownerAsked = ownerAsked
+        self.keepWorktree = keepWorktree
     }
 }
 
@@ -1329,17 +1329,12 @@ public struct ArchiveOutput: Codable, Sendable, Hashable {
     }
 }
 
-/// Archive a session: Archive a session this agent created, or one the owner asked to archive.
+/// Archive a session: Archive the named session.
 @MainActor
 public enum ArchiveAction {
     public static let id = "archive"
     /// The app's handler; every door calls it, with the input alone.
     public static var perform: (@MainActor @Sendable (ArchiveInput) async throws -> ArchiveOutput)?
-    /// The question the person is asked, the declaration's confirm: the same words as the confirm sheet and the card.
-    public static let confirmation: LocalizedStringResource = "Archive a session this agent created, or one the owner asked to archive."
-    /// How the intent asks the person before it acts. Unset, it asks `confirmation`. A test sets it: return to
-    /// confirm, or throw to cancel, and the handler never runs. The app can also set it to ask in its own way.
-    public static var confirm: (@MainActor @Sendable (ArchiveInput) async throws -> Void)?
     /// Called with the error when the person's press fails, since a button has nowhere to show it.
     public static var failed: (@MainActor @Sendable (any Error) -> Void)?
     /// What Siri and Shortcuts say when the App Intent finishes or fails: the result in words, or an error turned into
@@ -1374,37 +1369,27 @@ public enum ArchiveAction {
 
 public struct ArchiveIntent: AppIntent {
     public static let title: LocalizedStringResource = "Archive a session"
-    public static let description = IntentDescription("Archive a session this agent created, or one the owner asked to archive.")
+    public static let description = IntentDescription("Archive the named session.")
 
     @Parameter(title: "Session", description: "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.")
     public var id: String
-    @Parameter(title: "Owner asked", description: "The owner asked for this archive, so a session this agent did not create may go.")
-    public var ownerAsked: Bool?
+    @Parameter(title: "Keep worktree", description: "Archive without deleting the worktree.")
+    public var keepWorktree: Bool?
 
     public init() {}
 
     public init(_ input: ArchiveInput) {
         self.init()
         self.id = input.id
-        self.ownerAsked = input.ownerAsked
+        self.keepWorktree = input.keepWorktree
     }
 
     public var input: ArchiveInput {
-        ArchiveInput(id: id, ownerAsked: ownerAsked)
+        ArchiveInput(id: id, keepWorktree: keepWorktree)
     }
 
     @MainActor
     public func perform() async throws -> some IntentResult & ProvidesDialog {
-        // Consequential: the person says yes before it acts.
-        if let confirm = ArchiveAction.confirm {
-            try await confirm(self.input)
-        } else if #available(iOS 18.0, macOS 15.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *) {
-            try await requestConfirmation(dialog: IntentDialog(ArchiveAction.confirmation))
-        } else {
-            // Before iOS 18 and macOS 15, every form that asks in the app's words is deprecated (Xcode 27.2), so an
-            // app that supports those systems gets this one warning.
-            try await requestConfirmation(result: .result(dialog: IntentDialog(ArchiveAction.confirmation)))
-        }
         let input = self.input
         let result: Result<ArchiveOutput, any Error>
         do { result = .success(try await ArchiveAction.run(input, door: .agent)) } catch { result = .failure(error) }
@@ -1434,7 +1419,7 @@ public struct ArchiveButton<Label: View>: View {
             label
         }
         .accessibilityAction { Task { await press(.assistiveTechnology) } }
-        .accessibilityHint(Text(verbatim: "Archive a session this agent created, or one the owner asked to archive."))
+        .accessibilityHint(Text(verbatim: "Archive the named session."))
     }
 
     /// One press, from any origin, with this button's input. A failure goes to ArchiveAction.failed.
