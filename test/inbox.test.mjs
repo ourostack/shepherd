@@ -1,4 +1,5 @@
 // The inbox duty against a fake GitHub: each rule, and that a person's words are never marked done.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

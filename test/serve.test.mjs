@@ -1,5 +1,6 @@
 // The resident read path, against the pretend app: reads asked of a resident watch share its one app connection,
 // a refusal reads the same either way, and with no watch serving the read goes direct.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';

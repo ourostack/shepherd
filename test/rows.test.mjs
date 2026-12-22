@@ -1,4 +1,5 @@
 // The app's sidebar rows, and what each session's own history says it is doing.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

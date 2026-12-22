@@ -1,4 +1,5 @@
 // Hand-offs (who succeeds whom, from the first messages) and who coordinates a lane now.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

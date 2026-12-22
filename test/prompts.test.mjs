@@ -1,4 +1,5 @@
 // The prompt tracker: what the app announces (a question or plan approval) is recorded for answer and plan, and resolved ones are forgotten.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

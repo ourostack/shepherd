@@ -119,9 +119,15 @@ export async function resume(deps, { targets, startedAt, restartedAt, why = null
   const failed = results.filter((r) => !/^(resumed|already continued|handed off|gone)/.test(r.outcome));
   if (failed.length) log(`NOT RESUMED: ${failed.length} of ${results.length} session(s): ${failed.map((r) => `${short(r.id)}${r.title ? ` "${r.title}"` : ''}: ${r.outcome}`).join('; ')}`);
   const resumed = results.filter((r) => r.outcome === 'resumed' || r.outcome === 'already continued' || r.outcome === 'handed off').map((r) => r.successor_id ?? r.id);
-  if (resumed.length) recordResume(deps.state ?? stateDir(), { at: new Date(deps.now()).toISOString(), why, since: new Date(restartedAt).toISOString(), resumed, results });
+  const state = deps.state ?? stateDir();
+  // A test's made-up ids never go into the real state folder: the health watch would follow them as a roster.
+  const fixture = path.resolve(state) === path.resolve(stateDir()) && [...resumed, ...results.map((r) => r.id)].some(isFixtureId);
+  if (resumed.length && !fixture) recordResume(state, { at: new Date(deps.now()).toISOString(), why, since: new Date(restartedAt).toISOString(), resumed, results });
   return results;
 }
+
+// A test fixture's session id: one hex digit eight times, then -0000-4000-8000-. No real session id looks like this.
+const isFixtureId = (id) => /^([0-9a-f])\1{7}-0000-4000-8000-[0-9a-f]{12}$/i.test(String(id));
 
 // A courtesy: the health watch reads it, and a failure to write it never fails a resume.
 function recordResume(state, record) {

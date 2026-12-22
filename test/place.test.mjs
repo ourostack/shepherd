@@ -1,4 +1,5 @@
 // shepherd place: each branch of the answer (cloud, mini, a live laptop as fallback), the cloud 403 windows, whether the laptop answers, and the report.
+import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
