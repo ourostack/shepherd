@@ -84,9 +84,35 @@ test('toolArgs reads one JSON object from --input, and a flag wins over the inpu
 test('toolArgs refuses what it cannot read, with the verb\'s help as the fix', () => {
   const bad = (verb, input, problem) => assert.throws(() => toolArgs(verb, input), (e) => e.exit === 2 && e.shape.problem === problem && e.shape.fix === `shepherd ${verb} --help`);
   bad('send', { id: IDLE, delivery: 'sometimes' }, '--delivery takes immediate|enqueue');
-  bad('send', { input: JSON.stringify({ bogus: 1 }) }, 'unknown input key "bogus" for send; it takes session_id, message, delivery_mode, timeout_ms, as_user, wait');
+  bad('send', { input: JSON.stringify({ bogus: 1 }) }, 'unknown input key "bogus" for send; it takes session_id, message, delivery_mode, timeout_ms, idempotency_key, as_user, wait');
   bad('send', { input: JSON.stringify({ delivery: 'enqueue', delivery_mode: 'immediate' }) }, '"delivery" and "delivery_mode" are the same input; give one');
   bad('send', { input: '[1]' }, '--input needs one JSON object on stdin');
+});
+
+test('a fresh CLI retries a queued send by key without suppressing intentional repeats', async () => {
+  await withApp(async ({ appHome, home, app }) => {
+    const args = ['--json', '--copilot-home', appHome];
+    const input = { session_id: WORKING, message: 'The brief', delivery_mode: 'enqueue', idempotency_key: 'brief/1' };
+    const first = await cli(['send', '--input', '-', ...args], { home, stdin: JSON.stringify(input) });
+    assert.equal(first.status, 0, first.stderr);
+    const original = json(first);
+    const sends = () => app.received.filter((m) => m.type === 'send_message');
+    assert.equal(original.status, 'queued');
+    assert.equal(original.request_id, sends()[0].request_id);
+    const again = (key) => cli(['send', WORKING, '--message', input.message, '--delivery', 'enqueue', ...(key ? ['--idempotency-key', key] : []), ...args], { home });
+    const other = json(await again('brief/2'));
+    assert.equal(other.status, 'queued');
+    assert.notEqual(other.request_id, original.request_id);
+    const retry = json(await again(input.idempotency_key));
+    assert.equal(retry.request_id, original.request_id);
+    assert.equal(retry.message_id, original.message_id);
+    assert.equal(retry.status, 'queued');
+    assert.equal(retry.reused, true);
+    assert.equal(sends().length, 2);
+    await again();
+    await again();
+    assert.equal(new Set(sends().map((m) => m.request_id)).size, 4);
+  }, { reply: (m) => m.type === 'send_message' ? [{ type: 'session_message_queued', session_id: m.session_id, request_id: m.request_id, message_id: `msg-${m.request_id}` }] : null });
 });
 
 test('shepherd send --wait returns one JSON reply and timeout preserves accepted delivery with exit 1', async () => {

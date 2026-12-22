@@ -128,8 +128,8 @@
       "id": "send",
       "consent": "consequential",
       "label": "Message a session",
-      "description": "Send a message to a session, as a peer message.",
-      "agent": "Send a message to a session, optionally waiting for its next assistant reply. Timeout never resends. A person says yes first.",
+      "description": "Send a message directly to a session.",
+      "agent": "Send a message to a session, optionally waiting for its answer. Timeout never resends. A person says yes first.",
       "input": {
         "id": {
           "label": "Session",
@@ -154,13 +154,20 @@
         },
         "wait": {
           "label": "Wait for reply",
-          "description": "Wait for the first new top-level assistant reply; timeout exits 1 without resending.",
+          "description": "Wait for the session's answer; timeout exits 1 without resending.",
           "optional": true,
           "kind": "boolean"
         },
         "timeout": {
           "label": "Reply timeout",
           "description": "With wait, how long to wait, such as 90s or 5m. Defaults to 2m.",
+          "optional": true,
+          "kind": "string"
+        },
+        "idempotencyKey": {
+          "label": "Idempotency key",
+          "description": "Reuse the key and inputs to check the original request without sending twice. Use a new key for a new send.",
+          "wire": "idempotency_key",
           "optional": true,
           "kind": "string"
         }

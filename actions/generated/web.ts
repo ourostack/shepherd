@@ -11,7 +11,7 @@ export const componentAx = {
     { id: "messages", summary: "Recent messages, keeping assistant replies visible, oldest first.", effect: "private", agent: true },
     { id: "workflows", summary: "The app's workflows.", effect: "private", agent: true },
     { id: "open", summary: "Show a session in the app's window.", effect: "private", agent: true },
-    { id: "send", summary: "Send a message to a session, as a peer message.", effect: "others", agent: true },
+    { id: "send", summary: "Send a message directly to a session.", effect: "others", agent: true },
     { id: "create", summary: "Make a session on a project (or a chat), optionally with a first prompt.", effect: "others", agent: true },
     { id: "answer-question", summary: "Answer a question the watch heard the session ask.", effect: "others", agent: true },
     { id: "plan", summary: "Approve or reject a plan the watch heard a session offer.", effect: "others", agent: true },
@@ -46,7 +46,7 @@ export const controls = {
   "messages": { label: "Read a session's messages", description: "Recent messages, keeping assistant replies visible, oldest first.", consent: "read", props: { "data-ax-action": "messages" } },
   "workflows": { label: "List the workflows", description: "The app's workflows.", consent: "read", props: { "data-ax-action": "workflows" } },
   "open": { label: "Show a session", description: "Show a session in the app's window.", consent: "read", props: { "data-ax-action": "open" } },
-  "send": { label: "Message a session", description: "Send a message to a session, as a peer message.", consent: "consequential", confirm: "Send a message to a session, as a peer message.", props: { "data-ax-action": "send" } },
+  "send": { label: "Message a session", description: "Send a message directly to a session.", consent: "consequential", confirm: "Send a message directly to a session.", props: { "data-ax-action": "send" } },
   "create": { label: "Create a session", description: "Make a session on a project (or a chat), optionally with a first prompt.", consent: "consequential", confirm: "Make a session on a project (or a chat), optionally with a first prompt.", props: { "data-ax-action": "create" } },
   "answer-question": { label: "Answer a session's question", description: "Answer a question the watch heard the session ask.", consent: "consequential", confirm: "Answer a question the watch heard the session ask.", props: { "data-ax-action": "answer-question" } },
   "plan": { label: "Approve or reject a plan", description: "Approve or reject a plan the watch heard a session offer.", consent: "consequential", confirm: "Approve or reject a plan the watch heard a session offer.", props: { "data-ax-action": "plan" } },
@@ -58,6 +58,7 @@ export const controls = {
 // Web's CLI hands run() its flags by name, which are kebab-case (--can-edit); every other door uses the field's
 // name (canEdit). fromCli renames them, so a command's run() calls the same handler as MCP, WebMCP and Apple.
 export const cliInput: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  "send": { "idempotency-key": "idempotencyKey" },
   "archive": { "owner-asked": "ownerAsked" },
 };
 
