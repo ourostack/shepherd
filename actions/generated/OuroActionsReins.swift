@@ -26,7 +26,7 @@ extension OpenInput: ReinsInput {
 }
 
 extension SendInput: ReinsInput {
-    public static var reinsSchema: ReinsSchema { .object(properties: ["id": .string, "message": .string, "delivery": .oneOf(["immediate", "enqueue"]), "wait": .boolean, "timeout": .string], required: ["id", "message"]) }
+    public static var reinsSchema: ReinsSchema { .object(properties: ["id": .string, "message": .string, "delivery": .oneOf(["immediate", "enqueue"]), "wait": .boolean, "timeout": .string, "idempotencyKey": .string], required: ["id", "message"]) }
 }
 
 extension CreateInput: ReinsInput {
@@ -79,7 +79,7 @@ extension ReinsAction {
         ReinsAction("open", "Show a session", input: OpenInput.self) { input in _ = try await OpenAction.run(input) }
     }
 
-    /// Message a session: Send a message to a session, as a peer message.
+    /// Message a session: Send a message directly to a session.
     public static func send() -> ReinsAction {
         ReinsAction("send", "Message a session", input: SendInput.self) { input in _ = try await SendAction.run(input) }
     }

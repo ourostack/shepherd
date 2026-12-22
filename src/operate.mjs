@@ -2,7 +2,7 @@
 // request (or a few) on the app's local socket, answered in the app's shapes, with the rules the tools kept: who may be
 // archived, how a message is confirmed, and which question or plan may be answered. Reads come from rows.mjs and the
 // session's own history; the state the rules need (what this agent created, what the app announced) lives in the state folder.
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,7 +12,7 @@ import { allSuccessions, claimants, liveRivalClaimants, liveSuccessorOf, mergeSu
 import { messagesIn, readFrom, readTail, TAIL_BYTES } from './history.mjs';
 import { restoreHistory } from './compress.mjs';
 import { prepareSend } from './model-fallback.mjs';
-import { addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, readProbes, removeProbe } from './store.mjs';
+import { addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, readProbes, removeProbe, writeJson } from './store.mjs';
 import { archive } from './socket.mjs';
 import { formatForApp } from './format.mjs';
 import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsWithArchivedMeta, tailFacts } from './rows.mjs';
@@ -516,12 +516,13 @@ export async function deliver(d, id, message, mode) {
   if (error) return { ok: false, frame: null, delivery_state: 'not_sent', error };
   let interim = false;
   const sent = await ask(d, { type: 'send_message', session_id: id, prompt: message, delivery_mode: mode }, (reply, requestId) => {
+    if (reply.session_id && reply.session_id !== id) return 'ignore';
     if (/^session_message_(sent|queued)$/.test(String(reply.type)) && reply.request_id === requestId) return 'ok';
     if (reply.type === 'session_dispatch_state' && reply.request_id === requestId) {
       interim ||= reply.dispatch_may_have_started === true;
       return 'wait';
     }
-    return reply.request_id === requestId || (!reply.request_id && reply.session_id === id && /^session_(message_delivery_unknown|resume_failed)$/.test(String(reply.type))) ? 'fail' : 'ignore';
+    return reply.request_id === requestId ? 'fail' : 'ignore';
   }, d.sendWaitMs ?? SEND_WAIT_MS);
   if (!sent.ok && [sent.error, sent.frame?.code, sent.frame?.reason, sent.frame?.error?.code].includes('history_preserved')) {
     const detail = sent.error === 'history_preserved' ? '' : `: ${sent.error}`;
@@ -561,15 +562,27 @@ const historyIdentity = (stat) => stat ? `${stat.dev}:${stat.ino}` : null;
 // Feeds a session's history to find the answer to `prompt`: the closing words of the run that took it, which is a turn that called no
 // further tools, or its task_complete summary. The app gives a run one interactionId, on the prompt too, also when the prompt joined a
 // run under way; so an earlier run's answer never counts, and neither does a progress note.
-function answerReader(prompt) {
-  let run, turn = null;
+function answerReader(prompt, result) {
+  let run, turn = null, answer = null, correlated = false, ambiguous = false;
   return (events) => {
     for (const { type, timestamp, agentId, data } of events) {
       if (agentId !== undefined || !isRecord(data)) continue;
-      if (run === undefined) {
-        if (type === 'user.message' && str(data.content)?.trim() === prompt.trim()) run = data.interactionId ?? null;
+      if (type === 'user.message' && !correlated && str(data.content)?.trim() === prompt.trim()) {
+        const request = data.requestId ?? data.request_id;
+        const message = data.messageId ?? data.message_id;
+        if (request && request !== result.request_id) continue;
+        if (message && result.message_id && message !== result.message_id) continue;
+        correlated = Boolean(request || (message && result.message_id));
+        if (run !== undefined && !correlated) {
+          if (!run || run !== data.interactionId) ambiguous = true;
+          continue;
+        }
+        run = data.interactionId ?? null;
+        turn = answer = null;
         continue;
       }
+      if (run === undefined || answer) continue;
+      if (run !== null && data.interactionId && data.interactionId !== run) continue;
       const ours = run === null || data.interactionId === run;
       if (type === 'assistant.turn_start') turn = null;
       if (type === 'assistant.message' && ours) {
@@ -580,16 +593,16 @@ function answerReader(prompt) {
       if (type === 'session.task_complete' && turn) turn.summary = str(data.summary) ?? '';
       if (type === 'assistant.turn_end' && turn) {
         const text = turn.text.trim() ? turn.text : turn.summary;
-        if (!turn.tools && text.trim()) return { at: timestamp, role: 'assistant', text };
+        if (!turn.tools && text.trim()) answer = { at: timestamp, role: 'assistant', text };
         turn = null;
       }
     }
-    return null;
+    return { answer, ambiguous: ambiguous && !correlated };
   };
 }
 
-async function waitForReply(d, row, result, cursor, since, timeoutMs, prompt) {
-  const answerIn = answerReader(prompt);
+async function waitForReply(d, row, result, cursor, since, timeoutMs, prompt, remember) {
+  const answerIn = answerReader(prompt, result);
   const file = d.historyPath(row.id);
   const deadline = since + timeoutMs;
   let offset = cursor.offset, identity = cursor.identity, snapshotEnd = null;
@@ -601,7 +614,11 @@ async function waitForReply(d, row, result, cursor, since, timeoutMs, prompt) {
     try {
       const before = fs.statSync(file, { throwIfNoEntry: false });
       if ((identity && historyIdentity(before) !== identity) || (before && before.size < offset)) return fail('unavailable', 'the target history was replaced or truncated while waiting');
-      identity ??= historyIdentity(before);
+      if (!identity && before) {
+        identity = historyIdentity(before);
+        cursor.identity = identity;
+        remember?.();
+      }
       if (d.now() >= deadline) {
         snapshotEnd ??= before?.size ?? offset;
         if (snapshotEnd - offset > MESSAGE_WINDOWS.at(-1)) return fail('unavailable', 'the unread reply backlog exceeds the 64 MiB search limit');
@@ -612,7 +629,10 @@ async function waitForReply(d, row, result, cursor, since, timeoutMs, prompt) {
       if (before && (historyIdentity(after) !== identity || after.size < next.offset)) return fail('unavailable', 'the target history was replaced or truncated while reading');
       if (skipped) return fail('unavailable', 'the target history skipped an oversized event while waiting');
       offset = next.offset;
-      const reply = answerIn(parseLines(next.lines));
+      const { answer: reply, ambiguous } = answerIn(parseLines(next.lines));
+      // A later event in the same snapshot may identify this request more precisely than matching text.
+      if (next.lines.length && offset < (snapshotEnd ?? before.size)) continue;
+      if (ambiguous) return fail('unavailable', 'identical prompts have no matching request or message ID');
       if (reply && Date.parse(reply.at) <= deadline) return { ...result, reply_state: 'replied', reply };
       if (snapshotEnd !== null) {
         if (offset >= snapshotEnd || !next.lines.length) return fail('timed_out', `no assistant reply within ${timeoutMs / 1000} s`);
@@ -625,6 +645,44 @@ async function waitForReply(d, row, result, cursor, since, timeoutMs, prompt) {
   }
 }
 
+const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+// Reserve one local receipt before the socket can see the request. A crash leaves an unknown outcome, never permission to resend.
+function sendReceipt(d, args, mode) {
+  if (args.idempotency_key === undefined) return null;
+  if (typeof args.idempotency_key !== 'string' || !args.idempotency_key.trim()) {
+    throw new ShepherdError({ code: 'bad-idempotency-key', problem: 'the idempotency key is empty or not text', fix: 'pass --idempotency-key <key> or omit it for a new send' });
+  }
+  const file = path.join(d.state, 'send-receipts', `${digest(args.idempotency_key)}.json`);
+  const fingerprint = digest([d.copilotHome, args.session_id, args.message, mode, args.as_user === true]);
+  const failure = (delivery_state, error) => ({ result: { ok: false, status: 'failed', session_id: args.session_id, delivery_state, error } });
+  const read = () => {
+    let saved;
+    try {
+      saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!saved?.fingerprint || !saved.result?.request_id || !saved.result.session_id) throw new Error('incomplete receipt');
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      return failure('unknown', `delivery is unknown: could not read ${file}. Run shepherd messages ${args.session_id} before retrying with the same key`);
+    }
+    if (saved.fingerprint !== fingerprint) return failure('not_sent', 'not sent: this key belongs to a different request. Repeat the original inputs or use a new key for a new send');
+    return { ...saved, result: { ...saved.result, reused: true } };
+  };
+  const reserve = (result) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    // Publish a complete reservation without replacing a concurrent sender's receipt.
+    const staged = `${file}.${randomUUID()}`;
+    try {
+      fs.writeFileSync(staged, JSON.stringify({ fingerprint, result }), { flag: 'wx', mode: 0o600 });
+      fs.linkSync(staged, file);
+    } finally {
+      fs.rmSync(staged, { force: true });
+    }
+  };
+  const save = (result, cursor) => writeJson(file, { fingerprint, result, cursor }, { strict: true });
+  return { read, reserve, save, cancel: () => fs.unlinkSync(file) };
+}
+
 export async function send(d, args) {
   const message = typeof args.message === 'string' ? args.message : '';
   if (!message.trim()) throw new ShepherdError({ code: 'no-message', problem: 'the message is empty', fix: 'pass --message <text>' });
@@ -633,6 +691,18 @@ export async function send(d, args) {
   if ((args.timeout_ms !== undefined && !wait) || (wait && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647))) {
     throw new ShepherdError({ code: 'bad-wait', problem: '--timeout needs --wait and a positive duration of at most 2147483647 ms', fix: 'shepherd send <id> --message <text> --wait --timeout 2m' });
   }
+  const mode = args.delivery_mode === 'enqueue' ? 'enqueue' : 'immediate';
+  const prompt = labelled(message, args.as_user === true);
+  const receipt = sendReceipt(d, args, mode);
+  const finish = ({ result, cursor }) => {
+    if (!wait) return { ...result, ...(result.ok ? { next: `shepherd messages ${result.session_id}` } : {}) };
+    const since = Date.parse(result.sent_at);
+    if (!result.ok) return { ...result, reply_state: d.now() >= since + timeoutMs ? 'timed_out' : 'unavailable' };
+    if (!cursor || !Number.isFinite(since)) return { ...result, ok: false, reply_state: 'unavailable', error: `the original send did not wait for a reply. Run shepherd messages ${result.session_id}; nothing was resent` };
+    return waitForReply(d, { id: result.session_id }, result, cursor, since, cursor.timeoutMs, prompt, () => receipt?.save(result, cursor));
+  };
+  const previous = receipt?.read();
+  if (previous) return finish(previous);
   let found;
   try { found = await resolved(d, args.session_id); }
   catch (error) {
@@ -652,33 +722,49 @@ export async function send(d, args) {
   if (wait) {
     try {
       const stat = fs.statSync(d.historyPath(row.id), { throwIfNoEntry: false });
-      cursor = { offset: stat?.size ?? 0, identity: historyIdentity(stat) };
+      cursor = { offset: stat?.size ?? 0, identity: historyIdentity(stat), timeoutMs };
     } catch (error) {
       return { ok: false, status: 'failed', delivery_state: 'not_sent', session_id: row.id, reply_state: 'unavailable', error: `not sent: could not open the target history (${error.code ?? error.message}); check read access before retrying` };
     }
   }
   const since = d.now();
-  let dispatched = false;
-  const sending = wait ? {
-    ...d, sendWaitMs: Math.min(d.sendWaitMs ?? SEND_WAIT_MS, timeoutMs),
+  const context = { ...via, ...busy, ...(wait ? { sent_at: new Date(since).toISOString() } : {}) };
+  let requestId;
+  const sending = {
+    ...d, sendWaitMs: wait ? Math.min(d.sendWaitMs ?? SEND_WAIT_MS, timeoutMs) : d.sendWaitMs,
     exchange(frames, options = {}) {
-      const remaining = since + timeoutMs - d.now();
-      if (remaining <= 0) throw new ShepherdError({ code: 'reply-timeout', problem: 'the reply deadline passed before dispatch', fix: `shepherd messages ${row.id}` });
-      dispatched ||= frames.some((frame) => frame.type === 'send_message');
-      return d.exchange(frames, { ...options, waitMs: Math.min(options.waitMs ?? REQUEST_WAIT_MS, remaining) });
+      let remaining = since + timeoutMs - d.now();
+      if (wait && remaining <= 0) throw new ShepherdError({ code: 'reply-timeout', problem: 'the reply deadline passed before dispatch', fix: `shepherd messages ${row.id}` });
+      const frame = frames.find((f) => f.type === 'send_message');
+      if (frame) {
+        receipt?.reserve({ ok: false, status: 'failed', delivery_state: 'unknown', session_id: row.id, request_id: frame.request_id, ...context, error: `delivery is unknown: no acknowledgement yet. Run shepherd messages ${row.id} or check again with the same key` });
+        if (wait && receipt) {
+          remaining = since + timeoutMs - d.now();
+          if (remaining <= 0) {
+            receipt.cancel();
+            throw new ShepherdError({ code: 'reply-timeout', problem: 'the reply deadline passed before dispatch', fix: `shepherd messages ${row.id}` });
+          }
+        }
+        requestId = frame.request_id;
+      }
+      return d.exchange(frames, wait ? { ...options, waitMs: Math.min(options.waitMs ?? REQUEST_WAIT_MS, remaining) } : options);
     },
-  } : d;
-  const prompt = labelled(message, args.as_user === true);
+  };
   let sent;
-  try { sent = await deliver(sending, row.id, prompt, args.delivery_mode === 'enqueue' ? 'enqueue' : 'immediate'); }
+  try { sent = await deliver(sending, row.id, prompt, mode); }
   catch (error) {
-    if (!wait) throw error;
-    sent = { ok: false, delivery_state: dispatched ? 'unknown' : 'not_sent', error: `${error.code ?? error.message}; run shepherd messages ${row.id} before retrying; no automatic resend was made` };
+    if (!requestId && error.code === 'EEXIST') {
+      const concurrent = receipt?.read();
+      if (concurrent) return finish(concurrent);
+    }
+    sent = { ok: false, delivery_state: requestId ? 'unknown' : 'not_sent', error: `${error.code ?? error.message}; run shepherd messages ${row.id} before retrying; no automatic resend was made` };
   }
-  const delivered = { ...deliveryResult(row, sent), ...via, ...busy, ...(wait ? { sent_at: new Date(since).toISOString() } : {}) };
-  if (!wait) return { ...delivered, ...(sent.ok ? { next: `shepherd messages ${row.id}` } : {}) };
-  if (!sent.ok) return { ...delivered, reply_state: d.now() >= since + timeoutMs ? 'timed_out' : 'unavailable' };
-  return waitForReply(d, row, delivered, cursor, since, timeoutMs, prompt);
+  const result = { ...deliveryResult(row, sent), ...context, ...(requestId ? { request_id: requestId } : {}) };
+  if (receipt && requestId) {
+    try { receipt.save(result, cursor); }
+    catch (error) { return { ...result, ok: false, error: `delivery is ${result.delivery_state}; could not save the receipt (${error.message}). Run shepherd messages ${row.id} before sending again` }; }
+  }
+  return finish({ result, cursor });
 }
 
 // The repository/project a create request names: its id, or its name, as the app lists it.

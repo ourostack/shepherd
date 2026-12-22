@@ -733,12 +733,14 @@ public struct SendInput: Codable, Sendable, Hashable {
     public var delivery: SendDeliveryValue?
     public var wait: Bool?
     public var timeout: String?
-    public init(id: String, message: String, delivery: SendDeliveryValue? = nil, wait: Bool? = nil, timeout: String? = nil) {
+    public var idempotencyKey: String?
+    public init(id: String, message: String, delivery: SendDeliveryValue? = nil, wait: Bool? = nil, timeout: String? = nil, idempotencyKey: String? = nil) {
         self.id = id
         self.message = message
         self.delivery = delivery
         self.wait = wait
         self.timeout = timeout
+        self.idempotencyKey = idempotencyKey
     }
 }
 
@@ -749,14 +751,14 @@ public struct SendOutput: Codable, Sendable, Hashable {
     }
 }
 
-/// Message a session: Send a message to a session, as a peer message.
+/// Message a session: Send a message directly to a session.
 @MainActor
 public enum SendAction {
     public static let id = "send"
     /// The app's handler; every door calls it, with the input alone.
     public static var perform: (@MainActor @Sendable (SendInput) async throws -> SendOutput)?
     /// The question the person is asked, the declaration's confirm: the same words as the confirm sheet and the card.
-    public static let confirmation: LocalizedStringResource = "Send a message to a session, as a peer message."
+    public static let confirmation: LocalizedStringResource = "Send a message directly to a session."
     /// How the intent asks the person before it acts. Unset, it asks `confirmation`. A test sets it: return to
     /// confirm, or throw to cancel, and the handler never runs. The app can also set it to ask in its own way.
     public static var confirm: (@MainActor @Sendable (SendInput) async throws -> Void)?
@@ -794,7 +796,7 @@ public enum SendAction {
 
 public struct SendIntent: AppIntent {
     public static let title: LocalizedStringResource = "Message a session"
-    public static let description = IntentDescription("Send a message to a session, as a peer message.")
+    public static let description = IntentDescription("Send a message directly to a session.")
 
     @Parameter(title: "Session", description: "The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.")
     public var id: String
@@ -802,10 +804,12 @@ public struct SendIntent: AppIntent {
     public var message: String
     @Parameter(title: "Delivery", description: "Now, or behind what the session is doing.")
     public var delivery: SendDeliveryValue?
-    @Parameter(title: "Wait for reply", description: "Wait for the first new top-level assistant reply; timeout exits 1 without resending.")
+    @Parameter(title: "Wait for reply", description: "Wait for the session's answer; timeout exits 1 without resending.")
     public var wait: Bool?
     @Parameter(title: "Reply timeout", description: "With wait, how long to wait, such as 90s or 5m. Defaults to 2m.")
     public var timeout: String?
+    @Parameter(title: "Idempotency key", description: "Reuse the key and inputs to check the original request without sending twice. Use a new key for a new send.")
+    public var idempotencyKey: String?
 
     public init() {}
 
@@ -816,10 +820,11 @@ public struct SendIntent: AppIntent {
         self.delivery = input.delivery
         self.wait = input.wait
         self.timeout = input.timeout
+        self.idempotencyKey = input.idempotencyKey
     }
 
     public var input: SendInput {
-        SendInput(id: id, message: message, delivery: delivery, wait: wait, timeout: timeout)
+        SendInput(id: id, message: message, delivery: delivery, wait: wait, timeout: timeout, idempotencyKey: idempotencyKey)
     }
 
     @MainActor
@@ -863,7 +868,7 @@ public struct SendButton<Label: View>: View {
             label
         }
         .accessibilityAction { Task { await press(.assistiveTechnology) } }
-        .accessibilityHint(Text(verbatim: "Send a message to a session, as a peer message."))
+        .accessibilityHint(Text(verbatim: "Send a message directly to a session."))
     }
 
     /// One press, from any origin, with this button's input. A failure goes to SendAction.failed.

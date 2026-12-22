@@ -262,9 +262,120 @@ test('deliver ignores another request\'s error and accepts only its own acknowle
   await withCopilot({}, async ({ d }) => {
     d.exchange = async ([frame], opts) => [
       { type: 'error', request_id: 'another-request', message: 'unrelated error' },
+      { type: 'session_message_delivery_unknown', session_id: IDLE, message_id: 'another-message' },
       { type: 'session_message_sent', request_id: frame.request_id, session_id: frame.session_id },
-    ].filter(opts.keep);
+    ].filter(opts.keep).slice(0, 1);
     assert.equal((await deliver(d, IDLE, 'hello', 'immediate')).ok, true);
+  });
+});
+
+test('a separate sender and a retried brief keep their own request, receipt and reply', async () => {
+  let file;
+  const reply = (m) => {
+    if (m.type !== 'send_message') return;
+    if (m.prompt.endsWith('The brief')) {
+      fs.appendFileSync(file, entry('user.message', { content: m.prompt, interactionId: 'other' })
+        + turn('other', 'Earlier answer') + entry('user.message', { content: m.prompt, interactionId: 'mine', requestId: m.request_id }) + turn('mine', 'My answer'));
+    }
+    return [
+      { type: 'session_message_sent', request_id: 'another-request', session_id: IDLE, message_id: 'wrong' },
+      { type: 'session_message_sent', request_id: m.request_id, session_id: IDLE, message_id: `message-${m.request_id}` },
+    ];
+  };
+  await withCopilot({ workspaces: sidebar(), reply }, async ({ d, app, home }) => {
+    file = writeHistory(home, IDLE, []);
+    const question = { session_id: IDLE, message: 'A question', idempotency_key: 'question' };
+    const down = { ...d, exchange: async () => [{ type: 'socket_error', message: 'unavailable' }] };
+    assert.equal((await send(down, question)).delivery_state, 'not_sent');
+    const watcher = await send(d, question);
+    assert.equal(watcher.delivery_state, 'accepted');
+    const brief = { ...question, message: 'The brief', idempotency_key: 'brief', delivery_mode: 'enqueue', wait: true, timeout_ms: 2000 };
+    const result = await send(d, brief);
+    assert.equal(result.reply?.text, 'My answer');
+    assert.notEqual(result.request_id, watcher.request_id);
+    assert.equal(result.message_id, `message-${result.request_id}`);
+    const again = await send({ ...d }, brief);
+    assert.equal(again.request_id, result.request_id);
+    assert.deepEqual(again.reply, result.reply);
+    assert.deepEqual(app.received.filter((m) => m.type === 'send_message').map((m) => m.prompt), [`${AGENT_LABEL}\nA question`, `${AGENT_LABEL}\nThe brief`]);
+  });
+});
+
+test('two identical prompts with no request or message IDs cannot prove which answer is ours', async () => {
+  let file;
+  await withCopilot({ workspaces: sidebar(), reply: (m) => {
+    if (m.type !== 'send_message') return;
+    for (const id of ['first', 'second']) fs.appendFileSync(file, entry('user.message', { content: m.prompt, interactionId: id }) + turn(id, id));
+  } }, async ({ d, home }) => {
+    file = writeHistory(home, IDLE, []);
+    const sent = await send(d, { session_id: IDLE, message: 'Again', wait: true, timeout_ms: 1000 });
+    assert.equal(sent.reply_state, 'unavailable');
+    assert.equal(sent.delivery_state, 'accepted');
+    assert.equal(sent.reply, undefined);
+  });
+});
+
+test('a failed local reservation leaves the key available for the first actual send', async (t) => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, app }) => {
+    const input = { session_id: IDLE, message: 'A question', idempotency_key: 'question' };
+    const write = fs.writeFileSync;
+    const fail = t.mock.method(fs, 'writeFileSync', (file, body, ...options) => {
+      if (typeof file === 'string' && path.dirname(file) === path.join(d.state, 'send-receipts')) {
+        write(file, '{', ...options);
+        throw new Error('disk full');
+      }
+      return write(file, body, ...options);
+    });
+    assert.equal((await send(d, input)).delivery_state, 'not_sent');
+    fail.mock.restore();
+    assert.equal((await send(d, input)).delivery_state, 'accepted');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('a keyed retry keeps the original wait deadline', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, app, home }) => {
+    const file = writeHistory(home, IDLE, []);
+    let now = Date.now();
+    d.now = () => now;
+    d.sleep = async (ms) => { now += ms; };
+    const input = { session_id: IDLE, message: 'Which one?', idempotency_key: 'which', wait: true };
+    const first = await send(d, { ...input, timeout_ms: 100 });
+    assert.equal(first.reply_state, 'timed_out');
+    now += 100;
+    fs.appendFileSync(file, entry('user.message', { content: app.received.at(-1).prompt, interactionId: 'late' }, now) + turn('late', 'Too late', { at: now }));
+    const second = await send(d, input);
+    assert.equal(second.reply_state, 'timed_out');
+    assert.equal(second.request_id, first.request_id);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('overlapping retries and lost acknowledgements never dispatch twice or claim success', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d }) => {
+    const input = { session_id: IDLE, message: 'A question', idempotency_key: 'question' };
+    const exchange = d.exchange;
+    const sent = [];
+    let overlapping;
+    d.exchange = async (frames, options) => {
+      if (frames[0].type !== 'send_message') return exchange(frames, options);
+      sent.push(frames[0]);
+      if (sent.length === 1) overlapping = await send({ ...d }, input);
+      throw new Error('lost acknowledgement');
+    };
+    const first = await send(d, input);
+    const later = await send({ ...d }, input);
+    for (const r of [first, overlapping, later]) {
+      assert.equal(r.delivery_state, 'unknown');
+      assert.equal(r.request_id, sent[0].request_id);
+      assert.match(r.error, /shepherd messages/);
+    }
+    for (const change of [{ message: 'Different' }, { session_id: WORKING }, { as_user: true }, { delivery_mode: 'enqueue' }]) {
+      const conflict = await send(d, { ...input, ...change });
+      assert.equal(conflict.delivery_state, 'not_sent');
+      assert.match(conflict.error, /new key/);
+    }
+    assert.equal(sent.length, 1);
   });
 });
 
@@ -431,7 +542,7 @@ test('send delivers immediately by default, queues when asked, and reports a ref
     assert.equal(ok.busy_at_send, true);
     assert.ok(ok.busy_for_ms >= 20_000);
     const { busy_since, busy_for_ms, busy_at_send, ...receipt } = ok;
-    assert.deepEqual(receipt, { ok: true, status: 'accepted', delivery_state: 'accepted', session_id: WORKING, name: 'Lane w-work', message_id: 'msg-1', next: `shepherd messages ${WORKING}` });
+    assert.deepEqual(receipt, { ok: true, status: 'accepted', delivery_state: 'accepted', session_id: WORKING, name: 'Lane w-work', request_id: app.received.at(-1).request_id, message_id: 'msg-1', next: `shepherd messages ${WORKING}` });
     assert.equal(app.received.at(-1).delivery_mode, 'immediate');
     const queued = await send(d, { session_id: WORKING, message: 'after', delivery_mode: 'enqueue', as_user: true });
     assert.equal(queued.ok, true);

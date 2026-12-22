@@ -187,7 +187,7 @@
     {
       "name": "send",
       "title": "Message a session",
-      "description": "Send a message to a session, optionally waiting for its next assistant reply. Timeout never resends. A person says yes first.",
+      "description": "Send a message to a session, optionally waiting for its answer. Timeout never resends. A person says yes first.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -209,11 +209,15 @@
           },
           "wait": {
             "type": "boolean",
-            "description": "Wait for the first new top-level assistant reply; timeout exits 1 without resending."
+            "description": "Wait for the session's answer; timeout exits 1 without resending."
           },
           "timeout": {
             "type": "string",
             "description": "With wait, how long to wait, such as 90s or 5m. Defaults to 2m."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "description": "Reuse the key and inputs to check the original request without sending twice. Use a new key for a new send."
           }
         },
         "required": [
@@ -228,7 +232,7 @@
         "openWorldHint": true
       },
       "_meta": {
-        "ouro.bot/confirm": "Send a message to a session, as a peer message."
+        "ouro.bot/confirm": "Send a message directly to a session."
       },
       "outputSchema": {
         "type": "object",
