@@ -203,6 +203,56 @@ test('shepherd create --json makes a project session on the project and prints i
   });
 });
 
+test('shepherd create --project owner/repo asks before cloning, then starts work in the confirmed repository and reuses it', async () => {
+  const repository = { id: 'orchard-root', name: 'orchard', githubOwner: 'Example', githubRepo: 'Orchard', mainRepoPath: '/work/orchard', containerKind: 'repository' };
+  const repositories = [
+    { ...repository, id: 'other-host', githubHost: 'git.example.org' },
+    { ...repository, id: 'package', workingDirectory: 'lib' },
+    { ...repository, id: 'other-owner', githubOwner: 'another', name: 'example/orchard' },
+  ];
+  await withApp(async ({ appHome, home, app }) => {
+    const args = ['create', '--project', 'example/orchard', '--json', '--copilot-home', appHome];
+    const missing = await cli(args, { home });
+    assert.equal(missing.status, 1);
+    assert.match(json(missing).error, /clone.*--add/i);
+    assert.ok(app.received.every((m) => m.type === 'list_repositories'));
+    app.received.length = 0;
+    assert.equal((await cli([...args, '--add'], { home, why: false })).status, 2);
+    const blank = await cli([...args, '--add', '--why', '   '], { home, why: false });
+    assert.equal(blank.status, 2);
+    assert.match(blank.stderr, /--why/);
+    const plan = await cli([...args, '--add', '--dry-run'], { home });
+    assert.equal(plan.status, 0, plan.stderr);
+    assert.match(plan.stdout, /clone/i);
+    assert.deepEqual(app.received, []);
+
+    const made = await cli([...args, '--add', '--prompt', 'Inspect the fruit', '--as-user'], { home });
+    assert.equal(made.status, 0, made.stderr);
+    const result = json(made);
+    assert.equal(result.session_id, WORKSPACE_SESSION);
+    assert.equal(result.repository_id, 'orchard-root');
+    assert.equal(result.registration, 'registered');
+    assert.equal(result.delivery_state, 'accepted');
+    const again = await cli(args, { home });
+    assert.equal(again.status, 0, again.stderr);
+    assert.equal(json(again).registration, 'reused');
+    const clones = app.received.filter((m) => m.type === 'create_repository_from_clone');
+    assert.equal(clones.length, 1);
+    assert.deepEqual(clones[0], { type: 'create_repository_from_clone', github_owner: 'example', github_repo: 'orchard', url: 'https://github.com/example/orchard.git', open_session: false, request_id: clones[0].request_id });
+    assert.deepEqual(app.received.filter((m) => m.type === 'create_worktree_workspace').map((m) => m.repository_id), ['orchard-root', 'orchard-root']);
+    assert.equal(app.received.find((m) => m.type === 'send_message').session_id, WORKSPACE_SESSION);
+  }, { reply(m) {
+    if (m.type === 'list_repositories') return [{ type: 'repository_list', repositories: m.prefer_hydrated ? repositories : [], hydration_complete: !!m.prefer_hydrated, request_id: m.request_id }];
+    if (m.type !== 'create_repository_from_clone') return null;
+    repositories.push(repository);
+    return [
+      { type: 'repository_created', request_id: 'another-request', repository: repositories[0] },
+      { type: 'repository_create_progress', request_id: m.request_id, percent: 50 },
+      { type: 'repository_created', request_id: m.request_id, repository, open_session: false },
+    ];
+  } });
+});
+
 test('shepherd create --session-kind chat --json makes a chat', async () => {
   await withApp(async ({ appHome, home }) => {
     const c = json(await cli(['create', '--session-kind', 'chat', '--name', 'Notes', '--json', '--copilot-home', appHome], { home }));

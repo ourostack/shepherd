@@ -14,9 +14,10 @@ export function copilotReplies({ workspaces = [], chats = [], projects = [], ref
       case 'list_projects': return [{ type: 'projects_list', projects: [] }];
       case 'create_session': return [{ type: 'session_created', request_id: r, session_id: m.workspace_id ? WORKSPACE_SESSION : CHAT_SESSION, workspace_id: m.workspace_id ?? null }];
       case 'create_worktree_workspace':
+      case 'create_folder_workspace':
       case 'create_branch_workspace':
         if (!m.repository_id) return [{ type: 'error', request_id: r, message: 'Invalid message format: missing field `repository_id`' }];
-        return [{ type: 'workspace_created', request_id: r, workspace: { id: 'w-new', displayPath: '/work/new-lane' } }];
+        return [{ type: 'workspace_created', request_id: r, workspace: { id: 'w-new', repositoryId: m.repository_id, displayPath: '/work/new-lane' } }];
       case 'rename_session': return [{ type: 'session_title_updated', session_id: m.session_id, title: m.title }];
       case 'set_session_mode': return [{ type: 'session_mode_result', session_id: m.session_id }];
       case 'send_message':

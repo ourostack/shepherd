@@ -100,7 +100,7 @@ Each verb below takes its arguments as flags, or as one JSON object on stdin wit
 | `session <id>` | | one session, as in `sessions` |
 | `messages <id>` | `[--count n]` (default 6) | `{ session_id, name, state, messages: [{ at, role, text }], selection, coverage, … }`, oldest first; reserves half the count for recent assistant replies |
 | `send <id>` | `--message <text> [--delivery immediate\|enqueue] [--idempotency-key <key>] [--as-user] [--wait] [--timeout 2m]` | `{ ok, status: accepted\|queued\|failed, delivery_state: accepted\|not_sent\|unknown, session_id, request_id?, message_id?, reused?, busy_at_send, busy_since?, busy_for_ms?, sent_at?, reply_state?, reply?, next?, error? }` |
-| `create` | `[--project <id\|name> \| --session-kind chat] [--name] [--workspace-type worktree\|branch] [--branch] [--prompt] [--mode] [--model] [--agent] [--reasoning-effort] [--context-tier] [--permission-mode] [--as-user]` | `{ ok, created, session_id, app_url, kind, workspace_id?, delivery_state?, error? }` |
+| `create` | `[--project <id\|name\|path\|owner/repo> [--add] \| --session-kind chat] [--name] [--workspace-type worktree\|branch] [--branch] [--prompt] [--mode] [--model] [--agent] [--reasoning-effort] [--context-tier] [--permission-mode] [--as-user]` | `{ ok, created, session_id, app_url, kind, repository?, repository_id?, registration?, workspace_id?, delivery_state?, error? }` |
 | `answer <id>` | `--answer <text>` | `{ ok, session_id, error? }`; only a question the watch heard |
 | `plan <id>` | `--approved true\|false [--action] [--feedback]` | `{ ok, approved, session_id, feedback_sent?, error? }`; only a plan the watch heard |
 | `archive <id>` | `[--keep-worktree]` | `{ ok, session_id, error? }`; archives the named idle session. If the worktree cannot be safely deleted, keep it with `--keep-worktree`. |
@@ -108,6 +108,10 @@ Each verb below takes its arguments as flags, or as one JSON object on stdin wit
 | `workflows` | | `{ ok, workflows, error? }` |
 | `run-workflow <id>` | | `{ ok, run?, error? }` |
 | `open <id>` | | `{ ok, session_id, app_url, error? }` |
+
+To start in a checkout, use `shepherd create --project ./orchard --why "<who asked>"`. Use an absolute path or start a relative path with `./` or `../`: `example/orchard` means the repository on GitHub.com. Shepherd reuses a matching registration. If it is missing, get permission before adding `--add` to register the existing directory or clone the GitHub repository. A plain folder opens in place. The app handles trust separately. This does not create a persistent Project.
+
+For paths and `owner/repo`, the result names the repository and its ID and reports `registration: "registered"` or `"reused"` even if the workspace fails. If more than one checkout matches, pass its path or ID. Shepherd records an unconfirmed request in `pending-registrations` under its state directory so another caller cannot start a second clone. Check whether the app finished, complete the registration there if needed, then run `create` without `--add`.
 
 `create` reads defaults (`model`, `reasoning_effort`, `context_tier`, optional `blocked_models`) from `~/.config/shepherd/create.json` (`SHEPHERD_CREATE_CONFIG` overrides the path), falling back to `<copilotHome>/settings.json` (`model`, `effortLevel`, `contextTier`). When a preferred model is configured, explicit `claude-sonnet-*`, `auto` and any `blocked_models` pattern (unless matched by the preferred model itself) are rewritten to the preferred model and its configured effort and context tier. Default effort and context tier never leak onto another caller-specified `--model`.
 
