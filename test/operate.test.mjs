@@ -479,6 +479,115 @@ test('a legacy short generated branch cannot by itself authorize recovery or a r
   });
 });
 
+for (const step of ['create_worktree_workspace', 'create_session']) {
+  test(`pre-write socket failure at ${step} leaves one dispatch for overlapping keyed retries`, async () => {
+    const workspaces = [];
+    let port;
+    await withCopilot({ projects: [{ id: 'p1' }], workspaces, reply(m) {
+      if (m.type === 'create_worktree_workspace') workspaces.push({ id: 'w-new', projectId: 'p1', displayPath: '/work/new-lane', session: null });
+      if (m.type === 'create_session') workspaces[0].session = { sessionId: WORKSPACE_SESSION };
+      if (port && m.type === (step === 'create_session' ? 'create_worktree_workspace' : 'list_repositories')) {
+        fs.renameSync(port, `${port}.offline`);
+        port = null;
+      }
+    } }, async ({ d, app, home }) => {
+      const file = path.join(home, 'run', 'ws.port');
+      port = file;
+      const args = { project_id: 'p1', idempotency_key: 'pre-write', kickoff: { prompt: 'Go' } };
+      const offline = await create(d, args);
+      assert.equal(offline.ok, false);
+      assert.match(offline.error, /not sent/i);
+      if (step === 'create_session') assert.equal(offline.workspace_id, 'w-new');
+      else assert.equal(offline.created, false);
+      assert.equal(app.received.some((m) => m.type === step), false);
+      fs.renameSync(`${file}.offline`, file);
+      const attempts = await Promise.all([create(d, args), create(d, args)]);
+      assert.ok(attempts.some((r) => r.delivery_state === 'accepted'), JSON.stringify(attempts));
+      assert.equal((await create(d, args)).session_id, WORKSPACE_SESSION);
+      assert.deepEqual(app.received.filter((m) => m.type.startsWith('create_') || m.type === 'send_message').map((m) => m.type),
+        ['create_worktree_workspace', 'create_session', 'send_message']);
+      assert.equal(app.received.find((m) => m.type === 'create_worktree_workspace').branch_name, offline.branch_name);
+    });
+  });
+}
+
+test('a legacy request and open without separate plan or workspace records must never be dispatched again', async () => {
+  const workspaces = [];
+  await withCopilot({ projects: [{ id: 'p1' }], workspaces, reply(m) {
+    if (m.type === 'create_session') return [{ type: 'socket_error' }];
+  } }, async ({ d, app, state }) => {
+    const args = { project_id: 'p1', branch_name: 'explicit', idempotency_key: 'old-open', kickoff: { prompt: 'Go' } };
+    const first = await create(d, args);
+    const dir = path.join(state, 'create-receipts');
+    const key = fs.readdirSync(dir)[0];
+    const legacy = { ...d, state: path.join(state, 'legacy') };
+    const files = path.join(legacy.state, 'create-receipts', key);
+    fs.mkdirSync(files, { recursive: true });
+    for (const name of ['request.json', 'open.json']) fs.copyFileSync(path.join(dir, key, name), path.join(files, name));
+    workspaces.push({ id: first.workspace_id, displayPath: '/work/late', session: null });
+    const waiting = await create(legacy, args);
+    assert.equal(waiting.created, 'unknown');
+    assert.equal(waiting.request_id, first.request_id);
+    workspaces[0].session = { sessionId: WORKSPACE_SESSION };
+    assert.equal((await create(legacy, args)).delivery_state, 'accepted');
+    assert.deepEqual(app.received.filter((m) => m.type.startsWith('create_') || m.type === 'send_message').map((m) => m.type),
+      ['create_worktree_workspace', 'create_session', 'send_message']);
+  });
+});
+
+test('verified late workspace accepts an equivalent projectId, never a contradictory or missing repository', async () => {
+  const projects = [{ id: 'p1', githubOwner: 'example', githubRepo: 'orchard', mainRepoPath: '/work/orchard' }];
+  const workspaces = [];
+  await withCopilot({ projects, workspaces, reply(m) {
+    if (m.type === 'create_session') return [{ type: 'socket_error' }];
+  } }, async ({ d, app }) => {
+    const args = { project_id: 'example/orchard', idempotency_key: 'verified', kickoff: { prompt: 'Go' } };
+    const first = await create(d, args);
+    for (const fields of [{}, { projectId: 'other' }, { repositoryId: 'other', projectId: 'p1' }, { repositoryId: 'p1', projectId: 'other' }]) {
+      workspaces[0] = lane(first.workspace_id, WORKSPACE_SESSION, fields);
+      assert.equal((await create(d, args)).created, 'unknown');
+    }
+    assert.equal(app.received.some((m) => m.type === 'send_message'), false);
+    workspaces[0] = lane(first.workspace_id, WORKSPACE_SESSION, { projectId: 'p1' });
+    const result = await create(d, args);
+    assert.equal(result.delivery_state, 'accepted', result.error);
+    assert.equal(result.repository_id, 'p1');
+    assert.equal(app.received.filter((m) => m.type === 'create_session').length, 1);
+  });
+});
+
+test('a verified workspace ID survives delayed path and session hydration for explicit branches and folders', async () => {
+  for (const folder of [false, true]) {
+    const projects = [], workspaces = [];
+    await withCopilot({ projects, workspaces, reply(m) {
+      if (m.type === 'create_folder_workspace' || m.type === 'create_branch_workspace') {
+        return [{ type: 'workspace_created', request_id: m.request_id, workspace: { id: 'pending', repositoryId: 'p1' } }];
+      }
+    } }, async ({ d, root, app }) => {
+      projects.push({ id: 'p1', mainRepoPath: root, containerKind: folder ? 'folder' : 'repository' });
+      const args = { project_id: root, name: 'Review', ...(folder ? { idempotency_key: 'folder' } : { workspace_type: 'branch', branch_name: 'main' }), kickoff: { prompt: 'Go' } };
+      const first = await create(d, args);
+      assert.equal(first.created, 'unknown');
+      assert.equal(first.workspace_id, 'pending');
+      args.idempotency_key ??= first.idempotency_key;
+      assert.ok(args.idempotency_key);
+      workspaces.push(lane('different', IDLE, { branch: 'main', name: 'Review', projectId: 'p1' }), { id: 'pending', projectId: 'p1', displayPath: root });
+      assert.equal((await create(d, args)).created, 'unknown', 'no authoritative session state yet');
+      workspaces[1].session = null;
+      workspaces[1].displayPath = path.dirname(root);
+      assert.equal((await create(d, args)).created, 'unknown', 'cannot substitute another checkout');
+      assert.equal(app.received.some((m) => m.type === 'create_session'), false);
+      workspaces[1].displayPath = root;
+      const result = await create(d, args);
+      assert.equal(result.delivery_state, 'accepted', result.error);
+      assert.equal(result.workspace_id, 'pending');
+      assert.deepEqual(app.received.filter((m) => m.type.startsWith('create_')).map((m) => m.type), [folder ? 'create_folder_workspace' : 'create_branch_workspace', 'create_session']);
+      assert.equal(app.received.find((m) => m.type === 'create_session').cwd, root);
+      assert.deepEqual(app.received.filter((m) => m.type === 'send_message').map((m) => m.session_id), [WORKSPACE_SESSION]);
+    });
+  }
+});
+
 test('an unkeyed timeout gives a recovery key for a unique generated worktree, never a caller-supplied branch', async () => {
   const workspaces = [];
   await withCopilot({ projects: [{ id: 'proj-1' }], workspaces, reply(m) {

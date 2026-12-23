@@ -1086,16 +1086,32 @@ function createReceipt(d, args, key) {
   return { read, claim, kickoffStage, previous };
 }
 
-async function askCreate(d, frame, success, waitMs) {
+// The native transport can reserve only once the socket opens. An injected
+// transport without that hook might write as soon as it receives the frames.
+function guardedExchange(d, frames, options, reserve) {
+  if (d.exchange.supportsBeforeSend) return d.exchange(frames, { ...options, beforeSend: reserve });
+  return reserve() ? d.exchange(frames, options) : [];
+}
+
+async function askCreate(d, frame, success, waitMs, claim) {
+  let dispatched = false, concurrent;
+  const sending = { exchange: (frames, options) => guardedExchange(d, frames, options, () => {
+    concurrent = claim();
+    dispatched = !concurrent;
+    return dispatched;
+  }) };
+  let result;
   try {
-    return await ask(d, frame, (reply, requestId) => {
+    result = await ask(sending, frame, (reply, requestId) => {
       if (reply.request_id !== requestId) return 'ignore';
       if (reply.type === success) return 'ok';
       return /^(workspace|session)_creation_failed$/.test(reply.type) ? 'fail' : 'wait';
     }, waitMs);
   } catch (error) {
-    return { ok: false, error: error.message };
+    if (error.code === 'create-receipt' || error.code === 'create-key-conflict') throw error;
+    result = { ok: false, error: error.message };
   }
+  return { ...result, dispatched, concurrent };
 }
 
 // Old receipts used just eight hex digits. They still identify an acknowledged
@@ -1141,8 +1157,9 @@ async function lateWorkspace(d, request, workspaceId) {
   return { workspace, evidence, others };
 }
 
-function matchesCreate(workspace, request) {
-  if (request.verify && workspace.repositoryId !== request.project_id) return false;
+function matchesCreate(workspace, request, recovered) {
+  const repositoryId = workspace.repositoryId ?? (recovered ? workspace.projectId : null);
+  if (request.verify && repositoryId !== request.project_id) return false;
   for (const item of [workspace, workspace.session]) {
     if (!item) continue;
     if (item.archivedAt || item.archived || item.isArchived) return false;
@@ -1172,9 +1189,15 @@ export async function create(d, args) {
   if (receipt?.previous) return { ...receipt.previous, reused: true };
   let session = receipt?.read('session');
   let open = receipt?.read('open');
-  let request = receipt?.read('request');
+  let knownWorkspace = receipt?.read('workspace')?.workspace_id ?? open?.workspace_id;
+  // Existing request/open receipts predate the socket hook. They too mean
+  // possibly dispatched; only a plan with no request permits a first write.
+  const dispatched = receipt?.read('request');
+  let request = dispatched ?? receipt?.read('plan');
   const reused = Boolean(request);
-  if (!request && (session || open)) throw new ShepherdError({ code: 'create-receipt', problem: 'the original create request is missing', fix: 'check shepherd sessions; do not create another session' });
+  if ((!dispatched && (session || open || knownWorkspace)) || (open && open.workspace_id !== knownWorkspace)) {
+    throw new ShepherdError({ code: 'create-receipt', problem: 'the original create request is missing or inconsistent', fix: 'check shepherd sessions; do not create another session' });
+  }
   let target;
   if (!request) {
     const options = createOptions(d, args, kickoff);
@@ -1189,10 +1212,10 @@ export async function create(d, args) {
       registration: target?.receipt,
       branch_name: generated ? `shepherd-${randomUUID()}` : str(args.branch_name),
     });
-    if (receipt?.claim('request', request)) return create(d, args);
+    if (receipt?.claim('plan', request)) return create(d, args);
   }
   const unknown = (reason) => {
-    const canFind = open || recoverableBranch(request);
+    const canFind = knownWorkspace || recoverableBranch(request);
     let key, warning;
     if (!receipt && canFind) {
       try {
@@ -1200,6 +1223,7 @@ export async function create(d, args) {
         const late = createReceipt(d, args, key);
         late.claim('request', request);
         if (open) late.claim('open', open);
+        if (knownWorkspace) late.claim('workspace', { workspace_id: knownWorkspace });
       } catch (error) {
         if (error.code !== 'create-receipt') throw error;
         key = undefined;
@@ -1211,7 +1235,7 @@ export async function create(d, args) {
       : 'Check shepherd sessions before taking any further action';
     return compact({
       ok: false, created: 'unknown', ...request.registration, request_id: open?.request_id ?? request.request_id, branch_name: request.branch_name,
-      workspace_id: open?.workspace_id, idempotency_key: key, reused: reused || undefined,
+      workspace_id: knownWorkspace, idempotency_key: key, reused: reused || undefined,
       error: `${reason}; creation is unknown. ${next}; do not create another session`,
     });
   };
@@ -1225,6 +1249,14 @@ export async function create(d, args) {
     return reused ? { ...result, reused: true } : result;
   };
   const failed = (reply, requestId) => {
+    if (reply.concurrent) return create(d, args);
+    if (!reply.dispatched) {
+      if (knownWorkspace) return unknown(`Session request not sent (${reply.error})`);
+      if (receipt?.read('request')) return create(d, args);
+      const retry = receipt ? 'repeat shepherd create with the same inputs and the same --idempotency-key' : 'retry shepherd create';
+      return compact({ ok: false, created: false, ...request.registration, branch_name: request.branch_name, request_id: requestId,
+        error: `Creation request not sent (${reply.error}). After fixing the error, ${retry}` });
+    }
     if (reply.frame?.request_id === requestId && /^(error|session_creation_failed|workspace_creation_failed)$/.test(reply.frame.type)) {
       return finish({ ok: false, created: false, ...request.registration, error: reply.error });
     }
@@ -1233,25 +1265,29 @@ export async function create(d, args) {
   const { model, agent, reasoning_effort, context_tier } = request.options;
   const permissionMode = str(kickoff.permission_mode) ?? 'allow-all';
   let workspace, recovered;
-  if (reused && !chat) {
-    recovered = await lateWorkspace(d, request, open?.workspace_id);
+  if (dispatched && !chat) {
+    recovered = await lateWorkspace(d, request, knownWorkspace);
     workspace = recovered?.workspace;
-    if (session && (!workspace || !matchesCreate(workspace, request) || workspace.id !== session.workspace_id || recovered.evidence.id !== session.session_id)) {
+    if (session && (!workspace || !matchesCreate(workspace, request, true) || workspace.id !== session.workspace_id || recovered.evidence.id !== session.session_id)) {
       const blocked = { ok: false, created: true, ...request.registration, ...session, error: 'The app did not confirm which workspace owns this session. Check shepherd sessions before retrying with the same --idempotency-key; do not create another session' };
       return kickoff.prompt ? finish({ ...blocked, delivery_state: 'not_sent' }) : { ...blocked, reused: true };
     }
     if (!workspace) return unknown('the app did not confirm a unique workspace and session owner');
-  } else if (reused && !session) {
+  } else if (dispatched && !session) {
     return unknown('the app did not confirm the chat id');
   } else if (!session && !chat) {
     const { folder, worktree } = request;
+    if (!target) target = await projectTarget(d, project, false);
+    if (target.id !== request.project_id || (target.repo.containerKind === 'folder') !== folder || (!worktree && target.repo.workingDirectory && !request.verify)) {
+      return { ok: false, created: false, error: 'The repository no longer matches the planned create. Check shepherd sessions before retrying with the same --idempotency-key' };
+    }
     const made = await askCreate(d, {
       request_id: request.request_id,
       type: folder ? 'create_folder_workspace' : worktree ? 'create_worktree_workspace' : 'create_branch_workspace', [target.key]: target.id,
       ...(worktree ? { branch_name: request.branch_name, checkout_existing_branch: false } : (request.branch_name ? { branch: request.branch_name } : {})),
       ...(name ? { name } : {}), kickoff_permission_mode: permissionMode,
       ...compact({ kickoff_model: model, kickoff_agent: agent, kickoff_reasoning_effort: reasoning_effort, kickoff_context_tier: context_tier }),
-    }, 'workspace_created', CREATE_WAIT_MS);
+    }, 'workspace_created', CREATE_WAIT_MS, () => receipt?.claim('request', request));
     if (!made.ok) return failed(made, request.request_id);
     workspace = made.frame.workspace;
   }
@@ -1260,7 +1296,12 @@ export async function create(d, args) {
     if (!chat) {
       const workspaceId = str(workspace?.id);
       if (!workspaceId) return unknown('the app did not name the workspace');
-      if (!matchesCreate(workspace, request)) return unknown('the workspace did not confirm an active session or checkout in the requested local repository');
+      if (!matchesCreate(workspace, request, Boolean(recovered))) return unknown('the workspace did not confirm an active session or checkout in the requested local repository');
+      if (!knownWorkspace) {
+        const saved = receipt?.claim('workspace', { workspace_id: workspaceId });
+        if (saved && saved.workspace_id !== workspaceId) return unknown('the app identified two different workspaces');
+        knownWorkspace = workspaceId;
+      }
       const inPlace = request.verify && !request.worktree;
       if (inPlace && !target) target = await projectTarget(d, project, false);
       cwd = inPlace ? inPlaceDirectory(target, workspace.displayPath) : str(workspace.displayPath);
@@ -1268,27 +1309,28 @@ export async function create(d, args) {
       const evidence = recovered?.evidence ?? sessionEvidence(workspace);
       if (evidence.conflict) return unknown('the workspace reports conflicting session ids');
       id = evidence.id;
-      if (!id && (open || !emptyWorkspace(workspace, reused))) return unknown('the workspace has no confirmed session yet');
-      if (!open) {
-        if (!id && !cwd) return unknown('the workspace has no checkout path yet');
-        open = { workspace_id: workspaceId, request_id: randomUUID() };
-        if (receipt?.claim('open', open)) return create(d, args);
-      }
+      if (!id && (open || !emptyWorkspace(workspace, Boolean(recovered)))) return unknown('the workspace has no confirmed session yet');
+      if (!id && !cwd) return unknown('the workspace has no checkout path yet');
+      if (id && !open && receipt?.claim('open', { workspace_id: workspaceId, request_id: request.request_id })) return create(d, args);
     }
     if (!id) {
-      const request_id = open?.request_id ?? request.request_id;
+      const request_id = chat ? request.request_id : randomUUID();
       const created = await askCreate(d, {
         type: 'create_session', request_id, ...request.options,
         ...(chat ? compact({ cwd: os.homedir(), session_type: 'general_chat', permission_mode: str(kickoff.permission_mode) })
-          : { workspace_id: open.workspace_id, cwd, permission_mode: permissionMode }),
-      }, 'session_created', chat ? REQUEST_WAIT_MS : CREATE_WAIT_MS);
+          : { workspace_id: knownWorkspace, cwd, permission_mode: permissionMode }),
+      }, 'session_created', chat ? REQUEST_WAIT_MS : CREATE_WAIT_MS, () => {
+        if (chat) return receipt?.claim('request', request);
+        open = { workspace_id: knownWorkspace, request_id };
+        return receipt?.claim('open', open);
+      });
       if (!created.ok) return failed(created, request_id);
-      if ((request.verify || created.frame.workspace_id) && created.frame.workspace_id !== open?.workspace_id) return unknown('the app did not confirm the requested workspace');
+      if ((request.verify || created.frame.workspace_id) && created.frame.workspace_id !== knownWorkspace) return unknown('the app did not confirm the requested workspace');
       id = str(created.frame.session_id);
     }
     if (!id || !SESSION_ID.test(id)) return unknown('the app did not return a valid session id');
     if (recovered?.others.has(id.toLowerCase())) return unknown('another workspace reports the same session id');
-    session = compact({ session_id: id, workspace_id: open?.workspace_id });
+    session = compact({ session_id: id, workspace_id: knownWorkspace });
     if (receipt?.claim('session', session)) return create(d, args);
   }
   const result = await finishCreate(d, args, session, request.registration, receipt);
@@ -1334,9 +1376,7 @@ async function finishCreate(d, args, session, registration, receipt) {
     };
     const sending = receipt ? { ...d, exchange(frames, options) {
       if (frames[0].type === 'send_message') {
-        if (d.exchange.supportsBeforeSend) return d.exchange(frames, { ...options, beforeSend: reserve });
-        // An injected transport may dispatch as soon as it receives the frames.
-        if (!reserve()) return [];
+        return guardedExchange(d, frames, options, reserve);
       }
       return d.exchange(frames, options);
     } } : d;
