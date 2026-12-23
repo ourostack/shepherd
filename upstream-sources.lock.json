@@ -4,7 +4,7 @@
     {
       "id": "ourostack-ouro-ui-ax",
       "repository": "ourostack/ouro-ui",
-      "commit": "af797bab948aa42cfd1c9de05f910c4898aea652",
+      "commit": "dbb5bcfab1c1cdecbcd4e6dbbc9ea7479a23f6e7",
       "license": "MIT",
       "files": [
         {
@@ -65,7 +65,7 @@
         {
           "sourcePath": "registry/ouro/ax/feedback-command.ts",
           "generatedPath": "lib/ouro-ui/registry/ouro/ax/feedback-command.ts",
-          "sha256": "828a226bcdc06eee41945eda434b0d2613e0b167d567ba7dba645eb95c0ecb7f"
+          "sha256": "184e962a964fab38f11633f435625153589403c684b3b0ef29bbd1ecee90b696"
         },
         {
           "sourcePath": "registry/ouro/ax/flows.kit.mts",
