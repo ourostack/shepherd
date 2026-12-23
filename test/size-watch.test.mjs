@@ -8,6 +8,7 @@ import path from 'node:path';
 import { OVERSIZE_BYTES, handoffNudge, noticeOversizedSessions, readOversize, whereItLeftOff } from '../src/size-watch.mjs';
 import { fakeApp, NOW, row, sparseHistory, testDeps, working } from './fake-sidebar.mjs';
 import { CHAT_SESSION, copilotReplies } from './fake-copilot.mjs';
+import { statePath, writeJson } from '../src/store.mjs';
 
 const MB = 1024 ** 2;
 const GB = 1024 ** 3;
@@ -164,6 +165,36 @@ test('the size watch\'s own hand-off starts a successor and leaves the giant in 
   assert.deepEqual([readOversize(d)[COLD].to, readOversize(d)[COLD].successorId], ['handoff', CHAT_SESSION]);
   assert.match(frames.find((m) => m.type === 'send_message' && m.session_id === CHAT_SESSION).prompt, new RegExp(`Succeeds: ${COLD}`));
   assert.deepEqual(frames.filter((m) => /^archive_/.test(m.type)), [], 'not archived in the pass that handed it off');
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('a successor that is archived or gone does not count: the giant is handed off again, and its record says which successor lapsed', async () => {
+  const home = tmp('size-lapsed-');
+  sparseHistory(home, GIANT, 616 * MB);
+  const ARCHIVED = '88888888-0000-4000-8000-000000000008';
+  const FRESH = '99999999-0000-4000-8000-000000000009';
+  const { d } = watchDeps(home);
+  // The hand-off record outlives the sidebar: it still names a successor that has since been archived.
+  writeJson(statePath(d, 'lineage'), { sessions: { [ARCHIVED]: { predecessor: GIANT, at: new Date(NOW - 5 * 86_400_000).toISOString() } } });
+  writeJson(statePath(d, 'oversize'), { sessions: { [GIANT]: { bytes: 616 * MB, name: 'Drain', to: 'successor', successorId: ARCHIVED } } });
+  const handed = [];
+  const handoff = async (r) => { handed.push(r.id); return { ok: true, successor_id: FRESH }; };
+  const rows = [row(GIANT, { name: 'Drain' })];
+  await noticeOversizedSessions(rows, d, { autoHandoff: true, handoff });
+  let entry = readOversize(d)[GIANT];
+  assert.deepEqual([entry.to, entry.successorId, entry.lapsedSuccessorId], ['handoff', FRESH, ARCHIVED]);
+
+  // Its own hand-off gets ten minutes for the successor to be listed, then lapses too when it never is.
+  await noticeOversizedSessions(rows, { ...d, now: () => NOW + 9 * 60_000 }, { autoHandoff: true, handoff });
+  assert.deepEqual(handed, [GIANT]);
+  await noticeOversizedSessions(rows, { ...d, now: () => NOW + 11 * 60_000 }, { autoHandoff: true, handoff });
+  assert.deepEqual(handed, [GIANT, GIANT]);
+  entry = readOversize(d)[GIANT];
+  assert.deepEqual([entry.to, entry.lapsedSuccessorId], ['handoff', FRESH]);
+
+  // A listed successor still counts, and nothing is handed off.
+  await noticeOversizedSessions([...rows, row(FRESH, { name: 'Drain (2)' })], { ...d, now: () => NOW + 30 * 60_000 }, { autoHandoff: true, handoff });
+  assert.deepEqual(handed, [GIANT, GIANT]);
   fs.rmSync(home, { recursive: true, force: true });
 });
 
