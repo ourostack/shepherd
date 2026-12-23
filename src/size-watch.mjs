@@ -5,7 +5,7 @@
 // is told. A coordinator that cannot be reached counts as none. The only session the size watch archives is one it handed off,
 // once its successor has taken its first turn: never one for sitting idle, and never for the Mac's memory. An over-cap
 // history is the app's to load well. Each flagged entry in oversize.json says when a pass last saw it (`checkedAt`) and what
-// came of it (`to`), so a flag nothing acted on shows.
+// came of it (`to`), so a flag nothing acted on shows. A successor counts only while the sidebar lists it.
 import fs from 'node:fs';
 import path from 'node:path';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
@@ -22,6 +22,8 @@ export const OVERSIZE_BYTES = MAX_HISTORY_BYTES;
 export const SOFT_ROTATE_BYTES = 300 * 1024 * 1024;
 /** A flagged session that keeps running is asked again each time its history reaches this multiple of its size at the last ask. */
 export const RENUDGE_GROWTH = 1.5;
+/** How long a successor the size watch started has to appear in the sidebar before its hand-off counts as lapsed. */
+export const HANDOFF_LISTED_MS = 10 * 60_000;
 /** How far back from the end of a history to look for where the session last pushed and opened a pull request. */
 const PUSH_SCAN_BYTES = 64 * 1024 * 1024;
 
@@ -94,6 +96,13 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
   }
   const big = [...listedById.values()].filter((row) => next[row.id]);
   const successors = handoffSuccessors(d);
+  // A successor counts only while the sidebar lists it. The hand-off record outlives the sessions it names, so a successor
+  // that was archived or is gone took nothing over, and the job is the giant's again.
+  const listedIds = new Set(listed.map((row) => row.id));
+  const liveSuccessor = (id) => {
+    const end = successors(id);
+    return end && listedIds.has(end) ? end : null;
+  };
   // A coordinator that is itself a giant is only messaged while it runs, since a message would reload it.
   // The coordinator now, not the one the app recorded: that one may have handed off and been archived.
   const reachable = (lane) => {
@@ -113,7 +122,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
   for (const row of listedById.values()) {
     const bytes = sizes.get(row.id) ?? 0;
     if (!row.isRunning || bytes <= SOFT_ROTATE_BYTES || bytes > OVERSIZE_BYTES) continue;
-    if (successors(row.id)) continue;
+    if (liveSuccessor(row.id)) continue;
     const prev = before[row.id];
     if (prev?.softNudgedAt) { next[row.id] = { ...prev, bytes, name: row.name, softOnly: true }; continue; }
     const boss = reachable(row);
@@ -132,14 +141,22 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
   }
 
   // Every flagged session leaves this pass with its outcome in `to`: the ids asked, 'unreached' (a running one nobody could be
-  // asked for, tried again next pass), 'handoff', 'owner' or 'successor' (a hand-off already names one). A stopped giant whose
-  // coordinator cannot be reached is no better off than one with none: it is handed off, or the owner is told.
+  // asked for, tried again next pass), 'handoff', 'owner' or 'successor' (a listed session already succeeds it). A stopped giant
+  // whose coordinator cannot be reached is no better off than one with none: it is handed off, or the owner is told.
   const ownerRows = [];
   for (const row of big) {
     const entry = next[row.id];
+    const heir = liveSuccessor(row.id) ?? (listedIds.has(entry.successorId) ? entry.successorId : null);
+    // The successor a hand-off or an earlier pass named is no longer listed: it took nothing over, so the giant is flagged
+    // afresh. A successor this watch started gets HANDOFF_LISTED_MS to show up in the sidebar first.
+    const lapsed = !heir && (entry.handedOffAt ? d.now() - Date.parse(entry.handedOffAt) >= HANDOFF_LISTED_MS : entry.to === 'successor');
+    if (lapsed) {
+      const gone = entry.successorId;
+      for (const key of ['to', 'successorId', 'handedOffAt', 'archivedAt', 'nudgedAt', 'nudgedBytes']) delete entry[key];
+      if (gone) entry.lapsedSuccessorId = gone;
+    }
     if (entry.handedOffAt) continue;
-    const heir = successors(row.id);
-    if (heir) { Object.assign(entry, { to: 'successor', successorId: heir }); continue; }
+    if (heir) { delete entry.lapsedSuccessorId; Object.assign(entry, { to: 'successor', successorId: heir }); continue; }
     const due = row.isRunning ? entry.nudgedBytes === undefined || entry.bytes >= entry.nudgedBytes * RENUDGE_GROWTH : !entry.nudgedAt;
     if (!due) continue;
     const boss = reachable(row);
