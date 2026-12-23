@@ -876,11 +876,13 @@ public struct CreateInput: Codable, Sendable, Hashable {
     public var add: Bool?
     public var name: String?
     public var prompt: String?
-    public init(project: String? = nil, add: Bool? = nil, name: String? = nil, prompt: String? = nil) {
+    public var idempotencyKey: String?
+    public init(project: String? = nil, add: Bool? = nil, name: String? = nil, prompt: String? = nil, idempotencyKey: String? = nil) {
         self.project = project
         self.add = add
         self.name = name
         self.prompt = prompt
+        self.idempotencyKey = idempotencyKey
     }
 }
 
@@ -941,6 +943,8 @@ public struct CreateIntent: AppIntent {
     public var name: String?
     @Parameter(title: "Prompt", description: "The first prompt.")
     public var prompt: String?
+    @Parameter(title: "Idempotency key", description: "Set before starting. Repeat the same key and inputs after a timeout or interruption to finish the same session without sending twice.")
+    public var idempotencyKey: String?
 
     public init() {}
 
@@ -950,10 +954,11 @@ public struct CreateIntent: AppIntent {
         self.add = input.add
         self.name = input.name
         self.prompt = input.prompt
+        self.idempotencyKey = input.idempotencyKey
     }
 
     public var input: CreateInput {
-        CreateInput(project: project, add: add, name: name, prompt: prompt)
+        CreateInput(project: project, add: add, name: name, prompt: prompt, idempotencyKey: idempotencyKey)
     }
 
     @MainActor

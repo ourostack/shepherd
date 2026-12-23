@@ -27,14 +27,15 @@ const lane = (id, sessionId, over = {}) => ({
 
 // The CLI as a child process (async, so the in-process app can answer it), with HOME in the test's folder for its state.
 const ACTIONS = ['send', 'create', 'answer', 'plan', 'archive', 'automation', 'run-workflow'];
-function cli(args, { home, stdin = null, why = true, env = {} }) {
+function cli(args, { home, stdin = null, why = true, env = {}, started }) {
   const argv = why && ACTIONS.includes(args[0]) ? [...args, '--why', 'a test asked for it'] : args;
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [bin, ...argv], { env: { ...process.env, HOME: home, ...env } });
+    started?.(child);
     let stdout = '', stderr = '';
     child.stdout.on('data', (c) => { stdout += c; });
     child.stderr.on('data', (c) => { stderr += c; });
-    child.on('close', (status) => resolve({ status, stdout, stderr }));
+    child.on('close', (status, signal) => resolve({ status, signal, stdout, stderr }));
     child.stdin.end(stdin ?? '');
   });
 }
@@ -292,6 +293,123 @@ test('shepherd create --project owner/repo asks before cloning, then starts work
       { type: 'repository_create_progress', request_id: m.request_id, percent: 50 },
       { type: 'repository_created', request_id: m.request_id, repository, open_session: false },
     ];
+  } });
+});
+
+test('a fresh CLI can finish a late empty worktree by key, even with two concurrent retries', async () => {
+  const workspaces = [];
+  await withApp(async ({ appHome, home, app }) => {
+    const flags = ['--json', '--copilot-home', appHome];
+    const input = { project_id: 'proj-1', name: 'Review', kickoff: { prompt: 'Read the brief' }, idempotency_key: 'review/1' };
+    const first = await cli(['create', '--input', '-', ...flags], { home, stdin: JSON.stringify(input) });
+    assert.equal(first.status, 1, first.stderr);
+    const unknown = json(first);
+    const request = app.received.find((m) => m.type === 'create_worktree_workspace');
+    assert.equal(unknown.created, 'unknown');
+    assert.equal(unknown.branch_name, request.branch_name);
+    assert.equal(unknown.request_id, request.request_id);
+    assert.match(unknown.error, /do not create another session/);
+
+    const retry = () => cli(['create', '--name', input.name, '--project', input.project_id, '--prompt', input.kickoff.prompt, '--idempotency-key', input.idempotency_key, ...flags], { home });
+    const late = { id: 'w-late', projectId: 'proj-1', workspaceType: 'worktree', branch: request.branch_name, displayPath: '/work/late', session: null };
+    workspaces.push({ ...late, id: 'w-other', projectId: 'other', sessionId: IDLE }, late, { ...late, id: 'w-ambiguous', sessionId: WORKING });
+    assert.equal(json(await retry()).created, 'unknown');
+    assert.equal(app.received.some((m) => m.type === 'create_session' || m.type === 'send_message'), false);
+    workspaces.pop();
+    const attempts = await Promise.all([retry(), retry()]);
+    assert.ok(attempts.some((r) => r.status === 0), JSON.stringify(attempts));
+    const result = json(await retry());
+    assert.equal(result.reused, true);
+    assert.equal(result.workspace_id, late.id);
+    assert.equal(result.session_id, WORKSPACE_SESSION);
+    assert.equal(result.delivery_state, 'accepted');
+    assert.deepEqual(app.received.filter((m) => m.type.startsWith('create_')).map((m) => m.type), ['create_worktree_workspace', 'create_session']);
+    assert.deepEqual(app.received.filter((m) => m.type === 'send_message').map((m) => m.session_id), [WORKSPACE_SESSION]);
+  }, { reply(m) {
+    if (m.type === 'create_worktree_workspace') return [
+      { type: 'session_creation_failed', request_id: 'unrelated' },
+      { type: 'socket_error', message: 'connection closed' },
+    ];
+    if (m.type === 'list_workspaces') return [{ type: 'workspace_list', workspaces }];
+    if (m.type === 'create_session') workspaces.find((w) => w.id === m.workspace_id).session = { sessionId: WORKSPACE_SESSION };
+  } });
+});
+
+test('a killed create can be retried during startup, then finishes the late session once despite a lost acknowledgement', async () => {
+  let caller;
+  const workspaces = [lane('other', IDLE, { name: 'Review' })];
+  await withApp(async ({ appHome, home, app }) => {
+    const run = () => cli(['create', '--project', 'proj-1', '--name', 'Review', '--mode', 'plan', '--prompt', 'Inspect the change',
+      '--idempotency-key', 'review/late', '--json', '--copilot-home', appHome], { home, started: (child) => { caller = child; } });
+    assert.equal((await run()).signal, 'SIGTERM');
+    const pending = app.received.at(-1);
+    assert.equal(pending.type, 'create_session');
+    workspaces.push({ id: pending.workspace_id, session: null, displayPath: pending.cwd });
+    const early = await run();
+    assert.equal(early.status, 1);
+    assert.equal(json(early).created, 'unknown');
+    assert.equal(json(early).request_id, pending.request_id);
+    assert.deepEqual(app.received.map((m) => m.type), ['list_repositories', 'create_worktree_workspace', 'create_session', 'list_workspaces']);
+
+    workspaces[1] = lane(pending.workspace_id, WORKSPACE_SESSION);
+    const late = await run();
+    assert.equal(late.status, 1);
+    assert.deepEqual([json(late).created, json(late).session_id, json(late).delivery_state], [true, WORKSPACE_SESSION, 'unknown']);
+    const count = app.received.length;
+    const replay = await run();
+    assert.equal(replay.status, 1);
+    assert.equal(json(replay).delivery_state, 'unknown');
+    assert.equal(app.received.length, count);
+    assert.deepEqual(app.received.filter((m) => m.type.startsWith('create_')).map((m) => m.type), ['create_worktree_workspace', 'create_session']);
+    assert.deepEqual(app.received.filter((m) => m.session_id).map((m) => [m.type, m.session_id, m.title ?? m.mode ?? m.prompt?.split('\n').at(-1)]), [
+      ['rename_session', WORKSPACE_SESSION, 'Review'], ['set_session_mode', WORKSPACE_SESSION, 'plan'], ['send_message', WORKSPACE_SESSION, 'Inspect the change'],
+    ]);
+  }, { reply(m) {
+    if (m.type === 'create_session') { caller.kill('SIGTERM'); return []; }
+    if (m.type === 'list_workspaces') return [{ type: 'workspace_list', workspaces }];
+    if (m.type === 'send_message') return [{ type: 'socket_error', message: 'lost acknowledgement' }];
+  } });
+});
+
+test('a stopped create resumes before or after session confirmation but never replays an unacknowledged kickoff', async () => {
+  let caller;
+  let stopAt = 'create_session';
+  const workspaces = [];
+  await withApp(async ({ appHome, home, app }) => {
+    const run = () => cli(['create', '--project', 'proj-1', '--name', 'Review', '--prompt', 'A private brief', '--idempotency-key', 'review/2', '--json', '--copilot-home', appHome], { home, started: (child) => { caller = child; } });
+    assert.equal((await run()).signal, 'SIGTERM');
+    const pending = app.received.at(-1);
+    assert.equal(pending.type, 'create_session');
+    workspaces.push(lane(pending.workspace_id, WORKSPACE_SESSION));
+    stopAt = 'rename_session';
+    assert.equal((await run()).signal, 'SIGTERM');
+    workspaces.push(lane('other', WORKSPACE_SESSION));
+    const blocked = await run();
+    assert.equal(blocked.status, 1);
+    assert.equal(json(blocked).delivery_state, 'not_sent');
+    assert.equal(app.received.at(-1).type, 'list_workspaces');
+    workspaces.pop();
+    stopAt = 'send_message';
+    assert.equal((await run()).signal, 'SIGTERM');
+    stopAt = null;
+    const again = await run();
+    assert.equal(again.status, 1);
+    const result = json(again);
+    assert.equal(result.created, true);
+    assert.equal(result.session_id, WORKSPACE_SESSION);
+    assert.equal(result.delivery_state, 'unknown');
+    assert.match(result.error, /shepherd messages/);
+    assert.deepEqual(app.received.filter((m) => m.type.startsWith('create_') || m.type === 'send_message').map((m) => m.type), ['create_worktree_workspace', 'create_session', 'send_message']);
+    const receipts = path.join(home, 'Library', 'Caches', 'shepherd', 'create-receipts');
+    for (const file of fs.readdirSync(receipts, { recursive: true, withFileTypes: true })) {
+      if (file.isFile()) assert.doesNotMatch(fs.readFileSync(path.join(file.parentPath, file.name), 'utf8'), /A private brief|review\/2/);
+    }
+  }, { reply(m) {
+    if (m.type === 'list_workspaces') return [{ type: 'workspace_list', workspaces }];
+    if (m.type === stopAt) {
+      caller.kill('SIGTERM');
+      return [];
+    }
   } });
 });
 

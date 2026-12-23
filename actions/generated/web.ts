@@ -59,6 +59,7 @@ export const controls = {
 // name (canEdit). fromCli renames them, so a command's run() calls the same handler as MCP, WebMCP and Apple.
 export const cliInput: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   "send": { "idempotency-key": "idempotencyKey" },
+  "create": { "idempotency-key": "idempotencyKey" },
   "archive": { "keep-worktree": "keepWorktree" },
 };
 

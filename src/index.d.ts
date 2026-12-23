@@ -163,7 +163,8 @@ export function stateDir(home?: string): string;
 export function historyFile(copilotHome: string, id: string): string;
 export function snapshot(deps: Deps, now?: number, skip?: string[]): Promise<Snapshot[]>;
 
-export function exchange(copilotHome: string, messages: object[], opts?: { done?: (j: any, got: any[]) => boolean; keep?: (j: any) => boolean; waitMs?: number }): Promise<any[]>;
+/** beforeSend runs synchronously once the socket opens; false closes without writing. */
+export function exchange(copilotHome: string, messages: object[], opts?: { done?: (j: any, got: any[]) => boolean; keep?: (j: any) => boolean; waitMs?: number; beforeSend?: () => boolean }): Promise<any[]>;
 export function appReady(deps: Deps): Promise<boolean>;
 export function sendTo(deps: Deps, id: string, prompt: string, waitMs?: number, delivery?: 'immediate' | 'enqueue'): Promise<{ ok: boolean; reply: string; error: string | null; held?: boolean }>;
 /** Once the app confirms, compresses the session's history (unless compress is false); compressed is null otherwise. */
@@ -451,6 +452,13 @@ export interface AgentOperation {
   repository?: string;
   repository_id?: string;
   registration?: 'registered' | 'reused';
+  /** Unknown means creation may still complete. Do not create another session. */
+  created?: boolean | 'unknown';
+  session_id?: string;
+  workspace_id?: string;
+  branch_name?: string;
+  /** Recovery key returned for an unkeyed create when the workspace can be identified. */
+  idempotency_key?: string;
   /** accepted confirms admission to the target, not execution; unknown must not be retried blindly. */
   delivery_state?: 'accepted' | 'not_sent' | 'unknown';
   /** The socket request ID. A repeated idempotency key checks the original request without dispatching again. */
@@ -479,7 +487,7 @@ export function send(deps: Deps, args: { session_id: string; message: string; de
 export function createFile(env?: Record<string, string | undefined>, home?: string): string;
 export function createConfig(deps?: Partial<Deps> & { home?: string; createConfigFile?: string }, opts?: { env?: Record<string, string | undefined>; home?: string }): { require_model?: boolean; model: string | null; reasoning_effort: string | null; context_tier: string | null; blocked_models: string[] };
 /** project_id is an id, name, local path or GitHub owner/repo. Only add: true authorizes registration or cloning when missing. */
-export function create(deps: Deps, args: { name?: string; project_id?: string; add?: boolean; session_kind?: 'chat' | 'project'; workspace_type?: 'worktree' | 'branch'; branch_name?: string; as_user?: boolean; allow_blocked_model?: boolean; kickoff?: { prompt?: string; mode?: 'interactive' | 'plan' | 'autopilot'; model?: string; agent?: string; reasoning_effort?: string; context_tier?: string; permission_mode?: 'allow-all' | 'manual' }; }): Promise<AgentOperation>;
+export function create(deps: Deps, args: { name?: string; project_id?: string; add?: boolean; session_kind?: 'chat' | 'project'; workspace_type?: 'worktree' | 'branch'; branch_name?: string; idempotency_key?: string; as_user?: boolean; allow_blocked_model?: boolean; kickoff?: { prompt?: string; mode?: 'interactive' | 'plan' | 'autopilot'; model?: string; agent?: string; reasoning_effort?: string; context_tier?: string; permission_mode?: 'allow-all' | 'manual' }; }): Promise<AgentOperation>;
 export function answer(deps: Deps, args: { session_id: string; answer: string }): Promise<AgentOperation>;
 export function plan(deps: Deps, args: { session_id: string; approved: boolean; selected_action?: string; feedback?: string }): Promise<AgentOperation>;
 export function archiveSession(deps: Deps, args: { session_id: string; keep_worktree?: boolean; why?: string }): Promise<AgentOperation>;

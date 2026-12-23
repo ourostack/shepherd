@@ -96,6 +96,7 @@ export const createSession = defineAction({
     add: field.boolean({ label: "Add if missing", description: "Register the directory or clone owner/repo from GitHub.com only with permission. Trust stays in the app.", optional: true }),
     name: field.string({ label: "Name", description: "The title.", optional: true }),
     prompt: field.string({ label: "Prompt", description: "The first prompt.", optional: true }),
+    idempotencyKey: field.string({ label: "Idempotency key", description: "Set before starting. Repeat the same key and inputs after a timeout or interruption to finish the same session without sending twice.", wire: "idempotency_key", optional: true }),
   },
   output: { ok },
   cli: "create",

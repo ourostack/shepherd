@@ -68,6 +68,8 @@ function sqliteWrite(copilotHome, script) {
 // The app-facing deps: the database (read-only), each session's history, the socket, and the clock. Tests pass fakes instead.
 // The history is compressed with gzip; the disk ledger is a JSON-lines file that Housesitter's disk job also writes to.
 export function deps({ copilotHome = path.join(os.homedir(), '.copilot'), ledger = process.env.SHEPHERD_DISK_LEDGER || path.join(os.homedir(), 'Library', 'Caches', 'housesitter', 'restart-copilot', 'disk-ledger.jsonl'), state = stateDir() } = {}) {
+  const appExchange = (messages, opts) => exchange(copilotHome, messages, opts);
+  appExchange.supportsBeforeSend = true;
   return {
     ...admissionFor(copilotHome),
     copilotHome,
@@ -82,7 +84,7 @@ export function deps({ copilotHome = path.join(os.homedir(), '.copilot'), ledger
     },
     historyStamp: (id) => { try { const s = fs.statSync(historyFile(copilotHome, id)); return { key: `${s.mtimeMs}:${s.size}`, mtime: s.mtimeMs }; } catch { return null; } },
     historySize: (id) => { try { return fs.statSync(historyFile(copilotHome, id)).size; } catch { return 0; } },
-    exchange: (messages, opts) => exchange(copilotHome, messages, opts),
+    exchange: appExchange,
     historyPath: (id) => historyFile(copilotHome, id),
     gzip: (file) => gzipTool(['-1', file], file),
     gunzip: (gz) => gzipTool(['-d', gz], gz),
