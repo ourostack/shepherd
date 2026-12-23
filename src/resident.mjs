@@ -41,12 +41,28 @@ export async function runResident({ everyMs, duties, now = () => Date.now(), sle
   }
 }
 
+// A log that writes a line for each kind of trouble at most once every everyMs, and says how many it held back since, so a
+// duty that fails or skips on every pass shows in the watch's log without flooding it.
+export const TROUBLE_LOG_MS = 30 * 60000;
+export function rateLimited(log, { everyMs = TROUBLE_LOG_MS, now = () => Date.now() } = {}) {
+  const last = new Map();
+  return (key, line) => {
+    const t = now();
+    const seen = last.get(key);
+    if (seen && t - seen.at < everyMs) { seen.held += 1; return; }
+    log(seen?.held ? `${line} (and ${seen.held} more like it since ${new Date(seen.at).toISOString()})` : line);
+    last.set(key, { at: t, held: 0 });
+  };
+}
+
 // The duties of one pass, in order. The responsiveness reading goes second, so a slow pass shows in its own numbers. The prompt tracker's connection starts on the first pass. The balancer's listener starts on the first pass that finds the balancer enabled. The
 // sidebar tidy runs at most every everyMinutes (sidebar.json), and only when that config is enabled. The size watch asks
-// oversized sessions to hand off and hands off the ones nobody can ask. The wake runners and the stuck
+// oversized sessions to hand off and hands off the ones nobody can ask; a pass it skips (the app not serving) and a step that
+// fails each log a line, at most once every TROUBLE_LOG_MS per kind. The wake runners and the stuck
 // resume are off until wakes.json and stuck-resume.json say so; a runner's own cadence is checked on each pass.
-export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = () => {}, makeDeps = deps, listen = listenQuota } = {}) {
+export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = () => {}, makeDeps = deps, listen = listenQuota, now = () => Date.now() } = {}) {
   const health = healthDeps({ copilotHome });
+  const sizeTrouble = rateLimited(log, { now });
   let quota = null;
   let listener = null;
   let prompts = null;
@@ -116,10 +132,16 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
       name: 'size watch',
       run: async () => {
         const d = retireDeps({ copilotHome });
-        if (!await appReady(d)) return;
+        if (!await appReady(d)) {
+          sizeTrouble('not ready', "shepherd: size watch: skipped: the app's socket did not answer, so over-cap sessions were not checked");
+          return;
+        }
         const r = await watchRetire(d, { apply: true, autoHandoff: true });
-        for (const err of r.errors) log(`shepherd: size watch: ${err}`);
-        for (const e of r.size) if (e.done && e.what !== 'flag' && !quiet) say(`size watch: ${actionLine(e)}`);
+        for (const err of r.errors) sizeTrouble(`error ${err.split(':')[0]}`, `shepherd: size watch: ${err}`);
+        for (const e of r.size) {
+          if (!e.done && e.error) sizeTrouble(`${e.what} ${e.id}`, `shepherd: size watch: ${actionLine(e)}`);
+          else if (e.done && e.what !== 'flag' && !quiet) say(`size watch: ${actionLine(e)}`);
+        }
       },
     },
     {

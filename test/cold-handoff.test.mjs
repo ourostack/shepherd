@@ -348,7 +348,7 @@ test('coldHandoff with real archiveRow archives an oversize drain target once it
   fs.rmSync(drainsDir, { recursive: true, force: true });
 });
 
-test('noticeOversizedSessions with autoHandoff finishes retiring an already-handed-off oversize drain target when its successor is live', async () => {
+test('noticeOversizedSessions with autoHandoff finishes retiring an already-handed-off oversize drain target once its successor has taken its first turn', async () => {
   const home = tmp('drain-heal-');
   const drainsDir = tmp('drains-cfg-');
   fs.writeFileSync(path.join(drainsDir, 'config.json'), JSON.stringify({ drains: [{ repo: 'example/project', session: OLD }] }));
@@ -360,7 +360,12 @@ test('noticeOversizedSessions with autoHandoff finishes retiring an already-hand
   writeJson(statePath(d, 'lineage'), { sessions: { [NEXT]: { predecessor: OLD, at: new Date(NOW - 3600_000).toISOString() } } });
   writeJson(statePath(d, 'successions'), { sessions: { [NEXT]: { predecessor: OLD, marker: 'structured', offset: 0, at: new Date(NOW - 3600_000).toISOString() } } });
 
-  const out = await noticeOversizedSessions([row(OLD, { name: 'Drain (1)' }), row(NEXT, { name: 'Drain (2)' })], d, { apply: true, archive: false, autoHandoff: true });
+  const listed = [row(OLD, { name: 'Drain (1)' }), row(NEXT, { name: 'Drain (2)' })];
+  sessionHistory(home, NEXT, `Succeeds: ${OLD}\n\nCarry on.`);
+  assert.equal((await noticeOversizedSessions(listed, d, { apply: true, autoHandoff: true })).archived, 0, 'listed, but no turn yet');
+  assert.deepEqual(app.archived, []);
+  sessionHistory(home, NEXT, `Succeeds: ${OLD}\n\nCarry on.`, { turned: true });
+  const out = await noticeOversizedSessions(listed, d, { apply: true, autoHandoff: true });
   assert.equal(out.archived, 1);
   assert.deepEqual(app.archived, ['w-5555']);
   assert.ok(readOversize(d)[OLD].archivedAt);

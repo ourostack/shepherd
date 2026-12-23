@@ -58,7 +58,7 @@ async function withApp(fn, { refuse = [], reply = null } = {}) {
     [WAITING]: { kind: 'input', requestId: 'q1', choices: ['main'], at: new Date().toISOString() },
     [PLANNING]: { kind: 'plan', requestId: 'pl1', actions: ['go'], at: new Date().toISOString() },
   }));
-  try { return await fn({ appHome, home, app }); } finally {
+  try { return await fn({ appHome, home, app, state }); } finally {
     await app.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -114,6 +114,48 @@ test('a fresh CLI retries a queued send by key without suppressing intentional r
     await again();
     assert.equal(new Set(sends().map((m) => m.request_id)).size, 4);
   }, { reply: (m) => m.type === 'send_message' ? [{ type: 'session_message_queued', session_id: m.session_id, request_id: m.request_id, message_id: `msg-${m.request_id}` }] : null });
+});
+
+test('send reports a permission that appeared during dispatch without exposing it or sending twice', async () => {
+  const requestId = 'private-request';
+  await withApp(async ({ appHome, home, app, state }) => {
+    const args = ['send', IDLE, '--message', 'The brief', '--idempotency-key', 'brief', '--wait', '--timeout', '500ms', '--json', '--copilot-home', appHome];
+    const first = await cli(args, { home });
+    assert.equal(first.status, 1, first.stderr);
+    const result = json(first);
+    assert.deepEqual([result.ok, result.status, result.delivery_state], [false, 'failed', 'unknown']);
+    assert.equal(result.awaiting_permission, true);
+    assert.match(result.error, /delivery is unknown/);
+    assert.match(result.error, /after the timeout.*waiting for permission/i);
+    assert.match(result.error, /Copilot app/);
+    assert.ok(result.error.includes(`shepherd messages ${IDLE}`));
+    assert.match(result.error, /do not resend.*may still arrive/i);
+    assert.doesNotMatch(first.stdout + first.stderr, /private-/);
+    const receipts = path.join(state, 'send-receipts');
+    const [receipt] = fs.readdirSync(receipts);
+    assert.doesNotMatch(fs.readFileSync(path.join(receipts, receipt), 'utf8'), /private-/);
+
+    const sent = app.received.at(-1);
+    const file = path.join(appHome, 'session-state', IDLE, 'events.jsonl');
+    for (const [type, data] of [['permission.completed', { requestId }], ['user.message', { content: sent.prompt, requestId: sent.request_id }]]) {
+      fs.appendFileSync(file, JSON.stringify({ type, data, timestamp: new Date().toISOString() }) + '\n');
+    }
+    const again = await cli(args, { home });
+    assert.equal(again.status, 1, again.stderr);
+    assert.deepEqual(json(again), { ...result, reused: true });
+    assert.deepEqual(app.received.map((m) => m.type), ['list_workspaces', 'list_general_chat_sessions', 'send_message']);
+    assert.equal(result.request_id, sent.request_id);
+    const later = await cli(['messages', IDLE, '--json', '--copilot-home', appHome], { home });
+    assert.equal(later.status, 0, later.stderr);
+    assert.equal(json(later).messages.at(-1).text, sent.prompt);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  }, { reply: (m, home) => {
+    if (m.type !== 'send_message') return null;
+    const permissionRequest = { kind: 'extension-permission-access', extensionName: 'private-extension', capabilities: ['private-access'] };
+    const file = path.join(home, 'session-state', m.session_id, 'events.jsonl');
+    fs.appendFileSync(file, JSON.stringify({ type: 'permission.requested', data: { requestId, permissionRequest }, timestamp: new Date().toISOString() }) + '\n');
+    return [];
+  } });
 });
 
 test('shepherd send --wait returns one JSON reply and timeout preserves accepted delivery with exit 1', async () => {

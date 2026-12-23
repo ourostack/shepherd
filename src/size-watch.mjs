@@ -2,8 +2,10 @@
 // resumed by Shepherd: it is flagged, and its coordinator (and the session itself while it runs) is asked to hand off. Each
 // time it grows by half, they are asked again, because one ask is easily ignored. A session that is not running and has no
 // smaller coordinator is never messaged, because the message would reload it: it is handed off (`autoHandoff`), or the owner
-// is told. The only session the size watch archives is one it handed off, once its successor is live: never one for sitting
-// idle, and never for the Mac's memory. An over-cap history is the app's to load well.
+// is told. A coordinator that cannot be reached counts as none. The only session the size watch archives is one it handed off,
+// once its successor has taken its first turn: never one for sitting idle, and never for the Mac's memory. An over-cap
+// history is the app's to load well. Each flagged entry in oversize.json says when a pass last saw it (`checkedAt`) and what
+// came of it (`to`), so a flag nothing acted on shows. A successor counts only while the sidebar lists it.
 import fs from 'node:fs';
 import path from 'node:path';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
@@ -20,6 +22,8 @@ export const OVERSIZE_BYTES = MAX_HISTORY_BYTES;
 export const SOFT_ROTATE_BYTES = 300 * 1024 * 1024;
 /** A flagged session that keeps running is asked again each time its history reaches this multiple of its size at the last ask. */
 export const RENUDGE_GROWTH = 1.5;
+/** How long a successor the size watch started has to appear in the sidebar before its hand-off counts as lapsed. */
+export const HANDOFF_LISTED_MS = 10 * 60_000;
 /** How far back from the end of a history to look for where the session last pushed and opened a pull request. */
 const PUSH_SCAN_BYTES = 64 * 1024 * 1024;
 
@@ -88,10 +92,17 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     if (bytes <= OVERSIZE_BYTES) continue;
     const { unlisted: _unlisted, ...kept } = before[id] ?? {};
     const row = listedById.get(id);
-    next[id] = { ...kept, bytes, name: row?.name ?? kept.name ?? savedName(d, id) ?? id, ...(row ? {} : { unlisted: true }) };
+    next[id] = { ...kept, bytes, name: row?.name ?? kept.name ?? savedName(d, id) ?? id, checkedAt: at, ...(row ? {} : { unlisted: true }) };
   }
   const big = [...listedById.values()].filter((row) => next[row.id]);
   const successors = handoffSuccessors(d);
+  // A successor counts only while the sidebar lists it. The hand-off record outlives the sessions it names, so a successor
+  // that was archived or is gone took nothing over, and the job is the giant's again.
+  const listedIds = new Set(listed.map((row) => row.id));
+  const liveSuccessor = (id) => {
+    const end = successors(id);
+    return end && listedIds.has(end) ? end : null;
+  };
   // A coordinator that is itself a giant is only messaged while it runs, since a message would reload it.
   // The coordinator now, not the one the app recorded: that one may have handed off and been archived.
   const reachable = (lane) => {
@@ -111,7 +122,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
   for (const row of listedById.values()) {
     const bytes = sizes.get(row.id) ?? 0;
     if (!row.isRunning || bytes <= SOFT_ROTATE_BYTES || bytes > OVERSIZE_BYTES) continue;
-    if (successors(row.id)) continue;
+    if (liveSuccessor(row.id)) continue;
     const prev = before[row.id];
     if (prev?.softNudgedAt) { next[row.id] = { ...prev, bytes, name: row.name, softOnly: true }; continue; }
     const boss = reachable(row);
@@ -129,10 +140,23 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     actions.push({ what: 'soft-ask', id: row.id, name: row.name, done: true, to: reached, why: `history is ${mb(bytes)}, approaching the ${mb(OVERSIZE_BYTES)} cap: asked ${reached.map((id) => id.slice(0, 8)).join(', ')} to rotate` });
   }
 
+  // Every flagged session leaves this pass with its outcome in `to`: the ids asked, 'unreached' (a running one nobody could be
+  // asked for, tried again next pass), 'handoff', 'owner' or 'successor' (a listed session already succeeds it). A stopped giant
+  // whose coordinator cannot be reached is no better off than one with none: it is handed off, or the owner is told.
   const ownerRows = [];
   for (const row of big) {
     const entry = next[row.id];
-    if (entry.handedOffAt || successors(row.id)) continue;
+    const heir = liveSuccessor(row.id) ?? (listedIds.has(entry.successorId) ? entry.successorId : null);
+    // The successor a hand-off or an earlier pass named is no longer listed: it took nothing over, so the giant is flagged
+    // afresh. A successor this watch started gets HANDOFF_LISTED_MS to show up in the sidebar first.
+    const lapsed = !heir && (entry.handedOffAt ? d.now() - Date.parse(entry.handedOffAt) >= HANDOFF_LISTED_MS : entry.to === 'successor');
+    if (lapsed) {
+      const gone = entry.successorId;
+      for (const key of ['to', 'successorId', 'handedOffAt', 'archivedAt', 'nudgedAt', 'nudgedBytes']) delete entry[key];
+      if (gone) entry.lapsedSuccessorId = gone;
+    }
+    if (entry.handedOffAt) continue;
+    if (heir) { delete entry.lapsedSuccessorId; Object.assign(entry, { to: 'successor', successorId: heir }); continue; }
     const due = row.isRunning ? entry.nudgedBytes === undefined || entry.bytes >= entry.nudgedBytes * RENUDGE_GROWTH : !entry.nudgedAt;
     if (!due) continue;
     const boss = reachable(row);
@@ -143,8 +167,22 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     const text = handoffNudge(row.name, entry.bytes, asked, entry.nudgedBytes, row.id);
     if (!apply) { actions.push({ what: 'ask', id: row.id, name: row.name, done: false, to, why: `asks ${to.map((id) => id.slice(0, 8)).join(', ')} to hand off` }); continue; }
     const reached = [];
-    for (const id of to) if ((await send(d, id, text).catch(failed)).ok) reached.push(id);
-    if (!reached.length) continue;
+    const misses = [];
+    for (const id of to) {
+      const res = await send(d, id, text).catch(failed);
+      if (res?.ok) reached.push(id);
+      else misses.push(`${id.slice(0, 8)}: ${res?.error || res?.reply || 'no reply'}`);
+    }
+    if (!reached.length) {
+      const error = plain(misses.join('; '), 300);
+      Object.assign(entry, { askFailedAt: at, askError: error });
+      actions.push({ what: 'ask', id: row.id, name: row.name, done: false, to, error, why: `could not ask ${to.map((id) => id.slice(0, 8)).join(', ')} to hand off (${error}); ${row.isRunning ? 'asked again next pass' : 'it is not running, so it is handed off instead'}` });
+      if (row.isRunning) entry.to = 'unreached';
+      else ownerRows.push(row);
+      continue;
+    }
+    delete entry.askFailedAt;
+    delete entry.askError;
     Object.assign(entry, { nudgedAt: at, nudgedBytes: entry.bytes, nudges: asked + 1, to: reached.join(',') });
     nudged += 1;
     actions.push({ what: 'ask', id: row.id, name: row.name, done: true, to: reached, why: `asked ${reached.map((id) => id.slice(0, 8)).join(', ')} to hand off` });
@@ -153,20 +191,25 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
   const fallbackOwnerRows = [];
   const handedOffThisPass = new Set();
   if (ownerRows.length && autoHandoff) {
-    const runHandoff = handoff ?? d.handoff ?? ((r, bytes) => coldHandoff(d, r.id, { row: r, name: r.name, bytes, why: 'the size watch', listed, archive: true }));
+    // The predecessor is not archived here: the pass below archives it once its successor is listed and has taken its first turn.
+    const runHandoff = handoff ?? d.handoff ?? ((r, bytes) => coldHandoff(d, r.id, { row: r, name: r.name, bytes, why: 'the size watch', listed, archive: false }));
     for (const row of ownerRows) {
       const entry = next[row.id];
       if (!apply) {
-        actions.push({ what: 'handoff', id: row.id, name: row.name, done: false, why: `history is ${mb(entry.bytes)} with no running coordinator: would cold-hand-off to a fresh successor` });
+        actions.push({ what: 'handoff', id: row.id, name: row.name, done: false, why: `history is ${mb(entry.bytes)} with no coordinator that can take it: would cold-hand-off to a fresh successor` });
         continue;
       }
       const res = await Promise.resolve().then(() => runHandoff(row, entry.bytes)).catch((e) => ({ ok: false, error: e?.message || String(e) }));
       if (res?.ok && res.successor_id) {
         handedOff += 1;
         handedOffThisPass.add(row.id);
+        delete entry.handoffError;
         Object.assign(entry, { handedOffAt: at, successorId: res.successor_id, to: 'handoff', ...(res.archived ? { archivedAt: at } : {}) });
-        actions.push({ what: 'handoff', id: row.id, name: row.name, successorId: res.successor_id, done: true, why: `handed off to ${res.name ? `"${plain(res.name, 60)}" ` : ''}(${res.successor_id.slice(0, 8)})${res.archived ? '; predecessor archived' : ''}` });
+        actions.push({ what: 'handoff', id: row.id, name: row.name, successorId: res.successor_id, done: true, why: `handed off to ${res.name ? `"${plain(res.name, 60)}" ` : ''}(${res.successor_id.slice(0, 8)})${res.archived ? '; predecessor archived' : '; archived once it has taken its first turn'}` });
       } else {
+        const error = plain(res?.error || 'the hand-off returned no successor', 300);
+        entry.handoffError = error;
+        actions.push({ what: 'handoff', id: row.id, name: row.name, done: false, error, why: `could not hand off (${error}); the owner is told` });
         fallbackOwnerRows.push(row);
       }
     }
@@ -178,9 +221,14 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     const lines = fallbackOwnerRows.map((row) => `- "${plain(row.name, 60)}" (${mb(next[row.id].bytes)})`);
     const text = `These sessions have histories over ${mb(OVERSIZE_BYTES)} and cannot be nudged without reloading them. They need a hand-off to a fresh successor session (checkpoint, tail, archive); keep images out of chat:\n${lines.join('\n')}`;
     let told = false;
-    if (apply) told = (await Promise.resolve().then(() => d.tell(text)).catch(() => ({ ok: false }))).ok === true;
+    let error = null;
+    if (apply) {
+      const res = await Promise.resolve().then(() => d.tell(text)).catch((e) => ({ ok: false, error: e?.message || String(e) }));
+      told = res?.ok === true;
+      if (!told) error = plain(res?.error || 'the agent was not told', 300);
+    }
     for (const row of fallbackOwnerRows) {
-      actions.push({ what: 'owner', id: row.id, name: row.name, done: told, why: 'no coordinator can take it: the owner is told' });
+      actions.push({ what: 'owner', id: row.id, name: row.name, done: told, ...(error ? { error } : {}), why: `no coordinator can take it: the owner is told${error ? ` (not reached: ${error}; tried again next pass)` : ''}` });
       next[row.id].to = 'owner';
       if (told) {
         Object.assign(next[row.id], { nudgedAt: at, nudgedBytes: next[row.id].bytes, nudges: (next[row.id].nudges ?? 0) + 1 });
@@ -189,7 +237,8 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     }
   }
 
-  // Finish retiring idle over-cap sessions whose earlier cold hand-off succeeded to a live successor.
+  // Finish retiring idle over-cap sessions whose earlier cold hand-off succeeded, once the successor is listed and has taken its
+  // first turn: a successor that never started must not leave the job with nobody.
   let archived = 0;
   if (autoHandoff) {
     const liveIds = new Set(listedById.keys());
@@ -198,12 +247,15 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
       const entry = next[row.id];
       if (!entry?.handedOffAt || entry.archivedAt || handedOffThisPass.has(row.id) || row.isRunning || row.state === 'waiting') continue;
       const heirId = liveSuccessorOf(row.id, liveIds, fullSuccessions);
-      if (!heirId) continue;
+      if (!heirId || !fullSuccessions[heirId]?.turned) continue;
       const heir = listedById.get(heirId);
       const where = whereItLeftOff(row, d);
       const why = `handed off to ${heir?.name ? `"${plain(heir.name, 60)}" ` : ''}(${heirId.slice(0, 8)}); ${mb(entry.bytes)}; ${where}`;
       if (!apply) { actions.push({ what: 'archive', id: row.id, name: row.name, reason: 'oversize-handoff', done: false, why }); continue; }
-      if (!(await doArchive(d, row, 'oversize-handoff', why))) continue;
+      if (!(await doArchive(d, row, 'oversize-handoff', why))) {
+        actions.push({ what: 'archive', id: row.id, name: row.name, reason: 'oversize-handoff', done: false, error: 'the app did not archive it', why: `${why}; the app did not archive it, tried again next pass` });
+        continue;
+      }
       entry.archivedAt = at;
       archived += 1;
       actions.push({ what: 'archive', id: row.id, name: row.name, reason: 'oversize-handoff', done: true, why });

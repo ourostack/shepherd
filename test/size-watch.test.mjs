@@ -7,6 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { OVERSIZE_BYTES, handoffNudge, noticeOversizedSessions, readOversize, whereItLeftOff } from '../src/size-watch.mjs';
 import { fakeApp, NOW, row, sparseHistory, testDeps, working } from './fake-sidebar.mjs';
+import { CHAT_SESSION, copilotReplies } from './fake-copilot.mjs';
+import { statePath, writeJson } from '../src/store.mjs';
 
 const MB = 1024 ** 2;
 const GB = 1024 ** 3;
@@ -95,6 +97,104 @@ test('an idle giant is never archived, however long after the ask, and the Mac\'
   assert.equal(r.archived, 0);
   assert.deepEqual(archived, []);
   assert.deepEqual(r.actions.map((a) => a.what), ['flag']);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('a stopped giant whose coordinator cannot be reached is handed off, and its record says so instead of only flagging it', async () => {
+  const home = tmp('size-unreached-');
+  sparseHistory(home, GIANT, 616 * MB);
+  // The record a pass left before: flagged, with no outcome.
+  fs.mkdirSync(path.join(home, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'state', 'oversize.json'), JSON.stringify({ sessions: { [GIANT]: { bytes: 577_236_975, name: 'Drain: example/project' } } }));
+  const refused = { ok: false, reply: 'socket_error', error: "socket_error: the app's socket refused or dropped the connection" };
+  const { d } = watchDeps(home, { send: async () => refused });
+  const handed = [];
+  const handoff = async (r, bytes) => { handed.push({ id: r.id, bytes }); return { ok: true, successor_id: COLD, name: 'Drain: example/project (2)' }; };
+  const rows = [row(GIANT, { name: 'Drain: example/project', coordinatingCreatorSessionId: COORDINATOR }), row(COORDINATOR, { state: 'idle' })];
+  const r = await noticeOversizedSessions(rows, d, { autoHandoff: true, handoff });
+  const entry = readOversize(d)[GIANT];
+  assert.equal(entry.to, 'handoff');
+  assert.equal(entry.successorId, COLD);
+  assert.match(entry.askError, /^66666666: socket_error/);
+  assert.equal(entry.bytes, 616 * MB);
+  assert.equal(entry.checkedAt, new Date(NOW).toISOString());
+  assert.deepEqual(handed, [{ id: GIANT, bytes: 616 * MB }]);
+  assert.deepEqual(r.actions.map((a) => [a.what, a.done]), [['flag', true], ['ask', false], ['handoff', true]]);
+  assert.match(r.actions[1].error, /socket_error/);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('a running giant nobody could be asked for is recorded as unreached and asked again on the next pass', async () => {
+  const home = tmp('size-unreached-run-');
+  sparseHistory(home, GIANT, 600 * MB);
+  let answer = { ok: false, reply: 'no reply', error: null };
+  const sent = [];
+  const { d } = watchDeps(home, { send: async (id) => { sent.push(id); return answer; } });
+  const rows = [row(GIANT, { ...working })];
+  await noticeOversizedSessions(rows, d, { autoHandoff: true, handoff: async () => assert.fail('a running giant is asked, not handed off') });
+  assert.deepEqual([readOversize(d)[GIANT].to, readOversize(d)[GIANT].askError], ['unreached', '55555555: no reply']);
+  answer = { ok: true, error: null };
+  assert.equal((await noticeOversizedSessions(rows, d, { autoHandoff: true })).nudged, 1);
+  const entry = readOversize(d)[GIANT];
+  assert.deepEqual([entry.to, entry.nudges, entry.askError], [GIANT, 1, undefined]);
+  assert.deepEqual(sent, [GIANT, GIANT]);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('a hand-off that fails is recorded with its error, and the owner is told', async () => {
+  const home = tmp('size-handoff-fail-');
+  sparseHistory(home, COLD, 700 * MB);
+  const told = [];
+  const { d } = watchDeps(home, { tell: async (text) => { told.push(text); return { ok: true, error: null }; } });
+  const r = await noticeOversizedSessions([row(COLD)], d, { autoHandoff: true, handoff: async () => ({ ok: false, error: 'the app did not answer in time' }) });
+  const entry = readOversize(d)[COLD];
+  assert.deepEqual([entry.to, entry.handoffError, entry.handedOffAt], ['owner', 'the app did not answer in time', undefined]);
+  assert.deepEqual(r.actions.map((a) => [a.what, a.done]), [['flag', true], ['handoff', false], ['owner', true]]);
+  assert.equal(told.length, 1);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('the size watch\'s own hand-off starts a successor and leaves the giant in the sidebar until the successor has taken a turn', async () => {
+  const home = tmp('size-cold-');
+  sparseHistory(home, COLD, 640 * MB);
+  const frames = [];
+  const replies = copilotReplies();
+  const d = { ...testDeps(home), exchange: async (messages) => { frames.push(...messages); return messages.flatMap((m) => replies(m) ?? []); } };
+  const r = await noticeOversizedSessions([row(COLD, { name: 'Lane', projectRepo: null })], d, { autoHandoff: true });
+  assert.equal(r.handedOff, 1);
+  assert.deepEqual([readOversize(d)[COLD].to, readOversize(d)[COLD].successorId], ['handoff', CHAT_SESSION]);
+  assert.match(frames.find((m) => m.type === 'send_message' && m.session_id === CHAT_SESSION).prompt, new RegExp(`Succeeds: ${COLD}`));
+  assert.deepEqual(frames.filter((m) => /^archive_/.test(m.type)), [], 'not archived in the pass that handed it off');
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('a successor that is archived or gone does not count: the giant is handed off again, and its record says which successor lapsed', async () => {
+  const home = tmp('size-lapsed-');
+  sparseHistory(home, GIANT, 616 * MB);
+  const ARCHIVED = '88888888-0000-4000-8000-000000000008';
+  const FRESH = '99999999-0000-4000-8000-000000000009';
+  const { d } = watchDeps(home);
+  // The hand-off record outlives the sidebar: it still names a successor that has since been archived.
+  writeJson(statePath(d, 'lineage'), { sessions: { [ARCHIVED]: { predecessor: GIANT, at: new Date(NOW - 5 * 86_400_000).toISOString() } } });
+  writeJson(statePath(d, 'oversize'), { sessions: { [GIANT]: { bytes: 616 * MB, name: 'Drain', to: 'successor', successorId: ARCHIVED } } });
+  const handed = [];
+  const handoff = async (r) => { handed.push(r.id); return { ok: true, successor_id: FRESH }; };
+  const rows = [row(GIANT, { name: 'Drain' })];
+  await noticeOversizedSessions(rows, d, { autoHandoff: true, handoff });
+  let entry = readOversize(d)[GIANT];
+  assert.deepEqual([entry.to, entry.successorId, entry.lapsedSuccessorId], ['handoff', FRESH, ARCHIVED]);
+
+  // Its own hand-off gets ten minutes for the successor to be listed, then lapses too when it never is.
+  await noticeOversizedSessions(rows, { ...d, now: () => NOW + 9 * 60_000 }, { autoHandoff: true, handoff });
+  assert.deepEqual(handed, [GIANT]);
+  await noticeOversizedSessions(rows, { ...d, now: () => NOW + 11 * 60_000 }, { autoHandoff: true, handoff });
+  assert.deepEqual(handed, [GIANT, GIANT]);
+  entry = readOversize(d)[GIANT];
+  assert.deepEqual([entry.to, entry.lapsedSuccessorId], ['handoff', FRESH]);
+
+  // A listed successor still counts, and nothing is handed off.
+  await noticeOversizedSessions([...rows, row(FRESH, { name: 'Drain (2)' })], { ...d, now: () => NOW + 30 * 60_000 }, { autoHandoff: true, handoff });
+  assert.deepEqual(handed, [GIANT, GIANT]);
   fs.rmSync(home, { recursive: true, force: true });
 });
 

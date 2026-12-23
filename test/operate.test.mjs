@@ -242,9 +242,11 @@ test('a message to a handed-off session goes to its newest live successor', asyn
 
 test('history_preserved leaves delivery unknown and says how to inspect it, without retrying', async () => {
   const reply = (m) => (m.type === 'send_message' ? [{ type: 'error', request_id: m.request_id, error: 'history_preserved' }] : null);
-  await withCopilot({ workspaces: sidebar(), reply }, async ({ d, app }) => {
+  await withCopilot({ workspaces: sidebar(), reply }, async ({ d, app, home }) => {
+    writeHistory(home, IDLE, [{ type: 'permission.requested', data: { requestId: 'pending' } }]);
     const r = await send(d, { session_id: IDLE, message: 'hello' });
     assert.deepEqual([r.ok, r.delivery_state], [false, 'unknown']);
+    assert.equal(r.awaiting_permission, undefined);
     assert.match(r.error, new RegExp(`shepherd messages ${IDLE}, then shepherd open ${IDLE}`));
     assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
   });
@@ -798,12 +800,67 @@ test('send delivers immediately by default, queues when asked, and reports a ref
 
 test('a message the app began to deliver but did not confirm is not called lost', async () => {
   await withCopilot({ workspaces: sidebar(), reply: (m) => (m.type === 'send_message' ? [{ type: 'session_dispatch_state', request_id: m.request_id, session_id: m.session_id, dispatch_may_have_started: true }] : null) }, async ({ d, home }) => {
-    histories(d, home);
+    writeHistory(home, WORKING, [{ type: 'permission.requested', data: { requestId: 'early', permissionRequest: { kind: 'shell', intention: 'private-intention', command: 'private-command' } } }]);
     const r = await send(d, { session_id: WORKING, message: 'carry on', as_user: true });
     assert.equal(r.ok, false);
     assert.equal(r.delivery_state, 'unknown');
+    assert.equal(r.awaiting_permission, true);
+    assert.doesNotMatch(JSON.stringify(r), /private-/);
     assert.match(r.error, /began delivering the message but had not confirmed it in time/);
     assert.ok(r.error.includes(`shepherd messages ${WORKING}`));
+  });
+});
+
+test('a send timeout ignores a permission on another session and one completed during dispatch', async () => {
+  let file;
+  await withCopilot({ workspaces: sidebar(), reply: (m) => {
+    if (m.type !== 'send_message') return null;
+    fs.appendFileSync(file, entry('permission.completed', { requestId: 'early' }));
+    return [];
+  } }, async ({ d, home }) => {
+    const pending = { type: 'permission.requested', data: { requestId: 'early' } };
+    writeHistory(home, IDLE, [pending]);
+    file = writeHistory(home, WORKING, [pending]);
+    const r = await send({ ...d, sendWaitMs: 250 }, { session_id: 'w-work', message: 'carry on' });
+    assert.equal(r.session_id, WORKING);
+    assert.equal(r.delivery_state, 'unknown');
+    assert.equal(r.awaiting_permission, undefined);
+    assert.doesNotMatch(r.error, /permission/);
+    assert.match(r.error, /the app did not answer in time/);
+  });
+});
+
+test('a slow or inconclusive history cannot replace the original unknown send receipt', { timeout: 5000 }, async (t) => {
+  await withCopilot({ chats: [{ id: CHAT_SESSION }] }, async ({ d, home }) => {
+    const exchange = d.exchange;
+    const sends = [];
+    d.exchange = async (frames, options) => {
+      if (frames[0].type !== 'send_message') return exchange(frames, options);
+      sends.push(frames[0]);
+      return [];
+    };
+    const check = async (key) => {
+      const args = { session_id: CHAT_SESSION, message: 'Question', idempotency_key: key };
+      const r = await send(d, args);
+      assert.equal(r.delivery_state, 'unknown');
+      assert.equal(r.request_id, sends.at(-1).request_id);
+      assert.equal(r.awaiting_permission, undefined);
+      assert.match(r.error, /the app did not answer in time/);
+      assert.deepEqual(await send(d, args), { ...r, reused: true });
+    };
+    await check('missing');
+    const pending = { type: 'permission.requested', data: { requestId: 'early' } };
+    writeHistory(home, CHAT_SESSION, [{ type: 'session.start', data: { sessionId: IDLE } }, pending]);
+    await check('other-session');
+    const file = writeHistory(home, CHAT_SESSION, [pending]);
+    fs.appendFileSync(file, '{"type":"permission.completed",');
+    await check('partial');
+    writeHistory(home, CHAT_SESSION, [pending]);
+    const open = t.mock.method(fs.promises, 'open', async () => { throw Object.assign(new Error('unreadable'), { code: 'EACCES' }); });
+    await check('unreadable');
+    open.mock.mockImplementation(() => new Promise(() => {}));
+    await check('slow');
+    assert.equal(sends.length, 5);
   });
 });
 
