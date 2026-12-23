@@ -1217,6 +1217,7 @@ export async function create(d, args) {
   };
   const finish = (result) => {
     if (!receipt || result.reused) return result;
+    if (result.created && !result.ok && !result.delivery_state) return reused ? { ...result, reused: true } : result;
     // The app can echo the prompt in an error. Keep the dispatch reservation, not its error text.
     if (result.delivery_state === 'unknown') return { ...result, ...(reused ? { reused: true } : {}) };
     const existing = receipt.claim(result.delivery_state === 'not_sent' ? receipt.kickoffStage : 'result', result);
@@ -1300,11 +1301,29 @@ async function finishCreate(d, args, session, registration, receipt) {
   const prompt = str(args.kickoff?.prompt);
   const result = { created: true, ...registration, ...session, app_url: appUrl(id), kind: session.workspace_id ? 'session' : 'chat', coordination: COORDINATION_NOTE };
   addProbe(d, id, name, d.now());
-  // The app runs no kickoff for a client that is not its window, so the name, mode and first message are set here.
-  if (name) await ask(d, { type: 'rename_session', session_id: id, title: name }, (reply) => (reply.type === 'session_title_updated' && reply.session_id === id ? 'ok' : 'ignore'), REQUEST_WAIT_MS);
-  // A session that is sent a first message and no mode would otherwise wait in whatever mode the app opened it in; lanes run unattended.
+  // Only the app's own window runs setup. Checkpoint the confirmed steps so a
+  // retry after a mode failure does not overwrite a title the user has since edited.
   const mode = str(args.kickoff?.mode) ?? (prompt ? 'autopilot' : null);
-  if (mode && mode !== 'interactive') await ask(d, { type: 'set_session_mode', session_id: id, mode }, (reply) => (reply.type === 'session_mode_result' && reply.session_id === id ? 'ok' : 'ignore'), REQUEST_WAIT_MS);
+  const setup = [];
+  if (name) setup.push(['name', 'rename_session', 'session_title_updated', 'title', name]);
+  if (mode && (receipt || mode !== 'interactive')) setup.push(['mode', 'set_session_mode', 'session_mode_result', 'mode', mode]);
+  for (const [step, type, confirmation, field, value] of setup) {
+    if (receipt?.read(step)?.session_id === id) continue;
+    const answer = await ask(d, { type, session_id: id, [field]: value }, (reply, requestId) => {
+      if (reply.type !== confirmation || reply.session_id !== id || (reply.request_id && reply.request_id !== requestId)) return 'ignore';
+      if (reply.error || reply.ok === false || reply.success === false) return 'fail';
+      return reply[field] === value || (step === 'mode' && reply.mode === undefined) ? 'ok' : 'fail';
+    }, REQUEST_WAIT_MS);
+    if (!receipt) continue;
+    if (!answer.ok) {
+      const reason = answer.error === confirmation ? `unexpected ${step} reply` : answer.error;
+      return {
+        ...result, ok: false, ...(prompt ? { delivery_state: 'not_sent' } : {}),
+        error: `Created session ${id}, but the app did not confirm its ${step} (${reason}).${prompt ? ' The first message was not sent.' : ''} Check shepherd session ${id}, then repeat shepherd create with the same inputs and the same --idempotency-key; do not create another session`,
+      };
+    }
+    receipt.claim(step, { session_id: id });
+  }
   let sent = null;
   if (prompt) {
     let concurrent, reserved = false;

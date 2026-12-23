@@ -574,6 +574,56 @@ test('recovery requires positive evidence of an empty workspace before opening i
   });
 });
 
+test('keyed create stops at refused or unconfirmed setup and retries only unfinished steps', async () => {
+  const workspaces = [lane('w-new', WORKSPACE_SESSION)];
+  let reject;
+  await withCopilot({ projects: [{ id: 'p1' }], workspaces, reply(m) {
+    if (m.type === reject?.step) return [{ session_id: m.session_id, request_id: m.request_id, ...reject.reply }];
+  } }, async ({ d, app }) => {
+    const args = { project_id: 'p1', name: 'Review', idempotency_key: 'setup', kickoff: { prompt: 'Go', mode: 'plan' } };
+    const exchange = d.exchange;
+    d.exchange = (frames, opts) => exchange(frames, frames[0].type === reject?.step ? { ...opts, waitMs: 250 } : opts);
+    for (reject of [
+      { step: 'rename_session', reply: { type: 'error', message: 'title refused' } },
+      { step: 'rename_session', reply: { type: 'session_title_updated', title: 'Wrong' } },
+      { step: 'rename_session', reply: { type: 'session_title_updated', title: 'Review', session_id: IDLE } },
+      { step: 'set_session_mode', reply: { type: 'session_mode_result', success: false, error: 'mode refused' } },
+      { step: 'set_session_mode', reply: { type: 'session_mode_result', mode: 'autopilot' } },
+      { step: 'set_session_mode', reply: { type: 'session_mode_result', mode: 'plan', request_id: 'unrelated' } },
+    ]) {
+      const r = await create(d, args);
+      assert.deepEqual([r.ok, r.created, r.session_id, r.delivery_state], [false, true, WORKSPACE_SESSION, 'not_sent']);
+      assert.match(r.error, reject.step === 'rename_session' ? /name/ : /mode/);
+      assert.match(r.error, /same --idempotency-key/);
+      assert.equal(app.received.at(-1).type, reject.step);
+    }
+    reject = null;
+    const result = await create(d, args);
+    assert.equal(result.delivery_state, 'accepted', result.error);
+    assert.deepEqual(await create(d, args), result);
+    assert.equal(app.received.filter((m) => m.type === 'rename_session').length, 4, 'confirmed rename survives later mode failures');
+    assert.equal(app.received.filter((m) => m.type === 'set_session_mode').length, 4);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('a keyed create without a prompt does not cache a failed rename as completion', async () => {
+  let refuse = true;
+  await withCopilot({ reply(m) {
+    if (m.type === 'rename_session' && refuse) return [{ type: 'error', request_id: m.request_id, message: 'refused' }];
+  } }, async ({ d, app }) => {
+    const args = { name: 'Notes', idempotency_key: 'notes' };
+    const first = await create(d, args);
+    assert.equal(first.ok, false);
+    assert.equal(first.created, true);
+    assert.equal(first.delivery_state, undefined);
+    refuse = false;
+    assert.equal((await create(d, args)).ok, true);
+    assert.equal((await create(d, args)).ok, true);
+    assert.deepEqual(app.received.map((m) => m.type), ['create_session', 'rename_session', 'rename_session']);
+  });
+});
+
 test('a failed model preflight and an overlapping create cannot disagree about whether the kickoff was sent', async () => {
   await withCopilot({ reply(m) {
     if (m.type === 'list_models') return [{ type: 'models', request_id: m.request_id, models: ['available'] }];

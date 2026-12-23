@@ -335,6 +335,42 @@ test('a fresh CLI can finish a late empty worktree by key, even with two concurr
   } });
 });
 
+test('a killed create can be retried during startup, then finishes the late session once despite a lost acknowledgement', async () => {
+  let caller;
+  const workspaces = [lane('other', IDLE, { name: 'Review' })];
+  await withApp(async ({ appHome, home, app }) => {
+    const run = () => cli(['create', '--project', 'proj-1', '--name', 'Review', '--mode', 'plan', '--prompt', 'Inspect the change',
+      '--idempotency-key', 'review/late', '--json', '--copilot-home', appHome], { home, started: (child) => { caller = child; } });
+    assert.equal((await run()).signal, 'SIGTERM');
+    const pending = app.received.at(-1);
+    assert.equal(pending.type, 'create_session');
+    workspaces.push({ id: pending.workspace_id, session: null, displayPath: pending.cwd });
+    const early = await run();
+    assert.equal(early.status, 1);
+    assert.equal(json(early).created, 'unknown');
+    assert.equal(json(early).request_id, pending.request_id);
+    assert.deepEqual(app.received.map((m) => m.type), ['list_repositories', 'create_worktree_workspace', 'create_session', 'list_workspaces']);
+
+    workspaces[1] = lane(pending.workspace_id, WORKSPACE_SESSION);
+    const late = await run();
+    assert.equal(late.status, 1);
+    assert.deepEqual([json(late).created, json(late).session_id, json(late).delivery_state], [true, WORKSPACE_SESSION, 'unknown']);
+    const count = app.received.length;
+    const replay = await run();
+    assert.equal(replay.status, 1);
+    assert.equal(json(replay).delivery_state, 'unknown');
+    assert.equal(app.received.length, count);
+    assert.deepEqual(app.received.filter((m) => m.type.startsWith('create_')).map((m) => m.type), ['create_worktree_workspace', 'create_session']);
+    assert.deepEqual(app.received.filter((m) => m.session_id).map((m) => [m.type, m.session_id, m.title ?? m.mode ?? m.prompt?.split('\n').at(-1)]), [
+      ['rename_session', WORKSPACE_SESSION, 'Review'], ['set_session_mode', WORKSPACE_SESSION, 'plan'], ['send_message', WORKSPACE_SESSION, 'Inspect the change'],
+    ]);
+  }, { reply(m) {
+    if (m.type === 'create_session') { caller.kill('SIGTERM'); return []; }
+    if (m.type === 'list_workspaces') return [{ type: 'workspace_list', workspaces }];
+    if (m.type === 'send_message') return [{ type: 'socket_error', message: 'lost acknowledgement' }];
+  } });
+});
+
 test('a stopped create resumes before or after session confirmation but never replays an unacknowledged kickoff', async () => {
   let caller;
   let stopAt = 'create_session';
