@@ -37,7 +37,7 @@ test('the installed agent keeps a valid shepherd watch --every 60 running, with 
   assert.match(text, new RegExp(`${path.join(home, '.ouro-cli', 'bin')}</string>`));
   assert.match(text, new RegExp(`<string>${path.join(home, 'Library', 'Logs', 'shepherd-watch.launchd.log')}</string>`));
   // The command the agent runs is a real shepherd command that stays resident: it starts, reports nothing with nothing to
-  // follow, and is still running two seconds later.
+  // follow but, once the size watch has run, its one line that it skipped (no app is serving), and is still running two seconds later.
   watch = spawn(args(text)[0], args(text).slice(1), { env: { ...process.env, HOME: home }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '';
   let stderr = '';
@@ -46,7 +46,7 @@ test('the installed agent keeps a valid shepherd watch --every 60 running, with 
   await new Promise((resolve) => setTimeout(resolve, 2000));
   assert.equal(watch.exitCode, null, `the watch should still be running: ${stderr}`);
   assert.equal(watch.signalCode, null);
-  assert.equal(stderr, '');
+  assert.match(stderr, /^(shepherd: size watch: skipped: the app's socket did not answer, so over-cap sessions were not checked\n)?$/);
   assert.equal(stdout, '');
 });
 

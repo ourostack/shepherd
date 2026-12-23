@@ -44,7 +44,7 @@ test('a duty that throws is logged, and the other duties of that pass still run'
   assert.deepEqual(logged, ['shepherd: health watch failed: the app is not serving']);
 });
 
-test('the size watch runs with no config file, and waits quietly while the app is not serving', async () => {
+test('the size watch runs with no config file, and says once every half hour that it skipped while the app is not serving', async () => {
   const { watchDuties } = await import('../src/resident.mjs');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-size-'));
   try {
@@ -52,10 +52,16 @@ test('the size watch runs with no config file, and waits quietly while the app i
     assert.ok(names.includes('size watch') && !names.includes('retire'), names.join(', '));
     const ran = [];
     const logged = [];
-    const size = watchDuties({ copilotHome: dir, log: (line) => logged.push(line) }).find((d) => d.name === 'size watch');
-    await runResident({ everyMs: 60000, duties: [size, { name: 'quota balancer', run: async () => { ran.push('quota'); } }], now: () => 0, sleep: async () => {}, stop: () => ran.length >= 1, log: (line) => logged.push(line) });
-    assert.deepEqual(ran, ['quota']);
-    assert.deepEqual(logged, []);
+    let t = 0;
+    const size = watchDuties({ copilotHome: dir, log: (line) => logged.push(line), now: () => t }).find((d) => d.name === 'size watch');
+    const skipped = "shepherd: size watch: skipped: the app's socket did not answer, so over-cap sessions were not checked";
+    await runResident({ everyMs: 60000, duties: [size, { name: 'quota balancer', run: async () => { ran.push('quota'); } }], now: () => t, sleep: async (ms) => { t += ms; }, stop: () => ran.length >= 3, log: (line) => logged.push(line) });
+    assert.deepEqual(ran, ['quota', 'quota', 'quota']);
+    assert.deepEqual(logged, [skipped], 'once, not once a pass');
+    t = 31 * 60000;
+    await size.run();
+    assert.equal(logged.length, 2);
+    assert.match(logged[1], /skipped: .* \(and 2 more like it since 1970-01-01T00:00:00\.000Z\)$/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

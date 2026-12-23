@@ -315,6 +315,8 @@ export interface RetireAction {
   done: boolean;
   why: string;
   to?: string[];
+  /** Why an applied step did not happen: an ask nobody received, a hand-off, owner notice or archive that failed. */
+  error?: string;
 }
 
 export interface RetireResult {
@@ -338,7 +340,7 @@ export function retireDeps(opts?: { copilotHome?: string; base?: Deps }): Deps &
 export function retireSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean; superseded?: AutomationSupersession[] | Record<string, AutomationSupersession> | null }): Promise<RetireAction[]>;
 /** One pass of the size watch and, with retire, hand-off and orphan retirement. apply false is a plan. */
 export function watchRetire(deps: Deps, opts?: { apply?: boolean; retire?: boolean; autoHandoff?: boolean }): Promise<RetireResult>;
-/** Flags over-limit histories, asks for hand-offs, and archives idle giants. */
+/** Flags over-limit histories, asks for hand-offs, hands off (autoHandoff) a stopped giant nobody can ask, and archives it once its successor has taken a turn. */
 export function noticeOversizedSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean; autoHandoff?: boolean }): Promise<{ nudged: number; archived: number; handedOff: number; actions: RetireAction[] }>;
 export function whereItLeftOff(row: { id: string; branch?: string | null; projectRepo?: string | null }, deps: Deps): string;
 
