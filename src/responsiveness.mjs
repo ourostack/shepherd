@@ -16,7 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { appReady } from './socket.mjs';
 import { emptyWorkspace } from './operate.mjs';
-import { chatMeta, workspaceMeta } from './rows.mjs';
+import { answerTo, chatMeta, workspaceMeta } from './rows.mjs';
 import { appMemory, latestAppMemory, renderAppMemory } from './app-memory.mjs';
 
 // The wait a read or a send gives a sidebar listing (rows.mjs) before it gives up.
@@ -146,21 +146,6 @@ export function render(v) {
     ...v.misses.map((m) => `  miss: ${m}`),
     ...v.unknowns.map((m) => `  not known: ${m}`),
   ].join('\n');
-}
-
-// A whole list the app sent without error: an array of records (empty is fine), not one page of more.
-const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
-const usableList = (f, key) => Array.isArray(f[key]) && f[key].every(isRecord)
-  && !f.error && !f.error_code && f.ok !== false && f.success !== false && !f.partial && !f.truncated && !f.has_more && !f.next_cursor;
-
-// The one frame that answers a list request. Every frame of its type here is already this exchange's (its own id, the
-// other request's id, or none); exactly one must come, under its own id or none, and be a usable list. null when none
-// came; false when the answer is broken: under the other request's id, more than one, or not a usable list.
-function answerTo(frames, id) {
-  if (!frames.length) return null;
-  const [only] = frames;
-  if (frames.length > 1 || (only.request_id && only.request_id !== id)) return false;
-  return usableList(only, only.type === 'workspace_list' ? 'workspaces' : 'sessions') ? only : false;
 }
 
 const runProbe = (cmd, args, opts = {}) => new Promise((resolve, reject) => execFile(cmd, args, { timeout: GIT_TIMEOUT_MS, ...opts }, (e, out) => (e ? reject(e) : resolve(String(out)))));

@@ -6,7 +6,7 @@ import { ShepherdError } from './error.mjs';
 import { formatForApp } from './format.mjs';
 import { promptHash, readTail } from './history.mjs';
 import { READY, SSH_OPTIONS, farCommand, refusal, remoteShepherd } from './far.mjs';
-import { listedWhole, parseLines, rows } from './rows.mjs';
+import { listedForAttribution, parseLines, rows } from './rows.mjs';
 
 const HOST = /^[a-z0-9][a-z0-9._-]*$/i;
 const ID = /^[a-z0-9][a-z0-9-]*$/i;
@@ -36,19 +36,19 @@ export async function callingRuntime(d, listed) {
       return null;
     }
   }
-  // A listing with a collection missing, not an array or holding something other than a session lists fewer sessions,
-  // and the one left out may hold a lock. A whole listing that is empty is fine.
-  if (!listedWhole(listed)) {
+  // Only a listing that left nothing out (listedForAttribution in rows.mjs) can rule a session out. An empty one is fine.
+  const facts = listedForAttribution(listed);
+  if (!facts) {
     d.log?.('the source app listed its sessions incompletely; caller unknown');
     return null;
   }
   const { ancestorsOfPid, listHostProcesses, readInuseLockPids } = await import('./abrupt-recovery.mjs');
-  // Every lock in the folder of every id a listed session carries, read whole: a folder that cannot be listed leaves the
-  // caller unknown. Sessions marked remote are read too: a lock held by one of the caller's ancestors is local whatever
-  // the listing says, and a remote session holding one leaves the caller unknown below.
-  const foldersOf = (row) => [...new Set([row.id, ...(row.aliases ?? [])])];
+  // The locks under every session id a listed entry supplied, live or not, each folder read whole: one that cannot be
+  // listed leaves the caller unknown. Sessions marked remote are read too, since a lock held by the caller's ancestor is
+  // local whatever the listing says.
   const lockPids = (id) => readInuseLockPids(d.copilotHome, id, { strict: true });
-  try { if (!listed.some((row) => foldersOf(row).some((id) => lockPids(id).length))) return null; }
+  const everyFolder = (f) => [...[...f.folders.values()].flat(), ...f.elsewhere];
+  try { if (!everyFolder(facts).some((id) => lockPids(id).length)) return null; }
   catch (error) {
     d.log?.(`could not list the session locks (${error.code ?? 'unreadable'}); caller unknown`);
     return null;
@@ -69,9 +69,16 @@ export async function callingRuntime(d, listed) {
   // The fresh locks the caller's ancestors hold across the given sessions, each with the file it is and the process
   // that holds it. A missing or stale lock is no lock; a lock whose freshness cannot be judged (no start time for its
   // process), a session folder that cannot be listed or a lock that cannot be checked leaves the caller unknown (null).
-  const freshLocks = (sessions, { live, parents }) => {
+  // So does a fresh one that cannot name its session: held by a session listed as remote, under an id of an entry with no
+  // live session (archived, or a workspace with none), or only under ids other than the session's own.
+  const freshLocks = (sessions, listing, { live, parents }) => {
     const held = new Map();
-    for (const row of sessions) for (const id of foldersOf(row)) {
+    const places = [...sessions.map((row) => [row, listing.folders.get(row.id)]), ...listing.elsewhere.map((id) => [null, [id]])];
+    for (const [row, ids] of places) for (const id of ids ?? [null]) {
+      if (id === null) {
+        d.log?.('a listed session has no saved ids; caller unknown');
+        return null;
+      }
       let pids;
       try { pids = lockPids(id); }
       catch (error) {
@@ -94,21 +101,25 @@ export async function callingRuntime(d, listed) {
           return null;
         }
         if (lock.mtimeMs < start) continue;
-        if (row.remote) {
-          d.log?.('a session listed as remote holds a lock on the caller\'s ancestor; caller unknown');
+        if (!row || row.remote) {
+          d.log?.(`${row ? 'a session listed as remote' : 'a session with no live listing'} holds a lock on the caller's ancestor; caller unknown`);
           return null;
         }
         // One entry per session and process, naming every lock file it holds for that session.
         const key = `${row.id}\n${pid}`;
         const file = `${id}:${lock.dev}:${lock.ino}`;
         const prior = held.get(key);
-        held.set(key, { row, pid, start, proc, file: prior ? `${prior.file},${file}` : file });
+        held.set(key, { row, pid, start, proc, own: prior?.own || id === row.id, file: prior ? `${prior.file},${file}` : file });
       }
+    }
+    if ([...held.values()].some((lock) => !lock.own)) {
+      d.log?.('a lock under another id of a session cannot name it; caller unknown');
+      return null;
     }
     return held;
   };
   const { live } = first;
-  const held = freshLocks(listed, first);
+  const held = freshLocks(listed, facts, first);
   if (!held) return null;
   // One identity read per process for this decision, shared by every session row it locks.
   const identities = new Map();
@@ -130,14 +141,15 @@ export async function callingRuntime(d, listed) {
       d.log?.(`the source app did not list its sessions again (${error.code ?? 'unanswered'}); caller unknown`);
       return null;
     }
-    if (!listedWhole(relisted)) {
+    const refacts = listedForAttribution(relisted);
+    if (!refacts) {
       d.log?.('the source app listed its sessions incompletely the second time; caller unknown');
       return null;
     }
     const again = await ancestry();
     if (!again) return null;
     const same = (a, b) => a.startMs === b.startMs && a.processStartRaw === b.processStartRaw && a.command === b.command;
-    const now = freshLocks(relisted, again);
+    const now = freshLocks(relisted, refacts, again);
     if (!now || now.size !== held.size
       || [...held].some(([key, lock]) => now.get(key)?.file !== lock.file || !same(now.get(key).proc, lock.proc))) {
       d.log?.('the calling session locks changed while they were checked; caller unknown');

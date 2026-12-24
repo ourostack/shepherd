@@ -922,6 +922,175 @@ test('caller attribution needs both session collections whole on each listing; a
   });
 });
 
+test('caller attribution reads every id an entry supplies, needs exactly one answer of each list, and lets an archived or empty entry veto but never name', async () => {
+  const B = 'ab000000-0000-4000-8000-00000000000b';
+  const workspaces = sidebar();
+  const chats = [];
+  // The frames each list request gets on the first and the second listing of a send: a function of the plain list,
+  // returning an array of frames, or undefined for the plain answer.
+  let plan = { workspaces: [undefined, undefined], chats: [undefined, undefined] };
+  const counts = { list_workspaces: 0, list_general_chat_sessions: 0 };
+  const frame = (m) => {
+    if (!(m.type in counts)) return null;
+    const n = counts[m.type]++;
+    const ws = m.type === 'list_workspaces';
+    const fn = (ws ? plan.workspaces : plan.chats)[Math.min(n, 1)];
+    if (fn === undefined) return null;
+    const type = ws ? 'workspace_list' : 'general_chat_sessions_list';
+    return fn(ws ? workspaces : chats).map((f) => ({ type, ...f }));
+  };
+  await withCopilot({ workspaces, chats, reply: frame }, async ({ d, home, app }) => {
+    histories(d, home);
+    d.hostname = () => 'source.invalid';
+    const runtime = process.ppid + 1;
+    const rival = process.ppid + 2;
+    const folder = (id) => path.dirname(d.historyPath(id));
+    const lock = (id, pid) => path.join(folder(id), `inuse.${pid}.lock`);
+    fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start',
+      { toolCallId: 'call-brief', toolName: 'bash', arguments: { command: `shepherd send ${IDLE} --message 'Brief' --why handoff` } }));
+    const started = 'Mon Dec 21 10:00:00 2026';
+    let legacy = false;
+    d.listProcesses = async () => [
+      { pid: process.ppid, ppid: runtime, startMs: born(1000) },
+      { pid: runtime, ppid: rival, startMs: born(2000), processStartRaw: started, command: legacy ? '/bin/copilot' : 'copilot-runtime' },
+      { pid: rival, ppid: 1, startMs: born(3000), processStartRaw: started, command: legacy ? '/bin/copilot' : 'copilot-runtime' },
+    ];
+    d.processExe = async (pid) => (pid === runtime ? '/opt/app/copilot-runtime' : '/opt/other/copilot-runtime');
+    d.processField = async () => `${started}\n`;
+    const label = async (p = {}) => {
+      plan = { workspaces: [undefined, undefined], chats: [undefined, undefined], ...p };
+      for (const k of Object.keys(counts)) counts[k] = 0;
+      await send(d, { session_id: IDLE, message: 'Brief' });
+      return app.received.at(-1).prompt.split('\n')[0];
+    };
+    const named = (line) => line.includes(WORKING) && !/unknown/i.test(line);
+    const list = (fn) => (all) => [{ workspaces: fn(all) }];
+    const chatList = (fn) => (all) => [{ sessions: fn(all) }];
+    const wait = (fn) => list((all) => all.map((w) => (w.id === 'w-wait' ? fn(w) : w)));
+    // Each case on both listings, on the second alone (after a plain first), and with the older runtime names, which list once.
+    const everywhere = async (expect, name, key, fn) => {
+      const runs = [['both listings', { [key]: [fn, fn] }], ['second listing', { [key]: [undefined, fn] }]];
+      for (const [how, p] of runs) expect(await label(p), `${how}: ${name}`);
+      legacy = true;
+      try { expect(await label({ [key]: [fn, fn] }), `older runtime names: ${name}`); }
+      finally { legacy = false; }
+    };
+    const unknown = (line, name) => assert.match(line, /unknown/i, name);
+    const isNamed = (line, name) => assert.ok(named(line), `${name}: ${line}`);
+    fs.writeFileSync(lock(WORKING, runtime), '');
+    fs.mkdirSync(folder(B), { recursive: true });
+    assert.ok(named(await label()), 'plain listing');
+
+    // 1. Every id a rival entry supplies is a place its lock may be, even one the rows drop as equal to another id.
+    fs.writeFileSync(lock(B, rival), '');
+    isNamed(await label(), 'B is no listed session\'s id');
+    const rivalIds = {
+      'sessionAliases': (w) => ({ ...w, sessionAliases: [B] }),
+      'sessionAliases and projectSessionId': (w) => ({ ...w, sessionAliases: [B], projectSessionId: B }),
+      'projectSessionId': (w) => ({ ...w, projectSessionId: B }),
+      'workspace id': (w) => ({ ...w, id: B }),
+      'sessionAliases and workspace id': (w) => ({ ...w, id: B, sessionAliases: [B] }),
+      'sessionIds and workspace id': (w) => ({ ...w, id: B, sessionIds: [B] }),
+      'session id': (w) => ({ ...w, session: { ...w.session, id: B } }),
+      'session projectSessionId': (w) => ({ ...w, session: { ...w.session, projectSessionId: B } }),
+      'session aliases': (w) => ({ ...w, session: { ...w.session, aliases: [B] } }),
+    };
+    for (const [name, fn] of Object.entries(rivalIds)) await everywhere(unknown, `a rival's lock under its ${name}`, 'workspaces', wait(fn));
+    chats.push({ id: 'ac000000-0000-4000-8000-00000000000c', title: 'Beta', projectSessionId: B });
+    await everywhere(unknown, 'a rival chat\'s lock under its projectSessionId', 'chats', chatList((all) => all));
+    chats.length = 0;
+    fs.unlinkSync(lock(B, rival));
+    // The caller's runtime holds a lock only under an id other than its session's own: that cannot name it.
+    fs.renameSync(lock(WORKING, runtime), lock(B, runtime));
+    const mine = (fn) => list((all) => all.map((w) => (w.id === 'w-work' ? fn(w) : w)));
+    await everywhere(unknown, 'the caller\'s lock only under its projectSessionId', 'workspaces', mine((w) => ({ ...w, projectSessionId: B })));
+    await everywhere(unknown, 'the caller\'s lock only under its alias', 'workspaces', mine((w) => ({ ...w, sessionAliases: [B] })));
+    fs.renameSync(lock(B, runtime), lock(WORKING, runtime));
+    for (const [name, fn] of Object.entries({ 'a projectSessionId with no lock': (w) => ({ ...w, projectSessionId: B }), 'an alias with no lock': (w) => ({ ...w, sessionAliases: [B], sessionIds: [] }) })) {
+      await everywhere(isNamed, `the caller's ${name}`, 'workspaces', mine(fn));
+    }
+    // Runtime ids that are supplied but malformed are not read past.
+    const malformed = {
+      'sessionAliases is a string': (w) => ({ ...w, sessionAliases: B }),
+      'sessionAliases holds a number': (w) => ({ ...w, sessionAliases: [B, 7] }),
+      'sessionIds holds null': (w) => ({ ...w, sessionIds: [null] }),
+      'copilotSessionId is a number beside a good sessionId': (w) => ({ ...w, session: { ...w.session, copilotSessionId: 42 } }),
+      'session aliases is an object': (w) => ({ ...w, session: { ...w.session, aliases: { 0: B } } }),
+      'projectSessionId is empty': (w) => ({ ...w, projectSessionId: '' }),
+      'workspace id is not a session id': (w) => ({ ...w, id: 'w wait' }),
+    };
+    for (const [name, fn] of Object.entries(malformed)) await everywhere(unknown, name, 'workspaces', wait(fn));
+    chats.push({ id: 'ac000000-0000-4000-8000-00000000000c', title: 'Beta' });
+    isNamed(await label(), 'a chat with good ids');
+    for (const [name, fn] of Object.entries({ 'chat sessionAliases is a string': (c) => ({ ...c, sessionAliases: B }), 'chat copilotSessionId is a number beside a good id': (c) => ({ ...c, copilotSessionId: 42 }) })) {
+      await everywhere(unknown, name, 'chats', chatList((all) => all.map(fn)));
+    }
+    chats.length = 0;
+
+    // 2. Exactly one answer of each list. The rows still read as before; only attribution needs one.
+    fs.writeFileSync(lock(WAITING, rival), '');
+    unknown(await label(), 'w-wait, locked by the rival, listed once');
+    const without = (all) => all.filter((w) => w.id !== 'w-wait');
+    const twoAnswers = {
+      'without the rival, then with it': (all) => [{ workspaces: without(all) }, { workspaces: all }],
+      'with the rival, then without it': (all) => [{ workspaces: all }, { workspaces: without(all) }],
+      'without the rival, then a failed one with it': (all) => [{ workspaces: without(all) }, { workspaces: all, ok: false }],
+      'a failed one with the rival, then without it': (all) => [{ workspaces: all, ok: false }, { workspaces: without(all) }],
+      'the same answer twice': (all) => [{ workspaces: without(all) }, { workspaces: without(all) }],
+    };
+    for (const [name, fn] of Object.entries(twoAnswers)) await everywhere(unknown, `two workspace answers, ${name}`, 'workspaces', fn);
+    await everywhere(unknown, 'a workspace answer for another request', 'workspaces', (all) => [{ workspaces: without(all), request_id: 'another' }]);
+    fs.unlinkSync(lock(WAITING, rival));
+    // The rival locks a chat that only one of two chat answers lists: whichever comes first, the caller is unknown.
+    const C = 'ad000000-0000-4000-8000-00000000000d';
+    fs.mkdirSync(folder(C), { recursive: true });
+    fs.writeFileSync(lock(C, rival), '');
+    const rivalChat = { id: C, title: 'Rival' };
+    unknown(await label({ chats: [() => [{ sessions: [rivalChat] }], () => [{ sessions: [rivalChat] }]] }), 'the rival chat listed once');
+    isNamed(await label({ chats: [() => [{ sessions: [] }], () => [{ sessions: [] }]] }), 'the rival chat not listed');
+    const twoChats = {
+      'without the rival chat, then with it': () => [{ sessions: [] }, { sessions: [rivalChat] }],
+      'without the rival chat, then a failed one with it': () => [{ sessions: [] }, { sessions: [rivalChat], ok: false }],
+      'the same empty answer twice': () => [{ sessions: [] }, { sessions: [] }],
+    };
+    // Both chat answers come ahead of the workspace answer, so both are in when the exchange ends. One that comes after
+    // both lists are in is not waited for.
+    const chatsFirst = (fn) => (all) => [...fn().map((f) => ({ type: 'general_chat_sessions_list', ...f })), { workspaces: all }];
+    const none = () => [];
+    for (const [name, fn] of Object.entries(twoChats)) {
+      for (const [how, p] of [['both listings', { workspaces: [chatsFirst(fn), chatsFirst(fn)], chats: [none, none] }], ['second listing', { workspaces: [undefined, chatsFirst(fn)], chats: [undefined, none] }]]) {
+        unknown(await label(p), `${how}: two chat answers, ${name}`);
+      }
+      legacy = true;
+      try { unknown(await label({ workspaces: [chatsFirst(fn), chatsFirst(fn)], chats: [none, none] }), `older runtime names: two chat answers, ${name}`); }
+      finally { legacy = false; }
+    }
+    isNamed(await label({ workspaces: [chatsFirst(() => [{ sessions: [] }]), chatsFirst(() => [{ sessions: [] }])], chats: [none, none] }), 'one chat answer ahead of the workspaces');
+    fs.unlinkSync(lock(C, rival));
+
+    // 3. An entry that holds no live session never names a caller, and vetoes when it shows activity of its own.
+    const archived = { id: 'w-old', name: 'Old', archivedAt: '2026-01-01T00:00:00Z', session: { sessionId: B, isRunning: false } };
+    const plus = (extra) => list((all) => [...all, extra]);
+    await everywhere(isNamed, 'an archived workspace, not running and unlocked', 'workspaces', plus(archived));
+    await everywhere(unknown, 'an archived workspace marked running', 'workspaces', plus({ ...archived, session: { ...archived.session, isRunning: true } }));
+    await everywhere(unknown, 'an archived workspace marked running on the workspace', 'workspaces', plus({ ...archived, isRunning: true }));
+    await everywhere(unknown, 'an archived chat marked running', 'chats', () => [{ sessions: [{ id: B, title: 'Old chat', archivedAt: '2026-01-01T00:00:00Z', isRunning: true }] }]);
+    await everywhere(unknown, 'a workspace with no session marked running', 'workspaces', plus({ id: 'w-empty', session: null, isRunning: true }));
+    fs.writeFileSync(lock(B, rival), '');
+    await everywhere(unknown, 'an archived workspace whose id the rival locks', 'workspaces', plus(archived));
+    await everywhere(unknown, 'an archived chat whose id the rival locks', 'chats', () => [{ sessions: [{ id: B, title: 'Old chat', archivedAt: '2026-01-01T00:00:00Z' }] }]);
+    await everywhere(unknown, 'a workspace with no session whose id the rival locks', 'workspaces', plus({ id: B, session: null }));
+    fs.unlinkSync(lock(B, rival));
+    // An archived entry under the caller's own live id: the lock there is the live session's.
+    await everywhere(isNamed, 'an archived entry sharing the caller\'s live id', 'workspaces', plus({ ...archived, session: { sessionId: WORKING, isRunning: false } }));
+    // An archived entry is never named, even when the caller's runtime locks it alone.
+    fs.renameSync(lock(WORKING, runtime), lock(B, runtime));
+    await everywhere(unknown, 'the caller\'s runtime locks only an archived session', 'workspaces', plus(archived));
+    fs.renameSync(lock(B, runtime), lock(WORKING, runtime));
+    assert.ok(named(await label()), 'plain listing again');
+  });
+});
+
 test('readInuseLockPids lists none for a missing folder; strict throws for one it cannot read, and the default still lists none', async (t) => {
   const { readInuseLockPids } = await import('../src/abrupt-recovery.mjs');
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'locks-'));
