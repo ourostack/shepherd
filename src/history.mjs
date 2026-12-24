@@ -1,5 +1,6 @@
 // Reads one session's history (its events.jsonl lines) and says what the session's agent loop was doing. Pure, except readTail.
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 
 export const TAIL_BYTES = 4 * 1024 * 1024;
 export const READY = 'READY-TO-RESTART';
@@ -256,6 +257,7 @@ export function lastReply(lines, since) {
 }
 
 export const MESSAGE_MAX_CHARS = 4000;
+export const promptHash = (text) => createHash('sha256').update(text).digest('hex');
 
 // The top-level user and assistant messages among these parsed events, oldest first. A session that ends its work with a
 // task_complete summary said it there and often nowhere else, so that counts as the assistant's. Text past MESSAGE_MAX_CHARS is cut and marked.
@@ -268,7 +270,16 @@ export function messagesIn(events, { maxChars = MESSAGE_MAX_CHARS } = {}) {
     const said = done ? data.summary : data.content;
     const text = typeof said === 'string' ? said : '';
     if ((done || event.type === 'user.message' || event.type === 'assistant.message') && text.trim()) {
-      messages.push({ at: typeof event.timestamp === 'string' ? event.timestamp : null, role: event.type === 'user.message' ? 'user' : 'assistant', text: text.slice(0, maxChars), ...(text.length > maxChars ? { truncated: true } : {}) });
+      const message = { at: typeof event.timestamp === 'string' ? event.timestamp : null, role: event.type === 'user.message' ? 'user' : 'assistant', text: text.slice(0, maxChars), ...(text.length > maxChars ? { truncated: true } : {}) };
+      // A copied label gets the same comparison aid, never a sender identity.
+      if (message.role === 'user' && /^\[(?:From|Forwarded, unverified) session /.test(text)) {
+        const request = data.requestId ?? data.request_id;
+        const id = data.messageId ?? data.message_id;
+        if (typeof request === 'string' && request) message.request_id = request;
+        if (typeof id === 'string' && id) message.message_id = id;
+        message.prompt_sha256 = promptHash(text);
+      }
+      messages.push(message);
     }
   }
   return messages;

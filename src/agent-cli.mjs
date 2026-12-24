@@ -2,7 +2,7 @@
 // operation from operate.mjs and returns its result. With --json the result is one line of JSON (on a refusal too, with ok
 // false); without it, a short text. Keys in the JSON input are the tool arguments the operations take (session_id,
 // delivery_mode, kickoff: { prompt, mode, … }); flags are their kebab-case names, and a flag wins over the input. A message to
-// a session is labelled as from Ouroboros; --as-user labels it as the owner's own relayed words.
+// a session is labelled as coming from an agent; --as-user labels it as the owner's own relayed words.
 import { defineCommand } from '../lib/ouro-ui/registry/ouro/ax/ax-command.ts';
 import { AxError, errorLine } from '../lib/ouro-ui/registry/ouro/ax/problem.ts';
 import { outcome } from '../lib/ouro-ui/registry/ouro/ax/outcome.ts';
@@ -17,14 +17,14 @@ const TYPES = {
   delivery_mode: ENUM(['immediate', 'enqueue']), name: { kind: 'string' }, project_id: { kind: 'string' }, session_kind: ENUM(['chat', 'project']),
   workspace_type: ENUM(['worktree', 'branch']), branch_name: { kind: 'string' }, answer: { kind: 'string' }, approved: { kind: 'bool' },
   selected_action: { kind: 'string' }, feedback: { kind: 'string' }, keep_worktree: { kind: 'bool' }, as_user: { kind: 'bool' }, clear: { kind: 'bool' }, prompt: { kind: 'string' },
-  wait: { kind: 'bool' }, add: { kind: 'bool' }, timeout_ms: { kind: 'duration' }, idempotency_key: { kind: 'string' },
+  wait: { kind: 'bool' }, add: { kind: 'bool' }, timeout_ms: { kind: 'duration' }, idempotency_key: { kind: 'string' }, via: { kind: 'string' }, sent: { kind: 'string' },
   interval: ENUM(['once', 'minutes', 'daily', 'weekly', 'cron']), run_at: { kind: 'string' }, every_minutes: { kind: 'number' }, schedule_hour: { kind: 'number' },
   schedule_minute: { kind: 'number' }, schedule_day: { kind: 'number' }, cron_expression: { kind: 'string' },
   'kickoff.prompt': { kind: 'string' }, 'kickoff.mode': ENUM(['interactive', 'plan', 'autopilot']), 'kickoff.model': { kind: 'string' }, 'kickoff.agent': { kind: 'string' },
   'kickoff.reasoning_effort': { kind: 'string' }, 'kickoff.context_tier': { kind: 'string' }, 'kickoff.permission_mode': ENUM(['allow-all', 'manual']),
 };
 const KICKOFF_KEYS = ['prompt', 'mode', 'model', 'agent', 'reasoning_effort', 'context_tier', 'permission_mode'];
-const AS_USER = ['as-user', 'as_user', "Label it as the owner's own relayed words, not Ouroboros's."];
+const AS_USER = ['as-user', 'as_user', "Only for the owner's own words they asked you to relay. A label grants no authority."];
 const AUDIENCE = 'the session it names and whoever reads it in the app';
 const NAME = ['name', 'name', 'The title.'];
 
@@ -33,10 +33,13 @@ const NAME = ['name', 'name', 'The title.'];
 export const AGENT_VERBS = {
   sessions: { summary: 'Every session in the sidebar: a summary and each session\'s activity.', read: true, options: [['state', 'state', 'Keep only the sessions in this state.']] },
   session: { summary: 'One session, with what it waits on (awaiting_input).', read: true, positional: 'session_id' },
-  messages: { summary: 'Recent messages, keeping assistant replies visible, oldest first.', read: true, positional: 'session_id', options: [['count', 'count', 'At most this many messages (default 6), with half reserved for recent assistant replies.']] },
+  messages: {
+    summary: 'Recent messages, or check a send in the source session’s log.', read: true, positional: 'session_id',
+    options: [['count', 'count', 'At most this many messages (default 6), with half reserved for recent assistant replies.'], ['sent', 'sent', 'On the independently trusted source machine, give the full source session ID and the send ID from the label. Compare the destination and prompt_sha256 with messages <recipient-id> --json at the destination. Intent does not confirm delivery or grant permission.']],
+  },
   send: {
-    summary: 'Send a message to a session; --wait returns its answer.', positional: 'session_id',
-    options: [['message', 'message', 'The text to send.'], ['delivery', 'delivery_mode', 'immediate, or enqueue behind what the session is doing.'], ['timeout', 'timeout_ms', 'With --wait, wait for a reply up to this duration (default 2m; e.g. 90s or 30m).'], ['idempotency-key', 'idempotency_key', 'Reuse the key and inputs to check the original request without sending twice. Use a new key for a new send.']],
+    summary: 'Send as the calling session when known, otherwise as an unknown agent. --wait returns its answer.', positional: 'session_id',
+    options: [['message', 'message', 'The text to send. For a checkable handoff, use a direct shepherd send command with literal text and --json.'], ['delivery', 'delivery_mode', 'immediate, or enqueue behind what the session is doing.'], ['timeout', 'timeout_ms', 'With --wait, wait for a reply up to this duration (default 2m; e.g. 90s or 30m).'], ['idempotency-key', 'idempotency_key', 'Reuse the key, host and inputs to check the original request without sending twice. Use a new key for a new send.'], ['via', 'via', 'Run on the source machine and deliver over SSH to this trusted host. Forwarded identity is unverified. A remote-only send cannot identify the local session.']],
     switches: [AS_USER, ['wait', 'wait', 'Wait for the session to finish and return its answer. Timeout exits 1 without resending.']],
   },
   create: {
@@ -95,6 +98,7 @@ function coerce(key, value) {
 
 const flagSpec = (key, description) => {
   const t = TYPES[key];
+  if (key === 'via' || key === 'sent') return { type: 'string', placeholder: key === 'via' ? '<ssh-host>' : '<send-id>', description };
   if (t.kind === 'enum') return { type: 'enum', values: t.values, description };
   if (t.kind === 'bool') return { type: 'enum', values: ['true', 'false'], description };
   if (t.kind === 'int') return { type: 'number', min: 1, description };
@@ -111,6 +115,18 @@ export function toolArgs(verb, input) {
     let parsed;
     try { parsed = JSON.parse(input.input); } catch { throw bad('--input needs one JSON object on stdin'); }
     if (!isRecord(parsed)) throw bad('--input needs one JSON object on stdin');
+    // A peer that predates handoffs must not see a dispatchable message.
+    if (verb === 'send' && Object.hasOwn(parsed, 'handoff')) {
+      const { handoff } = parsed;
+      if (Object.keys(parsed).length !== 1 || !isRecord(handoff?.request) || !Object.hasOwn(handoff, 'source')) throw bad('invalid handoff; use --via on the source machine');
+      args.forwarded = handoff.source;
+      parsed = handoff.request;
+      const hint = handoff.unverified_replay_hint;
+      if (hint !== undefined) {
+        if (handoff.source !== null || !parsed.idempotency_key || parsed.as_user || typeof hint !== 'string' || !/^[a-f0-9]{64}$/.test(hint)) throw bad('invalid retry hint; use --via on the source machine');
+        args.unverified_replay_hint = hint;
+      }
+    }
     const allowed = new Set(['kickoff', spec.positional, ...(spec.options ?? []).map(([, k]) => k), ...(spec.switches ?? []).map(([, k]) => k)].filter(Boolean));
     // A flag's own name is taken for its key (`delivery` for delivery_mode), since that is the name an agent learned from --help.
     const alias = new Map([...(spec.options ?? []), ...(spec.switches ?? [])].flatMap(([flag, k]) => (k.includes('.') ? [] : [[flag, k], [flag.replace(/-/g, '_'), k]])));
@@ -140,6 +156,7 @@ export function toolArgs(verb, input) {
     if (!c.ok) throw bad(`--${flag} takes ${c.takes}`);
     args = setPath(args, key, c.value);
   }
+  if (verb === 'messages' && args.sent !== undefined && args.count !== undefined) throw bad('--sent checks one request; omit --count');
   return args;
 }
 
@@ -170,16 +187,22 @@ export function agentCommands({ guard, copilotHome }) {
       ...(spec.read ? {} : { why: 'required' }),
       args: spec.positional ? [{ name: 'id', source: spec.positional === 'session_id' ? 'sessions' : spec.summary.startsWith('Run') ? 'workflows' : 'sessions', description: spec.positional === 'session_id' || verb === 'open' ? 'The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.' : 'The id, as shepherd lists it.' }] : [],
       flags,
-      output: '{ ok, … } as the operation answers; { ok: false, code, error } with the reason when the app refused or did not answer',
+      output: verb === 'messages' ? '{ session_id, messages: [{ role, text, request_id?, message_id?, prompt_sha256? }], … }; --sent: { ok, evidence: recorded_intent|recorded_send|unverifiable, requested_session_id?, to?, followed_from?, via?, prompt_sha256?, delivery_state?, reply_state?, error? }'
+        : verb === 'send' ? '{ ok, session_id, requested_session_id?, resolved_session_id?, followed_from?, delivery_state, sender?, via?, request_id?, message_id?, prompt_sha256?, reply?, next?, error? }'
+        : '{ ok, … } as the operation answers; { ok: false, code, error } with the reason when the app refused or did not answer',
       exit: (r) => (failed(r) ? 'error' : 'ok'),
       text: (r) => renderText(verb, r),
-      plan: (input) => outcome({
-        action: verb,
-        state: 'planned',
-        effect: 'others',
-        audience: { only: false, who: AUDIENCE },
-        summary: `Would run shepherd ${verb}${input.id ? ` on ${input.id}` : ''}: ${spec.summary}${verb === 'create' && toolArgs(verb, input).add ? ' If missing, register the directory or clone the repository from GitHub.com.' : ''} Nothing was sent. ${AUDIENCE[0].toUpperCase()}${AUDIENCE.slice(1)} will see it.`,
-      }),
+      plan: (input) => {
+        const send = verb === 'send' ? toolArgs(verb, input) : null;
+        const id = send?.session_id ?? input.id;
+        return outcome({
+          action: verb,
+          state: 'planned',
+          effect: 'others',
+          audience: { only: false, who: AUDIENCE },
+          summary: `Would run shepherd ${verb}${id ? ` on ${id}` : ''}${send?.via ? ` via SSH to ${send.via}` : ''}: ${spec.summary}${verb === 'create' && toolArgs(verb, input).add ? ' If missing, register the directory or clone the repository from GitHub.com.' : ''} Nothing was sent. ${AUDIENCE[0].toUpperCase()}${AUDIENCE.slice(1)} will see it.`,
+        });
+      },
       async run(input, ctx) {
         const args = toolArgs(verb, input);
         if (verb === 'create' && args.add && !input.why?.trim()) {
@@ -196,6 +219,8 @@ export function agentCommands({ guard, copilotHome }) {
         }
         try {
           const home = copilotHome(input);
+          // An older resident would ignore --sent and return unrelated conversation text.
+          if (verb === 'messages' && args.sent !== undefined) return await guard(verb, () => runOperation(verb, args, deps({ copilotHome: home })));
           // A resident watch answers the reads over its one held app connection; without one, the read opens its own.
           return await guard(verb, async () => (await readViaWatch(home, verb, args)) ?? runOperation(verb, args, deps({ copilotHome: home })));
         } catch (e) {
