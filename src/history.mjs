@@ -17,13 +17,18 @@ export function readTail(f, bytes = TAIL_BYTES, { keepPartial = false } = {}) {
   let fd;
   try {
     fd = fs.openSync(f, 'r');
-    const size = fs.fstatSync(fd).size;
-    const len = Math.min(size, bytes);
-    const buf = Buffer.alloc(len);
-    fs.readSync(fd, buf, 0, len, size - len);
-    const lines = buf.toString('utf8').split('\n');
-    return len < size && !keepPartial ? lines.slice(1) : lines;
+    return readTailFrom(fd, fs.fstatSync(fd).size, bytes, { keepPartial });
   } catch { return []; } finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+// Keep every window of a fallback read on the same open file and at the same end offset.
+export function readTailFrom(fd, size, bytes, { keepPartial = false, strict = false } = {}) {
+  const len = Math.min(size, bytes);
+  const buf = Buffer.alloc(len);
+  const read = fs.readSync(fd, buf, 0, len, size - len);
+  if (strict && read !== len) throw new Error('the history changed during the read');
+  const lines = buf.toString('utf8').split('\n');
+  return len < size && !keepPartial ? lines.slice(1) : lines;
 }
 
 // What `derive` reads off (kept per `kind`) a session's history, computed again only when the file changed or `valid(value, now)`

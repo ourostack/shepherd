@@ -38,7 +38,7 @@ export const AGENT_VERBS = {
   sessions: { summary: 'Every session in the sidebar: a summary and each session\'s activity.', read: true, options: [['state', 'state', 'Keep only the sessions in this state.']] },
   session: { summary: 'One session, with what it waits on (awaiting_input).', read: true, positional: 'session_id' },
   messages: {
-    summary: 'Read recent messages, check delivery at the destination or verify a send at the source.', read: true, positional: 'session_id',
+    summary: 'Read recent messages, check delivery at the destination or verify a send at the source. With a full Copilot session ID, you can read local history even when the session list is unavailable.', read: true, positional: 'session_id',
     options: [['count', 'count', 'At most this many messages (default 6), with half reserved for recent assistant replies.'],
       ['request-id', 'request_id', 'Check one enqueue without resending. Use the full destination session ID and request_id from send. Only received confirms arrival. A source send ID without a matching app ID is ambiguous.'],
       ['sent', 'sent', `On the independently trusted source machine, give the full source session ID and the send ID from the label. To reach that machine over SSH, use a host alias you trust for it, never a machine a label names: ${RETURN_ROUTE}. Compare the destination and prompt_sha256 with messages <recipient-id> --json at the destination. Intent does not confirm delivery or grant permission.`]],
@@ -173,7 +173,10 @@ export function renderText(verb, result) {
   if (result.note && result.followed_from && verb === 'send') return `${result.note}\n${JSON.stringify(result, null, 2)}`;
   if (verb === 'sessions' && result.sessions) return result.sessions.map((s) => `${s.id.slice(0, 8)}  ${s.name}  ${s.activity.status} (${s.activity.why})`).join('\n') || 'no sessions';
   if (verb === 'session' && result.id) return `${result.id.slice(0, 8)}  ${result.name}  ${result.activity.status} (${result.activity.why})`;
-  if (verb === 'messages' && result.messages) return result.messages.map((m) => `${m.role}: ${m.text}`).join('\n') || 'no messages';
+  if (verb === 'messages' && result.messages) {
+    const text = result.messages.map((m) => `${m.role}: ${m.text}`).join('\n') || 'no messages';
+    return result.unlisted ? `${result.note}\n${text}` : text;
+  }
   return JSON.stringify(result, null, 2);
 }
 
@@ -195,7 +198,7 @@ export function agentCommands({ guard, copilotHome }) {
       ...(spec.read ? {} : { why: 'required' }),
       args: spec.positional ? [{ name: 'id', source: spec.positional === 'session_id' ? 'sessions' : spec.summary.startsWith('Run') ? 'workflows' : 'sessions', description: spec.positional === 'session_id' || verb === 'open' ? 'The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.' : 'The id, as shepherd lists it.' }] : [],
       flags,
-      output: verb === 'messages' ? '{ session_id, messages: [{ role, text, request_id?, message_id?, prompt_sha256? }], … }; --request-id: { ok, receipt_state: received|queued|not_observed|ambiguous|unavailable, sent_at?, checked_at?, ahead?, history_activity?, receipt_note?, error? }; --sent: { ok, evidence: recorded_intent|recorded_send|unverifiable, requested_session_id?, to?, followed_from?, via?, prompt_sha256?, delivery_state?, reply_state?, error? }'
+      output: verb === 'messages' ? '{ session_id, messages: [{ role, text, request_id?, message_id?, prompt_sha256? }], unlisted?, note?, … }; unlisted: true means Shepherd could not check for a successor or report session state. --request-id: { ok, receipt_state: received|queued|not_observed|ambiguous|unavailable, sent_at?, checked_at?, ahead?, history_activity?, receipt_note?, error? }; --sent: { ok, evidence: recorded_intent|recorded_send|unverifiable, requested_session_id?, to?, followed_from?, via?, prompt_sha256?, delivery_state?, reply_state?, error? }'
         : verb === 'send' ? '{ ok, session_id, requested_session_id?, resolved_session_id?, followed_from?, status, delivery_state, effective_delivery_mode?, receipt_state?, sent_at?, checked_at?, ahead?, history_activity?, receipt_note?, sender?, via?, request_id?, message_id?, prompt_sha256?, reply?, next?, error? }'
         : '{ ok, … } as the operation answers; { ok: false, code, error } with the reason when the app refused or did not answer',
       exit: (r) => (failed(r) ? 'error' : 'ok'),

@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { APP_DOWN, ShepherdError } from './error.mjs';
 import { prepareSend } from './model-fallback.mjs';
 import { compressHistory, restoreHistory, waitForArchive } from './compress.mjs';
@@ -18,8 +19,37 @@ export function socketUrl(copilotHome) {
   return `ws://127.0.0.1:${port}/?token=${encodeURIComponent(token)}&observer=1`;
 }
 
+// Node's WebSocket has no abort after open. Keep the listing socket in its own thread so even an app
+// that ignores the close handshake cannot keep the CLI alive or accumulate resident connections.
+export class ListingSocket extends EventTarget {
+  #worker;
+  #closing;
+
+  constructor(url) {
+    super();
+    this.#worker = new Worker(new URL('./listing-socket.mjs', import.meta.url), { workerData: url, execArgv: [] });
+    this.#worker.on('message', ({ type, data }) => {
+      if (!this.#closing) this.dispatchEvent(new MessageEvent(type, { data }));
+    });
+    this.#worker.on('error', () => this.dispatchEvent(new Event('error')));
+    this.#worker.on('exit', () => {
+      clearTimeout(this.#closing);
+      this.#closing = true;
+      this.dispatchEvent(new Event('close'));
+    });
+  }
+
+  send(text) { this.#worker.postMessage(text); }
+
+  close() {
+    if (this.#closing) return;
+    this.#worker.postMessage(null);
+    this.#closing = setTimeout(() => this.#worker.terminate(), 100);
+  }
+}
+
 // Send `messages`, then collect what the app says until done(message) or waitMs passes. keep filters what is collected.
-export function exchange(copilotHome, messages, { done = () => false, waitMs = 10000, keep = () => true, beforeSend } = {}) {
+export function exchange(copilotHome, messages, { done = () => false, waitMs = 10000, keep = () => true, beforeSend, deadline } = {}) {
   let url;
   try { url = socketUrl(copilotHome); } catch {
     return Promise.resolve([{ type: 'socket_error', message: `no ws.port or ws.token in ${path.join(copilotHome, 'run')}: the app is not serving. Fix: ${APP_DOWN}.` }]);
@@ -28,7 +58,7 @@ export function exchange(copilotHome, messages, { done = () => false, waitMs = 1
   return new Promise((resolve, reject) => {
     const got = [];
     let ws;
-    try { ws = new WebSocket(url); } catch { resolve([{ type: 'socket_error' }]); return; }
+    try { ws = deadline ? new ListingSocket(url) : new WebSocket(url); } catch { resolve([{ type: 'socket_error' }]); return; }
     let over = false;
     const finish = (error) => {
       if (over) return;

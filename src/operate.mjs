@@ -9,7 +9,7 @@ import { ShepherdError, SidebarTimeout } from './error.mjs';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
 import { canSendNow, checkDelivery, checkpoint, dispatchIds, observeDelivery, saveCheck, stillIdle } from './delivery.mjs';
 import { allSuccessions, claimants, liveRivalClaimants, liveSuccessorOf, mergeSuccessions, refreshSuccessions, succeedsAny } from './handoff.mjs';
-import { messagesIn, promptHash, readFrom, readTail, TAIL_BYTES } from './history.mjs';
+import { messagesIn, promptHash, readFrom, readTail, readTailFrom, TAIL_BYTES } from './history.mjs';
 import { restoreHistory } from './compress.mjs';
 import { prepareSend } from './model-fallback.mjs';
 import { landedGate } from './landed.mjs';
@@ -26,7 +26,10 @@ const ANSWER_WAIT_MS = 15000;
 export const SEND_WAIT_MS = 120000;
 export const PREFIX_MIN = 8;
 const SESSION_ID = /^[A-Za-z0-9-]+$/;
+const FULL_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const MESSAGE_LIST_MS = 2500;
 const MESSAGE_WINDOWS = [TAIL_BYTES, 16 * 1024 * 1024, 64 * 1024 * 1024];
+const MESSAGE_FRESHNESS = 'point-in-time; re-read before reporting current progress';
 const COORDINATION_NOTE = 'an outside client cannot be a session\'s coordinator, so the app will not report back: its replies stay in the session, where send --wait and shepherd messages read them';
 const STATE_OF = { busy: 'working', idle: 'idle', waiting: 'waiting', stuck: 'stuck' };
 export const SESSION_STATES = Object.keys(STATE_OF);
@@ -345,7 +348,10 @@ export function resolveRoleSession(d, listed, role, { write = false } = {}) {
 // sidebar, falling back to archived sidebar metadata and data.db (workspaces + workspace_session_aliases) so aliases reach live
 // sessions, archived project-session ids follow hand-off chains when `follow` is true, and not-found errors name matching sessions.
 export async function resolveSession(d, value, { follow = true } = {}) {
-  const { live: listed, archived } = await rowsWithArchivedMeta(d);
+  return resolveListed(d, value, await rowsWithArchivedMeta(d), follow);
+}
+
+async function resolveListed(d, value, { live: listed, archived }, follow = true) {
   try {
     if (follow) return { ...followSession(d, listed, value, { archived }), listed };
     return { row: findSession(listed, value), listed };
@@ -468,17 +474,22 @@ export async function session(d, id) {
 // Reserve half the window for replies so incoming peer traffic cannot hide the session's own answers.
 // Reads widen to 64 MiB; beginningReached says whether the whole history was searched.
 export function readMessages(d, id, count = 6) {
+  return messageWindow(d, id, count);
+}
+
+function messageWindow(d, id, count, fd) {
   const requested = Number.isSafeInteger(Number(count)) ? Math.max(1, Number(count)) : 6;
   const repliesWanted = Math.ceil(requested / 2);
   const base = { messages: [], observedAt: new Date(d.now()).toISOString(), source: 'local_event_log', selection: 'recent-with-replies', requestedCount: requested, returnedCount: 0, logBytes: 0, scannedBytes: 0, beginningReached: false, skippedEvents: 0, missing: false };
   const file = d.historyPath(id);
   let size;
-  try { size = fs.statSync(file).size; } catch { return { ...base, missing: true }; }
+  try { size = (fd === undefined ? fs.statSync(file) : fs.fstatSync(fd)).size; } catch { return { ...base, missing: true }; }
   let all = [], scanned = 0, skipped = 0;
   for (const bytes of MESSAGE_WINDOWS) {
     const events = [];
     skipped = 0;
-    for (const line of readTail(file, bytes)) {
+    const lines = fd === undefined ? readTail(file, bytes) : readTailFrom(fd, size, bytes, { strict: true });
+    for (const line of lines) {
       if (!line) continue;
       try {
         const event = JSON.parse(line);
@@ -496,15 +507,79 @@ export function readMessages(d, id, count = 6) {
   return { ...base, messages, returnedCount: messages.length, logBytes: size, scannedBytes: scanned, beginningReached: scanned >= size, replySearchLimited: scanned < size && all.filter((m) => m.role === 'assistant').length < repliesWanted, skippedEvents: skipped };
 }
 
+// Pin both identities before the listing. An append is fine, a new session directory or log is not.
+function localHistory(d, value) {
+  const id = str(value)?.trim().toLowerCase();
+  if (!FULL_SESSION_ID.test(id) || typeof d.historyPath !== 'function') return null;
+  const file = d.historyPath(id);
+  const dir = path.dirname(file);
+  let directory, fd;
+  const close = () => {
+    if (fd !== undefined) fs.closeSync(fd);
+    if (directory !== undefined) fs.closeSync(directory);
+  };
+  try {
+    const stat = (name) => fs.lstatSync(name, { bigint: true });
+    const folder = stat(dir);
+    if (!folder.isDirectory()) return null;
+    const log = stat(file);
+    if (!log.isFile() || log.nlink !== 1n) return null;
+    const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+    directory = fs.openSync(dir, flags | fs.constants.O_DIRECTORY);
+    fd = fs.openSync(file, flags);
+    const same = (a, b) => a.dev === b.dev && a.ino === b.ino;
+    const matches = () => {
+      if (!same(folder, stat(dir))) return false;
+      const now = stat(file);
+      return now.isFile() && now.nlink === 1n && same(log, now);
+    };
+    if (same(folder, fs.fstatSync(directory, { bigint: true })) && same(log, fs.fstatSync(fd, { bigint: true })) && matches()) return { id, fd, matches, close };
+  } catch (error) {
+    if (error.code !== 'ENOENT') d.log?.(`could not open local history (${error.code ?? error.message})`);
+  }
+  close();
+  return null;
+}
+
+export function hasMessageFallback(d, id) {
+  const log = localHistory(d, id);
+  log?.close();
+  return Boolean(log);
+}
+
 export async function messages(d, id, count = 6) {
-  const found = await resolved(d, id);
+  const log = localHistory(d, id);
+  let listing;
+  try {
+    listing = await rowsWithArchivedMeta(log ? {
+      ...d,
+      exchange: (frames, opts) => d.exchange(frames, { ...opts, waitMs: MESSAGE_LIST_MS, deadline: performance.now() + MESSAGE_LIST_MS }),
+    } : d);
+  } catch (error) {
+    if (!log || !(error instanceof ShepherdError) || error.code !== 'sidebar-unlisted') throw error;
+    let history;
+    try {
+      if (log.matches()) history = messageWindow(d, log.id, count, log.fd);
+      if (!log.matches()) history = null;
+    } catch (readError) {
+      d.log?.(`could not read local history (${readError.code ?? readError.message})`);
+      throw error;
+    }
+    if (!history || history.missing) throw error;
+    return {
+      session_id: log.id, unlisted: true,
+      note: 'The app\'s session list was unavailable. Showing local history only. Shepherd could not check for a successor.',
+      ...history, coverage: history.skippedEvents ? 'incomplete' : 'local-only', freshness: MESSAGE_FRESHNESS,
+    };
+  } finally { log?.close(); }
+  const found = await resolveListed(d, id, listing);
   const row = found.row;
   const history = readMessages(d, row.id, count);
   return {
     ...followed(found),
     session_id: row.id, name: row.name, state: row.state, last_activity: row.lastActivity, ...history,
     coverage: history.missing ? 'missing' : history.skippedEvents ? 'incomplete' : row.remote ? 'local-only' : 'local',
-    freshness: 'point-in-time; re-read before reporting current progress',
+    freshness: MESSAGE_FRESHNESS,
   };
 }
 

@@ -8,8 +8,9 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { APP_DOWN, ShepherdError } from './error.mjs';
-import { socketUrl } from './socket.mjs';
-import { runOperation } from './operate.mjs';
+import { ListingSocket, socketUrl } from './socket.mjs';
+import { hasMessageFallback, runOperation } from './operate.mjs';
+import { deps } from './sessions.mjs';
 
 export const SERVED_VERBS = ['sessions', 'session', 'messages', 'catch-up-ready'];
 export const SERVE_CALL_MS = 15000;
@@ -25,34 +26,41 @@ export function servePath(copilotHome) {
 export function heldExchange(copilotHome) {
   let current = null;
   let opening = null;
-  let queue = Promise.resolve();
+  const queue = new Set();
+  let busy = false;
   const close = (connection) => {
     if (current === connection) current = null;
     try { connection?.socket.close(); } catch { /* closed */ }
   };
-  const open = () => {
+  const open = (deadline) => {
     if (current) return Promise.resolve(current);
     opening ??= new Promise((resolve) => {
       let url;
       try { url = socketUrl(copilotHome); } catch { resolve(null); return; }
       let socket;
-      try { socket = new WebSocket(url); } catch { resolve(null); return; }
+      // Even a connection opened just for the greeting can serve a later listing.
+      try { socket = new ListingSocket(url); } catch { resolve(null); return; }
       const connection = { socket, listener: null };
-      const timer = setTimeout(() => { try { socket.close(); } catch { /* closed */ } resolve(null); }, CONNECT_MS);
+      const timer = setTimeout(() => {
+        close(connection);
+        resolve(null);
+      }, deadline ? Math.min(CONNECT_MS, deadline - performance.now()) : CONNECT_MS);
       const drop = () => {
         if (current === connection) current = null;
         connection.listener?.({ type: 'socket_error', message: 'the app closed the held socket' });
       };
       socket.addEventListener('open', () => { clearTimeout(timer); current = connection; resolve(connection); });
       socket.addEventListener('message', (e) => { try { connection.listener?.(JSON.parse(String(e.data))); } catch { /* not JSON */ } });
-      socket.addEventListener('error', () => { clearTimeout(timer); drop(); resolve(null); });
+      socket.addEventListener('error', () => { clearTimeout(timer); drop(); close(connection); resolve(null); });
       socket.addEventListener('close', () => { clearTimeout(timer); drop(); resolve(null); });
     }).finally(() => { opening = null; });
     return opening;
   };
-  const once = async (messages, { done = () => false, waitMs = 10000, keep = () => true, beforeSend } = {}) => {
-    const connection = await open();
+  const once = async (messages, { done = () => false, waitMs = 10000, keep = () => true, beforeSend, deadline } = {}) => {
+    if (deadline && performance.now() >= deadline) return [];
+    const connection = await open(deadline);
     if (!connection) return [{ type: 'socket_error', message: `the app is not serving. Fix: ${APP_DOWN}.` }];
+    if (deadline && performance.now() >= deadline) return [];
     if (beforeSend && !beforeSend()) return [];
     return new Promise((resolve) => {
       const got = [];
@@ -66,7 +74,7 @@ export function heldExchange(copilotHome) {
         if ((!last || last.type === 'error' || last.type === 'socket_error') && messages.some((m) => !m.request_id)) close(connection);
         resolve(got);
       };
-      const timer = setTimeout(finish, waitMs);
+      const timer = setTimeout(finish, deadline ? deadline - performance.now() : waitMs);
       connection.listener = (j) => {
         if (j.type !== 'socket_error' && !keep(j)) return;
         got.push(j);
@@ -75,11 +83,26 @@ export function heldExchange(copilotHome) {
       try { for (const m of messages) connection.socket.send(JSON.stringify(m)); } catch { connection.listener({ type: 'socket_error' }); }
     });
   };
-  const exchange = (messages, opts) => {
-    const run = queue.then(() => once(messages, opts));
-    queue = run.catch(() => {});
-    return run;
+  const next = async () => {
+    if (busy) return;
+    busy = true;
+    for (const job of queue) {
+      queue.delete(job);
+      clearTimeout(job.timer);
+      try { job.resolve(await once(job.messages, job.opts)); } catch (error) { job.reject(error); }
+    }
+    busy = false;
   };
+  const exchange = (messages, opts) => new Promise((resolve, reject) => {
+    const job = { messages, opts, resolve, reject };
+    // A queued history read can expire without interrupting the request that owns the socket.
+    if (opts?.deadline) job.timer = setTimeout(() => {
+      queue.delete(job);
+      resolve([]);
+    }, opts.deadline - performance.now());
+    queue.add(job);
+    void next();
+  });
   exchange.close = () => close(current);
   return exchange;
 }
@@ -130,14 +153,26 @@ export function readViaWatch(copilotHome, verb, args, { path: sockPath = servePa
   return new Promise((resolve, reject) => {
     let buffer = '';
     let settled = false;
+    let sent = false;
     const settle = (fn, value) => { if (settled) return; settled = true; clearTimeout(timer); conn.destroy(); fn(value); };
-    const conn = net.connect(sockPath, () => conn.write(`${JSON.stringify({ verb, args })}\n`));
-    const timer = setTimeout(() => settle(resolve, null), waitMs);
-    conn.on('error', () => settle(resolve, null));
+    const conn = net.connect(sockPath, () => {
+      sent = true;
+      conn.write(`${JSON.stringify({ verb, args })}\n`);
+    });
+    // The resident may already have found a successor or ruled out this ID. Only its listing can authorize a fallback.
+    const unavailable = () => {
+      if (settled) return;
+      if (sent && verb === 'messages' && args?.sent === undefined && args?.request_id === undefined
+        && hasMessageFallback(deps({ copilotHome }), args?.session_id)) {
+        settle(reject, new ShepherdError({ code: 'read-unavailable', problem: 'the resident did not return the message history', fix: 'retry the same messages command' }));
+      } else settle(resolve, null);
+    };
+    const timer = setTimeout(unavailable, waitMs);
+    conn.on('error', unavailable);
     conn.on('data', (chunk) => { buffer += chunk; });
     conn.on('end', () => {
       let reply;
-      try { reply = JSON.parse(buffer); } catch { settle(resolve, null); return; }
+      try { reply = JSON.parse(buffer); } catch { unavailable(); return; }
       if (reply.ok) settle(resolve, reply.result);
       else settle(reject, new ShepherdError({ code: reply.error.code, problem: reply.error.problem, fix: reply.error.fix }));
     });
