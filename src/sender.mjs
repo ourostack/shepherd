@@ -49,45 +49,55 @@ export async function callingRuntime(d, listed) {
   const live = new Map(processes.filter((p) => !p.zombie && p.pid > 1).map((p) => [p.pid, p]));
   const parents = ancestorsOfPid(process.ppid, live);
   const matches = new Map();
+  // One identity read per process for this decision, shared by every session row it locks.
+  const identities = new Map();
+  let unsure = false;
   for (const { row, pid } of locks) {
     if (!parents.has(pid)) continue;
     const file = path.join(path.dirname(d.historyPath(row.id)), `inuse.${pid}.lock`);
     const proc = live.get(pid);
     const { startMs: start, command } = proc;
-    if (!/^(node|copilot|copilot-cli)$/i.test(path.basename(command ?? '')) && !(await isAppRuntime(d, proc))) continue;
+    const known = /^(node|copilot|copilot-cli)$/i.test(path.basename(command ?? ''));
     let lock;
     try { lock = fs.lstatSync(file, { throwIfNoEntry: false }); }
     catch (error) {
       d.log?.(`could not check the calling session lock (${error.code})`);
       return null;
     }
-    if (lock?.isFile() && Number.isFinite(start) && lock.mtimeMs >= start) matches.set(row, start);
+    if (!(lock?.isFile() && Number.isFinite(start) && lock.mtimeMs >= start)) continue;
+    if (!known) {
+      if (!identities.has(pid)) identities.set(pid, runtimeIdentity(d, proc));
+      const is = await identities.get(pid);
+      // A fresh lock on an ancestor that cannot be ruled out leaves the caller unknown, whoever else matches.
+      if (is === 'unknown') unsure = true;
+      if (is !== 'yes') continue;
+    }
+    matches.set(row, start);
   }
-  if (matches.size !== 1) return null;
+  if (unsure || matches.size !== 1) return null;
   const [[row, start]] = matches;
   return { session_id: row.id, name: row.name, machine: machine(d), start };
 }
 
-// The app's own runtime counts only by its exact file name, copilot-runtime, on evidence that reads one way. The process
-// table only says which rows to check: its name column is argv[0] on macOS, cut to 15 characters on Linux, and has any
-// space before it absorbed, so it can name copilot-runtime for a process that is something else. A row counts only if
-// the process's own executable, read by its path on disk (readProcessExe), is an absolute path ending in
-// /copilot-runtime, and ps says it started when the table says. A failed read, or a row with no start time, is not the
-// runtime.
-async function isAppRuntime(d, proc) {
-  const NAME = 'copilot-runtime';
-  if (String(proc.rawCommand ?? proc.command ?? '').split('/').pop() !== NAME) return false;
-  if (typeof proc.processStartRaw !== 'string') return false;
+// Whether a process is the app's own runtime, copilot-runtime, by its executable: 'yes', 'no' or 'unknown'. The process
+// table cannot say: its name column is argv[0] on macOS, cut to 15 characters on Linux, and has any space before it
+// absorbed. So the executable is read by its path on disk (readProcessExe), and ps is asked when the process started:
+// a start that differs from the table's, a read that fails, a path that is not absolute or a binary deleted since it
+// started is 'unknown'. Only an absolute path whose last part is exactly copilot-runtime is 'yes'.
+async function runtimeIdentity(d, proc) {
+  if (typeof proc.processStartRaw !== 'string') return 'unknown';
   const { readProcessExe, readProcessField } = await import('./abrupt-recovery.mjs');
+  let exe, lstart;
   try {
-    const exe = await (d.processExe ?? readProcessExe)(proc.pid);
-    const lstart = await (d.processField ?? readProcessField)(proc.pid, 'lstart');
-    return typeof exe === 'string' && exe.startsWith('/') && exe.endsWith(`/${NAME}`)
-      && typeof lstart === 'string' && lstart.replace(/\s+/g, ' ').trim() === proc.processStartRaw;
+    exe = await (d.processExe ?? readProcessExe)(proc.pid);
+    lstart = await (d.processField ?? readProcessField)(proc.pid, 'lstart');
   } catch (error) {
-    d.log?.(`could not read the runtime's executable (${error.code ?? 'unavailable'})`);
-    return false;
+    d.log?.(`could not read a locked process's executable (${error.code ?? 'unavailable'})`);
+    return 'unknown';
   }
+  if (typeof lstart !== 'string' || lstart.replace(/\s+/g, ' ').trim() !== proc.processStartRaw) return 'unknown';
+  if (typeof exe !== 'string' || !exe.startsWith('/') || / \(deleted\)$/.test(exe)) return 'unknown';
+  return exe.split('/').pop() === 'copilot-runtime' ? 'yes' : 'no';
 }
 
 export function callingSession(d, runtime, args) {

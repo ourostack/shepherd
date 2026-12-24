@@ -409,22 +409,32 @@ export function readProcessField(pid, field, { psPath = psBinary(), timeoutMs = 
   });
 }
 
+// macOS's own answer for a process's executable: libproc's proc_pidpath, reached through osascript's JavaScript bridge,
+// printed as one JSON string. It is the file the kernel runs, never argv[0], with symlinks resolved.
+const PIDPATH_JXA = `function run(argv) {
+  ObjC.bindFunction('proc_pidpath', ['int', ['int', 'void *', 'unsigned int']]);
+  const data = $.NSMutableData.dataWithLength(4096);
+  const n = $.proc_pidpath(Number(argv[0]), data.mutableBytes, 4096);
+  if (!(n > 0)) throw new Error('proc_pidpath failed');
+  return JSON.stringify(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data.subdataWithRange($.NSMakeRange(0, n)), $.NSUTF8StringEncoding)));
+}`;
+
 // The executable one process runs, by its path on disk, never its argv[0]: /proc/<pid>/exe where there is /proc (Linux),
-// else the first `txt` file lsof lists for it (macOS lists the executable first). Rejects when it cannot be read.
-export async function readProcessExe(pid, { lsofPath = lsofBinary(), timeoutMs = PS_TIMEOUT_MS } = {}) {
+// else proc_pidpath (macOS). Rejects when it cannot be read.
+export async function readProcessExe(pid, { proc = '/proc', osascript = '/usr/bin/osascript', timeoutMs = PS_TIMEOUT_MS } = {}) {
   if (!isPositiveInt(pid)) throw new Error('bad process exe read');
-  if (fs.existsSync('/proc/self/exe')) return fs.promises.readlink(`/proc/${pid}/exe`);
-  if (!lsofPath) throw Object.assign(new Error('no /proc and no lsof'), { code: 'ENOENT' });
-  const env = { ...process.env, LC_ALL: 'C' };
+  if (fs.existsSync(`${proc}/self/exe`)) return fs.promises.readlink(`${proc}/${pid}/exe`);
+  if (!fs.existsSync(osascript)) throw Object.assign(new Error('no /proc and no osascript'), { code: 'ENOENT' });
   const out = await new Promise((resolve, reject) => {
-    execFile(lsofPath, ['-a', '-p', String(pid), '-d', 'txt', '-Fn'], { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 1 << 20, env }, (err, stdout) => {
-      if (err) return reject(new Error(`lsof failed: ${err.message}`));
+    execFile(osascript, ['-l', 'JavaScript', '-e', PIDPATH_JXA, String(pid)], { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 1 << 16 }, (err, stdout) => {
+      if (err) return reject(new Error(`proc_pidpath failed: ${err.message.split('\n')[0]}`));
       resolve(String(stdout));
     });
   });
-  const name = out.split('\n').find((line) => line.startsWith('n'));
-  if (!name) throw new Error('lsof listed no executable');
-  return name.slice(1);
+  let exe;
+  try { exe = JSON.parse(out); } catch { throw new Error('proc_pidpath gave no path'); }
+  if (typeof exe !== 'string' || !exe) throw new Error('proc_pidpath gave no path');
+  return exe;
 }
 
 // Inspects one live non-zombie process by PID on the local host; returns null if not running.

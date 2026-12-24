@@ -353,7 +353,7 @@ test('send identifies the calling runtime, not a session named in the message or
   });
 });
 
-test('send names a caller whose app runtime is copilot-runtime by that exact name only, and still needs one live ancestor, a fresh lock and one literal top-level call', async () => {
+test('send names a caller whose runtime executable is exactly copilot-runtime, and still needs one live ancestor, a fresh lock and one literal top-level call', async () => {
   await withCopilot({ workspaces: sidebar() }, async ({ d, home, app }) => {
     histories(d, home);
     d.hostname = () => 'source.invalid';
@@ -362,15 +362,16 @@ test('send names a caller whose app runtime is copilot-runtime by that exact nam
     const lock = (id, pid) => path.join(path.dirname(d.historyPath(id)), `inuse.${pid}.lock`);
     const call = (message, ref, extra = {}) => fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start',
       { toolCallId: ref, toolName: 'bash', arguments: { command: `shepherd send ${IDLE} --message '${message}' --why handoff` } }, Date.now(), extra));
-    // The calling shell's parent is the runtime, which holds WORKING's lock and is not a zombie. Its executable and start
-    // time, read alone, confirm the name.
+    // The calling shell's parent is the runtime, which holds WORKING's lock and is not a zombie. The process list gives
+    // argv[0]; the executable and start time are read alone.
     const started = 'Mon Dec 21 10:00:00 2026';
-    const chain = (command, over = {}) => [
+    const chain = (over = {}) => [
       { pid: process.ppid, ppid: over.parent ?? runtime, startMs: at(1000) },
-      { pid: runtime, ppid: over.grandparent ?? 1, startMs: at(2000), processStartRaw: started, command },
-      { pid: outer, ppid: 1, startMs: at(3000), processStartRaw: started, command },
+      { pid: runtime, ppid: over.grandparent ?? 1, startMs: at(2000), processStartRaw: started, command: 'copilot-runtime' },
+      { pid: outer, ppid: 1, startMs: at(3000), processStartRaw: started, command: 'copilot-runtime' },
     ];
-    d.processExe = async () => '/opt/app/bin/copilot-runtime';
+    let exe = '/opt/app/bin/copilot-runtime';
+    d.processExe = async () => exe;
     d.processField = async () => `${started}\n`;
     const label = async (message) => {
       await send(d, { session_id: IDLE, message });
@@ -379,36 +380,32 @@ test('send names a caller whose app runtime is copilot-runtime by that exact nam
     const named = (line) => line.includes(WORKING) && line.includes('Lane w-work') && line.includes('source.invalid') && !/unknown/i.test(line);
     fs.writeFileSync(lock(WORKING, runtime), '');
     call('Brief', 'call-brief');
+    d.listProcesses = async () => chain();
 
-    // The real name, bare and as a full path, identifies the caller.
-    for (const command of ['copilot-runtime', '/opt/app/bin/copilot-runtime']) {
-      d.listProcesses = async () => chain(command);
-      assert.ok(named(await label('Brief')), `${command}: ${app.received.at(-1).prompt.split('\n')[0]}`);
+    assert.ok(named(await label('Brief')), app.received.at(-1).prompt.split('\n')[0]);
+    // Near misses of the executable's name are not the runtime. The match is exact and case-sensitive.
+    for (const path_ of ['/opt/app/copilot-runtimex', '/opt/app/xcopilot-runtime', '/opt/app/Copilot-Runtime', '/opt/app/COPILOT-RUNTIME',
+      '/opt/app/copilot_runtime', '/opt/app/copilot-runtime.sh', '/opt/copilot-runtime/bin/helper', '/opt/copilot-runtime/', '/opt/app/copilot-runtime ']) {
+      exe = path_;
+      assert.match(await label('Brief'), /unknown/i, JSON.stringify(path_));
     }
-    // Near misses of the name are not an app runtime. The match is exact and case-sensitive.
-    for (const command of ['copilot-runtimex', 'xcopilot-runtime', 'Copilot-Runtime', 'COPILOT-RUNTIME', 'copilot_runtime', 'copilot-runtime.sh',
-      '/opt/copilot-runtime/bin/helper', '/opt/copilot-runtime/', 'copilot-runtime ', '']) {
-      d.listProcesses = async () => chain(command);
-      assert.match(await label('Brief'), /unknown/i, JSON.stringify(command));
-    }
-    d.listProcesses = async () => chain(undefined);
-    assert.match(await label('Brief'), /unknown/i, 'a runtime with no command name');
+    exe = '/opt/app/bin/copilot-runtime';
 
-    // With the real name, every other check still holds.
-    d.listProcesses = async () => chain('copilot-runtime', { parent: outer });
+    // With the real executable, every other check still holds.
+    d.listProcesses = async () => chain({ parent: outer });
     assert.match(await label('Brief'), /unknown/i, 'a runtime that is not an ancestor of the caller');
-    d.listProcesses = async () => chain('copilot-runtime').map((p) => (p.pid === runtime ? { ...p, zombie: true } : p));
+    d.listProcesses = async () => chain().map((p) => (p.pid === runtime ? { ...p, zombie: true } : p));
     assert.match(await label('Brief'), /unknown/i, 'a runtime that is no longer live');
-    d.listProcesses = async () => chain('copilot-runtime');
+    d.listProcesses = async () => chain();
     fs.utimesSync(lock(WORKING, runtime), new Date(0), new Date(0));
     assert.match(await label('Brief'), /unknown/i, 'a lock older than the runtime, as after PID reuse');
     fs.utimesSync(lock(WORKING, runtime), new Date(), new Date());
     assert.ok(named(await label('Brief')), 'a fresh lock again names the caller');
-    d.listProcesses = async () => chain('copilot-runtime', { grandparent: outer });
+    d.listProcesses = async () => chain({ grandparent: outer });
     fs.writeFileSync(lock(WAITING, outer), '');
     assert.match(await label('Brief'), /unknown/i, 'two matching runtimes on the chain');
     fs.unlinkSync(lock(WAITING, outer));
-    d.listProcesses = async () => chain('copilot-runtime');
+    d.listProcesses = async () => chain();
     assert.match(await label('Not recorded'), /unknown/i, 'no recorded call for this send');
     fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start',
       { toolCallId: 'call-script', toolName: 'bash', arguments: { command: `sh -c "shepherd send ${IDLE} --message Scripted --why handoff"` } }));
@@ -422,7 +419,80 @@ test('send names a caller whose app runtime is copilot-runtime by that exact nam
   });
 });
 
-test('a runtime read from the raw ps table counts as copilot-runtime only when its own executable is that file', async () => {
+test('a fresh lock on an ancestor that cannot be ruled out leaves the caller unknown, and each process is read once per send', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, home, app }) => {
+    histories(d, home);
+    d.hostname = () => 'source.invalid';
+    const runtime = process.ppid + 1;
+    const rival = process.ppid + 2;
+    const lock = (id, pid) => path.join(path.dirname(d.historyPath(id)), `inuse.${pid}.lock`);
+    fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start',
+      { toolCallId: 'call-brief', toolName: 'bash', arguments: { command: `shepherd send ${IDLE} --message 'Brief' --why handoff` } }));
+    const started = 'Mon Dec 21 10:00:00 2026';
+    // The caller's parent is the runtime; its parent, the rival, is an ancestor too.
+    d.listProcesses = async () => [
+      { pid: process.ppid, ppid: runtime, startMs: at(1000) },
+      { pid: runtime, ppid: rival, startMs: at(2000), processStartRaw: started, command: 'copilot-runtime' },
+      { pid: rival, ppid: 1, startMs: at(3000), processStartRaw: started, command: '/bin/zsh' },
+    ];
+    let rivalRead;
+    const reads = [];
+    d.processExe = async (pid) => {
+      reads.push(pid);
+      if (pid === runtime) return '/opt/app/copilot-runtime';
+      return rivalRead();
+    };
+    d.processField = async (pid) => (pid === rival && rivalRead.drift ? 'Tue Dec 22 10:00:00 2026\n' : `${started}\n`);
+    const label = async () => {
+      reads.length = 0;
+      await send(d, { session_id: IDLE, message: 'Brief' });
+      return app.received.at(-1).prompt.split('\n')[0];
+    };
+    const named = (line) => line.includes(WORKING) && !/unknown/i.test(line);
+    fs.writeFileSync(lock(WORKING, runtime), '');
+    fs.writeFileSync(lock(WAITING, rival), '');
+
+    rivalRead = async () => '/bin/zsh';
+    assert.ok(named(await label()), 'a rival whose executable is something else is ruled out');
+    assert.deepEqual(reads.sort(), [runtime, rival].sort());
+    rivalRead = async () => { throw Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }); };
+    assert.match(await label(), /unknown/i, 'a rival that cannot be read');
+    rivalRead = async () => 'zsh';
+    assert.match(await label(), /unknown/i, 'a rival whose executable is not an absolute path');
+    rivalRead = async () => '/opt/app/copilot-runtime (deleted)';
+    assert.match(await label(), /unknown/i, 'a rival whose binary was deleted since it started');
+    rivalRead = Object.assign(async () => '/bin/zsh', { drift: true });
+    assert.match(await label(), /unknown/i, 'a rival whose start differs from the table');
+    rivalRead = async () => '/bin/zsh';
+    fs.utimesSync(lock(WAITING, rival), new Date(0), new Date(0));
+    rivalRead = async () => { throw new Error('never read'); };
+    assert.ok(named(await label()), 'a stale lock is not a rival, and is not read');
+    assert.deepEqual(reads, [runtime]);
+    fs.unlinkSync(lock(WAITING, rival));
+
+    // The same runtime locks two sessions: it is read once for this send, and both rows share that one answer, so a
+    // second answer can never leave one row standing.
+    fs.writeFileSync(lock(WAITING, runtime), '');
+    let answers = ['/opt/app/copilot-runtime'];
+    d.processExe = async (pid) => {
+      reads.push(pid);
+      const next = answers.shift();
+      if (!next) throw Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' });
+      return next;
+    };
+    assert.match(await label(), /unknown/i, 'one runtime holding two sessions cannot say which is calling');
+    assert.deepEqual(reads, [runtime], 'read once, not once per session row');
+    // A later send reads again: nothing is kept between sends.
+    fs.unlinkSync(lock(WAITING, runtime));
+    answers = ['/opt/app/copilot-runtime'];
+    assert.ok(named(await label()));
+    assert.deepEqual(reads, [runtime]);
+    assert.match(await label(), /unknown/i, 'the next send reads afresh, and this time the read fails');
+    assert.deepEqual(reads, [runtime]);
+  });
+});
+
+test('a runtime read from the raw ps table is judged by its own executable, never by the name column', async () => {
   await withCopilot({ workspaces: sidebar() }, async ({ d, home, app }) => {
     histories(d, home);
     d.hostname = () => 'source.invalid';
@@ -440,6 +510,7 @@ test('a runtime read from the raw ps table counts as copilot-runtime only when i
     ].join('\n');
     const reads = [];
     const label = async (comm, own = {}) => {
+      reads.length = 0;
       d.listProcesses = async () => parseProcessTable(table(comm));
       d.processExe = async (pid) => {
         reads.push([pid, 'exe']);
@@ -457,38 +528,59 @@ test('a runtime read from the raw ps table counts as copilot-runtime only when i
     const named = (line) => line.includes(WORKING) && !/unknown/i.test(line);
     assert.equal(parseProcessTable(table('copilot-runtime')).length, 2, 'the synthetic table parses');
 
-    // The table only picks the row; the executable on disk and the start time settle it, full path or bare name alike.
-    for (const comm of ['/opt/app/copilot-runtime', 'copilot-runtime', './copilot-runtime', '/Users/someone/Library/Application Support/app/copilot-runtime']) {
-      reads.length = 0;
+    // Whatever argv[0] the name column shows, the executable on disk and the start time settle it.
+    for (const comm of ['/opt/app/copilot-runtime', 'copilot-runtime', './copilot-runtime', ' copilot-runtime', '\u00a0copilot-runtime',
+      '/opt/app/copilot-runtime ', 'renamed-by-argv0']) {
       assert.ok(named(await label(comm)), JSON.stringify(comm));
       assert.deepEqual(reads, [[runtime, 'exe'], [runtime, 'lstart']], JSON.stringify(comm));
     }
-    // A table name of copilot-runtime from something else: an argv[0] set to that path, a leading space or a no-break
-    // space the table absorbed, or a longer name Linux cut to 15 characters. The executable shows it, so it is unknown.
+    // A name column of copilot-runtime from something else: an argv[0] set to that path, a leading space or a no-break
+    // space the table absorbed, or a longer name Linux cut to 15 characters. The executable shows it.
     for (const [comm, exe] of [['/opt/app/copilot-runtime', '/bin/sleep'], ['/opt/app/copilot-runtime', '/opt/app/copilot-runtime-helper'],
       [' copilot-runtime', '/opt/app/ copilot-runtime'], ['  copilot-runtime', '/opt/app/  copilot-runtime'],
       ['\u00a0copilot-runtime', '/opt/app/\u00a0copilot-runtime'], ['\tcopilot-runtime', '/opt/app/\tcopilot-runtime'],
-      ['copilot-runtime', '/opt/app/copilot-runtime-helper'], ['copilot-runtime', '/opt/app/copilot-runtimes']]) {
+      ['copilot-runtime', '/opt/app/copilot-runtime-helper'], ['copilot-runtime', '/opt/app/copilot-runtimes'], ['copilot-runtime', '/opt/app/Copilot-Runtime']]) {
       if (comm !== '/opt/app/copilot-runtime') assert.equal(parseProcessTable(table(comm))[1].rawCommand, 'copilot-runtime', `${JSON.stringify(comm)} reads as the bare name in the table`);
       assert.match(await label(comm, { exe }), /unknown/i, `${JSON.stringify(comm)} running ${JSON.stringify(exe)}`);
     }
-    // The executable must be an absolute path to exactly that file, readable, from the process that started when the
-    // table says.
-    for (const own of [{ exe: null }, { exe: 'copilot-runtime' }, { exe: '/opt/app/copilot-runtime (deleted)' }, { exe: '/opt/app/Copilot-Runtime' },
-      { exe: '/opt/copilot-runtime/' }, { exe: '/opt/app/copilot-runtime ' }, { lstart: 'Thu Jan  1 00:00:00 1970\n' }, { lstart: '' }, { fail: true }]) {
+    // An executable that cannot be read as an absolute path to exactly that file, from the process that started when the
+    // table says, is unknown.
+    for (const own of [{ exe: null }, { exe: 'copilot-runtime' }, { exe: '/opt/app/copilot-runtime (deleted)' }, { exe: '/opt/copilot-runtime/' },
+      { exe: '/opt/app/copilot-runtime ' }, { lstart: 'Thu Jan  1 00:00:00 1970\n' }, { lstart: '' }, { fail: true }]) {
       assert.match(await label('copilot-runtime', own), /unknown/i, JSON.stringify(own));
     }
-    // A table name that is not copilot-runtime is never read further: trailing space, tabs, carriage returns, a folder.
-    reads.length = 0;
-    for (const comm of ['/opt/app/copilot-runtime ', '/opt/app/copilot-runtime\t', 'copilot-runtime ', 'copilot-runtime\t', 'copilot-runtime\r',
-      '/opt/app/copilot-runtime  ', '/opt/copilot-runtime/', '\u200bcopilot-runtime', 'Copilot-Runtime', 'copilot-runtimex']) {
-      assert.match(await label(comm), /unknown/i, JSON.stringify(comm));
-    }
-    assert.deepEqual(reads, []);
     // The existing names keep reading the trimmed column, as before, with no further read.
-    for (const comm of ['/usr/local/bin/node ', 'copilot\t', 'Copilot-CLI', ' node']) assert.ok(named(await label(comm)), JSON.stringify(comm));
-    assert.deepEqual(reads, []);
+    for (const comm of ['/usr/local/bin/node ', 'copilot\t', 'Copilot-CLI', ' node']) {
+      assert.ok(named(await label(comm)), JSON.stringify(comm));
+      assert.deepEqual(reads, []);
+    }
   });
+});
+
+test('readProcessExe takes only a path proc_pidpath printed as one JSON string, and anything else is unread', async (t) => {
+  const { readProcessExe } = await import('../src/abrupt-recovery.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pidpath-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // A pretend osascript that records its arguments and prints what it is told: no /proc, so this is the macOS route.
+  const fake = path.join(dir, 'osascript');
+  const out = path.join(dir, 'out');
+  fs.writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$@" > '${dir}/args'\ncat '${out}'\n[ -f '${dir}/fail' ] && exit 1\nexit 0\n`, { mode: 0o755 });
+  const read = (printed, { fail = false } = {}) => {
+    fs.writeFileSync(out, printed);
+    if (fail) fs.writeFileSync(path.join(dir, 'fail'), ''); else fs.rmSync(path.join(dir, 'fail'), { force: true });
+    return readProcessExe(4242, { proc: path.join(dir, 'no-proc'), osascript: fake });
+  };
+  assert.equal(await read('"/opt/app/copilot-runtime"\n'), '/opt/app/copilot-runtime');
+  const args = fs.readFileSync(path.join(dir, 'args'), 'utf8').split('\n');
+  assert.deepEqual([args[0], args[1], args[2]], ['-l', 'JavaScript', '-e']);
+  assert.ok(args.join('\n').includes('proc_pidpath'));
+  assert.equal(args.at(-2), '4242', 'the pid is its own argument, never part of the script');
+  for (const printed of ['/opt/app/copilot-runtime\n', '"/opt/app/copilot-runtime"\n"/bin/sleep"\n', '42\n', 'null\n', '""\n', '\n', '[object Ref]\n']) {
+    await assert.rejects(read(printed), JSON.stringify(printed));
+  }
+  await assert.rejects(read('"/opt/app/copilot-runtime"\n', { fail: true }), 'a failed call is unread, whatever it printed');
+  await assert.rejects(readProcessExe(4242, { proc: path.join(dir, 'no-proc'), osascript: path.join(dir, 'missing') }), { code: 'ENOENT' });
+  await assert.rejects(readProcessExe(0), 'a pid that is not positive');
 });
 
 test('the single reads match this process: its start time from ps, and its executable on disk', async () => {
@@ -512,6 +604,8 @@ test('the single reads match this process: its start time from ps, and its execu
     assert.match(shown, /^\/fake\/dir\/copilot-runtime/, 'ps shows the argv[0] it was given');
     assert.equal(await readProcessExe(child.pid), fs.realpathSync(sleep));
   } finally { child.kill(); }
+  await new Promise((resolve) => (child.exitCode !== null || child.signalCode !== null ? resolve() : child.once('exit', resolve)));
+  await assert.rejects(readProcessExe(child.pid), 'a process that has gone cannot be read');
 });
 
 test('a keyed wait keeps the original attribution after its caller exits', async () => {
