@@ -15,6 +15,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { appReady } from './socket.mjs';
+import { emptyWorkspace } from './operate.mjs';
+import { chatMeta, workspaceMeta } from './rows.mjs';
 import { appMemory, latestAppMemory, renderAppMemory } from './app-memory.mjs';
 
 // The wait a read or a send gives a sidebar listing (rows.mjs) before it gives up.
@@ -151,6 +153,18 @@ const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const usableList = (f, key) => Array.isArray(f[key]) && f[key].every(isRecord)
   && !f.error && !f.error_code && f.ok !== false && f.success !== false && !f.partial && !f.truncated && !f.has_more && !f.next_cursor;
 
+// The one frame that answers a list request: the reply carrying its id, else (from an app that sends no ids) an unnumbered
+// one. null when none came; false when the answer is broken: under another id, sent twice, or not a usable list.
+function answerTo(frames, id) {
+  const key = frames[0]?.type === 'workspace_list' ? 'workspaces' : 'sessions';
+  if (frames.some((f) => f.request_id && f.request_id !== id)) return false;
+  const numbered = frames.filter((f) => f.request_id === id);
+  const answers = numbered.length ? numbered : frames;
+  if (!answers.length) return null;
+  if (numbered.length > 1 || !answers.every((f) => usableList(f, key))) return false;
+  return answers[0];
+}
+
 const runProbe = (cmd, args, opts = {}) => new Promise((resolve, reject) => execFile(cmd, args, { timeout: GIT_TIMEOUT_MS, ...opts }, (e, out) => (e ? reject(e) : resolve(String(out)))));
 
 export function realProbes(d, { platform = process.platform, uid = process.geteuid?.(), run = runProbe, clock = () => performance.now() } = {}) {
@@ -177,16 +191,19 @@ export function realProbes(d, { platform = process.platform, uid = process.geteu
       try { await run('/usr/bin/git', ['-C', dir, 'rev-parse', 'HEAD']); } catch (e) { if (!e.killed) throw e; }
       return Math.round(Number(process.hrtime.bigint() - t) / 1e6);
     },
-    // How a listing ended, from the frames alone, never from how long it took. Completed: both lists arrived whole and
-    // usable (empty lists count). Timed out: an open socket, with no error and not both lists, until the wait ran out.
-    // Unavailable: a socket that never opened or failed, an error for this request, or a list that is partial or malformed.
+    // How a listing ended, from the frames alone, never from how long it took. Completed: each list arrived once, whole and
+    // usable, as the answer to its own request (or with no request id, from an app that sends none). Timed out: an open
+    // socket with no error and not both lists when the wait ran out. Unavailable: a socket that never opened or failed, an
+    // error for either request, a list sent under the other request's id or twice, or one that is partial, malformed or
+    // has a live session Shepherd could not name.
     listing: async () => {
       let opened = false;
-      const ids = [randomUUID(), randomUUID()];
+      const want = { workspace_list: randomUUID(), general_chat_sessions_list: randomUUID() };
+      const ids = Object.values(want);
       const ours = (f) => !f.request_id || ids.includes(f.request_id);
       const refused = (f) => f.type === 'socket_error' || (f.type === 'error' && ours(f));
       const t = clock();
-      const got = await d.exchange([{ type: 'list_workspaces', request_id: ids[0] }, { type: 'list_general_chat_sessions', request_id: ids[1] }], {
+      const got = await d.exchange([{ type: 'list_workspaces', request_id: want.workspace_list }, { type: 'list_general_chat_sessions', request_id: want.general_chat_sessions_list }], {
         keep: (f) => f.type === 'server_hello' || f.type === 'socket_error' || (/^(workspace_list|general_chat_sessions_list|error)$/.test(String(f.type)) && ours(f)),
         done: (_f, all) => all.some(refused) || (all.some((f) => f.type === 'workspace_list') && all.some((f) => f.type === 'general_chat_sessions_list')),
         waitMs: LIST_WAIT_MS,
@@ -194,10 +211,14 @@ export function realProbes(d, { platform = process.platform, uid = process.geteu
       });
       const ms = Math.round(clock() - t);
       if (got.some(refused)) return { list: 'unavailable' };
-      const workspaces = got.find((f) => f.type === 'workspace_list');
-      const chats = got.find((f) => f.type === 'general_chat_sessions_list');
-      if ((workspaces && !usableList(workspaces, 'workspaces')) || (chats && !usableList(chats, 'sessions'))) return { list: 'unavailable' };
-      if (workspaces && chats) return { list: 'completed', ms };
+      const lists = Object.entries(want).map(([type, id]) => answerTo(got.filter((f) => f.type === type), id));
+      if (lists.includes(false)) return { list: 'unavailable' };
+      if (lists.every(Boolean)) {
+        const [workspaces, chats] = lists;
+        const live = (items) => items.filter((x) => !x.archivedAt);
+        const named = live(workspaces.workspaces).every((w) => workspaceMeta(w) || emptyWorkspace(w, true)) && live(chats.sessions).every((c) => chatMeta(c));
+        return named ? { list: 'completed', ms } : { list: 'unavailable' };
+      }
       return { list: opened || got.some((f) => f.type === 'server_hello') ? 'timed_out' : 'unavailable' };
     },
     appMs: async () => {

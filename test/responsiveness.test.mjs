@@ -241,3 +241,47 @@ test('the listing probe over a real socket: no port is unavailable, and an app t
   t.after(() => app.close());
   assert.deepEqual(await realProbes(d).listing(), { list: 'timed_out' });
 });
+
+// status(read) over a fake app: reply(messages) gives the frames the app sends back, which pass through the probe's own
+// keep and done as a real socket's would.
+async function listedStatus(reply) {
+  const exchange = async (messages, o) => {
+    o.beforeSend?.();
+    const got = [];
+    for (const f of [{ type: 'server_hello' }, ...(messages.length ? reply(messages) : [])]) {
+      if (!o.keep(f)) continue;
+      got.push(f);
+      if (o.done(f, got)) break;
+    }
+    return got;
+  };
+  return status({ ...fresh(), exchange }, true);
+}
+const SID = 'a0000000-0000-4000-8000-000000000001';
+const wsList = (over = {}) => ({ type: 'workspace_list', workspaces: [{ id: 'w1', session: { sessionId: SID, isRunning: true } }], ...over });
+const chatList = (over = {}) => ({ type: 'general_chat_sessions_list', sessions: [{ id: 'b0000000-0000-4000-8000-000000000002', isRunning: true }], ...over });
+const answered = (ws, chats) => ([a, b]) => [wsList({ request_id: a.request_id, ...ws }), chatList({ request_id: b.request_id, ...chats })];
+
+test('status: each list must answer its own request once; a swapped, repeated or failed answer is unavailable', async () => {
+  const outcome = async (reply) => { const v = await listedStatus(reply); return [v.reading.list, v.unknowns.some((u) => /unavailable/.test(u))]; };
+  assert.deepEqual(await outcome(answered()), ['completed', false]);
+  assert.deepEqual(await outcome(([a, b]) => [wsList(), chatList()]), ['completed', false], 'an app that sends no ids');
+  assert.deepEqual(await outcome(([a, b]) => [wsList({ request_id: 'another-request', ok: false }), wsList({ request_id: a.request_id }), chatList({ request_id: b.request_id })]), ['completed', false], 'another request is ignored');
+  assert.deepEqual(await outcome(([a]) => [wsList({ request_id: a.request_id }), chatList({ request_id: a.request_id })]), ['unavailable', true], 'both under the workspace id');
+  assert.deepEqual(await outcome(([a, b]) => [wsList({ request_id: b.request_id }), chatList({ request_id: a.request_id })]), ['unavailable', true], 'swapped ids');
+  assert.deepEqual(await outcome(([a, b]) => [wsList({ request_id: a.request_id }), wsList({ request_id: a.request_id, ok: false }), chatList({ request_id: b.request_id })]), ['unavailable', true], 'a second, failed answer');
+  assert.deepEqual(await outcome(([a, b]) => [wsList(), wsList({ ok: false }), chatList()]), ['unavailable', true], 'a failed unnumbered answer');
+});
+
+test('status: every live session in the lists must be one Shepherd can name, while empty lists and sessionless workspaces still count', async () => {
+  const outcome = async (ws, chats) => (await listedStatus(answered(ws, chats))).reading.list;
+  assert.equal(await outcome({ workspaces: [] }, { sessions: [] }), 'completed');
+  assert.equal(await outcome({ workspaces: [{ id: 'w2', session: null }] }, { sessions: [] }), 'completed', 'an explicitly sessionless workspace');
+  assert.equal(await outcome({ workspaces: [{ id: 'w3', archivedAt: '2026-12-01', session: { sessionId: 'not a session id' } }] }, {}), 'completed', 'archived rows are not judged');
+  assert.equal(await outcome({}, { sessions: [{ title: 'running, no id', isRunning: true }] }), 'unavailable', 'a running chat with no usable id');
+  assert.equal(await outcome({ workspaces: [{ id: 'w4', session: { sessionId: 'not a session id', isRunning: true } }] }, {}), 'unavailable', 'a workspace with an invalid session id');
+  assert.equal(await outcome({ workspaces: [{ id: 'w5' }] }, {}), 'unavailable', 'a workspace whose session was left out');
+  const v = await listedStatus(answered({}, { sessions: [{ isRunning: true }] }));
+  assert.equal(v.ok, false);
+  assert.match(render(v), /^responsiveness: (NOT KNOWN|OVER TARGET)[^]*not known: 1 of 1 listing(s)? were unavailable/);
+});

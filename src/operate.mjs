@@ -1224,7 +1224,7 @@ function matchesCreate(workspace, request, recovered) {
   return true;
 }
 
-function emptyWorkspace(workspace, recovered) {
+export function emptyWorkspace(workspace, recovered) {
   // A new workspace reply can omit session entirely. In a later listing, omission
   // can mean the session has not been hydrated, not that it is safe to create one.
   if (workspace.session != null || (recovered && workspace.session !== null)) return false;
