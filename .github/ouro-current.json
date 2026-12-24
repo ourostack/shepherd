@@ -1,0 +1,7 @@
+{
+  "version": [
+    { "path": "package.json", "pattern": "^  \"version\": \"([^\"]+)\"" },
+    { "path": "package-lock.json", "pattern": "^  \"version\": \"([^\"]+)\"" },
+    { "path": "package-lock.json", "pattern": "^      \"name\": \"@ouro\\.bot/shepherd\",\\n      \"version\": \"([^\"]+)\"" }
+  ]
+}
