@@ -2,7 +2,7 @@
 // command watches whatever it likes and prints one JSON value:
 //
 //   {
-//     "wakes": [{ "id"?, "name"?, "occurrence"?, "session"?, "role"?, "fallback"?, "fallbackRole"?, "cutover"?: { "from", "to", "confirmedAt", "schedule"? }, "repo"?, "seenAt"?, "message", "done"?, "replaces"? }],
+//     "wakes": [{ "id"?, "name"?, "occurrence"?, "generation"?, "session"?, "role"?, "fallback"?, "fallbackRole"?, "cutover"?: { "from", "to", "confirmedAt", "schedule"? }, "repo"?, "seenAt"?, "message", "done"?, "replaces"? }],
 //     "decisions": [{ "repo"?, "decision", "target"?, "role"?, "session"?, "seenAt"?, "sentAt"?, "at"?, "reason"? }],
 //     "status": ["…"]
 //   }
@@ -30,8 +30,8 @@
 // that start with it (and come from the user side, never another session's or an agent's) are taken back, so a newer wake
 // replaces older undelivered ones instead of queueing behind them.
 //
-// A wake for a session that remote.json places on another Mac is delivered there instead, keyed on its `occurrence`. Its `done`
-// reports success on a matching log entry and failure on a refusal before sending (remote-wakes.mjs).
+// A remote wake's occurrence guards against a second send. Only its current, exact offer can report a matching
+// log entry or a confirmed refusal before dispatch (remote-wakes.mjs).
 //
 // Nothing runs unless ~/.config/shepherd/wakes.json (or SHEPHERD_WAKES_CONFIG) says "enabled": true. Each runner's command
 // runs at most every everySeconds (300 by default), and the watch's 60-second pass checks which ones are due. Its state is
@@ -53,7 +53,7 @@ import { sendTo } from './socket.mjs';
 import { followSession, resolveRoleSession, resolveSession } from './operate.mjs';
 import { lookupSessionIds, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
 import { isOversizeSession, readJson, writeJson } from './store.mjs';
-import { callRemote, dropRecord, judgeRemote, payloadDigest, readRecord, readRecords, remoteConfig, reserveRecord, saveRecord, wakeId } from './remote-wakes.mjs';
+import { callRemote, judgeRemote, payloadDigest, readRecord, readRecords, remoteConfig, updateRecord, wakeId, wireOccurrence } from './remote-wakes.mjs';
 
 export const WAKE_DEFAULT_SECONDS = 300;
 export const WAKE_TIMEOUT_MS = 2 * 60000;
@@ -235,6 +235,8 @@ export function parseWakeOutput(stdout) {
     if (wake.done !== undefined && (!Array.isArray(wake.done) || wake.done.length === 0 || wake.done.some((part) => typeof part !== 'string'))) throw new Error(`wakes[${index}].done is not an argv`);
     if (wake.replaces !== undefined && (typeof wake.replaces !== 'string' || !wake.replaces.trim())) throw new Error(`wakes[${index}].replaces is not a message prefix`);
     if (wake.occurrence !== undefined && (typeof wake.occurrence !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(wake.occurrence))) throw new Error(`wakes[${index}].occurrence is not an occurrence id`);
+    // Keep the exact producer payload, including fields that local routing does not consume.
+    const { done, ...manifest } = wake;
     return {
       message: wake.message,
       ...(wake.id !== undefined ? { id: wake.id } : {}),
@@ -246,9 +248,9 @@ export function parseWakeOutput(stdout) {
       ...(cutover !== undefined ? { cutover } : {}),
       ...(wake.repo !== undefined ? { repo: cleanLine(wake.repo) } : {}),
       ...(seenAt !== undefined ? { seenAt } : {}),
-      ...(wake.done !== undefined ? { done: wake.done } : {}),
+      ...(done !== undefined ? { done } : {}),
       ...(wake.replaces !== undefined ? { replaces: wake.replaces } : {}),
-      ...(wake.occurrence !== undefined ? { occurrence: wake.occurrence } : {}),
+      ...(wake.occurrence !== undefined ? { occurrence: wake.occurrence, manifest } : {}),
     };
   });
   let decisions = [];
@@ -811,7 +813,7 @@ export function formatFallbackMessage(primaryReason, message) {
 
 function isDefiniteSendRefusal(sent) {
   if (!sent || sent.ok || sent.held) return false;
-  if (sent.reply === 'no reply' || sent.reply === 'session_message_delivery_unknown') return false;
+  if (sent.reply === 'no reply' || sent.reply === 'session_message_delivery_unknown' || sent.reply === 'socket_error') return false;
   const err = String(sent.error ?? '');
   if (err === UNANSWERED || /history_preserved|delivery may have started|delivery is unknown/i.test(err)) return false;
   return sent.reply === 'error' || sent.refused === true || /\b(archived|not found|no session|stopped|missing|does not exist|closed|inactive)\b/i.test(err);
@@ -840,6 +842,7 @@ export const wakeSender = (d) => async (session, message, delivery, replaces, op
   if (sent.ok) return { ok: true, error: null, ...(found?.from ? { note: found.note } : {}) };
   return {
     ok: false,
+    reply: sent.reply,
     error: sent.error ?? (sent.reply === 'no reply' ? UNANSWERED : `the app answered ${sent.reply}, not that it took the message`),
     ...(sent.reply === 'error' ? { refused: true } : {}),
   };
@@ -1033,6 +1036,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
   const problems = [];
   const remote = remoteWakes(runner, deps, state, nowIso, decisions, problems);
   const failed = async (reason) => {
+    remote.prepare([]);
     await remote.settle();
     if (decisions.length && typeof deps.onDecisions === 'function') deps.onDecisions(decisions);
     return fail(state, reason);
@@ -1061,6 +1065,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     reason: item.reason,
   })));
 
+  remote.prepare(output.wakes);
   let listed = null;
   let listError = null;
   if (output.wakes.length > 0 && typeof deps.listSessions === 'function') {
@@ -1099,7 +1104,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
   };
 
   for (const wake of output.wakes) {
-    if (await remote.deliver(wake, output.wakes)) continue;
+    if (await remote.deliver(wake, resolveTarget)) continue;
     const primarySpec = targetSpecOf(wake, runner);
     const fallbackSpec = fallbackSpecOf(wake, runner);
     if (!primarySpec) {
@@ -1267,116 +1272,339 @@ function legacyDispatch(reason) {
   );
 }
 
-// A runner's wakes for sessions on another Mac (remote-wakes.mjs). deliver takes a wake whose occurrence already has a record,
-// or whose session remote.json maps to a host, and returns true; any other wake is left to the local path. settle() reads again,
-// without sending, every record of this runner that no wake offered this pass. A check can confirm delivery but never failure.
+function offerFor(wake, runner, session, host, generation, nowIso) {
+  const offer = {
+    occurrence: wake.occurrence, runner: runner.name, ...(wake.name ? { name: wake.name } : {}),
+    offerId: randomUUID(), generation, manifest: wake.manifest, session, host, delivery: runner.delivery ?? 'immediate',
+    message: wake.message, digest: payloadDigest(wake.message), ...(wake.done ? { done: wake.done } : {}),
+    firstAt: nowIso, phase: 'pending', attempts: 0,
+  };
+  offer.wakeId = wakeId(wireOccurrence(offer), session, offer.digest);
+  return offer;
+}
+
+function sameOffer(record, wake, session, delivery) {
+  return record.session === session && record.delivery === delivery &&
+    isDeepStrictEqual(record.manifest, wake.manifest) && isDeepStrictEqual(record.done, wake.done);
+}
+
+const samePollCopy = (wake, other) => isDeepStrictEqual(other.manifest, wake.manifest) &&
+  (!other.done || isDeepStrictEqual(other.done, wake.done));
+
+// One callback may be supplied by an otherwise identical copy in *this* poll, before reserving anything.
+function offeredWake(offers) {
+  const wake = offers.reduce((a, b) => (b.manifest.generation ?? -1) > (a.manifest.generation ?? -1) ? b : a);
+  const copies = offers.filter((other) => isDeepStrictEqual(other.manifest, wake.manifest));
+  const generation = wake.manifest.generation;
+  if (generation !== undefined && offers.some((other) => other.manifest.generation === generation && !copies.includes(other))) {
+    return { ...wake, error: 'conflicting offers for the same generation' };
+  }
+  const done = copies.find((other) => other.done)?.done;
+  if (copies.some((other) => other.done && !isDeepStrictEqual(other.done, done))) return { ...wake, done, error: 'conflicting callbacks for the same offer' };
+  return { ...wake, done };
+}
+
+const STALE_OFFER = 'stale offer generation; the receipt was not accepted';
+const NO_OFFER = 'no current offer authorizes this receipt';
+const REJECTED_RECEIPT = 'the runner rejected the receipt; check its current offer';
+
+// A generation comes from the producer. For older producers the sequence only orders changes we actually saw.
+function observeOffer(slot, wake, runner, session, host, nowIso, local) {
+  if (!wake) return NO_OFFER;
+  const { pin, held, highest } = slot;
+  const generation = wake.manifest.generation;
+  const versioned = generation !== undefined;
+  if (versioned && (!Number.isSafeInteger(generation) || generation < 0)) return 'generation must be a nonnegative safe integer';
+  if (highest !== undefined && (!versioned || generation < highest)) return STALE_OFFER;
+  if (versioned) slot.highest = generation;
+  if (wake.error && versioned) {
+    slot.conflict = generation;
+    return wake.error;
+  }
+  if (versioned && (typeof wake.id !== 'string' || !wake.id.trim() || (wake.done && !wake.done.slice(1).includes(wake.id)))) {
+    slot.conflict = generation;
+    return 'the callback must identify this generation with its unique offer token';
+  }
+  if (versioned && (slot.conflict === generation || slot.retired?.includes(wake.id))) return STALE_OFFER;
+  if (!versioned && wake.done && slot.declined?.includes(payloadDigest(JSON.stringify(wake.done)))) return REJECTED_RECEIPT;
+  if (pin && !pin.offerId) return 'legacy pin has no verified callback; checking only';
+  const same = (r) => sameOffer(r, wake, session, runner.delivery ?? 'immediate');
+  if (pin && same(pin)) {
+    if (held.length || pin.rejected) return STALE_OFFER;
+    return null;
+  }
+  if (pin?.done && !wake.done && isDeepStrictEqual(pin.manifest, wake.manifest)) return 'the current offer is missing its required callback';
+
+  const waiting = held.find(same);
+  if (!pin && !versioned && held.length && (!waiting || slot.conflict === 'unversioned')) return STALE_OFFER;
+  const offer = waiting ?? offerFor(wake, runner, session, host ?? null, generation ?? (pin?.generation ?? 0) + held.length + 1, nowIso);
+  if (versioned && !waiting && (highest === generation || pin?.manifest.id === wake.id || held.some((r) => r.manifest.id === wake.id))) {
+    slot.conflict = generation;
+  }
+  const conflict = versioned && slot.conflict === generation;
+  if (pin || conflict || (!host && !local) || (waiting && (waiting !== held.at(-1) || waiting.host !== (host ?? null)))) {
+    const reason = conflict ? 'conflicting offer token or generation' : pin
+      ? 'another offer for this occurrence may already have arrived; checking the original only'
+      : 'the original destination is no longer mapped; nothing was sent';
+    if (!waiting) held.push({ ...offer, blocked: true, lastError: reason });
+    return reason;
+  }
+  slot.pin = offer;
+  slot.claimed = false;
+  delete slot.releasedSession;
+  delete offer.blocked;
+  delete offer.lastError;
+  slot.held = [];
+  return null;
+}
+
+function receiptError(reported, versioned) {
+  let receipt;
+  try { receipt = JSON.parse(reported.stdout); } catch { /* Legacy callbacks need only exit successfully. */ }
+  if (receipt?.changed === false || receipt?.ok === false) return REJECTED_RECEIPT;
+  if (!reported.ok) return reported.error ?? 'the command failed';
+  if (versioned && (receipt?.changed !== true || receipt?.ok !== true)) return 'the runner did not confirm the receipt for this generation';
+  return null;
+}
+
+// A stable occurrence guards one possible effect. A different offer can be recorded behind it, never substituted for it.
 function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
   const remote = deps.remote;
-  if (!remote?.state) return { deliver: async () => false, settle: async () => {} };
-  const touched = new Set();
-  const refused = new Set();
+  if (!remote?.state) return { prepare() {}, deliver: async () => false, settle: async () => {} };
+  const jobs = new Map();
+  const checks = [];
   const decide = (rec, decision, reason, wake) => decisions.push(makeDecision({
     at: nowIso, runner: runner.name, decision, repo: wake?.repo, target: rec.session, targetKind: 'session', resolvedSession: rec.session,
     seenAt: wake?.seenAt, reason,
   }));
-  const hold = (where, reason, wake) => {
+  const hold = (where, reason, wake, rec) => {
     problems.push(`a wake for ${where} is held: ${reason}`);
-    if (wake) decisions.push(makeDecision({ at: nowIso, runner: runner.name, decision: 'held', repo: wake.repo, seenAt: wake.seenAt, reason: `held: ${reason}` }));
+    decide(rec ?? wake ?? {}, 'held', `held: ${reason}`, wake);
   };
 
-  const settleOne = async (rec, wake, offers) => {
-    touched.add(rec.occurrence);
-    if (rec.phase === 'pending' && rec.dispatched === undefined && legacyDispatch(rec.lastError)) rec.dispatched = true;
-    const check = !wake || rec.phase !== 'pending' || rec.dispatched === true;
-    const where = `${shortId(rec.session)} on ${rec.host}`;
-    const verdict = judgeRemote(await callRemote(remote.ssh, rec, remote.config?.hosts, { check, ...(remote.timeoutMs ? { timeoutMs: remote.timeoutMs } : {}) }), rec);
-    rec.attempts = (rec.attempts ?? 0) + 1;
-    rec.lastTriedAt = nowIso;
-    if (verdict.state === 'present') {
-      rec.phase = 'landed';
-      rec.landedAt ??= nowIso;
-      delete rec.lastError;
-      saveRecord(remote.state, rec);
-      const reported = await reportWake(deps, problems, wake?.done ?? rec.done);
-      if (reported.ok) {
-        rec.phase = 'acked';
-        rec.ackedAt = nowIso;
-      } else {
-        rec.lastError = `it landed, but its done failed: ${reported.error ?? 'the command failed'}`;
-      }
-      saveRecord(remote.state, rec);
-      if (wake) state.lastDelivered += 1;
-      decide(rec, 'delivered', `landed in ${where} (wake ${shortId(rec.wakeId)})`, wake);
-      return;
-    }
-    if (!check && verdict.state === 'refused') {
-      refused.add(rec.occurrence);
-      dropRecord(remote.state, rec);
-      const reason = `${rec.host} refused it, nothing was sent: ${verdict.reason}`;
-      // A re-key can share the occurrence. Borrow a callback only if the offers otherwise match.
-      const done = wake.done ?? offers.find((other) => other.done && other.occurrence === wake.occurrence &&
-        isDeepStrictEqual(other, { ...wake, done: other.done }))?.done ?? rec.done;
-      // Only the first problem reaches lastError. Keep a failed report visible alongside the refusal decision.
-      await reportWake(deps, problems, done, reason);
-      problems.push(`could not deliver a wake: ${reason}`);
-      decide(rec, 'undeliverable', reason, wake);
-      return;
-    }
-    if (verdict.dispatched) rec.dispatched = true;
-    rec.lastError = verdict.reason ?? verdict.state;
-    if (verdict.state === 'absent') {
-      rec.lastError = rec.dispatched || rec.phase !== 'pending'
-        ? 'the far Mac has no record of the earlier dispatch; checking only'
-        : 'not sent yet: the far Mac has no record of it';
-    }
-    saveRecord(remote.state, rec);
-    hold(where, rec.lastError, wake ? { ...wake } : null);
+  const sessionOf = (wake) => (wake.session ?? (wake.role ? undefined : runner.session))?.trim().toLowerCase() ?? null;
+  const hostOf = (session) => remote.config?.sessions?.get(session)?.host;
+  const release = (slot, current = false) => {
+    if (current) slot.held = [];
+    if (!slot.held.length && slot.highest === undefined && !slot.declined) return null;
+    if (slot.pin.manifest?.generation !== undefined) (slot.retired ??= []).push(slot.pin.manifest.id);
+    slot.releasedSession = slot.pin.session;
+    slot.pin = null;
+    delete slot.claimed;
+    delete slot.sendOwner;
+    delete slot.reporting;
+    return slot;
   };
 
-  const deliver = async (wake, offers) => {
-    if (refused.has(wake.occurrence)) return true;
-    const pinned = wake.occurrence ? readRecord(remote.state, wake.occurrence) : null;
-    const raw = wake.session ?? (wake.role ? undefined : runner.session);
-    const session = typeof raw === 'string' ? raw.trim().toLowerCase() : null;
-    const mapped = session ? remote.config?.sessions?.get(session) : null;
-    if (!pinned && remote.configError && wake.occurrence) {
-      hold(`occurrence ${shortId(wake.occurrence)}`, `${remote.configError}; fix remote.json, and the next pass delivers it`, wake);
-      return true;
-    }
-    if (!pinned && !mapped) return false;
-    if (pinned?.unreadable) {
-      hold(`occurrence ${shortId(wake.occurrence)}`, pinned.unreadable, wake);
-      return true;
-    }
-    let rec = pinned;
-    if (!rec) {
-      if (!wake.occurrence) {
-        hold(`${shortId(session)} on ${mapped.host}`, 'a wake for a session on another Mac needs its schedule\'s occurrence id (wake.occurrence); nothing was sent', wake);
-        return true;
-      }
-      const digest = payloadDigest(wake.message);
-      rec = reserveRecord(remote.state, {
-        occurrence: wake.occurrence, runner: runner.name, ...(wake.name ? { name: wake.name } : {}), host: mapped.host, session,
-        delivery: runner.delivery ?? 'immediate', message: wake.message, digest, wakeId: wakeId(wake.occurrence, session, digest),
-        ...(wake.done ? { done: wake.done } : {}), firstAt: nowIso, phase: 'pending', attempts: 0,
+  const reserve = (occurrence, batch, existing) => {
+    const token = randomUUID();
+    const wake = batch && offeredWake(batch);
+    let rejection;
+    const where = `occurrence ${shortId(occurrence)}`;
+    try {
+      const reserved = updateRecord(remote.state, occurrence, (prior) => {
+        if (!prior && existing) throw new Error('the earlier reservation is missing');
+        const slot = prior ?? { version: 2, occurrence, owner: runner.name, held: [], pin: null };
+        if (slot.owner !== runner.name) throw new Error('another runner owns this occurrence');
+        const hadPin = !!slot.pin;
+        const session = wake && sessionOf(wake);
+        const local = !remote.configError && !!slot.releasedSession && slot.releasedSession !== session &&
+          wake?.session && !wake.role && session.length === 36 && SESSION_ID_LIKE.test(session);
+        rejection = observeOffer(slot, wake, runner, session, hostOf(session), nowIso, local);
+        if (wake && wake.manifest.generation === undefined && slot.highest === undefined) {
+          for (const other of batch) {
+            if (samePollCopy(wake, other)) continue;
+            const target = sessionOf(other);
+            const held = observeOffer(slot, other, runner, target, hostOf(target), nowIso, false);
+            if (hadPin) rejection ??= held;
+          }
+          if (wake.error) {
+            slot.conflict = 'unversioned';
+            rejection = wake.error;
+          }
+        }
+        if (slot.reporting && !rejection) throw new Error('a receipt for this offer is already in progress');
+        // An identical check need not cancel the send owner's answer. Any loss of authority does, permanently.
+        if (rejection) delete slot.sendOwner;
+        slot.observation = token;
+        // A newer offer arrived before anyone claimed the send. Retire this reservation under the same lock;
+        // the next poll must still confirm the replacement before it can go out.
+        if (hadPin && slot.claimed === false && slot.held.length && slot.conflict === undefined &&
+            batch?.every((other) => samePollCopy(wake, other)) && sameOffer(slot.held.at(-1), wake, session, runner.delivery ?? 'immediate')) {
+          rejection = 'the earlier offer was not dispatched; waiting for the next poll';
+          return release(slot);
+        }
+        return slot;
       });
-      if (!rec || rec.unreadable) {
-        hold(`${shortId(session)} on ${mapped.host}`, rec?.unreadable ?? 'its record could not be read back', wake);
-        return true;
+      if (!reserved.pin || reserved.reporting) return hold(where, rejection ?? NO_OFFER, wake, reserved.pin);
+      return { occurrence, wake, rec: reserved.pin, token, highest: reserved.highest, rejection };
+    } catch (error) {
+      hold(where, error.message, wake);
+    }
+  };
+
+  const settleOne = async ({ occurrence, wake, rec, token, highest, rejection }, resolveTarget) => {
+    const where = rec.host ? `${shortId(rec.session)} on ${rec.host}` : shortId(rec.session);
+    const currentOffer = (slot) => slot?.observation === token && slot.highest === highest && slot.pin?.wakeId === rec.wakeId;
+    try {
+      if (rec.host === null && !rejection && rec.phase === 'pending') {
+        const primary = await resolveTarget(targetSpecOf(wake, runner));
+        if (!primary.ok || primary.session !== rec.session) return hold(where, primary.reason ?? 'the local destination changed', wake, rec);
+        if (!wake.replaces && state.open?.[rec.session]) return hold(where, 'the previous local wake is still open', wake, rec);
+      }
+      // Listing may overlap a second poll. Only the current observer may turn a reservation into a possible send.
+      // A missing claim field is an older pin: never infer non-dispatch from it.
+      let check = true;
+      updateRecord(remote.state, occurrence, (slot) => {
+        if (!currentOffer(slot)) throw new Error(STALE_OFFER);
+        if (slot.claimed !== false || !rec.offerId || rec.phase !== 'pending' || rec.attempts || rec.dispatched) return;
+        if (rejection) throw new Error(rejection);
+        slot.claimed = true;
+        slot.sendOwner = token;
+        check = false;
+        return slot;
+      });
+      let verdict;
+      if (rec.host !== null) {
+        const ran = await (remote.call ?? callRemote)(remote.ssh, rec, remote.config?.hosts, { check, ...(remote.timeoutMs ? { timeoutMs: remote.timeoutMs } : {}) });
+        verdict = judgeRemote(ran, rec);
+      } else if (check) {
+        if (rec.phase === 'pending') return hold(where, rejection ?? 'the local send is unconfirmed; check the session before retrying', wake, rec);
+        verdict = { state: 'present' };
+      } else {
+        const sent = await deps.send(rec.session, rec.message, rec.delivery, wake.replaces, { resolved: true });
+        if (sent.ok) {
+          (state.open ??= {})[rec.session] = { at: nowIso, message: rec.message };
+          verdict = { state: 'present' };
+        } else {
+          verdict = { state: isDefiniteSendRefusal(sent) ? 'refused' : 'uncertain', reason: sent.error ?? 'the local send was not confirmed' };
+        }
+      }
+      const refused = !check && verdict.state === 'refused';
+      const reason = refused ? `${rec.host ?? 'the local session'} refused it, nothing was sent: ${verdict.reason}` : null;
+      let report = false;
+      const observed = updateRecord(remote.state, occurrence, (slot) => {
+        const pin = slot?.pin;
+        if (!pin || pin.wakeId !== rec.wakeId || pin.offerId !== rec.offerId || slot.reporting) throw new Error(STALE_OFFER);
+        if (refused && (pin.dispatched || pin.phase !== 'pending')) throw new Error('the refusal conflicts with earlier dispatch evidence');
+        if (slot.sendOwner === token && slot.highest === highest && (refused || verdict.state === 'present') && pin.phase === 'pending') {
+          slot.observation = token;
+        }
+        if (!currentOffer(slot)) {
+          if (!refused) throw new Error(STALE_OFFER);
+          rejection = STALE_OFFER;
+          return release(slot);
+        }
+        pin.attempts = (pin.attempts ?? 0) + 1;
+        pin.lastTriedAt = nowIso;
+        if (verdict.dispatched || legacyDispatch(pin.lastError)) pin.dispatched = true;
+        if (!refused && verdict.state !== 'present') {
+          pin.lastError = verdict.state === 'absent'
+            ? 'the far Mac has no record of the earlier dispatch; checking only'
+            : verdict.reason ?? verdict.state;
+          rejection = rejection && rejection !== NO_OFFER ? `${rejection}; ${pin.lastError}` : pin.lastError;
+          return slot;
+        }
+        if (pin.phase === 'acked') return slot;
+        if (!refused) {
+          pin.phase = 'landed';
+          pin.landedAt ??= nowIso;
+          delete pin.lastError;
+          if (slot.held.length) rejection ??= STALE_OFFER;
+        }
+        if (rejection === NO_OFFER && !pin.done && pin.offerId) rejection = null;
+        if (rejection) {
+          pin.lastError = rejection;
+          return refused ? release(slot) : slot;
+        }
+        if (pin.done) {
+          report = true;
+          slot.reporting = token;
+        } else if (refused) return release(slot, true);
+        else {
+          pin.phase = 'acked';
+          pin.ackedAt = nowIso;
+        }
+        return slot;
+      });
+      if (report) {
+        const result = await reportWake(deps, problems, rec.done, reason);
+        const error = receiptError(result, rec.manifest.generation !== undefined);
+        updateRecord(remote.state, occurrence, (slot) => {
+          if (slot?.reporting !== token || slot.pin?.wakeId !== rec.wakeId) throw new Error(STALE_OFFER);
+          delete slot.reporting;
+          if (!currentOffer(slot)) rejection = STALE_OFFER;
+          else if (error) rejection = `could not report this offer: ${error}`;
+          if (refused) {
+            if (error === REJECTED_RECEIPT && rec.manifest.generation === undefined) {
+              (slot.declined ??= []).push(payloadDigest(JSON.stringify(rec.done)));
+            }
+            return release(slot, currentOffer(slot));
+          }
+          if (error === REJECTED_RECEIPT || !currentOffer(slot)) slot.pin.rejected = true;
+          if (rejection) slot.pin.lastError = rejection;
+          else {
+            slot.pin.phase = 'acked';
+            slot.pin.ackedAt = nowIso;
+          }
+          return slot;
+        });
+      }
+      if (refused) {
+        if (!rejection) problems.push(`could not deliver a wake: ${reason}`);
+        decide(rec, 'undeliverable', reason, wake);
+      }
+      if (rejection) return hold(where, rejection, wake, rec);
+      if (!refused && rec.phase !== 'acked' && observed?.pin) {
+        if (wake) state.lastDelivered += 1;
+        decide(rec, 'delivered', `landed in ${where} (wake ${shortId(rec.wakeId)})`, wake);
+      }
+    } catch (error) {
+      hold(where, error.message, wake);
+    }
+  };
+
+  // Observe the whole poll before awaiting a session list or any other delivery. Those waits must not extend
+  // the authority of an earlier poll whose SSH or callback is still in flight.
+  const prepare = (wakes) => {
+    const batches = Map.groupBy(wakes, (wake) => wake.occurrence);
+    for (const [occurrence, batch] of batches) {
+      if (!occurrence) continue;
+      const prior = readRecord(remote.state, occurrence);
+      if (!prior && remote.configError) {
+        hold(`occurrence ${shortId(occurrence)}`, `${remote.configError}; fix remote.json, and the next pass delivers it`, batch[0]);
+        jobs.set(occurrence, null);
+      } else if (prior || batch.some((wake) => hostOf(sessionOf(wake)))) {
+        jobs.set(occurrence, reserve(occurrence, batch, !!prior));
       }
     }
-    if (wake.done) rec.done = wake.done;
-    await settleOne(rec, wake, offers);
+    for (const rec of readRecords(remote.state)) {
+      if (rec.runner !== runner.name || rec.phase === 'acked' || rec.blocked || jobs.has(rec.occurrence)) continue;
+      const job = reserve(rec.occurrence, null, true);
+      if (job) checks.push(job);
+    }
+  };
+
+  const deliver = async (wake, resolveTarget) => {
+    if (!wake.occurrence) {
+      const session = sessionOf(wake);
+      const host = hostOf(session);
+      if (!host) return false;
+      hold(`${shortId(session)} on ${host}`, 'a wake for a session on another Mac needs its schedule\'s occurrence id (wake.occurrence); nothing was sent', wake);
+      return true;
+    }
+    if (!jobs.has(wake.occurrence)) {
+      if (!readRecord(remote.state, wake.occurrence)) return false;
+      hold(`occurrence ${shortId(wake.occurrence)}`, 'another pass reserved this wake', wake);
+      return true;
+    }
+    const job = jobs.get(wake.occurrence);
+    jobs.set(wake.occurrence, null);
+    if (job) await settleOne(job, resolveTarget);
     return true;
   };
-
-  const settle = async () => {
-    for (const rec of readRecords(remote.state, deps.now)) {
-      if (rec.runner !== runner.name || rec.phase === 'acked' || touched.has(rec.occurrence)) continue;
-      await settleOne(rec, null);
-    }
-  };
-  return { deliver, settle };
+  const settle = async () => { for (const job of checks) await settleOne(job); };
+  return { prepare, deliver, settle };
 }
 
 // Runs the runners named in `only` (all by default) at the same time, so a slow one never holds up the rest, and writes their states.

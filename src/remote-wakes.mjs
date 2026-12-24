@@ -5,15 +5,12 @@
 //
 // A wake for a mapped session is never sent from here. The runner asks the far Mac's own Shepherd, over
 // `ssh -o BatchMode=yes`, to run `shepherd deliver-wake`, with every input on stdin so no remote shell parses the message.
-// Each wake is keyed on its schedule's due occurrence (`wake.occurrence`), and its id is a UUIDv5 of that occurrence, the
+// Each offer has its own wire occurrence, and its id is a UUIDv5 of that occurrence, the
 // exact session and the payload digest. The id travels as the message's last line (`<!-- shepherd-wake: <id> -->`), because
 // the app assigns its own message ids.
 //
-// Here, on this Mac: before any ssh, one record per occurrence is reserved in `<state>/remote-wakes/` and pins the host,
-// session, message and id. A later offer of the same occurrence (even re-keyed with another prompt or session) reuses the pin,
-// so one occurrence is one message. The wake's `done` reports success only when that session's own log shows a user message
-// with the same id and digest (`present`). A refusal of a send attempt before dispatch runs `done --error`. A refused
-// check says nothing about earlier sends. Once we see dispatch or a journal, we only check, even if that journal disappears.
+// Here, one file per stable occurrence protects every offer, including across runner changes. Only the first reservation
+// can send. Every later lookup checks its original destination. A check can prove arrival but never non-dispatch.
 //
 // There, on the far Mac: `deliver-wake` reads the session's log first. If the id is there, it answers `present`. If a journal
 // in `<state>/wake-deliveries/` says it was dispatched before, it answers `uncertain` and never sends again. Only with neither
@@ -35,7 +32,6 @@ export const SSH_CONNECT_SECONDS = 10;
 // The app's own send wait (wakes.mjs WAKE_SEND_MS), and the whole ssh call's deadline around it.
 const SEND_MS = 120000;
 export const REMOTE_TIMEOUT_MS = SEND_MS + 60000;
-export const ACKED_KEEP_MS = 90 * 24 * 3600000;
 export const LAND_WAIT_MS = 5000;
 // The far Mac's Shepherd, as Housesitter deploys it, and the node it runs with (far.mjs keeps them for send --via too).
 export { REMOTE_NODES, REMOTE_SHEPHERD };
@@ -236,9 +232,16 @@ export function remoteCommand(host = {}, { check = false } = {}) {
 
 export const sshArgs = (alias, host, opts) => ['-o', 'BatchMode=yes', '-o', `ConnectTimeout=${SSH_CONNECT_SECONDS}`, alias, remoteCommand(host, opts)];
 
+// Contract 1 already binds this key to the marker, journal and reply. Older pins used the bare occurrence.
+export function wireOccurrence(record) {
+  if (!record.offerId) return record.occurrence;
+  const { occurrence, runner, offerId, generation, manifest, session, host, delivery, done } = record;
+  return `offer:${payloadDigest(JSON.stringify([occurrence, runner, offerId, generation, manifest, session, host, delivery, done]))}`;
+}
+
 // Runs the far side for a record. ssh is an argv prefix (['ssh'] by default; the tests give a stub).
 export function callRemote(ssh, record, hosts, { check = false, timeoutMs = REMOTE_TIMEOUT_MS } = {}) {
-  const input = JSON.stringify({ session_id: record.session, message: record.message, delivery_mode: record.delivery, occurrence: record.occurrence, wake_id: record.wakeId, payload_digest: record.digest });
+  const input = JSON.stringify({ session_id: record.session, message: record.message, delivery_mode: record.delivery, occurrence: wireOccurrence(record), wake_id: record.wakeId, payload_digest: record.digest });
   const [program, ...pre] = ssh;
   return new Promise((resolve) => {
     execFileGroup(program, [...pre, ...sshArgs(record.host, hosts?.[record.host] ?? {}, { check })], { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 1 << 20, env: process.env, input }, (error, stdout, stderr) => {
@@ -260,9 +263,9 @@ export function judgeRemote(ran, record) {
     if (ran.code === 127) return { state: 'unreadable', reason: `${record.host} has no node or Shepherd where expected${stderr ? `: ${stderr}` : ''}` };
     return { state: 'unreadable', reason: `${record.host} did not answer with deliver-wake's JSON${stderr ? `: ${stderr}` : ''}` };
   };
-  if (!isRecord(r)) return transportError();
+  if (!isRecord(r) || ran.killed || ran.signal || ran.code === 255) return transportError();
   if (r.contract !== REMOTE_CONTRACT) return { state: 'unreadable', reason: `Shepherd on ${record.host} has no deliver-wake (contract ${REMOTE_CONTRACT})${r.error ? `: ${firstLine(r.error)}` : ''}; deploy this Shepherd there` };
-  const mismatched = [['session_id', record.session], ['occurrence', record.occurrence], ['wake_id', record.wakeId], ['payload_digest', record.digest]].filter(([k, want]) => r[k] !== want).map(([k]) => k);
+  const mismatched = [['session_id', record.session], ['occurrence', wireOccurrence(record)], ['wake_id', record.wakeId], ['payload_digest', record.digest]].filter(([k, want]) => r[k] !== want).map(([k]) => k);
   if (mismatched.length) return { state: 'unreadable', reason: `${record.host} answered for a different wake (${mismatched.join(', ')} differ)` };
   // The far side includes journal only when the file exists, even if it could not read it (null).
   const dispatched = r.dispatched === true || Object.hasOwn(r, 'journal');
@@ -272,14 +275,15 @@ export function judgeRemote(ran, record) {
     if (dispatched || (r.dispatched !== undefined && r.dispatched !== false)) {
       return { state: 'uncertain', dispatched, reason: `${record.host} reported a refusal but did not rule out dispatch` };
     }
-    if (ran.killed || ran.signal || ran.code === 255) return transportError();
+    if (ran.code !== 0 && ran.code !== 1) return transportError();
   }
+  if (r.state === 'present' && ran.code !== 0) return transportError();
   return { state: r.state, reason: r.error ? firstLine(r.error) : null, dispatched };
 }
 
 const recordFile = (stateDir, occurrence) => path.join(remoteWakesDir(stateDir), `${createHash('sha256').update(occurrence).digest('hex').slice(0, 32)}.json`);
 
-// The occurrence's record, or null when there is none. A record that cannot be read fails closed: { unreadable: reason }.
+// An old pin can prove arrival, but never which callback it originally carried.
 export function readRecord(stateDir, occurrence) {
   const file = recordFile(stateDir, occurrence);
   let text;
@@ -289,30 +293,46 @@ export function readRecord(stateDir, occurrence) {
   }
   try {
     const rec = JSON.parse(text);
-    if (!isRecord(rec) || rec.occurrence !== occurrence || !rec.wakeId || !rec.session || !rec.host || typeof rec.message !== 'string') throw new Error('incomplete');
-    return rec;
+    if (!isRecord(rec) || rec.occurrence !== occurrence) throw new Error('wrong occurrence');
+    const slot = rec.version === 2 ? rec : { version: 2, occurrence, owner: rec.runner, pin: rec, held: [] };
+    if (!slot.owner || !Array.isArray(slot.held) || (!slot.pin && slot.pin !== null) ||
+        (slot.highest !== undefined && !Number.isSafeInteger(slot.highest))) throw new Error('incomplete');
+    for (const offer of [...(slot.pin ? [slot.pin] : []), ...slot.held]) {
+      if (offer.occurrence !== occurrence || offer.runner !== slot.owner || typeof offer.message !== 'string' ||
+          offer.digest !== payloadDigest(offer.message) || offer.wakeId !== wakeId(wireOccurrence(offer), offer.session, offer.digest) ||
+          (offer === slot.pin && (!FULL_ID.test(offer.session) || (!(offer.offerId && offer.host === null) && !HOST.test(offer.host ?? '')))) ||
+          (offer.offerId && (!isRecord(offer.manifest) || !Number.isSafeInteger(offer.generation) ||
+            (offer.manifest.generation !== undefined && !(offer.generation <= slot.highest))))) throw new Error('invalid pin');
+    }
+    return slot;
   } catch {
     return { unreadable: `${file} is damaged; it pins what was sent for this occurrence, so the wake is held. Move it aside only after checking the far session` };
   }
 }
 
-// Reserves the occurrence's record (pinning host, session, message and id), or adopts the one another pass reserved first.
-export function reserveRecord(stateDir, fresh) {
-  const file = recordFile(stateDir, fresh.occurrence);
+export const saveRecord = (stateDir, rec) => writeJson(recordFile(stateDir, rec.occurrence), rec, { strict: true });
+
+// Only the read/modify/write is exclusive. Never wait for SSH or a callback under this lock, or a newer poll
+// could not withdraw authority in time. A stranded lock is a hold, not permission to steal the reservation.
+export function updateRecord(stateDir, occurrence, change) {
+  const file = recordFile(stateDir, occurrence);
+  const lock = `${file}.lock`;
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(lock, { mode: 0o700 });
   try {
-    reserveFile(file, fresh);
-    return fresh;
-  } catch (e) {
-    if (e.code !== 'EEXIST') return { unreadable: `could not record the wake before sending (${e.code ?? e.message})` };
-    return readRecord(stateDir, fresh.occurrence);
+    const current = readRecord(stateDir, occurrence);
+    if (current?.unreadable) throw new Error(current.unreadable);
+    const next = change(current);
+    if (next === null) fs.unlinkSync(file);
+    else if (next) saveRecord(stateDir, next);
+    return next;
+  } finally {
+    fs.rmdirSync(lock);
   }
 }
 
-export const saveRecord = (stateDir, rec) => writeJson(recordFile(stateDir, rec.occurrence), rec);
-export const dropRecord = (stateDir, rec) => fs.rmSync(recordFile(stateDir, rec.occurrence), { force: true });
-
-// Every record, oldest first; acked ones past ACKED_KEEP_MS are forgotten.
-export function readRecords(stateDir, now = Date.now()) {
+// Status is read-only. An old acknowledgement still guards against a second send for the same occurrence.
+export function readRecords(stateDir) {
   const dir = remoteWakesDir(stateDir);
   let names;
   try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')); } catch { return []; }
@@ -320,11 +340,11 @@ export function readRecords(stateDir, now = Date.now()) {
   for (const name of names) {
     const rec = readJson(path.join(dir, name), null);
     if (!isRecord(rec) || !rec.occurrence) continue;
-    if (rec.phase === 'acked' && now - Date.parse(rec.ackedAt) > ACKED_KEEP_MS) {
-      fs.rmSync(path.join(dir, name), { force: true });
-      continue;
+    if (rec.version !== 2) out.push(rec);
+    else {
+      if (rec.pin) out.push(rec.pin);
+      if (Array.isArray(rec.held)) out.push(...rec.held);
     }
-    out.push(rec);
   }
   return out.sort((a, b) => String(a.firstAt).localeCompare(String(b.firstAt)));
 }
@@ -334,13 +354,15 @@ const ago = (iso, now) => {
   return minutes < 1 ? 'just now' : minutes < 90 ? `${minutes}m ago` : `${Math.round(minutes / 60)}h ago`;
 };
 
-// One `shepherd wakes` line per occurrence not yet acked: what it is, where it is pinned, how long it has waited and why.
+// One `shepherd wakes` line per unacknowledged offer.
 export function remoteWakeLines(records, now) {
   return records.filter((r) => r.phase !== 'acked').map((r) => {
-    const what = `remote wake ${r.name ?? '(unnamed)'} [${r.runner}] occurrence ${short(r.occurrence)} -> ${short(r.session)} on ${r.host}`;
-    const phase = r.phase === 'landed' ? 'landed, its done has not run yet' : `held since ${ago(r.firstAt, now)}`;
+    const what = `remote wake ${r.name ?? '(unnamed)'} [${r.runner}] occurrence ${short(r.occurrence)} -> ${short(r.session)}${r.host ? ` on ${r.host}` : ''}`;
+    if (r.blocked) return `${what}: offer ${short(r.offerId)} held, not sent (${r.lastError}); check the original destination before retrying`;
+    if (r.host === null) return `${what}: local replacement held${r.lastError ? ` (${r.lastError})` : ''}; check shepherd messages ${r.session} before retrying`;
+    const phase = r.phase === 'landed' ? 'landed, receipt held' : `held since ${ago(r.firstAt, now)}`;
     const next = r.phase === 'landed'
-      ? 'the next pass runs its done'
+      ? 'check the current offer with the runner before reporting delivery'
       : `nothing is acked until ${r.host} shows it in that session's log; on ${r.host}, shepherd messages ${r.session} shows that session`;
     return `${what}: ${phase}${r.lastError ? ` (${r.lastError})` : ''}; ${next}`;
   });

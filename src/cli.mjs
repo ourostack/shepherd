@@ -239,7 +239,7 @@ export const COMMANDS = [
       }
       const states = id === 'poll' ? await runWakeRunners(d.state, cfg.runners, runnerDeps(d, now)) : readWakeStates(d.state);
       const decisions = readWakeDecisions(d.state, { limit: 20 });
-      const remote = readRemoteWakes(d.state, now).filter((r) => r.phase !== 'acked');
+      const remote = readRemoteWakes(d.state, now).filter((r) => r.phase !== 'acked').map(({ manifest, ...record }) => record);
       return withText({ enabled: cfg.enabled, file, runners: cfg.runners.map((r) => ({ name: r.name, state: states[r.name] ?? null })), decisions, remote }, lines(!cfg.enabled ? `wakes are off: ${file} does not say "enabled": true` : null, !cfg.runners.length ? `no wake runners in ${file}` : null, wakeStatusLines(cfg.runners, states, now, decisions), remoteWakeLines(remote, now)));
     },
   }),
