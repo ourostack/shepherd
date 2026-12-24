@@ -138,6 +138,13 @@ test('a sidebar the app does not answer for throws, with the reason', async () =
   fs.rmSync(home, { recursive: true, force: true });
 });
 
+test('a partial list proves the app answered, but silence before the greeting proves nothing', async () => {
+  const d = { now: () => NOW, exchange: async () => [] };
+  await assert.rejects(rows(d), (e) => e.code === 'sidebar-unlisted' && !/running|held|hold|safe to retry/i.test(e.message));
+  d.exchange = async () => [{ type: 'workspace_list', workspaces: [] }];
+  await assert.rejects(rows(d), (e) => e.code === 'sidebar-unlisted' && /running.*in time/.test(e.problem) && /retry.*lookup/.test(e.fix));
+});
+
 test('rows capture explicit projectSessionId and aliases, and rowsWithArchivedMeta returns archived metadata without reading archived logs', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'rows-ids-'));
   const PS_WS = '11111111-0000-4000-8000-000000000011';

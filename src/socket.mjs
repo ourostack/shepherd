@@ -55,7 +55,8 @@ export function exchange(copilotHome, messages, { done = () => false, waitMs = 1
     ws.addEventListener('error', () => { got.push({ type: 'socket_error' }); finish(); });
     ws.addEventListener('close', () => {
       if (over) return;
-      got.push({ type: 'socket_error', message: 'the app closed the socket before confirming the request; delivery may have started' });
+      const warning = messages.some((m) => m.type === 'send_message') ? '; delivery may have started' : '';
+      got.push({ type: 'socket_error', message: `the app closed the socket before confirming the request${warning}` });
       finish();
     });
   });

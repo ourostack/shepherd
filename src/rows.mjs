@@ -2,7 +2,7 @@
 // app's socket (list_workspaces, list_general_chat_sessions), which is where the coordinator, pull request and automation
 // fields are. The history's tail says whether the session is working, waiting on a person, stuck, or idle.
 import fs from 'node:fs';
-import { APP_DOWN, ShepherdError } from './error.mjs';
+import { APP_DOWN, ShepherdError, SidebarTimeout } from './error.mjs';
 import { readTail } from './history.mjs';
 
 export const HUNG_MS = 30 * 60000;
@@ -211,14 +211,16 @@ function factsOf(d, id) {
 
 async function sidebarItems(d) {
   const got = await d.exchange([{ type: 'list_workspaces' }, { type: 'list_general_chat_sessions' }], {
-    keep: (f) => /^(workspace_list|general_chat_sessions_list|socket_error)$/.test(String(f.type)),
+    keep: (f) => /^(server_hello|workspace_list|general_chat_sessions_list|socket_error)$/.test(String(f.type)),
     done: (_f, all) => (all.some((f) => f.type === 'workspace_list') && all.some((f) => f.type === 'general_chat_sessions_list')) || all.some((f) => f.type === 'socket_error'),
     waitMs: REQUEST_WAIT_MS,
   });
   const workspaces = got.find((f) => f.type === 'workspace_list');
   const chats = got.find((f) => f.type === 'general_chat_sessions_list');
   if (!workspaces || !chats) {
-    throw new ShepherdError({ code: 'sidebar-unlisted', problem: str(got.find((f) => f.type === 'socket_error')?.message) ?? 'the GitHub Copilot app did not list its sessions in time', fix: APP_DOWN });
+    const failure = got.find((f) => f.type === 'socket_error');
+    if (!failure && (workspaces || chats || got.some((f) => f.type === 'server_hello'))) throw new SidebarTimeout();
+    throw new ShepherdError({ code: 'sidebar-unlisted', problem: str(failure?.message) ?? 'could not reach the GitHub Copilot app', fix: APP_DOWN });
   }
   return { workspaces: arr(workspaces.workspaces), chats: arr(chats.sessions) };
 }
