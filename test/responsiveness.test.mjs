@@ -19,6 +19,7 @@ const probes = (over = {}) => ({
   worktrees: async () => ['/a', '/b', '/c', '/d'],
   gitMs: async () => 20,
   appMs: async () => 150,
+  listing: async () => ({ list: 'completed', ms: 900 }),
   ...over,
 });
 const fresh = (now = 1e12) => ({ state: fs.mkdtempSync(path.join(os.tmpdir(), 'resp-')), now: () => now });
@@ -105,7 +106,7 @@ test('a sample times at most three worktrees, keeps numbers only, and survives a
   const asked = [];
   const r = await sample(d, probes({ gitMs: async (dir) => { asked.push(dir); if (dir === '/b') throw new Error('not a repo'); return 20; }, appMs: async () => { throw new Error('down'); } }));
   assert.deepEqual(asked, ['/a', '/b', '/c']);
-  assert.deepEqual(r, { at: 1e12, load1: 12.3, cores: 18, swapPct: 40, pressure: 1, swapIns: 1000, swapInsPerSec: null, gitMs: [20, 20], appMs: null });
+  assert.deepEqual(r, { at: 1e12, load1: 12.3, cores: 18, swapPct: 40, pressure: 1, swapIns: 1000, swapInsPerSec: null, gitMs: [20, 20], appMs: null, list: 'completed', listMs: 900 });
   assert.deepEqual(readReadings(d), [r]);
   assert.ok(!fs.readFileSync(path.join(d.state, 'responsiveness.jsonl'), 'utf8').includes('/a'), 'no paths are recorded');
 });
@@ -119,7 +120,7 @@ test('readings older than a day are dropped when the next one is written', async
 });
 
 test('the verdict misses a target at p95 and names it', () => {
-  const calm = Array.from({ length: 20 }, (_, i) => ({ at: i, load1: 5, swapPct: 50, pressure: 1, swapInsPerSec: 0, gitMs: [i === 19 ? 60000 : 30], appMs: 100 }));
+  const calm = Array.from({ length: 20 }, (_, i) => ({ at: i, load1: 5, swapPct: 50, pressure: 1, swapInsPerSec: 0, gitMs: [i === 19 ? 60000 : 30], appMs: 100, list: 'completed', listMs: 900 }));
   assert.equal(judge(calm).ok, true, 'one slow probe in twenty is under p95');
   const hot = { load1: 80, swapPct: 97, pressure: 4, swapInsPerSec: 5000, gitMs: [60000], appMs: 5000 };
   const bad = judge([...calm, { at: 99, ...hot }, { at: 100, ...hot }]);
@@ -138,40 +139,69 @@ test('the swap-in rate comes from the counter since the last reading, and a coun
 });
 
 test('a Mac with swap nearly full but no pressure and no swap-ins is on target', () => {
-  const calm = Array.from({ length: 20 }, (_, i) => ({ at: i, load1: 40, swapPct: 97, pressure: 1, swapInsPerSec: 0, gitMs: [30], appMs: 10 }));
+  const calm = Array.from({ length: 20 }, (_, i) => ({ at: i, load1: 40, swapPct: 97, pressure: 1, swapInsPerSec: 0, gitMs: [30], appMs: 10, list: 'completed', listMs: 900 }));
   assert.equal(judge(calm).ok, true);
 });
 
-test('a listing is timed beside the hello: every ten minutes in the watch, always on read, judged against the send wait', async () => {
+test('a listing is taken every ten minutes in the watch and on every read, and a timed-out one is a miss, never a time', async () => {
   const d = fresh(1e12);
   let lists = 0;
-  const p = probes({ appMs: async () => 6, listMs: async () => { lists += 1; return 30004; } });
-  assert.equal((await sample(d, p)).listMs, 30004);
+  const p = probes({ appMs: async () => 6, listing: async () => { lists += 1; return { list: 'timed_out' }; } });
+  const first = await sample(d, p);
+  assert.equal(first.list, 'timed_out');
+  assert.equal('listMs' in first, false);
   d.now = () => 1e12 + 60000;
-  assert.equal('listMs' in await sample(d, p), false, 'not on the next pass');
+  assert.equal('list' in await sample(d, p), false, 'not sampled on the next pass');
   d.now = () => 1e12 + LIST_EVERY_MS;
   await sample(d, p);
   const v = await status(d, true, p);
   assert.equal(lists, 3, 'read always lists');
-  assert.equal(v.appP95Ms, 6);
-  assert.equal(v.listP95Ms, 30004);
-  assert.equal(v.ok, false);
+  assert.deepEqual([v.appP95Ms, v.listP95Ms, v.listsLate, v.ok], [6, null, 3, false]);
+  assert.deepEqual(v.lists, { completed: 0, timedOut: 3, unavailable: 0, sampled: 3 });
   assert.deepEqual(v.misses, ['3 of 3 listings did not finish within 30000 ms']);
   const text = render(v);
+  assert.match(text, /^responsiveness: OVER TARGET/);
   assert.match(text, /app answers {2}6 ms {2}\(target under 2000 ms; a hello, not a listing\)/);
-  assert.match(text, /app lists {4}over 30000 ms, not finished {2}\(target under 30000 ms, the wait a send allows; one listing every 10 min\)/);
-
-  const late = judge([{ at: 1, listMs: 30004 }, { at: 2, listMs: 30002 }, { at: 3, listMs: 900 }]);
-  assert.equal(late.listsLate, 2);
-  assert.deepEqual(late.misses, ['2 of 3 listings did not finish within 30000 ms']);
+  assert.match(text, /app lists {4}none finished {2}\(target under 30000 ms, the wait a send allows; of 3 listings, 0 finished, 3 timed out, 0 could not reach the app; one every 10 min\)/);
 });
 
-test('the listing probe records a listing that ran out of time on an open socket, and nothing when the app is not serving', async (t) => {
+test('the listing bar needs evidence: completed times make the p95, timeouts are counted apart, and no evidence is not known', () => {
+  const green = { load1: 5, swapPct: 50, pressure: 1, swapInsPerSec: 0, gitMs: [30], appMs: 10 };
+  const mixed = judge([{ at: 1, ...green, list: 'completed', listMs: 900 }, { at: 2, ...green, list: 'completed', listMs: 30000 }, { at: 3, ...green, list: 'timed_out' }, { at: 4, ...green, list: 'unavailable' }]);
+  assert.deepEqual([mixed.listP95Ms, mixed.listsLate, mixed.ok], [30000, 1, false]);
+  assert.deepEqual(mixed.lists, { completed: 2, timedOut: 1, unavailable: 1, sampled: 4 });
+  assert.deepEqual(mixed.misses, ['1 of 4 listings did not finish within 30000 ms', 'the app lists its sessions in 30000 ms at p95, not under 30000 ms']);
+
+  const dropped = judge([{ at: 1, ...green, list: 'unavailable' }, { at: 2, ...green, list: 'unavailable' }]);
+  assert.deepEqual([dropped.ok, dropped.misses, dropped.unknowns], [false, [], ['no listing finished: 2 could not reach the app']]);
+  assert.match(render(dropped), /^responsiveness: NOT KNOWN[^]*app lists {4}none finished[^]*not known: no listing finished: 2 could not reach the app/);
+
+  const unsampled = judge([{ at: 1, ...green }]);
+  assert.deepEqual([unsampled.ok, unsampled.unknowns], [false, ['no listing was timed in the last day']]);
+  assert.match(render(unsampled), /app lists {4}not sampled {2}\(target under 30000 ms, the wait a send allows; one every 10 min\)/);
+});
+
+test('the listing probe judges by the frames: completed at the limit, an open timeout, a drop after hello, a socket that never opened', async () => {
+  const hello = { type: 'server_hello' };
+  const lists = [{ type: 'workspace_list', workspaces: [] }, { type: 'general_chat_sessions_list', sessions: [] }];
+  const probe = (frames, { opens = true, takes = 0 } = {}) => {
+    let t = 0;
+    const d = { exchange: async (_m, o) => { if (opens) o.beforeSend(); t += takes; return frames; } };
+    return realProbes(d, { clock: () => t }).listing();
+  };
+  assert.deepEqual(await probe([hello, ...lists], { takes: 30000 }), { list: 'completed', ms: 30000 });
+  assert.deepEqual(await probe([]), { list: 'timed_out' });
+  assert.deepEqual(await probe([hello], { opens: false }), { list: 'timed_out' });
+  assert.deepEqual(await probe([hello, { type: 'socket_error', message: 'the app closed the socket' }]), { list: 'unavailable' });
+  assert.deepEqual(await probe([], { opens: false }), { list: 'unavailable' });
+});
+
+test('the listing probe over a real socket: no port is unavailable, and an app that connects but never lists has timed out', async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'resp-list-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const d = { exchange: (m, o) => exchange(home, m, { ...o, waitMs: 200 }) };
-  assert.equal(await realProbes(d).listMs(), null);
+  assert.deepEqual(await realProbes(d).listing(), { list: 'unavailable' });
   const app = await startFakeApp(home, { reply: (m) => (/^list_/.test(m.type) ? [] : null) });
   t.after(() => app.close());
-  assert.ok(await realProbes(d).listMs() >= 200);
+  assert.deepEqual(await realProbes(d).listing(), { list: 'timed_out' });
 });

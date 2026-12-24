@@ -411,7 +411,7 @@ export const COMMANDS = [
   command({
     name: 'responsiveness', summary: 'is the Mac still answering: load, memory pressure, swap-ins, git and app answer times and app listing times at p95 over the last day against the targets (app hello under 2 s, a listing of its sessions under 30 s, git under 1 s, pressure below critical, swap-ins under 1,000 pages a second); latest Copilot RSS including WebKit for context only; read takes a reading first', effect: 'private',
     args: [sub('responsiveness', ['status', 'read'], 'status')],
-    output: '{ samples, appP95Ms, listP95Ms, listsLate, gitP95Ms, loadP95, pressureP95, swapInsP95PerSec, swapP95Pct, ok, misses, reading, appMemory?: { at, rssKiB, webKitKiB, estimatedKiB, unmatchedKiB } | null }',
+    output: '{ samples, appP95Ms, listP95Ms, listsLate, lists: { completed, timedOut, unavailable, sampled }, gitP95Ms, loadP95, pressureP95, swapInsP95PerSec, swapP95Pct, ok, misses, unknowns, reading, appMemory?: { at, rssKiB, webKitKiB, estimatedKiB, unmatchedKiB } | null }',
     exit: () => 'ok',
     text: (r) => renderResponsiveness(r),
     async run(input) {
