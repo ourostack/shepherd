@@ -391,6 +391,15 @@ test('two pre-upgrade forwarded enqueue receipts cannot both claim an ID-less an
   });
 });
 
+test('every agent label keeps the answer here and lets a ruling reach the session it names', () => {
+  const sender = { session_id: IDLE, send_id: 'call-1', name: 'Asker', machine: 'mac-a' };
+  for (const label of [agentLabel(null), agentLabel(sender), agentLabel({ ...sender, unverified: true })]) {
+    assert.match(label, /Answer here, in this session/);
+    assert.match(label, /gives another session something to do, tell that session too/);
+    assert.doesNotMatch(label, /do not message another session/);
+  }
+});
+
 test('a receipt from before sender attribution still reads its original reply without dispatching', async () => {
   await withCopilot({ workspaces: sidebar() }, async ({ d, home, app, state }) => {
     const original = '[From Ouroboros, another agent, not the owner. Answer here, in this session; do not message another session with the answer.]\nQuestion';
