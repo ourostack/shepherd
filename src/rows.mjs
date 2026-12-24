@@ -40,11 +40,13 @@ export function answerTo(frames, id) {
 // (nothing deeper, and no parent or creator ids):
 // - every id field in ID_KEYS that it supplies is one session id, and every id list a list of them;
 // - where it runs (hostId, executionLocation) is a non-empty string or absent;
-// - a live entry names its session; a workspace may instead say it has none (session null and no id but its own);
-//   one whose session is just missing may not be loaded yet;
+// - a live entry names its session; a workspace may instead say it has none: session null, and no id field but its own
+//   id present (no other id, not even an equal one, and no list with anything in it); one whose session is just missing
+//   may not be loaded yet;
 // - an entry the rows show as live (no archivedAt on the entry) carries no archive mark on either level, and no two
 //   live entries share an id, since the rows keep only the first;
-// - an entry that holds no live session (archived, or a workspace with none) is not marked running on either level.
+// - an entry that holds no live session (archived, or a workspace with none) says it is not running on either level:
+//   isRunning absent or false, never true or anything else.
 // For each live row it keeps every id its entry supplies, whatever the rows show (they drop an alias equal to the
 // workspace or project-session id). Those are only places a lock may be: a lock under any of them counts against
 // naming anyone else, and only one under the row's own session id can name it. It keeps which live rows say, on either
@@ -86,7 +88,11 @@ function attributionFacts(workspaces, chats) {
       const places = levels.flatMap((x) => [x.hostId, x.executionLocation]).filter((v) => v != null);
       if (!places.every((v) => typeof v === 'string' && v)) return null;
       const m = meta(item);
-      const empty = kind === 'workspace' && session === null && supplied[0].every((id) => id === item.id);
+      // Read from the fields as supplied, before any fallback or merging of equal ids.
+      const [scalars, lists] = ID_KEYS;
+      const empty = kind === 'workspace' && session === null && scalars.every((k) => k === 'id' || item[k] == null)
+        && lists.every((k) => item[k] == null || (Array.isArray(item[k]) && !item[k].length));
+      if (session === null && kind === 'workspace' && !empty) return null;
       if (!m && !empty) return null;
       if (!item.archivedAt) {
         if (levels.some(archiveMark)) return null;
@@ -97,7 +103,7 @@ function attributionFacts(workspaces, chats) {
           continue;
         }
       }
-      if (levels.some((x) => x.isRunning === true)) return null;
+      if (!levels.every((x) => x.isRunning === undefined || x.isRunning === false)) return null;
       for (const id of ids) elsewhere.add(id);
     }
   }

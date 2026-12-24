@@ -1130,6 +1130,34 @@ test('caller attribution reads every id an entry supplies, needs exactly one ans
     await everywhere(isNamed, 'an automation-only chat', 'chats', () => [{ sessions: [{ id: BETA, title: 'Beta', session: { sessionAutomation: { prompt: 'p' } } }] }]);
     await everywhere(isNamed, 'a chat with session null', 'chats', () => [{ sessions: [{ id: BETA, title: 'Beta', session: null }] }]);
     await everywhere(isNamed, 'an archived chat, not running, unlocked', 'chats', () => [{ sessions: [{ id: B, title: 'Old chat', archivedAt: '2026-01-01T00:00:00Z', session: { isRunning: false } }] }]);
+
+    // A workspace with session null supplies no session id but its own id: not one the rows would fall back to, and not
+    // even one equal to its id.
+    const sessionless = {
+      'a sessionId naming the caller\'s session': (w) => ({ ...w, session: null, sessionId: WORKING }),
+      'an activeSessionId naming the caller\'s session': (w) => ({ ...w, session: null, activeSessionId: WORKING }),
+    };
+    for (const [name, fn] of Object.entries(sessionless)) await everywhere(unknown, `the caller's workspace with session null and ${name}`, 'workspaces', mine(fn));
+    const equalIds = {
+      'a projectSessionId equal to its id': { id: 'w-x', session: null, projectSessionId: 'w-x' },
+      'sessionAliases holding its id': { id: 'w-x', session: null, sessionAliases: ['w-x'] },
+      'sessionIds holding its id': { id: 'w-x', session: null, sessionIds: ['w-x'] },
+      'a copilotSessionId equal to its id': { id: 'w-x', session: null, copilotSessionId: 'w-x' },
+    };
+    for (const [name, w] of Object.entries(equalIds)) await everywhere(unknown, `a workspace with session null and ${name}`, 'workspaces', plus(w));
+    for (const [name, w] of Object.entries({ 'no id lists': { id: 'w-x', session: null }, 'empty and null id lists': { id: 'w-x', session: null, sessionAliases: [], sessionIds: null, aliases: [] } })) {
+      await everywhere(isNamed, `a truly empty workspace with ${name}`, 'workspaces', plus(w));
+    }
+    // An entry with no live session says it is not running only with isRunning absent or false, on either level.
+    const notBoolean = { 'the number 1': 1, 'the text true': 'true', 'an object': {}, 'null': null };
+    for (const [name, value] of Object.entries(notBoolean)) {
+      await everywhere(unknown, `an archived workspace whose isRunning is ${name}`, 'workspaces', plus({ ...archived, isRunning: value }));
+      await everywhere(unknown, `an archived workspace whose session's isRunning is ${name}`, 'workspaces', plus({ ...archived, session: { ...archived.session, isRunning: value } }));
+      await everywhere(unknown, `an archived chat whose isRunning is ${name}`, 'chats', () => [{ sessions: [{ id: B, title: 'Old chat', archivedAt: '2026-01-01T00:00:00Z', isRunning: value }] }]);
+      await everywhere(unknown, `an archived chat whose session's isRunning is ${name}`, 'chats', () => [{ sessions: [{ id: B, title: 'Old chat', archivedAt: '2026-01-01T00:00:00Z', session: { isRunning: value } }] }]);
+      await everywhere(unknown, `a workspace with no session whose isRunning is ${name}`, 'workspaces', plus({ id: 'w-x', session: null, isRunning: value }));
+    }
+    await everywhere(isNamed, 'a workspace with no session and isRunning false', 'workspaces', plus({ id: 'w-x', session: null, isRunning: false }));
     assert.ok(named(await label()), 'plain listing again');
   });
 });
