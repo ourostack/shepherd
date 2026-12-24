@@ -1087,6 +1087,49 @@ test('caller attribution reads every id an entry supplies, needs exactly one ans
     fs.renameSync(lock(WORKING, runtime), lock(B, runtime));
     await everywhere(unknown, 'the caller\'s runtime locks only an archived session', 'workspaces', plus(archived));
     fs.renameSync(lock(B, runtime), lock(WORKING, runtime));
+
+    // The same ids and marks are read on the entry and on its immediate session, for workspaces and chats alike.
+    const BETA = 'ae000000-0000-4000-8000-00000000000e';
+    fs.writeFileSync(lock(B, rival), '');
+    const rivalChats = {
+      'its plain id': { id: B, title: 'Beta' },
+      'its session\'s sessionId': { id: BETA, title: 'Beta', session: { sessionId: B } },
+      'its session\'s copilotSessionId': { id: BETA, title: 'Beta', session: { copilotSessionId: B } },
+      'its session\'s aliases': { id: BETA, title: 'Beta', session: { aliases: [B] } },
+    };
+    for (const [name, chat] of Object.entries(rivalChats)) await everywhere(unknown, `a rival chat locked under ${name}`, 'chats', () => [{ sessions: [chat] }]);
+    const rivalWorkspaces = {
+      'copilotSessionId on the workspace': (w) => ({ ...w, copilotSessionId: B }),
+      'aliases on the workspace': (w) => ({ ...w, aliases: [B] }),
+      'activeSessionId on its session': (w) => ({ ...w, session: { ...w.session, activeSessionId: B } }),
+    };
+    for (const [name, fn] of Object.entries(rivalWorkspaces)) await everywhere(unknown, `a rival workspace locked under its ${name}`, 'workspaces', wait(fn));
+    await everywhere(unknown, 'a workspace with session null and a copilotSessionId', 'workspaces', plus({ id: 'w-x', session: null, copilotSessionId: B }));
+    fs.unlinkSync(lock(B, rival));
+    // Contradictory or malformed, with no lock anywhere: still unknown, not read as empty or as remote.
+    await everywhere(unknown, 'an unlocked workspace with session null and a copilotSessionId', 'workspaces', plus({ id: 'w-x', session: null, copilotSessionId: B }));
+    await everywhere(unknown, 'an unlocked workspace whose hostId is not text', 'workspaces', wait((w) => ({ ...w, hostId: 7 })));
+    await everywhere(unknown, 'an unlocked chat whose session\'s executionLocation is empty', 'chats', () => [{ sessions: [{ id: BETA, title: 'Beta', session: { executionLocation: '' } }] }]);
+    await everywhere(unknown, 'an archived chat whose session is running', 'chats', () => [{ sessions: [{ id: B, title: 'Old chat', archivedAt: '2026-01-01T00:00:00Z', session: { isRunning: true } }] }]);
+    // The caller's own entry, with its own lock, marked archived or remote on either level: it cannot be named.
+    const callerMarks = {
+      'archivedAt on its session': (w) => ({ ...w, session: { ...w.session, archivedAt: '2026-01-01T00:00:00Z' } }),
+      'isArchived on the workspace': (w) => ({ ...w, isArchived: true }),
+      'archived on the workspace': (w) => ({ ...w, archived: true }),
+      'isArchived on its session': (w) => ({ ...w, session: { ...w.session, isArchived: true } }),
+      'hostId on its session': (w) => ({ ...w, session: { ...w.session, hostId: 'far-host' } }),
+      'executionLocation on the workspace': (w) => ({ ...w, executionLocation: 'cloud' }),
+      'a hostId that is not text': (w) => ({ ...w, hostId: 7 }),
+      'an empty executionLocation': (w) => ({ ...w, session: { ...w.session, executionLocation: '' } }),
+    };
+    for (const [name, fn] of Object.entries(callerMarks)) await everywhere(unknown, `the caller with ${name}`, 'workspaces', mine(fn));
+    // Controls: marks that say local, a remote session with no lock, a chat whose session holds only its automation, and
+    // a chat with session null, all leave the caller named.
+    await everywhere(isNamed, 'the caller marked local on both levels', 'workspaces', mine((w) => ({ ...w, hostId: 'local', executionLocation: 'local', session: { ...w.session, hostId: 'local', executionLocation: 'local' } })));
+    await everywhere(isNamed, 'an unlocked workspace remote on its session', 'workspaces', wait((w) => ({ ...w, session: { ...w.session, hostId: 'far-host' } })));
+    await everywhere(isNamed, 'an automation-only chat', 'chats', () => [{ sessions: [{ id: BETA, title: 'Beta', session: { sessionAutomation: { prompt: 'p' } } }] }]);
+    await everywhere(isNamed, 'a chat with session null', 'chats', () => [{ sessions: [{ id: BETA, title: 'Beta', session: null }] }]);
+    await everywhere(isNamed, 'an archived chat, not running, unlocked', 'chats', () => [{ sessions: [{ id: B, title: 'Old chat', archivedAt: '2026-01-01T00:00:00Z', session: { isRunning: false } }] }]);
     assert.ok(named(await label()), 'plain listing again');
   });
 });

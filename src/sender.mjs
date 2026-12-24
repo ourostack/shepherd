@@ -101,7 +101,7 @@ export async function callingRuntime(d, listed) {
           return null;
         }
         if (lock.mtimeMs < start) continue;
-        if (!row || row.remote) {
+        if (!row || row.remote || listing.remote.has(row.id)) {
           d.log?.(`${row ? 'a session listed as remote' : 'a session with no live listing'} holds a lock on the caller's ancestor; caller unknown`);
           return null;
         }

@@ -36,25 +36,26 @@ export function answerTo(frames, id) {
 // What caller attribution needs from a listing, kept beside the rows it returned and only when the listing left nothing
 // out. Most readers can live with a listing that drops an entry it cannot read; attribution cannot, since the entry left
 // out may be the one holding a lock. So both lists must have come once each, whole (usableList, and no hasMore or
-// nextCursor either), and every entry must be read in full: each id field it supplies is one session id and each id list
-// a list of them, or the listing is not whole. A live entry must name its session; a workspace may instead say it has
-// none (session null and no other id), but one whose session is just missing may not be loaded yet. Two live entries
-// with one id are not whole either, since the rows keep only the first.
+// nextCursor either), and every entry must be read in full, on the entry itself and on its immediate session object
+// (nothing deeper, and no parent or creator ids):
+// - every id field in ID_KEYS that it supplies is one session id, and every id list a list of them;
+// - where it runs (hostId, executionLocation) is a non-empty string or absent;
+// - a live entry names its session; a workspace may instead say it has none (session null and no id but its own);
+//   one whose session is just missing may not be loaded yet;
+// - an entry the rows show as live (no archivedAt on the entry) carries no archive mark on either level, and no two
+//   live entries share an id, since the rows keep only the first;
+// - an entry that holds no live session (archived, or a workspace with none) is not marked running on either level.
 // For each live row it keeps every id its entry supplies, whatever the rows show (they drop an alias equal to the
 // workspace or project-session id). Those are only places a lock may be: a lock under any of them counts against
-// naming anyone else, and only one under the row's own session id can name it. For entries that hold no live session
-// (archived, or a workspace with none) it keeps the ids no live row has: a lock under one of those, or such an entry
-// marked running, means the activity is not where the listing says.
+// naming anyone else, and only one under the row's own session id can name it. It keeps which live rows say, on either
+// level, that they run elsewhere, and for entries that hold no live session the ids no live row has: a lock under any
+// of those means the activity is not where the listing says.
 const LISTED = new WeakMap();
 export const listedForAttribution = (listed) => LISTED.get(listed) ?? null;
-const ID_FIELDS = {
-  workspace: [['id', 'projectSessionId', 'sessionId', 'activeSessionId'], ['sessionAliases', 'sessionIds']],
-  session: [['copilotSessionId', 'sessionId', 'id', 'projectSessionId'], ['sessionAliases', 'aliases', 'sessionIds']],
-  chat: [['id', 'copilotSessionId', 'sessionId', 'projectSessionId'], ['sessionAliases', 'sessionIds', 'aliases']],
-};
+const ID_KEYS = [['id', 'copilotSessionId', 'sessionId', 'activeSessionId', 'projectSessionId'], ['sessionAliases', 'sessionIds', 'aliases']];
 const isId = (v) => typeof v === 'string' && SESSION_ID.test(v);
-function suppliedIds(item, kind) {
-  const [scalars, lists] = ID_FIELDS[kind];
+function suppliedIds(item) {
+  const [scalars, lists] = ID_KEYS;
   const ids = [];
   for (const k of scalars) {
     if (item[k] == null) continue;
@@ -68,33 +69,40 @@ function suppliedIds(item, kind) {
   }
   return ids;
 }
-const noSession = (w) => w.session === null && w.sessionId == null && w.activeSessionId == null && w.projectSessionId == null
-  && [w.sessionIds, w.sessionAliases].every((ids) => ids == null || (Array.isArray(ids) && !ids.length));
+const archiveMark = (x) => !!(x.archivedAt || x.archived || x.isArchived);
 function attributionFacts(workspaces, chats) {
   if (![[workspaces, 'workspaces'], [chats, 'sessions']].every(([f, key]) => f && usableList(f, key) && !f.hasMore && !f.nextCursor)) return null;
   const folders = new Map();
+  const remote = new Set();
   const elsewhere = new Set();
   for (const [kind, list, meta] of [['workspace', workspaces.workspaces, workspaceMeta], ['chat', chats.sessions, chatMeta]]) {
     for (const item of list) {
-      const session = kind === 'workspace' ? item.session : undefined;
+      const { session } = item;
       if (session != null && !isRecord(session)) return null;
-      const own = suppliedIds(item, kind);
-      const inner = isRecord(session) ? suppliedIds(session, 'session') : [];
-      if (!own || !inner) return null;
-      const ids = [...new Set([...own, ...inner])];
+      const levels = isRecord(session) ? [item, session] : [item];
+      const supplied = levels.map(suppliedIds);
+      if (supplied.includes(null)) return null;
+      const ids = [...new Set(supplied.flat())];
+      const places = levels.flatMap((x) => [x.hostId, x.executionLocation]).filter((v) => v != null);
+      if (!places.every((v) => typeof v === 'string' && v)) return null;
       const m = meta(item);
-      if (!m && !(kind === 'workspace' && noSession(item))) return null;
-      if (m && !item.archivedAt) {
-        if (folders.has(m.id)) return null;
-        folders.set(m.id, ids);
-        continue;
+      const empty = kind === 'workspace' && session === null && supplied[0].every((id) => id === item.id);
+      if (!m && !empty) return null;
+      if (!item.archivedAt) {
+        if (levels.some(archiveMark)) return null;
+        if (m) {
+          if (folders.has(m.id)) return null;
+          folders.set(m.id, ids);
+          if (places.some((v) => v !== 'local')) remote.add(m.id);
+          continue;
+        }
       }
-      if (item.isRunning === true || session?.isRunning === true) return null;
+      if (levels.some((x) => x.isRunning === true)) return null;
       for (const id of ids) elsewhere.add(id);
     }
   }
   for (const ids of folders.values()) for (const id of ids) elsewhere.delete(id);
-  return { folders, elsewhere: [...elsewhere] };
+  return { folders, remote, elsewhere: [...elsewhere] };
 }
 
 // Every id that names a sidebar row: its Copilot session id first, then any project-session id, workspace id and aliases.
