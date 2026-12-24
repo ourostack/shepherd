@@ -158,6 +158,81 @@ test('messages says a missing history is missing and honors the requested count'
   });
 });
 
+test('only a full Copilot ID with its own history can be read without a listing', async () => {
+  await withCopilot({}, async ({ d, home }) => {
+    const prefix = IDLE.slice(0, 8);
+    for (const id of [IDLE, prefix, 'long-lane-name']) writeHistory(home, id, [{ type: 'assistant.message', data: { content: id } }]);
+    const down = { ...d, exchange: async () => [{ type: 'socket_error', message: 'no listing' }] };
+    for (const id of [prefix, 'long-lane-name', IDLE.slice(0, -1), OLD]) {
+      await assert.rejects(messages(down, id), { code: 'sidebar-unlisted', problem: 'no listing' });
+    }
+    await assert.rejects(messages(d, IDLE), { code: 'no-session' }, 'a complete listing still decides');
+    await assert.rejects(session(down, IDLE), { code: 'sidebar-unlisted' });
+    const r = await messages(down, IDLE.toUpperCase());
+    assert.equal(r.session_id, IDLE);
+    assert.equal(r.messages[0].text, IDLE);
+  });
+});
+
+test('an unreadable history cannot turn an unavailable listing into an empty success', async (t) => {
+  await withCopilot({}, async ({ d, home }) => {
+    histories(d, home);
+    const open = fs.openSync;
+    t.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === d.historyPath(IDLE)) throw Object.assign(new Error('unreadable'), { code: 'EACCES' });
+      return open(file, ...args);
+    });
+    await assert.rejects(messages({ ...d, exchange: async () => [] }, IDLE), { code: 'sidebar-unlisted' });
+  });
+});
+
+for (const change of ['linked directory', 'linked file', 'hard link', 'replaced directory', 'replaced file', 'swap on open', 'swap during read', 'append']) {
+  test(`messages checks the local directory and open log across a slow listing: ${change}`, async (t) => {
+    await withCopilot({}, async ({ d, home }) => {
+      const log = writeHistory(home, IDLE, [{ type: 'assistant.message', data: { content: 'Original.' } }]);
+      const other = writeHistory(home, OLD, [{ type: 'assistant.message', data: { content: 'Other.' } }]);
+      const dir = path.dirname(log);
+      if (change === 'linked directory') {
+        fs.renameSync(dir, `${dir}.saved`);
+        fs.symlinkSync(path.dirname(other), dir);
+      }
+      if (change === 'linked file') {
+        fs.renameSync(log, `${log}.saved`);
+        fs.symlinkSync(other, log);
+      }
+      if (change === 'hard link') fs.linkSync(log, `${log}.other`);
+      if (change === 'swap on open') {
+        const open = fs.openSync;
+        t.mock.method(fs, 'openSync', (file, ...args) => {
+          if (file === log) fs.renameSync(other, log);
+          return open(file, ...args);
+        });
+      }
+      d.exchange = async () => {
+        if (change === 'replaced directory') {
+          fs.renameSync(dir, `${dir}.saved`);
+          fs.mkdirSync(dir);
+          fs.renameSync(path.join(`${dir}.saved`, 'events.jsonl'), log);
+        }
+        if (change === 'replaced file') fs.renameSync(other, log);
+        if (change === 'swap during read') {
+          const read = fs.readSync;
+          t.mock.method(fs, 'readSync', (...args) => {
+            fs.renameSync(other, log);
+            return read(...args);
+          }, { times: 1 });
+        }
+        if (change === 'append') fs.appendFileSync(log, entry('assistant.message', { content: 'Later.' }));
+        return [];
+      };
+      if (change === 'append') {
+        const result = await messages(d, IDLE);
+        assert.deepEqual(result.messages.map((m) => m.text), ['Original.', 'Later.']);
+      } else await assert.rejects(messages(d, IDLE), { code: 'sidebar-unlisted' });
+    });
+  });
+}
+
 test('messages keeps recent replies visible through a peer flood and widens past a tool-heavy tail', async () => {
   await withCopilot({ workspaces: [lane('w-idle', IDLE)] }, async ({ d, home }) => {
     const file = writeHistory(home, IDLE, [
@@ -784,7 +859,8 @@ test('history_preserved leaves delivery unknown and says how to inspect it, with
 });
 
 test('a send whose sidebar lookup fails was not sent', async () => {
-  await withCopilot({}, async ({ d }) => {
+  await withCopilot({}, async ({ d, home }) => {
+    histories(d, home);
     d.exchange = async (frames) => { assert.ok(frames.every((f) => f.type.startsWith('list_'))); return [{ type: 'socket_error', message: 'app unavailable' }]; };
     const r = await send(d, { session_id: IDLE, message: 'hello' });
     assert.deepEqual([r.ok, r.delivery_state], [false, 'not_sent']);
