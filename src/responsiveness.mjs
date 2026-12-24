@@ -153,16 +153,14 @@ const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const usableList = (f, key) => Array.isArray(f[key]) && f[key].every(isRecord)
   && !f.error && !f.error_code && f.ok !== false && f.success !== false && !f.partial && !f.truncated && !f.has_more && !f.next_cursor;
 
-// The one frame that answers a list request: the reply carrying its id, else (from an app that sends no ids) an unnumbered
-// one. null when none came; false when the answer is broken: under another id, sent twice, or not a usable list.
+// The one frame that answers a list request. Every frame of its type here is already this exchange's (its own id, the
+// other request's id, or none); exactly one must come, under its own id or none, and be a usable list. null when none
+// came; false when the answer is broken: under the other request's id, more than one, or not a usable list.
 function answerTo(frames, id) {
-  const key = frames[0]?.type === 'workspace_list' ? 'workspaces' : 'sessions';
-  if (frames.some((f) => f.request_id && f.request_id !== id)) return false;
-  const numbered = frames.filter((f) => f.request_id === id);
-  const answers = numbered.length ? numbered : frames;
-  if (!answers.length) return null;
-  if (numbered.length > 1 || !answers.every((f) => usableList(f, key))) return false;
-  return answers[0];
+  if (!frames.length) return null;
+  const [only] = frames;
+  if (frames.length > 1 || (only.request_id && only.request_id !== id)) return false;
+  return usableList(only, only.type === 'workspace_list' ? 'workspaces' : 'sessions') ? only : false;
 }
 
 const runProbe = (cmd, args, opts = {}) => new Promise((resolve, reject) => execFile(cmd, args, { timeout: GIT_TIMEOUT_MS, ...opts }, (e, out) => (e ? reject(e) : resolve(String(out)))));
@@ -191,11 +189,11 @@ export function realProbes(d, { platform = process.platform, uid = process.geteu
       try { await run('/usr/bin/git', ['-C', dir, 'rev-parse', 'HEAD']); } catch (e) { if (!e.killed) throw e; }
       return Math.round(Number(process.hrtime.bigint() - t) / 1e6);
     },
-    // How a listing ended, from the frames alone, never from how long it took. Completed: each list arrived once, whole and
-    // usable, as the answer to its own request (or with no request id, from an app that sends none). Timed out: an open
-    // socket with no error and not both lists when the wait ran out. Unavailable: a socket that never opened or failed, an
-    // error for either request, a list sent under the other request's id or twice, or one that is partial, malformed or
-    // has a live session Shepherd could not name.
+    // How a listing ended, from the frames alone, never from how long it took. Completed: each list arrived exactly
+    // once, whole and usable, as the answer to its own request (or with no request id, from an app that sends none).
+    // Timed out: an open socket with no error and not both lists when the wait ran out. Unavailable: a socket that never
+    // opened or failed, an error for either request, a list under the other request's id or sent more than once (with an
+    // id or without), or one that is partial, malformed or has a live session Shepherd could not name.
     listing: async () => {
       let opened = false;
       const want = { workspace_list: randomUUID(), general_chat_sessions_list: randomUUID() };

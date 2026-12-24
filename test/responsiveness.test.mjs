@@ -271,6 +271,15 @@ test('status: each list must answer its own request once; a swapped, repeated or
   assert.deepEqual(await outcome(([a, b]) => [wsList({ request_id: b.request_id }), chatList({ request_id: a.request_id })]), ['unavailable', true], 'swapped ids');
   assert.deepEqual(await outcome(([a, b]) => [wsList({ request_id: a.request_id }), wsList({ request_id: a.request_id, ok: false }), chatList({ request_id: b.request_id })]), ['unavailable', true], 'a second, failed answer');
   assert.deepEqual(await outcome(([a, b]) => [wsList(), wsList({ ok: false }), chatList()]), ['unavailable', true], 'a failed unnumbered answer');
+  const bad = { type: 'general_chat_sessions_list', sessions: [{ title: 'no id', isRunning: true }] };
+  for (const [why, reply] of [
+    ['numbered, then a failed one with no id', ([a, b]) => [wsList({ request_id: a.request_id }), wsList({ ok: false }), chatList({ request_id: b.request_id })]],
+    ['a failed one with no id, then numbered', ([a, b]) => [wsList({ ok: false }), wsList({ request_id: a.request_id }), chatList({ request_id: b.request_id })]],
+    ['two usable numbered answers', ([a, b]) => [wsList({ request_id: a.request_id }), wsList({ request_id: a.request_id }), chatList({ request_id: b.request_id })]],
+    ['two chat lists with no id, the second invalid', () => [chatList(), bad, wsList()]],
+    ['two chat lists with no id, the first invalid', () => [bad, chatList(), wsList()]],
+    ['two usable chat lists with no id', () => [chatList(), chatList(), wsList()]],
+  ]) assert.deepEqual(await outcome(reply), ['unavailable', true], why);
 });
 
 test('status: every live session in the lists must be one Shepherd can name, while empty lists and sessionless workspaces still count', async () => {
