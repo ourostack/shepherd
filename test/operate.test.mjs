@@ -352,6 +352,71 @@ test('send identifies the calling runtime, not a session named in the message or
   });
 });
 
+test('send names a caller whose app runtime is copilot-runtime by that exact name only, and still needs one live ancestor, a fresh lock and one literal top-level call', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, home, app }) => {
+    histories(d, home);
+    d.hostname = () => 'source.invalid';
+    const runtime = process.ppid + 1;
+    const outer = process.ppid + 2;
+    const lock = (id, pid) => path.join(path.dirname(d.historyPath(id)), `inuse.${pid}.lock`);
+    const call = (message, ref, extra = {}) => fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start',
+      { toolCallId: ref, toolName: 'bash', arguments: { command: `shepherd send ${IDLE} --message '${message}' --why handoff` } }, Date.now(), extra));
+    // The calling shell's parent is the runtime, which holds WORKING's lock and is not a zombie.
+    const chain = (command, over = {}) => [
+      { pid: process.ppid, ppid: over.parent ?? runtime, startMs: at(1000) },
+      { pid: runtime, ppid: over.grandparent ?? 1, startMs: at(2000), command },
+      { pid: outer, ppid: 1, startMs: at(3000), command },
+    ];
+    const label = async (message) => {
+      await send(d, { session_id: IDLE, message });
+      return app.received.at(-1).prompt.split('\n')[0];
+    };
+    const named = (line) => line.includes(WORKING) && line.includes('Lane w-work') && line.includes('source.invalid') && !/unknown/i.test(line);
+    fs.writeFileSync(lock(WORKING, runtime), '');
+    call('Brief', 'call-brief');
+
+    // The real name, bare and as a full path, identifies the caller.
+    for (const command of ['copilot-runtime', '/opt/app/bin/copilot-runtime']) {
+      d.listProcesses = async () => chain(command);
+      assert.ok(named(await label('Brief')), `${command}: ${app.received.at(-1).prompt.split('\n')[0]}`);
+    }
+    // Near misses of the name are not an app runtime. The match is exact and case-sensitive.
+    for (const command of ['copilot-runtimex', 'xcopilot-runtime', 'Copilot-Runtime', 'COPILOT-RUNTIME', 'copilot_runtime', 'copilot-runtime.sh',
+      '/opt/copilot-runtime/bin/helper', '/opt/copilot-runtime/', 'copilot-runtime ', '']) {
+      d.listProcesses = async () => chain(command);
+      assert.match(await label('Brief'), /unknown/i, JSON.stringify(command));
+    }
+    d.listProcesses = async () => chain(undefined);
+    assert.match(await label('Brief'), /unknown/i, 'a runtime with no command name');
+
+    // With the real name, every other check still holds.
+    d.listProcesses = async () => chain('copilot-runtime', { parent: outer });
+    assert.match(await label('Brief'), /unknown/i, 'a runtime that is not an ancestor of the caller');
+    d.listProcesses = async () => chain('copilot-runtime').map((p) => (p.pid === runtime ? { ...p, zombie: true } : p));
+    assert.match(await label('Brief'), /unknown/i, 'a runtime that is no longer live');
+    d.listProcesses = async () => chain('copilot-runtime');
+    fs.utimesSync(lock(WORKING, runtime), new Date(0), new Date(0));
+    assert.match(await label('Brief'), /unknown/i, 'a lock older than the runtime, as after PID reuse');
+    fs.utimesSync(lock(WORKING, runtime), new Date(), new Date());
+    assert.ok(named(await label('Brief')), 'a fresh lock again names the caller');
+    d.listProcesses = async () => chain('copilot-runtime', { grandparent: outer });
+    fs.writeFileSync(lock(WAITING, outer), '');
+    assert.match(await label('Brief'), /unknown/i, 'two matching runtimes on the chain');
+    fs.unlinkSync(lock(WAITING, outer));
+    d.listProcesses = async () => chain('copilot-runtime');
+    assert.match(await label('Not recorded'), /unknown/i, 'no recorded call for this send');
+    fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start',
+      { toolCallId: 'call-script', toolName: 'bash', arguments: { command: `sh -c "shepherd send ${IDLE} --message Scripted --why handoff"` } }));
+    assert.match(await label('Scripted'), /unknown/i, 'a call that is not a literal shepherd send');
+    call('Nested', 'call-nested', { agentId: 'child' });
+    assert.match(await label('Nested'), /unknown/i, 'a call made only by a subagent');
+    call('Twice', 'call-twice-1');
+    call('Twice', 'call-twice-2');
+    assert.match(await label('Twice'), /unknown/i, 'two matching calls');
+    assert.ok(named(await label('Brief')), 'the original call still names the caller');
+  });
+});
+
 test('a keyed wait keeps the original attribution after its caller exits', async () => {
   let file;
   await withCopilot({ workspaces: sidebar(), reply: (m) => {

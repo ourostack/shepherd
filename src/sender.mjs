@@ -53,7 +53,9 @@ export async function callingRuntime(d, listed) {
     if (!parents.has(pid)) continue;
     const file = path.join(path.dirname(d.historyPath(row.id)), `inuse.${pid}.lock`);
     const { startMs: start, command } = live.get(pid);
-    if (!/^(node|copilot|copilot-cli)$/i.test(path.basename(command ?? ''))) continue;
+    // The app's own runtime counts only by its exact file name: not another case, and not a folder of that name.
+    const runtimeName = String(command ?? '').split('/').pop() === 'copilot-runtime';
+    if (!/^(node|copilot|copilot-cli)$/i.test(path.basename(command ?? '')) && !runtimeName) continue;
     let lock;
     try { lock = fs.lstatSync(file, { throwIfNoEntry: false }); }
     catch (error) {
