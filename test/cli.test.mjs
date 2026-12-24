@@ -403,3 +403,27 @@ test('shepherd wakes shows recent decisions from wake-decisions.jsonl in text an
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('responsiveness status: a cached success beside an unavailable listing is not known, and a timeout is over target, in JSON and text', () => {
+  const file = path.join(stateDir(), 'responsiveness.jsonl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const now = Date.now();
+  const green = { load1: 5, swapPct: 50, pressure: 1, swapInsPerSec: 0, gitMs: [30], appMs: 10 };
+  const write = (...lists) => fs.writeFileSync(file, lists.map((l, i) => JSON.stringify({ at: now - 1000 * (lists.length - i), ...green, ...l })).join('\n') + '\n');
+  const home = path.join(stateDir(), 'no-app');
+  try {
+    write({ list: 'completed', listMs: 900 }, { list: 'unavailable' });
+    const json = JSON.parse(run(['responsiveness', 'status', '--json', '--copilot-home', home]).stdout);
+    assert.deepEqual([json.ok, json.misses, json.unknowns, json.lists, json.targets.listMs],
+      [false, [], ['1 of 2 listings were unavailable: the app gave no usable answer'], { completed: 1, timedOut: 0, unavailable: 1, sampled: 2 }, 30000]);
+    assert.match(run(['responsiveness', 'status', '--copilot-home', home]).stdout, /^responsiveness: NOT KNOWN \(2 readings, p95; listings: 1 completed, 0 timed out, 1 unavailable\)/);
+
+    write({ list: 'completed', listMs: 30000 }, { list: 'timed_out' });
+    const over = JSON.parse(run(['responsiveness', 'status', '--json', '--copilot-home', home]).stdout);
+    assert.deepEqual([over.ok, over.listP95Ms, over.listsLate, over.misses],
+      [false, 30000, 1, ['completed listings took 30000 ms at p95, not under 30000 ms', '1 of 2 listings timed out after 30000 ms']]);
+    const text = run(['responsiveness', 'status', '--copilot-home', home]).stdout;
+    assert.match(text, /^responsiveness: OVER TARGET/);
+    assert.match(text, /app lists {4}30000 ms {2}\(p95 of completed listings; target under 30000 ms, the wait a send allows; one every 10 min\)\n {2}timed out {4}1 of 2 listings {2}\(each one is a miss\)/);
+  } finally { fs.rmSync(file, { force: true }); }
+});

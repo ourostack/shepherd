@@ -549,10 +549,10 @@ export const RESPONSIVENESS_TARGETS: { appMs: number; listMs: number; gitMs: num
 /** Summed resident KiB. rssKiB includes webKitKiB, of which estimatedKiB was matched by launch time. unmatchedKiB is excluded. */
 export interface AppMemory { rssKiB: number; webKitKiB: number; estimatedKiB: number; unmatchedKiB: number }
 export interface ResponsivenessReading { at: number; load1: number; cores: number; swapPct: number | null; pressure: number | null; swapIns: number | null; swapInsPerSec: number | null; gitMs: number[]; appMs: number | null; list?: 'completed' | 'timed_out' | 'unavailable'; listMs?: number; appMemory?: AppMemory | null }
-export interface ResponsivenessVerdict { samples: number; appP95Ms: number | null; listP95Ms: number | null; listsLate: number; lists: { completed: number; timedOut: number; unavailable: number; sampled: number }; gitP95Ms: number | null; loadP95: number | null; pressureP95: number | null; swapInsP95PerSec: number | null; swapP95Pct: number | null; ok: boolean; misses: string[]; unknowns: string[]; appMemory?: (AppMemory & { at: number }) | null }
+export interface ResponsivenessVerdict { samples: number; targets: { appMs: number; listMs: number; gitMs: number; pressure: number; swapInsPerSec: number }; appP95Ms: number | null; listP95Ms: number | null; listsLate: number; lists: { completed: number; timedOut: number; unavailable: number; sampled: number }; gitP95Ms: number | null; loadP95: number | null; pressureP95: number | null; swapInsP95PerSec: number | null; swapP95Pct: number | null; ok: boolean; misses: string[]; unknowns: string[]; appMemory?: (AppMemory & { at: number }) | null }
 export function sampleResponsiveness(deps: Deps): Promise<ResponsivenessReading>;
 export function readResponsiveness(deps: Deps, now?: number): ResponsivenessReading[];
-export function judgeResponsiveness(readings: ResponsivenessReading[], targets?: { appMs: number; listMs?: number; gitMs: number; pressure: number; swapInsPerSec: number }): ResponsivenessVerdict;
+export function judgeResponsiveness(readings: ResponsivenessReading[], targets?: { appMs?: number; listMs?: number; gitMs?: number; pressure?: number; swapInsPerSec?: number }): ResponsivenessVerdict;
 export function renderResponsiveness(verdict: ResponsivenessVerdict): string;
 export function percentile(values: Array<number | null>, p: number): number | null;
 

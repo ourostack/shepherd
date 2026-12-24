@@ -233,7 +233,7 @@ async function sidebarItems(d) {
   return { workspaces: arr(workspaces.workspaces), chats: arr(chats.sessions) };
 }
 
-function workspaceMeta(workspace) {
+export function workspaceMeta(workspace) {
   const session = isRecord(workspace.session) ? workspace.session : {};
   const id = str(session.copilotSessionId) ?? str(session.sessionId) ?? str(workspace.activeSessionId) ?? str(workspace.sessionId);
   if (!id || !SESSION_ID.test(id)) return null;
@@ -265,7 +265,7 @@ function workspaceMeta(workspace) {
   };
 }
 
-function chatMeta(chat) {
+export function chatMeta(chat) {
   const id = str(chat.copilotSessionId) ?? str(chat.sessionId) ?? str(chat.id);
   if (!id || !SESSION_ID.test(id)) return null;
   const explicitProjectSessionId = str(chat.projectSessionId) ?? (str(chat.id) && str(chat.id) !== id ? str(chat.id) : null);
