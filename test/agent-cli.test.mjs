@@ -1126,7 +1126,7 @@ test('shepherd open <id> --json shows the session in the app', async () => {
   });
 });
 
-test('a reported hold survives the sidebar error, without advice to send again', async () => {
+for (const type of ['error', 'socket_error']) test(`a hold reported by ${type} survives the sidebar error, without advice to send again`, async () => {
   await withApp(async ({ appHome, home, app }) => {
     const flags = ['--json', '--copilot-home', appHome];
     const read = await cli(['session', IDLE, ...flags], { home });
@@ -1138,7 +1138,18 @@ test('a reported hold survives the sidebar error, without advice to send again',
     assert.match(json(sent).error, /held down for maintenance/);
     assert.doesNotMatch(json(sent).error, /running|try again|retry|restart|relaunch/i);
     assert.ok(!app.received.some((m) => m.type === 'send_message'));
-  }, { reply: () => [{ type: 'socket_error', message: 'the app is held down for maintenance' }] });
+  }, { reply: () => [{ type, message: 'the app is held down for maintenance' }] });
+});
+
+test('a refusal for another request cannot stop the sidebar lookup', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const read = await cli(['session', IDLE, '--json', '--copilot-home', appHome], { home });
+    assert.equal(read.status, 0, read.stderr);
+    assert.equal(json(read).id, IDLE);
+  }, { reply: (m) => m.type === 'list_general_chat_sessions' ? [
+    { type: 'error', request_id: 'other', message: 'unrelated refusal' },
+    { type: 'general_chat_sessions_list', sessions: [] },
+  ] : null });
 });
 
 test('losing the send acknowledgement leaves delivery unknown and calls for checking the session', async () => {

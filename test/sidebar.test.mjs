@@ -54,6 +54,17 @@ test('apply sends only the changes, leaves other projects alone, and reports a r
   assert.match(renderSidebar(r), /refused: project is busy/);
 });
 
+test('an unconfirmed sidebar change calls for checking the plan before another change', async () => {
+  const d = {
+    sql: async (q) => q.startsWith('SELECT id, name, main_repo_path') ? [{ id: 'home', main_repo_path: '/h', show_in_sidebar: 0 }] : [],
+    exchange: async () => [],
+  };
+  const result = await sidebarTidy(d, { homes: ['/h'], apply: true });
+  assert.equal(result.ok, false);
+  assert.match(result.done[0].error, /did not confirm.*shepherd sidebar/);
+  assert.doesNotMatch(renderSidebar(result), /held down|refused|sidebar apply|retry/i);
+});
+
 // The app's reply when its protocol has no sidebar visibility request (seen from a real app, abridged).
 const UNKNOWN = 'Invalid message format: unknown variant `set_project_sidebar_visibility`, expected one of `acknowledge_session_history_frame`, `cancel_materialize_tool_output`, `materialize_tool_output`';
 const PROJECTS3 = [

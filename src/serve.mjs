@@ -44,9 +44,10 @@ export function heldExchange(copilotHome) {
     }).finally(() => { opening = null; });
     return opening;
   };
-  const once = async (messages, { done = () => false, waitMs = 10000, keep = () => true } = {}) => {
+  const once = async (messages, { done = () => false, waitMs = 10000, keep = () => true, beforeSend } = {}) => {
     const socket = await open();
     if (!socket) return [{ type: 'socket_error', message: `the app is not serving. Fix: ${APP_DOWN}.` }];
+    if (beforeSend && !beforeSend()) return [];
     return new Promise((resolve) => {
       const got = [];
       let over = false;

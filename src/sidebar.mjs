@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { APP_DOWN, ShepherdError } from './error.mjs';
+import { ShepherdError } from './error.mjs';
 import { readJson, statePath, writeJson } from './store.mjs';
 
 export const SIDEBAR_DEFAULTS = { enabled: false, homes: [], everyMinutes: 30 };
@@ -52,6 +52,8 @@ export function sidebarPlan(projects, sessions, { homes = [] } = {}) {
   });
 }
 
+const UNCONFIRMED = 'the app did not confirm the sidebar change. Fix: run shepherd sidebar to see which changes remain.';
+
 // Asks the app to show or hide one project. Each request has its own socket, so any error on it is its own.
 async function setShown(deps, projectId, show, waitMs) {
   const got = await deps.exchange([{ type: 'set_project_sidebar_visibility', project_id: projectId, show_in_sidebar: show }], {
@@ -61,7 +63,7 @@ async function setShown(deps, projectId, show, waitMs) {
   });
   const hit = got.find((j) => j.type === 'project_updated');
   const refused = got.find((j) => j.type === 'error' || j.type === 'socket_error');
-  return { ok: Boolean(hit), error: hit ? null : refused ? String(refused.message || refused.type).slice(0, 200) : `the app did not answer. Fix: ${APP_DOWN}.` };
+  return { ok: Boolean(hit), error: hit ? null : refused ? String(refused.message || refused.type).slice(0, 200) : UNCONFIRMED };
 }
 
 // An app whose protocol has no sidebar visibility request answers it with this. Shepherd cannot read the app's version, so
@@ -117,7 +119,8 @@ export function renderSidebar(out, { enabled = true, file = sidebarFile(), now =
   for (const p of out.plan) {
     const change = out.done.find((d) => d.id === p.id);
     const state = `${p.show ? 'show' : 'hide'}  ${p.name || p.id}  (${p.why})`;
-    lines.push(`  ${state}${change ? (change.ok ? '  changed' : `  refused: ${change.error}`) : p.changes ? '  not applied' : ''}`);
+    const failure = change?.error === UNCONFIRMED ? UNCONFIRMED : `refused: ${change?.error}`;
+    lines.push(`  ${state}${change ? (change.ok ? '  changed' : `  ${failure}`) : p.changes ? '  not applied' : ''}`);
   }
   return lines.join('\n');
 }

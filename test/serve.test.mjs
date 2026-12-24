@@ -9,7 +9,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deps } from '../src/sessions.mjs';
-import { readViaWatch, servePath, startReadServer } from '../src/serve.mjs';
+import { rows } from '../src/rows.mjs';
+import { heldExchange, readViaWatch, servePath, startReadServer } from '../src/serve.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { copilotReplies } from './fake-copilot.mjs';
 
@@ -62,6 +63,24 @@ test('reads asked of the resident server share one app connection', async () => 
     assert.equal(one.id, LANE);
     assert.equal(app.connections, 1, 'five reads, one connection to the app');
   });
+});
+
+test('a slow second listing on the resident connection needs no second greeting', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-held-'));
+  const reply = copilotReplies({ workspaces });
+  let slow = false;
+  const app = await startFakeApp(home, { reply: (m) => slow ? [] : reply(m) });
+  const held = heldExchange(home);
+  t.after(async () => {
+    held.close();
+    await app.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  const d = { ...deps({ copilotHome: home }), exchange: (frames, opts) => held(frames, { ...opts, waitMs: 1000 }) };
+  assert.equal((await rows(d))[0].id, LANE);
+  slow = true;
+  await assert.rejects(rows(d), (e) => e.code === 'sidebar-unlisted' && /running.*in time/.test(e.problem) && /retry.*lookup/.test(e.fix));
+  assert.equal(app.connections, 1);
 });
 
 test('the CLI reads through the resident server instead of opening its own connection', async () => {
