@@ -37,9 +37,8 @@ export async function callingRuntime(d, listed) {
     }
   }
   const { ancestorsOfPid, listHostProcesses, readInuseLockPids } = await import('./abrupt-recovery.mjs');
-  const locks = listed.filter((row) => !row.remote).flatMap((row) =>
-    readInuseLockPids(d.copilotHome, row.id).map((pid) => ({ row, pid })));
-  if (!locks.length) return null;
+  const local = listed.filter((row) => !row.remote);
+  if (!local.some((row) => readInuseLockPids(d.copilotHome, row.id).length)) return null;
   let processes;
   try { processes = await (d.listProcesses ?? listHostProcesses)({ commands: false }); }
   catch (error) {
@@ -48,34 +47,54 @@ export async function callingRuntime(d, listed) {
   }
   const live = new Map(processes.filter((p) => !p.zombie && p.pid > 1).map((p) => [p.pid, p]));
   const parents = ancestorsOfPid(process.ppid, live);
-  const matches = new Map();
+  // The fresh locks the caller's ancestors hold right now, each with the file it is. A missing or stale lock is no lock;
+  // a lock whose freshness cannot be judged (no start time for its process) leaves the caller unknown, as does one that
+  // cannot be checked at all.
+  const freshLocks = () => {
+    const held = new Map();
+    for (const row of local) {
+      for (const pid of readInuseLockPids(d.copilotHome, row.id)) {
+        if (!parents.has(pid)) continue;
+        let lock;
+        try { lock = fs.lstatSync(path.join(path.dirname(d.historyPath(row.id)), `inuse.${pid}.lock`), { throwIfNoEntry: false }); }
+        catch (error) {
+          d.log?.(`could not check the calling session lock (${error.code})`);
+          return null;
+        }
+        if (!lock?.isFile()) continue;
+        const { startMs: start } = live.get(pid);
+        if (!Number.isFinite(start)) {
+          d.log?.('a locked ancestor has no start time; caller unknown');
+          return null;
+        }
+        if (lock.mtimeMs >= start) held.set(`${row.id}\n${pid}`, { row, pid, start, file: `${lock.dev}:${lock.ino}` });
+      }
+    }
+    return held;
+  };
+  const held = freshLocks();
+  if (!held) return null;
   // One identity read per process for this decision, shared by every session row it locks.
   const identities = new Map();
-  let unsure = false;
-  for (const { row, pid } of locks) {
-    if (!parents.has(pid)) continue;
-    const file = path.join(path.dirname(d.historyPath(row.id)), `inuse.${pid}.lock`);
+  for (const { pid } of held.values()) {
     const proc = live.get(pid);
-    const { startMs: start, command } = proc;
-    const known = /^(node|copilot|copilot-cli)$/i.test(path.basename(command ?? ''));
-    let lock;
-    try { lock = fs.lstatSync(file, { throwIfNoEntry: false }); }
-    catch (error) {
-      d.log?.(`could not check the calling session lock (${error.code})`);
+    if (!/^(node|copilot|copilot-cli)$/i.test(path.basename(proc.command ?? '')) && !identities.has(pid)) identities.set(pid, runtimeIdentity(d, proc));
+  }
+  const answers = new Map();
+  for (const [pid, read] of identities) answers.set(pid, await read);
+  // A fresh lock on an ancestor that cannot be ruled out leaves the caller unknown, whoever else matches.
+  if ([...answers.values()].includes('unknown')) return null;
+  // While those reads ran, a lock may have gone, been replaced or appeared. Only the same locks, as the same files, count.
+  if (identities.size) {
+    const now = freshLocks();
+    if (!now || now.size !== held.size || [...held].some(([key, lock]) => now.get(key)?.file !== lock.file)) {
+      d.log?.('the calling session locks changed while they were checked; caller unknown');
       return null;
     }
-    if (!(lock?.isFile() && Number.isFinite(start) && lock.mtimeMs >= start)) continue;
-    if (!known) {
-      if (!identities.has(pid)) identities.set(pid, runtimeIdentity(d, proc));
-      const is = await identities.get(pid);
-      // A fresh lock on an ancestor that cannot be ruled out leaves the caller unknown, whoever else matches.
-      if (is === 'unknown') unsure = true;
-      if (is !== 'yes') continue;
-    }
-    matches.set(row, start);
   }
-  if (unsure || matches.size !== 1) return null;
-  const [[row, start]] = matches;
+  const matches = [...held.values()].filter(({ pid }) => !answers.has(pid) || answers.get(pid) === 'yes');
+  if (matches.length !== 1) return null;
+  const [{ row, start }] = matches;
   return { session_id: row.id, name: row.name, machine: machine(d), start };
 }
 

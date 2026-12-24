@@ -374,8 +374,6 @@ export function parseProcessTable(stdout) {
       processStartRaw: startRaw,
       startMs: parsedStart.ms,
       command,
-      // The column as ps printed it, for a check that must not trim.
-      rawCommand: m[6],
     });
   }
   return out;

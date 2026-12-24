@@ -492,6 +492,87 @@ test('a fresh lock on an ancestor that cannot be ruled out leaves the caller unk
   });
 });
 
+test('a lock that is lost, replaced or joined by another while the runtime is read leaves the caller unknown, and so does a locked ancestor with no start time', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, home, app }) => {
+    histories(d, home);
+    d.hostname = () => 'source.invalid';
+    const runtime = process.ppid + 1;
+    const rival = process.ppid + 2;
+    const lock = (id, pid) => path.join(path.dirname(d.historyPath(id)), `inuse.${pid}.lock`);
+    fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start',
+      { toolCallId: 'call-brief', toolName: 'bash', arguments: { command: `shepherd send ${IDLE} --message 'Brief' --why handoff` } }));
+    const started = 'Mon Dec 21 10:00:00 2026';
+    let rivalStart = at(3000);
+    d.listProcesses = async () => [
+      { pid: process.ppid, ppid: runtime, startMs: at(1000) },
+      { pid: runtime, ppid: rival, startMs: at(2000), processStartRaw: started, command: 'copilot-runtime' },
+      { pid: rival, ppid: 1, startMs: rivalStart, processStartRaw: started, command: '/bin/zsh' },
+    ];
+    // The runtime's read is where the locks change: what happens to them while the process is being read.
+    let during = () => {};
+    const reads = [];
+    d.processExe = async (pid) => {
+      reads.push(pid);
+      await new Promise((r) => setImmediate(r));
+      if (pid === runtime) during();
+      return pid === runtime ? '/opt/app/copilot-runtime' : '/bin/zsh';
+    };
+    d.processField = async () => `${started}\n`;
+    const label = async () => {
+      reads.length = 0;
+      await send(d, { session_id: IDLE, message: 'Brief' });
+      return app.received.at(-1).prompt.split('\n')[0];
+    };
+    const named = (line) => line.includes(WORKING) && !/unknown/i.test(line);
+    const reset = () => {
+      for (const id of [WORKING, WAITING, PLANNING]) for (const pid of [runtime, rival]) fs.rmSync(lock(id, pid), { force: true });
+      fs.writeFileSync(lock(WORKING, runtime), '');
+      during = () => {};
+    };
+
+    reset();
+    assert.ok(named(await label()), 'nothing changes while it is read');
+    reset();
+    during = () => fs.unlinkSync(lock(WORKING, runtime));
+    assert.match(await label(), /unknown/i, 'the lock is gone once the read returns');
+    reset();
+    during = () => fs.renameSync(lock(WORKING, runtime), lock(WAITING, runtime));
+    assert.match(await label(), /unknown/i, 'the lock moved to another listed session');
+    reset();
+    // A new file written beside the old one and renamed over it, so it cannot reuse the old file's inode.
+    during = () => { fs.writeFileSync(`${lock(WORKING, runtime)}.new`, ''); fs.renameSync(`${lock(WORKING, runtime)}.new`, lock(WORKING, runtime)); };
+    assert.match(await label(), /unknown/i, 'the lock was replaced by a new file of the same name');
+    reset();
+    during = () => fs.writeFileSync(lock(WAITING, runtime), '');
+    assert.match(await label(), /unknown/i, 'the same runtime took a second session');
+    reset();
+    during = () => fs.writeFileSync(lock(PLANNING, rival), '');
+    assert.match(await label(), /unknown/i, 'another ancestor took a fresh lock');
+    reset();
+    during = () => fs.utimesSync(lock(WORKING, runtime), new Date(), new Date());
+    assert.ok(named(await label()), 'the same lock file, touched again, is still the same lock');
+    assert.deepEqual(reads, [runtime], 'one read per process, also when the locks are checked again');
+
+    // A locked ancestor whose start cannot be known: its lock may be fresh, so it is not dropped.
+    reset();
+    fs.writeFileSync(lock(WAITING, rival), '');
+    rivalStart = NaN;
+    assert.match(await label(), /unknown/i, 'a locked rival with no start time');
+    assert.deepEqual(reads, [], 'nothing is read once the caller cannot be unique');
+    fs.unlinkSync(lock(WAITING, rival));
+    assert.ok(named(await label()), 'with no lock it is not a rival, start time or not');
+    rivalStart = at(3000);
+    fs.writeFileSync(lock(WAITING, rival), '');
+    fs.utimesSync(lock(WAITING, rival), new Date(0), new Date(0));
+    assert.ok(named(await label()), 'a stale lock is no lock');
+    assert.deepEqual(reads, [runtime]);
+    fs.unlinkSync(lock(WAITING, rival));
+    fs.mkdirSync(lock(WAITING, rival));
+    assert.ok(named(await label()), 'a folder with a lock\'s name is no lock');
+    fs.rmdirSync(lock(WAITING, rival));
+  });
+});
+
 test('a runtime read from the raw ps table is judged by its own executable, never by the name column', async () => {
   await withCopilot({ workspaces: sidebar() }, async ({ d, home, app }) => {
     histories(d, home);
@@ -540,7 +621,7 @@ test('a runtime read from the raw ps table is judged by its own executable, neve
       [' copilot-runtime', '/opt/app/ copilot-runtime'], ['  copilot-runtime', '/opt/app/  copilot-runtime'],
       ['\u00a0copilot-runtime', '/opt/app/\u00a0copilot-runtime'], ['\tcopilot-runtime', '/opt/app/\tcopilot-runtime'],
       ['copilot-runtime', '/opt/app/copilot-runtime-helper'], ['copilot-runtime', '/opt/app/copilot-runtimes'], ['copilot-runtime', '/opt/app/Copilot-Runtime']]) {
-      if (comm !== '/opt/app/copilot-runtime') assert.equal(parseProcessTable(table(comm))[1].rawCommand, 'copilot-runtime', `${JSON.stringify(comm)} reads as the bare name in the table`);
+      if (comm !== '/opt/app/copilot-runtime') assert.equal(parseProcessTable(table(comm))[1].command, 'copilot-runtime', `${JSON.stringify(comm)} reads as the bare name in the table`);
       assert.match(await label(comm, { exe }), /unknown/i, `${JSON.stringify(comm)} running ${JSON.stringify(exe)}`);
     }
     // An executable that cannot be read as an absolute path to exactly that file, from the process that started when the
