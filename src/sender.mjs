@@ -37,8 +37,14 @@ export async function callingRuntime(d, listed) {
     }
   }
   const { ancestorsOfPid, listHostProcesses, readInuseLockPids } = await import('./abrupt-recovery.mjs');
-  const local = listed.filter((row) => !row.remote);
-  if (!local.some((row) => readInuseLockPids(d.copilotHome, row.id).length)) return null;
+  // Every lock of every local session, read whole: a session folder that cannot be listed leaves the caller unknown.
+  const lockPids = (row) => readInuseLockPids(d.copilotHome, row.id, { strict: true });
+  const localOf = (all) => all.filter((row) => !row.remote);
+  try { if (!localOf(listed).some((row) => lockPids(row).length)) return null; }
+  catch (error) {
+    d.log?.(`could not list the session locks (${error.code ?? 'unreadable'}); caller unknown`);
+    return null;
+  }
   let processes;
   try { processes = await (d.listProcesses ?? listHostProcesses)({ commands: false }); }
   catch (error) {
@@ -47,13 +53,19 @@ export async function callingRuntime(d, listed) {
   }
   const live = new Map(processes.filter((p) => !p.zombie && p.pid > 1).map((p) => [p.pid, p]));
   const parents = ancestorsOfPid(process.ppid, live);
-  // The fresh locks the caller's ancestors hold right now, each with the file it is. A missing or stale lock is no lock;
-  // a lock whose freshness cannot be judged (no start time for its process) leaves the caller unknown, as does one that
-  // cannot be checked at all.
-  const freshLocks = () => {
+  // The fresh locks the caller's ancestors hold right now across the given sessions, each with the file it is. A missing
+  // or stale lock is no lock; a lock whose freshness cannot be judged (no start time for its process), a session folder
+  // that cannot be listed or a lock that cannot be checked leaves the caller unknown (null).
+  const freshLocks = (sessions) => {
     const held = new Map();
-    for (const row of local) {
-      for (const pid of readInuseLockPids(d.copilotHome, row.id)) {
+    for (const row of localOf(sessions)) {
+      let pids;
+      try { pids = lockPids(row); }
+      catch (error) {
+        d.log?.(`could not list the session locks (${error.code ?? 'unreadable'}); caller unknown`);
+        return null;
+      }
+      for (const pid of pids) {
         if (!parents.has(pid)) continue;
         let lock;
         try { lock = fs.lstatSync(path.join(path.dirname(d.historyPath(row.id)), `inuse.${pid}.lock`), { throwIfNoEntry: false }); }
@@ -72,7 +84,7 @@ export async function callingRuntime(d, listed) {
     }
     return held;
   };
-  const held = freshLocks();
+  const held = freshLocks(listed);
   if (!held) return null;
   // One identity read per process for this decision, shared by every session row it locks.
   const identities = new Map();
@@ -85,8 +97,15 @@ export async function callingRuntime(d, listed) {
   // A fresh lock on an ancestor that cannot be ruled out leaves the caller unknown, whoever else matches.
   if ([...answers.values()].includes('unknown')) return null;
   // While those reads ran, a lock may have gone, been replaced or appeared. Only the same locks, as the same files, count.
+  // The sessions are listed again too, so a session listed meanwhile, with a lock on an ancestor, is seen.
   if (identities.size) {
-    const now = freshLocks();
+    let relisted;
+    try { relisted = await rows(d); }
+    catch (error) {
+      d.log?.(`the source app did not list its sessions again (${error.code ?? 'unanswered'}); caller unknown`);
+      return null;
+    }
+    const now = freshLocks(relisted);
     if (!now || now.size !== held.size || [...held].some(([key, lock]) => now.get(key)?.file !== lock.file)) {
       d.log?.('the calling session locks changed while they were checked; caller unknown');
       return null;

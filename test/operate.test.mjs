@@ -573,6 +573,110 @@ test('a lock that is lost, replaced or joined by another while the runtime is re
   });
 });
 
+test('caller attribution needs every local session\'s locks, listed again after the runtime is read', async () => {
+  const workspaces = sidebar();
+  let unlisted = false;
+  await withCopilot({ workspaces, reply: (m) => (unlisted && m.type === 'list_workspaces' ? [{ type: 'socket_error', message: 'not listed in time' }] : null) }, async ({ d, home, app }) => {
+    histories(d, home);
+    d.hostname = () => 'source.invalid';
+    const runtime = process.ppid + 1;
+    const rival = process.ppid + 2;
+    const folder = (id) => path.dirname(d.historyPath(id));
+    const lock = (id, pid) => path.join(folder(id), `inuse.${pid}.lock`);
+    fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start',
+      { toolCallId: 'call-brief', toolName: 'bash', arguments: { command: `shepherd send ${IDLE} --message 'Brief' --why handoff` } }));
+    const started = 'Mon Dec 21 10:00:00 2026';
+    d.listProcesses = async () => [
+      { pid: process.ppid, ppid: runtime, startMs: at(1000) },
+      { pid: runtime, ppid: rival, startMs: at(2000), processStartRaw: started, command: 'copilot-runtime' },
+      { pid: rival, ppid: 1, startMs: at(3000), processStartRaw: started, command: 'node' },
+    ];
+    let during = () => {};
+    d.processExe = async () => {
+      await new Promise((r) => setImmediate(r));
+      during();
+      return '/opt/app/copilot-runtime';
+    };
+    d.processField = async () => `${started}\n`;
+    const label = async () => {
+      await send(d, { session_id: IDLE, message: 'Brief' });
+      return app.received.at(-1).prompt.split('\n')[0];
+    };
+    const named = (line) => line.includes(WORKING) && !/unknown/i.test(line);
+    // A session folder that cannot be listed: a file where the folder was (any user), or one with no read permission.
+    const unreadable = (id) => {
+      fs.renameSync(folder(id), `${folder(id)}.kept`);
+      fs.writeFileSync(folder(id), '');
+      return () => { fs.unlinkSync(folder(id)); fs.renameSync(`${folder(id)}.kept`, folder(id)); };
+    };
+    fs.writeFileSync(lock(WORKING, runtime), '');
+
+    // A real absence: a listed local session with no folder at all has no locks, and the caller is still named.
+    const NEW = 'a7000000-0000-4000-8000-000000000007';
+    workspaces.push(lane('w-new', NEW));
+    assert.equal(fs.existsSync(folder(NEW)), false);
+    assert.ok(named(await label()), 'a session with no folder has no lock');
+
+    // B gains a lock on an ancestor while the runtime is read, and B's folder can no longer be listed.
+    during = () => { fs.writeFileSync(lock(WAITING, rival), ''); restore = unreadable(WAITING); };
+    let restore = () => {};
+    assert.match(await label(), /unknown/i, 'a lock gained in a folder that cannot be listed again');
+    restore();
+    fs.unlinkSync(lock(WAITING, rival));
+    during = () => {};
+
+    // A rival session folder that cannot be listed on either pass.
+    restore = unreadable(WAITING);
+    assert.match(await label(), /unknown/i, 'a session folder that cannot be listed');
+    restore();
+    if (process.getuid?.() !== 0) {
+      fs.chmodSync(folder(WAITING), 0o000);
+      try { assert.match(await label(), /unknown/i, 'a session folder without read permission'); }
+      finally { fs.chmodSync(folder(WAITING), 0o755); }
+    }
+    assert.ok(named(await label()), 'readable again');
+
+    // A session listed only while the runtime is read, already holding a lock on an ancestor.
+    const LATE = 'a8000000-0000-4000-8000-000000000008';
+    during = () => {
+      workspaces.push(lane('w-late', LATE));
+      fs.mkdirSync(folder(LATE), { recursive: true });
+      fs.writeFileSync(lock(LATE, rival), '');
+    };
+    assert.match(await label(), /unknown/i, 'a newly listed session with a lock on an ancestor');
+    during = () => {};
+    fs.unlinkSync(lock(LATE, rival));
+    assert.ok(named(await label()), 'the same session without a lock is no rival');
+
+    // The sessions cannot be listed again after the read.
+    during = () => { unlisted = true; };
+    assert.match(await label(), /unknown/i, 'the sessions could not be listed again');
+    unlisted = false;
+    during = () => {};
+    assert.ok(named(await label()));
+  });
+});
+
+test('readInuseLockPids lists none for a missing folder; strict throws for one it cannot read, and the default still lists none', async (t) => {
+  const { readInuseLockPids } = await import('../src/abrupt-recovery.mjs');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'locks-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const id = 'a9000000-0000-4000-8000-000000000009';
+  const dir = path.join(home, 'session-state', id);
+  for (const strict of [false, true]) assert.deepEqual(readInuseLockPids(home, id, { strict }), [], 'no folder: no locks');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'inuse.4242.lock'), '');
+  fs.writeFileSync(path.join(dir, 'inuse.x.lock'), '');
+  for (const strict of [false, true]) assert.deepEqual(readInuseLockPids(home, id, { strict }), [4242]);
+  fs.rmSync(dir, { recursive: true });
+  fs.writeFileSync(dir, '');
+  assert.deepEqual(readInuseLockPids(home, id), [], 'the default reader, used by recovery, is unchanged');
+  assert.throws(() => readInuseLockPids(home, id, { strict: true }), { code: 'ENOTDIR' });
+  assert.deepEqual(readInuseLockPids(home, '../x'), []);
+  assert.throws(() => readInuseLockPids(home, '../x', { strict: true }), { code: 'EINVAL' });
+  assert.throws(() => readInuseLockPids(null, id, { strict: true }), { code: 'EINVAL' });
+});
+
 test('a runtime read from the raw ps table is judged by its own executable, never by the name column', async () => {
   await withCopilot({ workspaces: sidebar() }, async ({ d, home, app }) => {
     histories(d, home);

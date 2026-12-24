@@ -536,11 +536,21 @@ function collectSubtree(startPids, childrenByPpid, skipPids, into) {
   }
 }
 
-export function readInuseLockPids(copilotHome, sessionId) {
-  if (!copilotHome || !SAFE_ID.test(String(sessionId || ''))) return [];
+// The PIDs with an inuse.<pid>.lock in a session's folder. By default, a folder that cannot be read lists none. With
+// strict, only a folder that does not exist lists none; anything else that stops the listing throws, so a caller that
+// needs the whole set can tell no lock from an unread one.
+export function readInuseLockPids(copilotHome, sessionId, { strict = false } = {}) {
+  if (!copilotHome || !SAFE_ID.test(String(sessionId || ''))) {
+    if (strict) throw Object.assign(new Error('no session folder to list'), { code: 'EINVAL' });
+    return [];
+  }
   const dir = path.join(copilotHome, 'session-state', sessionId);
   let names;
-  try { names = fs.readdirSync(dir); } catch { return []; }
+  try { names = fs.readdirSync(dir); }
+  catch (error) {
+    if (strict && error.code !== 'ENOENT') throw error;
+    return [];
+  }
   const out = [];
   for (const name of names) {
     const m = /^inuse\.(\d+)\.lock$/.exec(name);
