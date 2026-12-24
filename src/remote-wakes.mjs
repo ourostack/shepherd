@@ -21,6 +21,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { REMOTE_NODES, REMOTE_SHEPHERD } from './far.mjs';
 import { execFileGroup } from './group-exec.mjs';
 import { ShepherdError } from './error.mjs';
 import { rows } from './rows.mjs';
@@ -35,9 +36,8 @@ const SEND_MS = 120000;
 export const REMOTE_TIMEOUT_MS = SEND_MS + 60000;
 export const ACKED_KEEP_MS = 90 * 24 * 3600000;
 export const LAND_WAIT_MS = 5000;
-// The far Mac's Shepherd, as Housesitter deploys it, and the node it runs with: the stable links Shepherd's own installer prefers.
-export const REMOTE_SHEPHERD = 'Library/Application Support/housesitter/releases/shepherd/current/bin/shepherd.mjs';
-export const REMOTE_NODES = ['/opt/homebrew/bin/node', '/usr/local/bin/node'];
+// The far Mac's Shepherd, as Housesitter deploys it, and the node it runs with (far.mjs keeps them for send --via too).
+export { REMOTE_NODES, REMOTE_SHEPHERD };
 export const WAKE_WHY = 'a wake runner on another Mac is delivering a scheduled wake to a session here';
 const NAMESPACE = '6d1f3a52-58c1-4a8e-9a4e-3f0b9c7d2e11';
 const FULL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;

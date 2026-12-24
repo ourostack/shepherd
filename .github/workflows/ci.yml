@@ -18,6 +18,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # send --via runs in the far account's login shell; the tests run it under each of these.
+      - name: Install the login shells the tests use
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zsh ksh csh tcsh
       - name: Test
         run: npm test
       - name: Syntax check every module

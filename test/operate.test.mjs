@@ -12,10 +12,8 @@ import { approveStalePlans } from '../src/plan-backstop.mjs';
 import { AGENT_LABEL, answer, archiveSession, automation, automationOf, create, deliver, findSession, messages, plan, readMessages, RELAYED_LABEL, runOperation, runWorkflow, send, session, sessions, show, workflows } from '../src/operate.mjs';
 import { toolArgs } from '../src/agent-cli.mjs';
 import { formatForApp } from '../src/format.mjs';
-import { agentLabel, remoteShepherd } from '../src/sender.mjs';
-
-// How --via prints a command for the far host: ssh, then the far line that finds Shepherd there.
-const far = (host) => `ssh ${host} '${remoteShepherd()}'`;
+import { agentLabel } from '../src/sender.mjs';
+import { farCommand as far, refusal } from '../src/far.mjs';
 import { writePending } from '../src/store.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { CHAT_SESSION, WORKSPACE_SESSION, copilotReplies } from './fake-copilot.mjs';
@@ -713,6 +711,13 @@ test('an interrupted SSH handoff never falls back to a local send or repeats rem
     assert.equal(calls, 1);
     d.ssh = async () => ({ exit: 0, output: JSON.stringify({ ok: true, delivery_state: 'accepted', request_id: 'request' }) });
     assert.equal((await send(d, args)).delivery_state, 'unknown', 'an incomplete result cannot establish acceptance');
+    // Only the far script's exact refusal before the payload is not sent; each says what is missing there.
+    for (const [missing, code] of [['shepherd', 'no-remote-shepherd'], ['node', 'no-remote-node']]) {
+      d.ssh = async () => ({ missing });
+      await assert.rejects(send(d, args), (e) => e.code === code && /nothing was sent/.test(e.message) && /send again/.test(e.message));
+    }
+    assert.deepEqual(['shepherd-via:missing', 'shepherd-via:no-node', 'shepherd-via:ready'].map((gate) => [refusal(gate, 127, `${gate}\n`), refusal(gate, 127, `${gate}\nmore\n`), refusal(gate, 1, `${gate}\n`)]),
+      [['shepherd', null, null], ['node', null, null], [null, null, null]], 'exit 127 alone, or with any other output, is never a refusal');
     assert.equal(app.received.some((m) => m.type === 'send_message'), false);
   });
 });
@@ -733,8 +738,8 @@ test('a peer without handoff support receives no ordinary send and an accepted t
     d.ssh = async () => ({ exit: 1, output: JSON.stringify({ ok: false, session_id: IDLE, request_id: 'request', delivery_state: 'accepted', reply_state: 'timed_out', error: `Check shepherd messages ${IDLE}` }) });
     const timedOut = await send(d, args);
     assert.equal(timedOut.delivery_state, 'accepted');
-    assert.equal(timedOut.next, `${far('destination.invalid')} messages ${IDLE}`);
-    assert.equal(timedOut.error, `Check ${far('destination.invalid')} messages ${IDLE}`);
+    assert.equal(timedOut.next, `${far('destination.invalid')} messages ${IDLE} --json`);
+    assert.equal(timedOut.error, `Check ${far('destination.invalid')} messages ${IDLE} --json`);
     assert.equal(app.received.some((m) => m.type === 'send_message'), false);
   });
 });
@@ -1597,7 +1602,7 @@ test('a promoted enqueue remains checkable at the source during --wait and on th
       assert.equal(sent.effective_delivery_mode, 'immediate');
       assert.equal(sent.reply_state, 'timed_out');
       assert.equal(sent.receipt_state, 'received');
-      assert.equal(sent.next, `${via ? far(via) : 'shepherd'} messages ${IDLE} --request-id ${sent.request_id}`);
+      assert.equal(sent.next, `${via ? far(via) : 'shepherd'} messages ${IDLE} --request-id ${sent.request_id}${via ? ' --json' : ''}`);
       assert.equal(intent.evidence, 'recorded_intent');
       assert.equal(intent.prompt_sha256, sent.prompt_sha256);
       fs.appendFileSync(history, entry('tool.execution_complete', { toolCallId: 'source', success: false, result: JSON.stringify(sent) }));

@@ -1,11 +1,12 @@
 // A pretend `ssh` for tests: `node fake-ssh.mjs <config.json> [-T] [-o opt | -oopt]… [--] <host> <command…>`. Like ssh, it joins
-// the command words with spaces and gives the line to the far shell (zsh when there is one), passing stdin through as it comes.
-// The config's hosts say how each host behaves: "up" answers as it goes; "down" refuses the connection (exit 255) without
-// reading stdin; "cut" runs the command but loses the answer (the client is killed once the far side is done); "slow" runs the
-// command but only answers after a long delay, so the caller's deadline kills it first. A host's `path` replaces the far PATH,
-// as a bare non-interactive SSH PATH does. The far command runs in its own process group, so killing this client never kills
-// it, as with a real ssh. Every call is logged to the config's log file with the stdin bytes that reached it.
-// Nothing here touches a real host.
+// the command words with spaces and gives the line to the far login shell, `<shell> -c <line>`, started in the far home with
+// stdin passed through as it comes. A host's `shell` picks that shell (zsh when there is one, else /bin/sh), and its `path`
+// replaces the far PATH, as a short non-interactive SSH PATH does. The config's hosts say how each host behaves: "up" answers
+// as it goes; "down" refuses the connection (exit 255) without reading stdin; "cut" passes the far output through until the
+// client has sent all its stdin, then loses the rest, and the client is killed once the far side is done (a connection lost
+// after the payload); "slow" passes output through the same way, then holds the rest for a long time, so the caller's
+// deadline kills it first. The far command runs in its own process group, so killing this client never kills it, as with a
+// real ssh. Every call is logged to the config's log file with the stdin bytes that reached it. Nothing touches a real host.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -31,20 +32,23 @@ if (!far || far.mode === 'down') {
   process.stderr.write(`ssh: connect to host ${host} port 22: Connection refused\n`);
   process.exit(255);
 }
-const shell = ['/bin/zsh', '/usr/bin/zsh'].find((p) => fs.existsSync(p)) ?? '/bin/sh';
+const shell = far.shell ?? ['/bin/zsh', '/usr/bin/zsh'].find((p) => fs.existsSync(p)) ?? '/bin/sh';
 const child = spawn(shell, ['-c', command], {
   detached: true,
+  cwd: far.home,
   env: { HOME: far.home, PATH: far.path ?? `${path.dirname(process.execPath)}:/usr/bin:/bin`, LANG: 'C.UTF-8' },
   stdio: ['pipe', 'pipe', 'pipe'],
 });
-const live = far.mode === 'up';
+// Everything the far side says before the client's stdin ends reaches it; after that, only an "up" host answers.
+let sent = false;
+const live = () => far.mode === 'up' || !sent;
 let out = '';
 let err = '';
-child.stdout.on('data', (c) => { if (live) process.stdout.write(c); else out += c; });
-child.stderr.on('data', (c) => { if (live) process.stderr.write(c); else err += c; });
+child.stdout.on('data', (c) => { if (live()) process.stdout.write(c); else out += c; });
+child.stderr.on('data', (c) => { if (live()) process.stderr.write(c); else err += c; });
 child.stdin.on('error', () => { /* the far side exited before reading it all */ });
 process.stdin.on('data', (c) => { chunks.push(c); child.stdin.write(c); });
-process.stdin.on('end', () => child.stdin.end());
+process.stdin.on('end', () => { sent = true; child.stdin.end(); });
 child.on('close', (code) => {
   log();
   if (far.mode === 'cut') process.kill(process.pid, 'SIGKILL');
