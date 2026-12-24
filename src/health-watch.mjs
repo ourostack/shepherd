@@ -312,7 +312,12 @@ export function renderWatch(r, now = Date.now()) {
   }
   if (r.sidebar?.unsupported) L.push(unsupportedLine(r.sidebar.unsupported, now));
   if (r.models?.error) L.push(`model fallback skipped: ${r.models.error}`);
-  if (r.models?.deferred?.length) L.push(`model fallback: ${r.models.deferred.length} deferred (runtime unloaded or unavailable)`);
+  if (r.models?.deferred?.length) {
+    const late = r.models.unanswered?.length ?? 0;
+    const unloaded = r.models.deferred.length - late;
+    const why = [unloaded ? `${unloaded} runtime unloaded or unavailable` : null, late ? `${late} no answer from the app` : null].filter(Boolean).join(', ');
+    L.push(`model fallback: ${r.models.deferred.length} deferred, not broken (${why}); the next pass checks again`);
+  }
   if (r.models?.failures.length) {
     L.push(`model fallback: ${r.models.failures.length} BROKEN`);
     for (const f of r.models.failures) L.push(`  ${f.id} (${f.model}): ${f.reason} (check: shepherd session ${f.id})`);

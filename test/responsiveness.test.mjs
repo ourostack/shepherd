@@ -5,7 +5,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { judge, percentile, readReadings, realProbes, render, sample, status } from '../src/responsiveness.mjs';
+import { LIST_EVERY_MS, judge, percentile, readReadings, realProbes, render, sample, status } from '../src/responsiveness.mjs';
+import { exchange } from '../src/socket.mjs';
+import { startFakeApp } from './fake-app.mjs';
 import { renderWatch, watchStatus } from '../src/health-watch.mjs';
 
 const probes = (over = {}) => ({
@@ -138,4 +140,38 @@ test('the swap-in rate comes from the counter since the last reading, and a coun
 test('a Mac with swap nearly full but no pressure and no swap-ins is on target', () => {
   const calm = Array.from({ length: 20 }, (_, i) => ({ at: i, load1: 40, swapPct: 97, pressure: 1, swapInsPerSec: 0, gitMs: [30], appMs: 10 }));
   assert.equal(judge(calm).ok, true);
+});
+
+test('a listing is timed beside the hello: every ten minutes in the watch, always on read, judged against the send wait', async () => {
+  const d = fresh(1e12);
+  let lists = 0;
+  const p = probes({ appMs: async () => 6, listMs: async () => { lists += 1; return 30004; } });
+  assert.equal((await sample(d, p)).listMs, 30004);
+  d.now = () => 1e12 + 60000;
+  assert.equal('listMs' in await sample(d, p), false, 'not on the next pass');
+  d.now = () => 1e12 + LIST_EVERY_MS;
+  await sample(d, p);
+  const v = await status(d, true, p);
+  assert.equal(lists, 3, 'read always lists');
+  assert.equal(v.appP95Ms, 6);
+  assert.equal(v.listP95Ms, 30004);
+  assert.equal(v.ok, false);
+  assert.deepEqual(v.misses, ['3 of 3 listings did not finish within 30000 ms']);
+  const text = render(v);
+  assert.match(text, /app answers {2}6 ms {2}\(target under 2000 ms; a hello, not a listing\)/);
+  assert.match(text, /app lists {4}over 30000 ms, not finished {2}\(target under 30000 ms, the wait a send allows; one listing every 10 min\)/);
+
+  const late = judge([{ at: 1, listMs: 30004 }, { at: 2, listMs: 30002 }, { at: 3, listMs: 900 }]);
+  assert.equal(late.listsLate, 2);
+  assert.deepEqual(late.misses, ['2 of 3 listings did not finish within 30000 ms']);
+});
+
+test('the listing probe records a listing that ran out of time on an open socket, and nothing when the app is not serving', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'resp-list-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const d = { exchange: (m, o) => exchange(home, m, { ...o, waitMs: 200 }) };
+  assert.equal(await realProbes(d).listMs(), null);
+  const app = await startFakeApp(home, { reply: (m) => (/^list_/.test(m.type) ? [] : null) });
+  t.after(() => app.close());
+  assert.ok(await realProbes(d).listMs() >= 200);
 });
