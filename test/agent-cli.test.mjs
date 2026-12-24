@@ -88,6 +88,8 @@ test('toolArgs refuses what it cannot read, with the verb\'s help as the fix', (
   bad('send', { input: JSON.stringify({ bogus: 1 }) }, 'unknown input key "bogus" for send; it takes session_id, message, delivery_mode, timeout_ms, idempotency_key, via, as_user, wait');
   bad('send', { input: JSON.stringify({ delivery: 'enqueue', delivery_mode: 'immediate' }) }, '"delivery" and "delivery_mode" are the same input; give one');
   bad('send', { input: '[1]' }, '--input needs one JSON object on stdin');
+  bad('messages', { id: IDLE, 'request-id': 'check', sent: 'source' }, '--request-id checks one delivery; omit --count and --sent');
+  bad('messages', { input: JSON.stringify({ session_id: IDLE, request_id: 'check', count: 3 }) }, '--request-id checks one delivery; omit --count and --sent');
 });
 
 test('a remote-only call has no local caller, and sender text cannot become an app identity', async () => {
@@ -133,6 +135,93 @@ test('send --via sends only JSON on stdin to a fixed remote command; a dry run n
     assert.equal(json(sent).next, `ssh ${host} shepherd messages ${IDLE}`);
     assert.equal(app.received.some((m) => m.type === 'send_message'), false);
   });
+});
+
+test('enqueue reaches a finished turn once even when a background shell keeps the sidebar busy', async () => {
+  let history;
+  await withApp(async ({ appHome, home, app }) => {
+    history = writeHistory(appHome, WORKING, [
+      { type: 'assistant.turn_start' },
+      { type: 'assistant.message', data: { toolRequests: [{ name: 'bash' }] } },
+      { type: 'tool.execution_start', data: { toolName: 'bash', arguments: { mode: 'async', shellId: 'job' }, toolCallId: 'start' } },
+      { type: 'tool.execution_complete', data: { toolCallId: 'start', result: 'shellId: job' } },
+      { type: 'assistant.turn_end' },
+      { type: 'assistant.turn_start' },
+      { type: 'assistant.message', data: { content: 'I will report when it finishes.' } },
+      { type: 'assistant.turn_end' },
+    ]);
+    const flags = ['--json', '--copilot-home', appHome];
+    const sent = await cli(['send', WORKING, '--message', 'Next job', '--delivery', 'enqueue', ...flags], { home });
+    assert.equal(sent.status, 0, sent.stderr);
+    const seen = json(await cli(['messages', WORKING, ...flags], { home }));
+    assert.equal(seen.messages.filter((m) => m.role === 'user' && m.text.endsWith('Next job')).length, 1, sent.stdout);
+    assert.deepEqual(app.received.filter((m) => m.type === 'send_message').map((m) => m.delivery_mode), ['immediate']);
+    assert.equal(json(sent).delivery_state, 'accepted');
+    assert.equal(json(sent).receipt_state, 'received');
+  }, { reply: (m) => {
+    const ids = { request_id: m.request_id, session_id: m.session_id };
+    if (m.type === 'probe_session_liveness') return [{ ...ids, type: 'session_liveness_result', status: 'responsive', is_running: false }];
+    if (m.type === 'get_session_queue') return [{ ...ids, type: 'session_queue', data: { items: [] } }];
+    if (m.type === 'send_message' && m.delivery_mode === 'immediate') {
+      fs.appendFileSync(history, JSON.stringify({ type: 'user.message', timestamp: new Date().toISOString(), data: { content: m.prompt, requestId: m.request_id } }) + '\n');
+    }
+  } });
+});
+
+test('a sender can check one enqueue after other turns without reading private messages or sending again', async () => {
+  let pending = [], send;
+  await withApp(async ({ appHome, home, app }) => {
+    const flags = ['--json', '--copilot-home', appHome];
+    const r = await cli(['send', WORKING, '--message', 'Private job', '--delivery', 'enqueue', '--as-user', ...flags], { home });
+    assert.equal(r.status, 0, r.stderr);
+    const first = json(r);
+    assert.equal(first.delivery_state, 'accepted');
+    assert.equal(first.receipt_state, 'queued');
+    assert.equal(first.ahead, 1);
+    assert.ok(Number.isFinite(Date.parse(first.sent_at)));
+    assert.ok(send.prompt.startsWith('[Relayed at the owner'));
+    assert.equal(send.prompt.split('\n').slice(1).join('\n'), 'Private job');
+    assert.equal(first.next, `shepherd messages ${WORKING} --request-id ${first.request_id}`);
+    const check = async () => {
+      const read = await cli([...first.next.split(' ').slice(1), ...flags], { home });
+      assert.equal(read.status, 0, read.stderr);
+      assert.doesNotMatch(read.stdout, /Private|messages":/);
+      const result = json(read);
+      assert.equal(result.sent_at, first.sent_at);
+      assert.equal(result.request_id, first.request_id);
+      assert.equal(result.message_id, first.message_id);
+      return result;
+    };
+    const file = path.join(appHome, 'session-state', WORKING, 'events.jsonl');
+    const append = (data, extra = {}) => fs.appendFileSync(file, JSON.stringify({
+      type: 'user.message', timestamp: new Date().toISOString(), data: { content: send.prompt, ...data }, ...extra,
+    }) + '\n');
+    append({ requestId: 'another' });
+    append({ content: send.prompt.replace(/<!--.*?-->/, '') });
+    append({ requestId: first.request_id }, { agentId: 'child' });
+    append({ requestId: first.request_id, messageId: 'wrong' });
+    append({ requestId: first.request_id, content: 'Different' });
+    append({ requestId: first.request_id }, { timestamp: '2000-01-01T00:00:00Z' });
+    pending.shift();
+    assert.equal((await check()).ahead, 0);
+    pending.length = 0;
+    assert.equal((await check()).receipt_state, 'not_observed');
+    append({ message_id: first.message_id });
+    const final = await check();
+    assert.equal(final.receipt_state, 'received');
+    assert.equal(final.ahead, undefined);
+    const wrong = await cli(['messages', IDLE, '--request-id', first.request_id, ...flags], { home });
+    assert.equal(wrong.status, 1);
+    assert.doesNotMatch(wrong.stdout, /Private|messages":/);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  }, { reply: (m) => {
+    const ids = { request_id: m.request_id, session_id: m.session_id };
+    if (m.type === 'get_session_queue') return [{ type: 'session_queue', ...ids, data: { items: pending } }];
+    if (m.type !== 'send_message') return;
+    send = m;
+    pending = [{ kind: 'message', id: 'mine', display_text: 'Private question' }, { kind: 'message', id: 'queue-item', display_text: m.prompt }];
+    return [{ type: 'session_message_queued', ...ids, message_id: 'mine' }];
+  } });
 });
 
 test('a fresh CLI retries a queued send by key without suppressing intentional repeats', async () => {
@@ -264,7 +353,7 @@ test('shepherd send <id> --message --json delivers, and a refused send exits 1 w
     const r = await cli(['send', WORKING, '--message', 'carry on', '--delivery', 'enqueue', '--as-user', '--json', '--copilot-home', appHome], { home });
     assert.equal(r.status, 0, r.stderr);
     assert.equal(json(r).status, 'accepted');
-    assert.equal(app.received.at(-1).delivery_mode, 'enqueue');
+    assert.equal(app.received.find((m) => m.type === 'send_message').delivery_mode, 'enqueue');
   }, { refuse: [IDLE] });
   await withApp(async ({ appHome, home }) => {
     const r = await cli(['send', IDLE, '--json', '--copilot-home', appHome], { home });

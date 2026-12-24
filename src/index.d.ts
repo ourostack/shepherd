@@ -472,6 +472,18 @@ export interface AgentOperation {
   idempotency_key?: string;
   /** accepted confirms admission to the target, not execution; unknown must not be retried blindly. */
   delivery_state?: 'accepted' | 'not_sent' | 'unknown';
+  /** The original socket acknowledgement. A later receipt check never changes it. */
+  status?: string;
+  effective_delivery_mode?: 'immediate' | 'enqueue';
+  /** A point-in-time observation of a requested enqueue, separate from admission and reply. */
+  receipt_state?: 'received' | 'queued' | 'not_observed' | 'unavailable' | 'ambiguous';
+  checked_at?: string;
+  /** Number of items listed before this message in the observed queue. */
+  ahead?: number;
+  history_activity?: 'turn_ended' | 'work_in_progress' | 'waiting_for_input' | 'waiting_for_plan' | 'waiting_for_permission' | 'unknown';
+  receipt_note?: string;
+  receipt_error?: string;
+  next?: string;
   /** The socket request ID. A repeated idempotency key checks the original request without dispatching again. */
   request_id?: string;
   message_id?: string;

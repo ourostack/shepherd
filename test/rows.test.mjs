@@ -113,6 +113,24 @@ test('a running session whose history has not grown for half an hour is stuck', 
   assert.equal(classify(true, facts, NOW, NOW - 60_000).state, 'working');
 });
 
+test('a turn is finished only after its own closing answer or task completion, with no tool still pending', () => {
+  const start = { type: 'assistant.turn_start' };
+  const end = { type: 'assistant.turn_end' };
+  const answer = { type: 'assistant.message', data: { content: 'Done.' } };
+  const tools = { type: 'assistant.message', data: { toolRequests: [{ name: 'bash' }] } };
+  const open = { type: 'tool.execution_start', data: { toolCallId: 'tool', toolName: 'bash' } };
+  const done = { type: 'tool.execution_complete', data: { toolCallId: 'tool' } };
+  assert.equal(tailFacts([start, tools, open, done, end, start, answer, end]).turnEnded, true);
+  assert.equal(tailFacts([start, { type: 'session.task_complete' }, end]).turnEnded, true);
+  const joined = { type: 'user.message', data: { content: 'One more thing' } };
+  assert.equal(tailFacts([start, joined, answer, end]).turnEnded, true);
+  assert.equal(tailFacts([start, answer, joined, end]).turnEnded, false);
+  assert.equal(tailFacts([start, tools, joined, answer, end]).turnEnded, false);
+  for (const events of [[end], [start, tools, answer, end], [start, answer, open, end], [start, answer, end, start, end], [start, answer, end, { type: 'session.resume' }]]) {
+    assert.equal(tailFacts(events).turnEnded, false, JSON.stringify(events));
+  }
+});
+
 test('a sidebar the app does not answer for throws, with the reason', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'rows-down-'));
   const d = testDeps(home, { app: { exchange: async () => [{ type: 'socket_error', message: 'no ws.port' }] } });

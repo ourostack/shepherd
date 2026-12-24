@@ -20,6 +20,7 @@ export function copilotReplies({ workspaces = [], chats = [], projects = [], ref
         return [{ type: 'workspace_created', request_id: r, workspace: { id: 'w-new', repositoryId: m.repository_id, displayPath: '/work/new-lane' } }];
       case 'rename_session': return [{ type: 'session_title_updated', session_id: m.session_id, title: m.title }];
       case 'set_session_mode': return [{ type: 'session_mode_result', session_id: m.session_id }];
+      case 'get_session_queue': return [{ type: 'session_queue', request_id: r, session_id: m.session_id, data: { items: [] } }];
       case 'send_message':
         if (refuse.includes(m.session_id)) return [{ type: 'error', request_id: r, message: `${m.session_id} is archived` }];
         return [{ type: 'session_message_sent', request_id: r, session_id: m.session_id, message_id: 'msg-1' }];
