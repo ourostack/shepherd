@@ -30,6 +30,8 @@ export interface ResumeTarget {
   why: string;
   known: boolean;
   title: string | null;
+  /** Recheck a previously busy session for a finished turn unless explicitly named. */
+  checkFinished?: boolean;
   /** The history's bytes when it is over the resume cap; the target is held, not sent. */
   oversize: number | null;
   sizeWhy: string | null;
@@ -222,7 +224,7 @@ export function listenQuota(deps: Deps, opts?: { log?: (line: string) => void; f
 
 export function pickTargets(o: { before: Snapshot[]; after: Snapshot[]; also?: string[] }): ResumeTarget[];
 export function resumeText(o: { at: number; why?: string | null; lanes?: { lanes?: number; minutes?: number | null } | null }): string;
-/** Sends one resume message to each target and waits for a turn. Writes <state>/resume-last.json when anything resumed (deps.state, else the default state folder, which never takes a test fixture's ids). */
+/** Logs and skips finished turns, then sends one resume message to each remaining target and waits for a turn. Writes <state>/resume-last.json when anything resumed (deps.state, else the default state folder, which never takes a test fixture's ids). */
 export function resume(
   deps: Deps & {
     heldBack?: (held: { id: string; title: string | null; bytes: number }[]) => void;
