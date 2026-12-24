@@ -158,27 +158,50 @@ test('a listing is taken every ten minutes in the watch and on every read, and a
   assert.equal(lists, 3, 'read always lists');
   assert.deepEqual([v.appP95Ms, v.listP95Ms, v.listsLate, v.ok], [6, null, 3, false]);
   assert.deepEqual(v.lists, { completed: 0, timedOut: 3, unavailable: 0, sampled: 3 });
-  assert.deepEqual(v.misses, ['3 of 3 listings did not finish within 30000 ms']);
+  assert.deepEqual(v.misses, ['3 of 3 listings timed out after 30000 ms']);
   const text = render(v);
-  assert.match(text, /^responsiveness: OVER TARGET/);
+  assert.match(text, /^responsiveness: OVER TARGET \(4 readings, p95; listings: 0 completed, 3 timed out, 0 unavailable\)/);
   assert.match(text, /app answers {2}6 ms {2}\(target under 2000 ms; a hello, not a listing\)/);
-  assert.match(text, /app lists {4}none finished {2}\(target under 30000 ms, the wait a send allows; of 3 listings, 0 finished, 3 timed out, 0 could not reach the app; one every 10 min\)/);
+  assert.match(text, /app lists {4}no completed listing {2}\(p95 of completed listings; target under 30000 ms, the wait a send allows; one every 10 min\)/);
+  assert.match(text, /timed out {4}3 of 3 listings {2}\(each one is a miss\)/);
 });
 
-test('the listing bar needs evidence: completed times make the p95, timeouts are counted apart, and no evidence is not known', () => {
-  const green = { load1: 5, swapPct: 50, pressure: 1, swapInsPerSec: 0, gitMs: [30], appMs: 10 };
-  const mixed = judge([{ at: 1, ...green, list: 'completed', listMs: 900 }, { at: 2, ...green, list: 'completed', listMs: 30000 }, { at: 3, ...green, list: 'timed_out' }, { at: 4, ...green, list: 'unavailable' }]);
-  assert.deepEqual([mixed.listP95Ms, mixed.listsLate, mixed.ok], [30000, 1, false]);
-  assert.deepEqual(mixed.lists, { completed: 2, timedOut: 1, unavailable: 1, sampled: 4 });
-  assert.deepEqual(mixed.misses, ['1 of 4 listings did not finish within 30000 ms', 'the app lists its sessions in 30000 ms at p95, not under 30000 ms']);
+const green = { load1: 5, swapPct: 50, pressure: 1, swapInsPerSec: 0, gitMs: [30], appMs: 10 };
+const at = (i, list, listMs) => ({ at: i, ...green, ...(list ? { list } : {}), ...(listMs === undefined ? {} : { listMs }) });
 
-  const dropped = judge([{ at: 1, ...green, list: 'unavailable' }, { at: 2, ...green, list: 'unavailable' }]);
-  assert.deepEqual([dropped.ok, dropped.misses, dropped.unknowns], [false, [], ['no listing finished: 2 could not reach the app']]);
-  assert.match(render(dropped), /^responsiveness: NOT KNOWN[^]*app lists {4}none finished[^]*not known: no listing finished: 2 could not reach the app/);
+test('a known miss wins: completed listings make the p95, and each timeout is a miss of its own', () => {
+  const v = judge([at(1, 'completed', 900), at(2, 'completed', 30000), at(3, 'timed_out'), at(4, 'unavailable')]);
+  assert.deepEqual([v.listP95Ms, v.listsLate, v.ok], [30000, 1, false]);
+  assert.deepEqual(v.lists, { completed: 2, timedOut: 1, unavailable: 1, sampled: 4 });
+  assert.deepEqual(v.misses, ['completed listings took 30000 ms at p95, not under 30000 ms', '1 of 4 listings timed out after 30000 ms']);
+  assert.deepEqual(v.unknowns, ['1 of 4 listings were unavailable: the app gave no usable answer']);
+  assert.match(render(v), /^responsiveness: OVER TARGET/);
+});
 
-  const unsampled = judge([{ at: 1, ...green }]);
-  assert.deepEqual([unsampled.ok, unsampled.unknowns], [false, ['no listing was timed in the last day']]);
-  assert.match(render(unsampled), /app lists {4}not sampled {2}\(target under 30000 ms, the wait a send allows; one every 10 min\)/);
+test('any unavailable listing leaves the verdict not known, however many others completed; readings between listings are neutral', async () => {
+  const many = judge([at(1, 'completed', 900), ...Array.from({ length: 143 }, (_, i) => at(i + 2, 'unavailable'))]);
+  assert.deepEqual([many.ok, many.misses, many.unknowns], [false, [], ['143 of 144 listings were unavailable: the app gave no usable answer']]);
+  assert.match(render(many), /^responsiveness: NOT KNOWN[^]*unavailable {2}143 of 144 listings {2}\(no usable answer, so not known\)/);
+
+  const d = fresh(1e12);
+  await sample(d, probes());
+  d.now = () => 1e12 + 60000;
+  const fresh2 = await status(d, true, probes({ listing: async () => ({ list: 'unavailable' }) }));
+  assert.deepEqual([fresh2.ok, fresh2.lists.completed, fresh2.lists.unavailable], [false, 1, 1], 'a cached success does not hide a fresh failure');
+
+  assert.equal(judge([at(1, 'completed', 900), at(2), at(3)]).ok, true);
+  assert.deepEqual(judge([at(1, 'completed')]).lists, { completed: 0, timedOut: 0, unavailable: 1, sampled: 1 }, 'completed without a time is not evidence');
+  const unsampled = judge([at(1)]);
+  assert.deepEqual([unsampled.ok, unsampled.unknowns], [false, ['no listing was taken in the last day']]);
+});
+
+test('a target left out is still enforced, and the line shows the threshold in force', () => {
+  const omitted = judge([at(1, 'completed', 30000)], { appMs: 2000, gitMs: 1000, pressure: 4, swapInsPerSec: 1000 });
+  assert.equal(omitted.targets.listMs, 30000);
+  assert.deepEqual(omitted.misses, ['completed listings took 30000 ms at p95, not under 30000 ms']);
+  const tight = judge([at(1, 'completed', 6000)], { listMs: 5000, appMs: 100 });
+  assert.deepEqual(tight.misses, ['completed listings took 6000 ms at p95, not under 5000 ms']);
+  assert.match(render(tight), /target under 100 ms; a hello[^]*app lists {4}6000 ms {2}\(p95 of completed listings; target under 5000 ms; one every 10 min\)/);
 });
 
 test('the listing probe judges by the frames: completed at the limit, an open timeout, a drop after hello, a socket that never opened', async () => {
@@ -186,7 +209,7 @@ test('the listing probe judges by the frames: completed at the limit, an open ti
   const lists = [{ type: 'workspace_list', workspaces: [] }, { type: 'general_chat_sessions_list', sessions: [] }];
   const probe = (frames, { opens = true, takes = 0 } = {}) => {
     let t = 0;
-    const d = { exchange: async (_m, o) => { if (opens) o.beforeSend(); t += takes; return frames; } };
+    const d = { exchange: async (_m, o) => { if (opens) o.beforeSend(); t += takes; return frames.filter(o.keep); } };
     return realProbes(d, { clock: () => t }).listing();
   };
   assert.deepEqual(await probe([hello, ...lists], { takes: 30000 }), { list: 'completed', ms: 30000 });
@@ -194,6 +217,19 @@ test('the listing probe judges by the frames: completed at the limit, an open ti
   assert.deepEqual(await probe([hello], { opens: false }), { list: 'timed_out' });
   assert.deepEqual(await probe([hello, { type: 'socket_error', message: 'the app closed the socket' }]), { list: 'unavailable' });
   assert.deepEqual(await probe([], { opens: false }), { list: 'unavailable' });
+});
+
+test('the listing probe counts only whole, usable lists as completed; a refusal or a broken list is unavailable, not a timeout', async () => {
+  const probe = (frames) => realProbes({ exchange: async (_m, o) => { o.beforeSend(); return frames.filter(o.keep); } }).listing();
+  const ws = (over) => ({ type: 'workspace_list', workspaces: [], ...over });
+  const chats = { type: 'general_chat_sessions_list', sessions: [] };
+  assert.equal((await probe([ws(), chats])).list, 'completed', 'empty lists are legitimate');
+  for (const [why, bad] of [['missing', { workspaces: undefined }], ['null', { workspaces: null }], ['malformed member', { workspaces: [1] }],
+    ['explicit failure', { ok: false }], ['error text', { error: 'boom' }], ['partial', { partial: true }], ['paginated', { has_more: true }], ['next page', { next_cursor: 'x' }]]) {
+    assert.deepEqual(await probe([ws(bad), chats]), { list: 'unavailable' }, why);
+  }
+  assert.deepEqual(await probe([{ type: 'error', message: 'unknown variant list_workspaces' }]), { list: 'unavailable' });
+  assert.deepEqual(await probe([{ type: 'error', request_id: 'someone-else', message: 'not ours' }]), { list: 'timed_out' });
 });
 
 test('the listing probe over a real socket: no port is unavailable, and an app that connects but never lists has timed out', async (t) => {

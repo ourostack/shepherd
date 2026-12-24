@@ -10,6 +10,7 @@
 // How full swap is stays in each reading for the record but is not a bar: macOS adds swap files as it needs them, so the
 // percentage sits near full by design, and on this Mac it did not move with git or app slowness (correlation 0.05).
 import { execFileGroup as execFile } from './group-exec.mjs';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -88,51 +89,67 @@ export async function status(d, read, probes) {
   return { ...judge(readings), reading };
 }
 
+// Targets as given, with any target left out taken from TARGETS, so an omitted listing target is still enforced.
+const effective = (targets) => Object.fromEntries(Object.entries(TARGETS).map(([k, v]) => [k, Number.isFinite(targets?.[k]) ? targets[k] : v]));
+
 // The verdict over the readings kept: p95 of git and app answer times, of completed listing times, the worst recent load,
-// memory pressure and swap-in rate, and which targets are missed. A listing that timed out is a miss, never a time. Without a
-// listing that completed or timed out there is no evidence for that bar, so the verdict is not known, never on target.
+// memory pressure and swap-in rate, and which targets are missed. A listing that timed out is a miss of its own, never a
+// time. A known miss is OVER TARGET. Otherwise any unavailable listing, or no listing at all in the day, leaves the verdict
+// not known, never on target. A reading without a listing (between samples) counts neither way.
 export function judge(readings, targets = TARGETS) {
+  const t = effective(targets);
   const git = percentile(readings.flatMap((r) => r.gitMs || []), 95);
   const app = percentile(readings.map((r) => r.appMs), 95);
-  const outcome = (k) => readings.filter((r) => r.list === k);
-  const lists = { completed: outcome('completed').filter((r) => Number.isFinite(r.listMs)).length, timedOut: outcome('timed_out').length, unavailable: outcome('unavailable').length };
-  lists.sampled = lists.completed + lists.timedOut + lists.unavailable;
-  const list = percentile(outcome('completed').map((r) => r.listMs), 95);
+  const completed = readings.filter((r) => r.list === 'completed' && Number.isFinite(r.listMs));
+  const timedOut = readings.filter((r) => r.list === 'timed_out').length;
+  // A completed reading without its time is no evidence of completion.
+  const unavailable = readings.filter((r) => r.list === 'unavailable' || (r.list === 'completed' && !Number.isFinite(r.listMs))).length;
+  const lists = { completed: completed.length, timedOut, unavailable, sampled: completed.length + timedOut + unavailable };
+  const list = percentile(completed.map((r) => r.listMs), 95);
   const load = percentile(readings.map((r) => r.load1), 95);
   const swap = percentile(readings.map((r) => r.swapPct), 95);
   const pressure = percentile(readings.map((r) => r.pressure), 95);
   const swapIns = percentile(readings.map((r) => r.swapInsPerSec), 95);
   const misses = [];
-  if (app !== null && app >= targets.appMs) misses.push(`the app answers in ${app} ms at p95, over ${targets.appMs} ms`);
-  if (lists.timedOut) misses.push(`${lists.timedOut} of ${lists.sampled} listings did not finish within ${LIST_WAIT_MS} ms`);
-  if (list !== null && list >= targets.listMs) misses.push(`the app lists its sessions in ${list} ms at p95, not under ${targets.listMs} ms`);
+  if (app !== null && app >= t.appMs) misses.push(`the app answers in ${app} ms at p95, over ${t.appMs} ms`);
+  if (list !== null && list >= t.listMs) misses.push(`completed listings took ${list} ms at p95, not under ${t.listMs} ms`);
+  if (timedOut) misses.push(`${timedOut} of ${lists.sampled} listings timed out after ${LIST_WAIT_MS} ms`);
+  if (git !== null && git >= t.gitMs) misses.push(`git answers in ${git} ms at p95, over ${t.gitMs} ms`);
+  if (pressure !== null && pressure >= t.pressure) misses.push('memory pressure is critical at p95');
+  if (swapIns !== null && swapIns >= t.swapInsPerSec) misses.push(`${swapIns} pages a second are swapped in at p95, over ${t.swapInsPerSec}`);
   const unknowns = [];
-  if (!lists.completed && !lists.timedOut) {
-    unknowns.push(lists.unavailable ? `no listing finished: ${lists.unavailable} could not reach the app` : 'no listing was timed in the last day');
-  }
-  if (git !== null && git >= targets.gitMs) misses.push(`git answers in ${git} ms at p95, over ${targets.gitMs} ms`);
-  if (pressure !== null && pressure >= targets.pressure) misses.push('memory pressure is critical at p95');
-  if (swapIns !== null && swapIns >= targets.swapInsPerSec) misses.push(`${swapIns} pages a second are swapped in at p95, over ${targets.swapInsPerSec}`);
-  return { samples: readings.length, appP95Ms: app, listP95Ms: list, listsLate: lists.timedOut, lists, gitP95Ms: git, loadP95: load, pressureP95: pressure, swapInsP95PerSec: swapIns, swapP95Pct: swap, ok: misses.length === 0 && unknowns.length === 0 && readings.length > 0, misses, unknowns, ...latestAppMemory(readings) };
+  if (unavailable) unknowns.push(`${unavailable} of ${lists.sampled} listings were unavailable: the app gave no usable answer`);
+  if (!lists.sampled && readings.length) unknowns.push('no listing was taken in the last day');
+  return { samples: readings.length, targets: t, appP95Ms: app, listP95Ms: list, listsLate: timedOut, lists, gitP95Ms: git, loadP95: load, pressureP95: pressure, swapInsP95PerSec: swapIns, swapP95Pct: swap, ok: misses.length === 0 && unknowns.length === 0 && readings.length > 0, misses, unknowns, ...latestAppMemory(readings) };
 }
 
 export function render(v) {
   if (!v.samples) return 'responsiveness: no readings yet';
+  const t = v.targets ?? TARGETS;
   const show = (x, unit) => (x === null ? 'unknown' : `${x}${unit}`);
+  const l = v.lists;
+  const of = (n) => `${n} of ${l.sampled} listing${l.sampled === 1 ? '' : 's'}`;
   return [
-    `responsiveness: ${v.ok ? 'on target' : v.misses.length ? 'OVER TARGET' : 'NOT KNOWN'} (${v.samples} readings, p95)`,
-    `  app answers  ${show(v.appP95Ms, ' ms')}  (target under ${TARGETS.appMs} ms; a hello, not a listing)`,
-    `  app lists    ${v.listP95Ms !== null ? `${v.listP95Ms} ms` : v.lists.sampled ? 'none finished' : 'not sampled'}  (target under ${TARGETS.listMs} ms, the wait a send allows; ${v.lists.sampled ? `of ${v.lists.sampled} listings, ${v.lists.completed} finished, ${v.lists.timedOut} timed out, ${v.lists.unavailable} could not reach the app; ` : ''}one every ${LIST_EVERY_MS / 60000} min)`,
-    `  git          ${show(v.gitP95Ms, ' ms')}  (target under ${TARGETS.gitMs} ms)`,
+    `responsiveness: ${v.misses.length ? 'OVER TARGET' : v.ok ? 'on target' : 'NOT KNOWN'} (${v.samples} readings, p95; listings: ${l.completed} completed, ${l.timedOut} timed out, ${l.unavailable} unavailable)`,
+    `  app answers  ${show(v.appP95Ms, ' ms')}  (target under ${t.appMs} ms; a hello, not a listing)`,
+    `  app lists    ${v.listP95Ms === null ? 'no completed listing' : `${v.listP95Ms} ms`}  (p95 of completed listings; target under ${t.listMs} ms${t.listMs === LIST_WAIT_MS ? ', the wait a send allows' : ''}; one every ${LIST_EVERY_MS / 60000} min)`,
+    `  timed out    ${of(l.timedOut)}  (each one is a miss)`,
+    `  unavailable  ${of(l.unavailable)}  (no usable answer, so not known)`,
+    `  git          ${show(v.gitP95Ms, ' ms')}  (target under ${t.gitMs} ms)`,
     `  load average ${show(v.loadP95, '')}`,
-    `  memory       ${show(v.pressureP95, '')}  (pressure level, 1 normal, 2 warning, 4 critical; target below ${TARGETS.pressure})`,
-    `  swap-ins     ${show(v.swapInsP95PerSec, ' pages/s')}  (target under ${TARGETS.swapInsPerSec})`,
+    `  memory       ${show(v.pressureP95, '')}  (pressure level, 1 normal, 2 warning, 4 critical; target below ${t.pressure})`,
+    `  swap-ins     ${show(v.swapInsP95PerSec, ' pages/s')}  (target under ${t.swapInsPerSec})`,
     `  swap used    ${show(v.swapP95Pct, '%')}  (for the record, not a bar)`,
     ...(v.appMemory !== undefined ? [`  latest ${renderAppMemory(v.appMemory)}`] : []),
     ...v.misses.map((m) => `  miss: ${m}`),
     ...v.unknowns.map((m) => `  not known: ${m}`),
   ].join('\n');
 }
+
+// A whole list the app sent without error: an array of records (empty is fine), not one page of more.
+const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+const usableList = (f, key) => Array.isArray(f[key]) && f[key].every(isRecord)
+  && !f.error && !f.error_code && f.ok !== false && f.success !== false && !f.partial && !f.truncated && !f.has_more && !f.next_cursor;
 
 const runProbe = (cmd, args, opts = {}) => new Promise((resolve, reject) => execFile(cmd, args, { timeout: GIT_TIMEOUT_MS, ...opts }, (e, out) => (e ? reject(e) : resolve(String(out)))));
 
@@ -160,19 +177,27 @@ export function realProbes(d, { platform = process.platform, uid = process.geteu
       try { await run('/usr/bin/git', ['-C', dir, 'rev-parse', 'HEAD']); } catch (e) { if (!e.killed) throw e; }
       return Math.round(Number(process.hrtime.bigint() - t) / 1e6);
     },
-    // How a listing ended, from the frames alone: both lists is completed, however long it took. An open socket with no
-    // lists and no error is timed out. A socket that never opened, or failed before both lists came, is unavailable.
+    // How a listing ended, from the frames alone, never from how long it took. Completed: both lists arrived whole and
+    // usable (empty lists count). Timed out: an open socket, with no error and not both lists, until the wait ran out.
+    // Unavailable: a socket that never opened or failed, an error for this request, or a list that is partial or malformed.
     listing: async () => {
       let opened = false;
+      const ids = [randomUUID(), randomUUID()];
+      const ours = (f) => !f.request_id || ids.includes(f.request_id);
+      const refused = (f) => f.type === 'socket_error' || (f.type === 'error' && ours(f));
       const t = clock();
-      const got = await d.exchange([{ type: 'list_workspaces' }, { type: 'list_general_chat_sessions' }], {
-        keep: (f) => /^(server_hello|workspace_list|general_chat_sessions_list|socket_error)$/.test(String(f.type)),
-        done: (_f, all) => (all.some((f) => f.type === 'workspace_list') && all.some((f) => f.type === 'general_chat_sessions_list')) || all.some((f) => f.type === 'socket_error'),
+      const got = await d.exchange([{ type: 'list_workspaces', request_id: ids[0] }, { type: 'list_general_chat_sessions', request_id: ids[1] }], {
+        keep: (f) => f.type === 'server_hello' || f.type === 'socket_error' || (/^(workspace_list|general_chat_sessions_list|error)$/.test(String(f.type)) && ours(f)),
+        done: (_f, all) => all.some(refused) || (all.some((f) => f.type === 'workspace_list') && all.some((f) => f.type === 'general_chat_sessions_list')),
         waitMs: LIST_WAIT_MS,
         beforeSend: () => { opened = true; return true; },
       });
-      if (got.some((f) => f.type === 'workspace_list') && got.some((f) => f.type === 'general_chat_sessions_list')) return { list: 'completed', ms: Math.round(clock() - t) };
-      if (got.some((f) => f.type === 'socket_error')) return { list: 'unavailable' };
+      const ms = Math.round(clock() - t);
+      if (got.some(refused)) return { list: 'unavailable' };
+      const workspaces = got.find((f) => f.type === 'workspace_list');
+      const chats = got.find((f) => f.type === 'general_chat_sessions_list');
+      if ((workspaces && !usableList(workspaces, 'workspaces')) || (chats && !usableList(chats, 'sessions'))) return { list: 'unavailable' };
+      if (workspaces && chats) return { list: 'completed', ms };
       return { list: opened || got.some((f) => f.type === 'server_hello') ? 'timed_out' : 'unavailable' };
     },
     appMs: async () => {
