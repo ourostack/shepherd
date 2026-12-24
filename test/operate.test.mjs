@@ -821,6 +821,104 @@ test('caller attribution needs both session collections whole on each listing; a
       assert.match(await label({ workspaces: [undefined, shape] }), /unknown/i, `second listing: ${name}`);
     }
     assert.ok(named(await label({ chats: [undefined, () => ({ sessions: [] })] })), 'a whole empty second list');
+
+    // Each entry must be read whole too: an entry the rows leave out, or a list that says it is not all there, may hide
+    // the session holding a lock. Each case is checked on the first listing, on the second alone, and with the older
+    // runtime names, which list once.
+    const twice = (key, fn) => ({ [key]: [fn, fn] });
+    // On the second listing alone, the first is whole but leaves the rival out, as when it was listed late.
+    let hidden;
+    const unknownEverywhere = async (name, key, fn) => {
+      if (hidden) assert.ok(named(await label(twice(key, hidden))), `${name}: whole listings without the rival`);
+      for (const [how, s] of [['both listings', twice(key, fn)], ['second listing', { [key]: [hidden, fn] }]]) {
+        assert.match(await label(s), /unknown/i, `${how}: ${name}`);
+      }
+      legacy = true;
+      try { assert.match(await label(twice(key, fn)), /unknown/i, `older runtime names: ${name}`); }
+      finally { legacy = false; }
+    };
+    const chatFrames = {
+      'partial': (list) => ({ sessions: list, partial: true }),
+      'truncated': (list) => ({ sessions: list, truncated: true }),
+      'has_more': (list) => ({ sessions: list, has_more: true }),
+      'hasMore': (list) => ({ sessions: list, hasMore: true }),
+      'next_cursor': (list) => ({ sessions: list, next_cursor: 'page-2' }),
+      'nextCursor': (list) => ({ sessions: list, nextCursor: 'page-2' }),
+      'error': (list) => ({ sessions: list, error: 'failed' }),
+      'error_code': (list) => ({ sessions: list, error_code: 'E_FAIL' }),
+      'ok false': (list) => ({ sessions: list, ok: false }),
+      'success false': (list) => ({ sessions: list, success: false }),
+    };
+    const BETA = { id: CHAT, title: 'Beta', isRunning: true };
+    const chatEntries = {
+      'the running chat has no id': () => ({ title: 'Beta', isRunning: true }),
+      'the chat id is not a session id': () => ({ ...BETA, id: 'not a/session' }),
+      'the chat id is not a string': () => ({ ...BETA, id: 42 }),
+    };
+    // Beta, a running chat locked by the second runtime: listed whole it makes two candidates.
+    chats.push(BETA);
+    fs.writeFileSync(lock(CHAT, rival), '');
+    assert.match(await label(), /unknown/i, 'Beta listed whole');
+    hidden = (list) => ({ sessions: list.filter((c) => c.id !== CHAT) });
+    for (const [name, broken] of Object.entries(chatEntries)) {
+      await unknownEverywhere(name, 'chats', (list) => ({ sessions: list.map((c) => (c.id === CHAT ? broken(c) : c)) }));
+    }
+    for (const [name, fn] of Object.entries(chatFrames)) {
+      // The list says it is not all there, and Beta is not in it.
+      await unknownEverywhere(`chat list ${name}`, 'chats', (list) => fn(list.filter((c) => c.id !== CHAT)));
+    }
+    const workspaceFrames = Object.fromEntries(Object.entries(chatFrames).map(([name, fn]) => [name, (list) => {
+      const { sessions, ...flags } = fn(list);
+      return { workspaces: sessions, ...flags };
+    }]));
+    chats.length = 0;
+    fs.unlinkSync(lock(CHAT, rival));
+    hidden = undefined;
+    assert.ok(named(await label()), 'without Beta');
+    for (const [name, fn] of Object.entries(workspaceFrames)) await unknownEverywhere(`workspace list ${name}`, 'workspaces', fn);
+    // A listed workspace, w-wait, locked by the second runtime, hidden by an entry the rows cannot read.
+    fs.writeFileSync(lock(WAITING, rival), '');
+    assert.match(await label(), /unknown/i, 'w-wait listed whole');
+    hidden = (list) => ({ workspaces: list.filter((w) => w.id !== 'w-wait') });
+    const wait = (list, fn) => list.map((w) => (w.id === 'w-wait' ? fn(w) : w));
+    const workspaceEntries = {
+      'its session id is not a session id': (w) => ({ ...w, session: { ...w.session, sessionId: 'not a/session' } }),
+      'its session is missing, so maybe not loaded yet': ({ session: _s, ...w }) => w,
+    };
+    for (const [name, fn] of Object.entries(workspaceEntries)) {
+      await unknownEverywhere(name, 'workspaces', (list) => ({ workspaces: wait(list, fn) }));
+    }
+    // A session the listing calls remote still holds a local lock on the caller's ancestor: not ruled out.
+    await unknownEverywhere('a remote session holds a lock on an ancestor', 'workspaces', (list) => ({ workspaces: wait(list, (w) => ({ ...w, hostId: 'far-host' })) }));
+    fs.unlinkSync(lock(WAITING, rival));
+    // Another field still names w-wait, but a session that is not a record cannot say what other ids it has.
+    await unknownEverywhere('its session is not a record', 'workspaces', (list) => ({ workspaces: wait(list, (w) => ({ ...w, activeSessionId: w.session.sessionId, session: 'loading' })) }));
+    // A session id a listed entry carries besides its own is a session folder too.
+    fs.writeFileSync(lock(CHAT, rival), '');
+    await unknownEverywhere('a lock in the folder of a second id of w-wait', 'workspaces', (list) => ({ workspaces: wait(list, (w) => ({ ...w, sessionAliases: [CHAT] })) }));
+    // The rows keep the first of two entries with one id, so the second id, on the second entry, would go unread.
+    await unknownEverywhere('w-wait listed twice, the second time with a second id', 'workspaces', (list) => ({
+      workspaces: [...list, { ...list.find((w) => w.id === 'w-wait'), id: 'w-twice', sessionAliases: [CHAT] }] }));
+
+    // Positive controls: a whole listing names the caller.
+    const aliasOwn = (list) => ({ workspaces: list.map((w) => (w.id === 'w-work' ? { ...w, sessionAliases: [CHAT] } : w)) });
+    fs.unlinkSync(lock(CHAT, rival));
+    fs.writeFileSync(lock(CHAT, runtime), '');
+    assert.ok(named(await label(twice('workspaces', aliasOwn))), 'the caller\'s runtime locks two folders of its own session');
+    fs.unlinkSync(lock(CHAT, runtime));
+    const controls = {
+      'a workspace that has no session yet': (list) => ({ workspaces: [...list, { id: 'w-empty', name: 'Empty', session: null, sessionIds: [] }] }),
+      'a remote session with no lock': (list) => ({ workspaces: wait(list, (w) => ({ ...w, hostId: 'far-host' })) }),
+      'flags that say the list is whole': (list) => ({ workspaces: list, partial: false, truncated: false, has_more: false, next_cursor: null, ok: true, success: true }),
+      'an archived workspace sharing a live id': (list) => ({ workspaces: [...list, { ...list.find((w) => w.id === 'w-wait'), id: 'w-old', archivedAt: '2026-01-01T00:00:00Z' }] }),
+    };
+    for (const [name, fn] of Object.entries(controls)) {
+      assert.ok(named(await label(twice('workspaces', fn))), name);
+      legacy = true;
+      try { assert.ok(named(await label(twice('workspaces', fn))), `older runtime names: ${name}`); }
+      finally { legacy = false; }
+    }
+    assert.ok(named(await label(twice('chats', (list) => ({ sessions: list, has_more: false, next_cursor: '' })))), 'a chat list with no page left');
   });
 });
 

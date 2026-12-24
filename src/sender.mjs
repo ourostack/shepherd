@@ -43,10 +43,12 @@ export async function callingRuntime(d, listed) {
     return null;
   }
   const { ancestorsOfPid, listHostProcesses, readInuseLockPids } = await import('./abrupt-recovery.mjs');
-  // Every lock of every local session, read whole: a session folder that cannot be listed leaves the caller unknown.
-  const lockPids = (row) => readInuseLockPids(d.copilotHome, row.id, { strict: true });
-  const localOf = (all) => all.filter((row) => !row.remote);
-  try { if (!localOf(listed).some((row) => lockPids(row).length)) return null; }
+  // Every lock in the folder of every id a listed session carries, read whole: a folder that cannot be listed leaves the
+  // caller unknown. Sessions marked remote are read too: a lock held by one of the caller's ancestors is local whatever
+  // the listing says, and a remote session holding one leaves the caller unknown below.
+  const foldersOf = (row) => [...new Set([row.id, ...(row.aliases ?? [])])];
+  const lockPids = (id) => readInuseLockPids(d.copilotHome, id, { strict: true });
+  try { if (!listed.some((row) => foldersOf(row).some((id) => lockPids(id).length))) return null; }
   catch (error) {
     d.log?.(`could not list the session locks (${error.code ?? 'unreadable'}); caller unknown`);
     return null;
@@ -69,9 +71,9 @@ export async function callingRuntime(d, listed) {
   // process), a session folder that cannot be listed or a lock that cannot be checked leaves the caller unknown (null).
   const freshLocks = (sessions, { live, parents }) => {
     const held = new Map();
-    for (const row of localOf(sessions)) {
+    for (const row of sessions) for (const id of foldersOf(row)) {
       let pids;
-      try { pids = lockPids(row); }
+      try { pids = lockPids(id); }
       catch (error) {
         d.log?.(`could not list the session locks (${error.code ?? 'unreadable'}); caller unknown`);
         return null;
@@ -79,7 +81,7 @@ export async function callingRuntime(d, listed) {
       for (const pid of pids) {
         if (!parents.has(pid)) continue;
         let lock;
-        try { lock = fs.lstatSync(path.join(path.dirname(d.historyPath(row.id)), `inuse.${pid}.lock`), { throwIfNoEntry: false }); }
+        try { lock = fs.lstatSync(path.join(path.dirname(d.historyPath(id)), `inuse.${pid}.lock`), { throwIfNoEntry: false }); }
         catch (error) {
           d.log?.(`could not check the calling session lock (${error.code})`);
           return null;
@@ -91,7 +93,16 @@ export async function callingRuntime(d, listed) {
           d.log?.('a locked ancestor has no start time; caller unknown');
           return null;
         }
-        if (lock.mtimeMs >= start) held.set(`${row.id}\n${pid}`, { row, pid, start, proc, file: `${lock.dev}:${lock.ino}` });
+        if (lock.mtimeMs < start) continue;
+        if (row.remote) {
+          d.log?.('a session listed as remote holds a lock on the caller\'s ancestor; caller unknown');
+          return null;
+        }
+        // One entry per session and process, naming every lock file it holds for that session.
+        const key = `${row.id}\n${pid}`;
+        const file = `${id}:${lock.dev}:${lock.ino}`;
+        const prior = held.get(key);
+        held.set(key, { row, pid, start, proc, file: prior ? `${prior.file},${file}` : file });
       }
     }
     return held;

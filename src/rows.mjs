@@ -19,10 +19,27 @@ const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const str = (v) => (typeof v === 'string' && v.length > 0 ? v : null);
 const arr = (v) => (Array.isArray(v) ? v.filter(isRecord) : []);
 const strArr = (v) => (Array.isArray(v) ? v.map(str).filter(Boolean) : []);
-// A listing whose two collections came back whole: each an array of records. A payload that is missing, not an array or
-// holds anything but records lists as fewer sessions, which most readers can live with; caller attribution cannot.
+// A listing that left nothing out. Most readers can live with a listing that drops an entry it cannot read; caller
+// attribution cannot, since the entry left out may be the one holding a lock. So a listing is marked whole only when
+// both lists answered in full (no error, no partial or truncated list, no page left) and every entry is a session with
+// a usable id, or a workspace the app says has none: session null and no other id. A workspace whose session is just
+// missing may not be loaded yet, so it does not count as empty.
 const WHOLE = new WeakSet();
-const whole = (v) => Array.isArray(v) && v.every(isRecord);
+const answered = (f) => !f.error && !f.error_code && f.ok !== false && f.success !== false && !f.partial && !f.truncated
+  && !f.has_more && !f.hasMore && !f.next_cursor && !f.nextCursor;
+const noSession = (w) => w.session === null && w.sessionId == null && w.activeSessionId == null && w.projectSessionId == null
+  && [w.sessionIds, w.sessionAliases].every((ids) => ids == null || (Array.isArray(ids) && !ids.length));
+// The rows keep only the first of two live entries with one id, so a second, with ids of its own, is left out too.
+const unique = (metas) => {
+  const ids = metas.filter((m) => m && !m.archived).map((m) => m.id);
+  return new Set(ids).size === ids.length;
+};
+// The one rule for whether the app's two list frames, list_workspaces and list_general_chat_sessions, left nothing out.
+export const listingWhole = (workspaces, chats) => isRecord(workspaces) && isRecord(chats) && answered(workspaces) && answered(chats)
+  && Array.isArray(workspaces.workspaces) && workspaces.workspaces.every((w) => isRecord(w)
+    && (w.session === undefined || w.session === null || isRecord(w.session)) && (workspaceMeta(w) || noSession(w)))
+  && Array.isArray(chats.sessions) && chats.sessions.every((c) => isRecord(c) && chatMeta(c))
+  && unique([...workspaces.workspaces.map(workspaceMeta), ...chats.sessions.map(chatMeta)]);
 export const listedWhole = (listed) => WHOLE.has(listed);
 
 // Every id that names a sidebar row: its Copilot session id first, then any project-session id, workspace id and aliases.
@@ -235,7 +252,7 @@ async function sidebarItems(d) {
         : connected ? 'lost the connection to the GitHub Copilot app before it listed its sessions' : 'could not reach the GitHub Copilot app');
     throw new ShepherdError({ code: 'sidebar-unlisted', problem, fix: APP_DOWN });
   }
-  return { workspaces: arr(workspaces.workspaces), chats: arr(chats.sessions), whole: whole(workspaces.workspaces) && whole(chats.sessions) };
+  return { workspaces: arr(workspaces.workspaces), chats: arr(chats.sessions), whole: listingWhole(workspaces, chats) };
 }
 
 export function workspaceMeta(workspace) {
