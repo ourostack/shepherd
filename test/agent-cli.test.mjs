@@ -542,12 +542,37 @@ test('a --wait answer counts only with a whole reply, and a reply where none bel
       [[], { ok: true, ...ack, error: 'something went wrong' }, 0, 'unknown'],
       [['--wait'], { ok: true, ...ack, reply_state: 'replied', reply, error: 'something went wrong' }, 0, 'unknown'],
       [[], { ok: true, ...ack, error: '' }, 0, 'unknown'],
+      // Kept: each pre-dispatch refusal as send gives it, addressed and with a reason, the requested or the resolved session.
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', error: 'not sent: sidebar-unlisted: the app did not list its sessions' }, 1, 'not_sent'],
+      [['--wait'], { ok: false, status: 'failed', session_id: WAITING, name: 'Lane', delivery_state: 'not_sent', reply_state: 'unavailable', error: 'not sent: could not open the target history (EACCES)' }, 1, 'not_sent'],
+      [[], { ok: false, status: 'failed', session_id: WAITING, name: 'Lane', delivery_state: 'not_sent', busy_at_send: false, requested_session_id: IDLE, resolved_session_id: WAITING, error: 'not sent: model fallback failed' }, 1, 'not_sent'],
+      // Kept: a dispatch the app did not confirm, with the permission it saw afterwards.
+      [[], { ok: false, status: 'failed', session_id: IDLE, name: 'Lane', delivery_state: 'unknown', request_id: 'request', awaiting_permission: true, error: 'no answer in time. After the timeout, Shepherd saw the session waiting for permission.' }, 1, 'unknown', 'kept'],
+      // Unknown: a not_sent without its session or its reason, or with a session that is not an ID.
+      [[], { ok: false, status: 'failed', delivery_state: 'not_sent', error: 'not sent' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', delivery_state: 'not_sent' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', error: '  ' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: '', delivery_state: 'not_sent', error: 'not sent' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: null, delivery_state: 'not_sent', error: 'not sent' }, 1, 'unknown'],
+      // Unknown: an accepted failure that does not say why.
+      [['--wait'], { ok: false, ...ack, reply_state: 'timed_out' }, 1, 'unknown'],
+      [['--wait'], { ok: false, ...ack }, 1, 'unknown'],
+      // Unknown: awaiting_permission on an acknowledgement, a refusal, or not as true.
+      [[], { ok: true, ...ack, awaiting_permission: true }, 0, 'unknown'],
+      [[], { ok: true, ...ack, status: 'queued', awaiting_permission: true }, 0, 'unknown'],
+      [['--wait'], { ok: false, ...ack, reply_state: 'timed_out', awaiting_permission: true, error: 'no reply' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', awaiting_permission: true, error: 'not sent' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'unknown', request_id: 'request', awaiting_permission: false, error: 'no answer' }, 1, 'unknown'],
     ];
-    for (const [n, [flags, stdout, exit, state]] of cases.entries()) {
+    for (const [n, [flags, stdout, exit, state, kept]] of cases.entries()) {
       h.answer(stdout, exit);
       const r = json(await cli(viaSend(appHome, flags), { home, env: h.env }));
       assert.equal(r.delivery_state, state, `${flags} ${JSON.stringify(stdout)}`);
-      if (state === 'unknown') {
+      if (kept) {
+        assert.deepEqual([r.awaiting_permission, r.request_id, r.next], [true, 'request', `${farCommand(FAR)} messages ${IDLE} --json`], 'the far unknown is passed on, with only a far read');
+        assert.doesNotMatch(r.error, /send again|update Shepherd/);
+      } else if (state === 'unknown') {
         assert.match(r.error, /^Shepherd on far\.invalid answered in a shape send does not give .*Do not resend.*Nothing was resent$/);
         assert.doesNotMatch(r.error, /send again|update Shepherd/, 'no advice to send again');
       }

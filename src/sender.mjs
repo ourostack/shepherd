@@ -212,6 +212,11 @@ export async function sendVia(d, args, timeoutMs) {
       || (result.reply_state !== undefined && !(wait && ['replied', 'timed_out', 'unavailable'].includes(result.reply_state)))
       || (wait && result.ok && !replied)
       || (result.ok && result.error !== undefined)
+      // A failure says why, and a not_sent names the session it refused: both always, as send gives them.
+      || (!result.ok && !(typeof result.error === 'string' && result.error.trim() !== ''))
+      || (result.delivery_state === 'not_sent' && !(typeof result.session_id === 'string' && ID.test(result.session_id)))
+      // awaiting_permission comes only after a dispatch the app did not confirm, so only with unknown.
+      || (result.awaiting_permission !== undefined && !(result.awaiting_permission === true && result.delivery_state === 'unknown'))
       || (result.delivery_state === 'not_sent' && (result.status !== 'failed' || DISPATCHED.some((k) => result[k] !== undefined)))
       || (result.session_id !== undefined && (typeof result.session_id !== 'string' || !ID.test(result.session_id)))) {
       return lost(`Shepherd on ${via} answered in a shape send does not give (ok ${typeof result.ok === 'boolean' ? result.ok : 'missing'}, status ${/^[a-z_]{1,20}$/.test(result.status ?? '') ? result.status : 'missing'}, delivery_state ${result.delivery_state}, exit ${exit})`);
