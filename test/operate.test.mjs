@@ -12,7 +12,10 @@ import { approveStalePlans } from '../src/plan-backstop.mjs';
 import { AGENT_LABEL, answer, archiveSession, automation, automationOf, create, deliver, findSession, messages, plan, readMessages, RELAYED_LABEL, runOperation, runWorkflow, send, session, sessions, show, workflows } from '../src/operate.mjs';
 import { toolArgs } from '../src/agent-cli.mjs';
 import { formatForApp } from '../src/format.mjs';
-import { agentLabel } from '../src/sender.mjs';
+import { agentLabel, remoteShepherd } from '../src/sender.mjs';
+
+// How --via prints a command for the far host: ssh, then the far line that finds Shepherd there.
+const far = (host) => `ssh ${host} '${remoteShepherd()}'`;
 import { writePending } from '../src/store.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { CHAT_SESSION, WORKSPACE_SESSION, copilotReplies } from './fake-copilot.mjs';
@@ -689,7 +692,7 @@ test('a dropped SSH result points to the remote session list when the named sess
       const lost = await send(d, { session_id: OLD, via: 'target.invalid', message: 'Brief' });
       assert.deepEqual(app.received.filter((m) => m.type === 'send_message').map((m) => m.session_id), [NEWER]);
       assert.equal(lost.delivery_state, 'unknown');
-      assert.equal(lost.next, 'ssh target.invalid shepherd sessions --json');
+      assert.equal(lost.next, `${far('target.invalid')} sessions --json`);
       assert.match(lost.error, /successor/i);
       assert.ok((await sessions(remote)).sessions.some((row) => row.id === NEWER));
     });
@@ -704,7 +707,7 @@ test('an interrupted SSH handoff never falls back to a local send or repeats rem
     const result = await send(d, args);
     assert.equal(result.ok, false);
     assert.equal(result.delivery_state, 'unknown');
-    assert.match(result.error, /ssh destination\.invalid shepherd messages/);
+    assert.ok(result.error.includes(`${far('destination.invalid')} messages <candidate-id> --json`), result.error);
     await assert.rejects(send(d, { ...args, via: '-oProxyCommand=unsafe' }), { code: 'bad-host' });
     await assert.rejects(send(d, { ...args, forwarded: null }), { code: 'bad-host' });
     assert.equal(calls, 1);
@@ -730,8 +733,8 @@ test('a peer without handoff support receives no ordinary send and an accepted t
     d.ssh = async () => ({ exit: 1, output: JSON.stringify({ ok: false, session_id: IDLE, request_id: 'request', delivery_state: 'accepted', reply_state: 'timed_out', error: `Check shepherd messages ${IDLE}` }) });
     const timedOut = await send(d, args);
     assert.equal(timedOut.delivery_state, 'accepted');
-    assert.equal(timedOut.next, `ssh destination.invalid shepherd messages ${IDLE}`);
-    assert.match(timedOut.error, /ssh destination\.invalid shepherd messages/);
+    assert.equal(timedOut.next, `${far('destination.invalid')} messages ${IDLE}`);
+    assert.equal(timedOut.error, `Check ${far('destination.invalid')} messages ${IDLE}`);
     assert.equal(app.received.some((m) => m.type === 'send_message'), false);
   });
 });
@@ -1594,7 +1597,7 @@ test('a promoted enqueue remains checkable at the source during --wait and on th
       assert.equal(sent.effective_delivery_mode, 'immediate');
       assert.equal(sent.reply_state, 'timed_out');
       assert.equal(sent.receipt_state, 'received');
-      assert.equal(sent.next, `${via ? `ssh ${via} ` : ''}shepherd messages ${IDLE} --request-id ${sent.request_id}`);
+      assert.equal(sent.next, `${via ? far(via) : 'shepherd'} messages ${IDLE} --request-id ${sent.request_id}`);
       assert.equal(intent.evidence, 'recorded_intent');
       assert.equal(intent.prompt_sha256, sent.prompt_sha256);
       fs.appendFileSync(history, entry('tool.execution_complete', { toolCallId: 'source', success: false, result: JSON.stringify(sent) }));

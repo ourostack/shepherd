@@ -5,6 +5,7 @@ import path from 'node:path';
 import { ShepherdError } from './error.mjs';
 import { formatForApp } from './format.mjs';
 import { promptHash, readTail } from './history.mjs';
+import { REMOTE_NODES, REMOTE_SHEPHERD } from './remote-wakes.mjs';
 import { parseLines, rows } from './rows.mjs';
 
 const HOST = /^[a-z0-9][a-z0-9._-]*$/i;
@@ -96,18 +97,57 @@ export function forwardedSession(claim) {
   return { session_id: claim.session_id, name: claim.name, machine: claim.machine, send_id: claim.send_id, unverified: true };
 }
 
+const READY = 'shepherd-via:ready';
+const MISSING = 'shepherd-via:missing';
+const FORWARD = 'send --json --input - --why "Forward a Shepherd send from the calling session"';
+
+// The far line that runs Shepherd on an SSH host, with fixed arguments after it.
+// Non-interactive SSH reads no startup file, so its PATH can miss a normal
+// install. /bin/sh tries, in this fixed order: `shepherd` on that PATH, the
+// `install --cli` shim in ~/.local/bin, then Housesitter's release folder. One
+// whose first line names node (the release, or an older symlink to
+// bin/shepherd.mjs) runs with the first node found by absolute path. It never
+// changes PATH or a startup file, and runs at most one. With `gate`, it says
+// which it found first, so the sender writes stdin only once a Shepherd will
+// read it. The line has no single quote, so `ssh <host> '<line>' <args>` prints
+// it whole.
+export function remoteShepherd({ gate = false } = {}) {
+  const ready = gate ? `echo ${READY}; ` : '';
+  const script = [
+    `for s in "$(command -v shepherd)" "$HOME/.local/bin/shepherd" "$HOME/${REMOTE_SHEPHERD}"; do case "$s" in /*) ;; *) continue;; esac; [ -f "$s" ] || continue; l=; read -r l < "$s"`,
+    `case "$l" in "#"*node*) for n in ${REMOTE_NODES.join(' ')} "$(command -v node)"; do case "$n" in /*) if [ -f "$n" ] && [ -x "$n" ]; then ${ready}exec "$n" "$s" "$@"; fi;; esac; done;; *) if [ -x "$s" ]; then ${ready}exec "$s" "$@"; fi;; esac; done`,
+    `${gate ? `echo ${MISSING}; ` : ''}echo "shepherd: not on the SSH PATH, in ~/.local/bin or in the Housesitter release folder" >&2; exit 127`,
+  ].join('; ');
+  return `/bin/sh -c "${script.replace(/[\\"$`]/g, '\\$&')}" shepherd`;
+}
+
 // SSH runs only a fixed command. Message text and keys never enter a shell or
 // appear in its argument list. There is no retry after a broken connection.
+// The payload goes only after the far side says a Shepherd is starting.
 function ssh(host, input, timeout) {
   return new Promise((resolve, reject) => {
+    let head = '';
+    let gate = null;
+    const open = (line) => {
+      gate = line;
+      child.stdin.end(line === READY ? input : undefined);
+    };
     const child = execFile('ssh', ['-T', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oForwardAgent=no', '--', host,
-      'shepherd send --json --input - --why "Forward a Shepherd send from the calling session"'],
+      `${remoteShepherd({ gate: true })} ${FORWARD}`],
     { timeout, maxBuffer: 64 << 20 }, (error, output) => {
+      if (gate === MISSING && error?.code === 127 && output === `${MISSING}\n`) return resolve({ missing: true });
+      if (gate !== READY) return reject(error ?? new Error('no Shepherd started'));
       if (error && ![1, 2].includes(error.code)) return reject(error);
-      resolve({ exit: error?.code ?? 0, output });
+      resolve({ exit: error?.code ?? 0, output: output.slice(READY.length + 1) });
     });
+    child.stdout.on('data', (chunk) => {
+      if (gate !== null) return;
+      head += chunk;
+      const end = head.indexOf('\n');
+      if (end >= 0) open(head.slice(0, end));
+    });
+    child.stdout.on('end', () => { if (gate === null) open(''); });
     child.stdin.on('error', reject);
-    child.stdin.end(input);
   });
 }
 
@@ -122,9 +162,22 @@ export async function sendVia(d, args, timeoutMs) {
   const handoff = { request, source: sender };
   if (!sender && runtime && request.idempotency_key) handoff.unverified_replay_hint = replayHint(request.idempotency_key, runtime);
   const input = JSON.stringify({ handoff });
-  const read = (id) => `ssh ${via} shepherd messages ${id}`;
+  const far = `ssh ${via} '${remoteShepherd()}'`;
+  const read = (id) => `${far} messages ${id}`;
+  const lost = (error) => {
+    const next = `${far} sessions --json`;
+    return { ok: false, status: 'failed', session_id: args.session_id, via, delivery_state: 'unknown', next,
+      error: `SSH did not confirm the result on ${via} (${error.code ?? 'unreadable response'}); delivery and the actual destination are unknown. ${args.session_id} may have a successor. Run ${next}, then ${far} messages <candidate-id> --json to look for ${sender ? `send ${sender.send_id}` : 'the message'} in each likely session. Do not resend on missing history. Nothing was resent` };
+  };
+  let ran;
+  try { ran = await (d.ssh ?? ssh)(via, input, Math.min(2147483647, timeoutMs + 30000)); }
+  catch (error) { return lost(error); }
+  if (ran.missing) {
+    throw new ShepherdError({ code: 'no-remote-shepherd', problem: `${via} has no Shepherd to run: none on its SSH PATH, in ~/.local/bin or in the Housesitter release folder; nothing was sent`,
+      fix: `install Shepherd on ${via} with node <checkout>/bin/shepherd.mjs install --cli, or housesitter deploy shepherd, then send again` });
+  }
   try {
-    const { exit, output } = await (d.ssh ?? ssh)(via, input, Math.min(2147483647, timeoutMs + 30000));
+    const { exit, output } = ran;
     const result = JSON.parse(output);
     if (exit === 2 && result?.error?.exit === 2 && result.error.code === 'bad-input' && result.error.problem?.startsWith('unknown input key "handoff"')) {
       return { ok: false, status: 'failed', via, session_id: args.session_id, delivery_state: 'not_sent', error: `Not sent: update Shepherd on ${via} to a version with send --via` };
@@ -138,12 +191,10 @@ export async function sendVia(d, args, timeoutMs) {
     if (conflict) return { ...conflict, via };
     const check = args.delivery_mode === 'enqueue' && result.receipt_state && !result.receipt_error && ID.test(result.request_id ?? '');
     const next = read(result.session_id ?? args.session_id) + (check ? ` --request-id ${result.request_id}` : '');
-    if (typeof result.error === 'string') result.error = result.error.replace(/\bshepherd (messages|open|sessions)\b/g, `ssh ${via} shepherd $1`);
+    if (typeof result.error === 'string') result.error = result.error.replace(/\bshepherd (messages|open|sessions)\b/g, (_, verb) => `${far} ${verb}`);
     return { ...result, via, ...(result.next || !result.ok ? { next } : {}) };
   } catch (error) {
-    const next = `ssh ${via} shepherd sessions --json`;
-    return { ok: false, status: 'failed', session_id: args.session_id, via, delivery_state: 'unknown', next,
-      error: `SSH did not confirm the result on ${via} (${error.code ?? 'unreadable response'}); delivery and the actual destination are unknown. ${args.session_id} may have a successor. Run ${next}, then ssh ${via} shepherd messages <candidate-id> --json to look for ${sender ? `send ${sender.send_id}` : 'the message'} in each likely session. Do not resend on missing history. Nothing was resent` };
+    return lost(error);
   }
 }
 

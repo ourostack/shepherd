@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { toolArgs } from '../src/agent-cli.mjs';
+import { cliShim } from '../src/install.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { CHAT_SESSION, WORKSPACE_SESSION, copilotReplies } from './fake-copilot.mjs';
 import { writeHistory } from './fake-sidebar.mjs';
@@ -109,31 +110,194 @@ test('a remote-only call has no local caller, and sender text cannot become an a
   });
 });
 
-test('send --via sends only JSON on stdin to a fixed remote command; a dry run names the host and never runs it', async () => {
+// A far host for --via, offline: the pretend ssh (fake-ssh.mjs) runs the far line under zsh with `farPath` as its PATH, as a
+// non-interactive SSH login does (no startup file adds to it). Stub Shepherds there log their arguments and stdin, then answer
+// with the far home's stub.json. Printed commands run through the same pretend ssh.
+const FAKE_SSH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-ssh.mjs');
+const FAR = 'far.invalid';
+const FORWARD = ['send', '--json', '--input', '-', '--why', 'Forward a Shepherd send from the calling session'];
+const RELEASE = ['Library', 'Application Support', 'housesitter', 'releases', 'shepherd', 'current', 'bin', 'shepherd.mjs'];
+const STUB = `#!/usr/bin/env node
+import fs from 'node:fs';
+const input = fs.readFileSync(0, 'utf8');
+fs.appendFileSync(process.env.HOME + '/stub.log', JSON.stringify({ stub: process.argv[1], args: process.argv.slice(2), input }) + '\\n');
+const { exit = 0, stdout = '' } = JSON.parse(fs.readFileSync(process.env.HOME + '/stub.json', 'utf8'));
+process.stdout.write(stdout, () => process.exit(exit));
+`;
+const quote = (v) => `'${v.replace(/'/g, `'\\''`)}'`;
+function farHost(home, farPath) {
+  const root = path.join(home, 'hosts');
+  const far = path.join(root, 'far');
+  const local = path.join(root, 'local-bin');
+  fs.mkdirSync(far, { recursive: true });
+  fs.mkdirSync(local, { recursive: true });
+  const config = path.join(root, 'ssh.json');
+  const sshLog = path.join(root, 'ssh.log');
+  fs.writeFileSync(config, JSON.stringify({ log: sshLog, hosts: { [FAR]: { home: far, mode: 'up', path: farPath.replaceAll('<far>', far) } } }));
+  fs.writeFileSync(path.join(local, 'ssh'), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(FAKE_SSH)} ${quote(config)} "$@"\n`, { mode: 0o755 });
+  const lines = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+  const h = {
+    far,
+    env: { PATH: local },
+    answer: (stdout, exit = 0) => fs.writeFileSync(path.join(far, 'stub.json'), JSON.stringify({ stdout: typeof stdout === 'string' ? stdout : JSON.stringify(stdout), exit })),
+    // A stub Shepherd at `file`; `shim` puts it behind the `install --cli` shim, which pins node by its absolute path.
+    install: (file, { shim = true } = {}) => {
+      const stub = shim ? path.join(far, 'stubs', `${path.basename(path.dirname(file))}.mjs`) : file;
+      fs.mkdirSync(path.dirname(stub), { recursive: true });
+      fs.writeFileSync(stub, STUB);
+      if (shim) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, cliShim({ node: process.execPath, bin: stub }), { mode: 0o755 });
+      }
+      return stub;
+    },
+    ssh: () => lines(sshLog),
+    runs: () => lines(path.join(far, 'stub.log')),
+    // A printed command, run as a person would paste it, through the same pretend ssh.
+    run: (command) => new Promise((resolve) => {
+      const child = spawn('/bin/sh', ['-c', command], { env: { PATH: local } });
+      child.on('close', (status) => resolve(status));
+      child.stdin.end();
+    }),
+  };
+  h.answer({ ok: true, status: 'accepted', delivery_state: 'accepted', session_id: IDLE, request_id: 'request', next: `shepherd messages ${IDLE}` });
+  return h;
+}
+const viaSend = (appHome, extra = []) => ['send', IDLE, '--via', FAR, '--message', 'A "private" brief\nSecond line', ...extra, '--json', '--copilot-home', appHome];
+
+test('send --via runs a user install under a bare SSH PATH, writes the payload once, and prints a receipt command that runs the same Shepherd', async () => {
   await withApp(async ({ appHome, home, app }) => {
-    const host = 'destination.invalid';
-    const args = ['send', IDLE, '--via', host, '--message', 'A "private" brief\nSecond line', '--json', '--copilot-home', appHome];
-    const env = { PATH: home };
-    const wire = path.join(home, 'wire.json');
-    fs.writeFileSync(path.join(home, 'ssh'), `#!${process.execPath}
-      const fs = require('node:fs');
-      fs.writeFileSync(${JSON.stringify(wire)}, JSON.stringify({ args: process.argv.slice(2), input: JSON.parse(fs.readFileSync(0, 'utf8')) }));
-      console.log(JSON.stringify({ ok: true, status: 'accepted', delivery_state: 'accepted', session_id: '${IDLE}', request_id: 'request', next: 'remote read' }));
-    `, { mode: 0o700 });
-    const plan = await cli([...args, '--dry-run'], { home, env });
+    const h = farHost(home, '/usr/bin:/bin');
+    const stub = h.install(path.join(h.far, '.local', 'bin', 'shepherd'));
+    const plan = await cli([...viaSend(appHome), '--dry-run'], { home, env: h.env });
     assert.equal(plan.status, 0, plan.stderr);
-    assert.match(plan.stdout, /destination\.invalid/);
-    assert.equal(fs.existsSync(wire), false);
-    const sent = await cli(args, { home, env });
+    assert.match(plan.stdout, /far\.invalid/);
+    assert.deepEqual(h.ssh(), [], 'a dry run never runs ssh');
+
+    const sent = await cli(viaSend(appHome), { home, env: h.env });
     assert.equal(sent.status, 0, sent.stderr);
-    const { args: argv, input } = JSON.parse(fs.readFileSync(wire));
-    assert.equal(argv.at(-2), host);
-    assert.match(argv.at(-1), /^shepherd send .*--input -/);
-    assert.doesNotMatch(argv.join(' '), /private|Second line/);
-    assert.equal(input.handoff.request.message, args[5]);
+    assert.equal(json(sent).delivery_state, 'accepted');
+    const [call, ...again] = h.ssh();
+    assert.deepEqual(again, [], 'one ssh call');
+    assert.deepEqual(call.flags, ['-T']);
+    assert.deepEqual(call.options, ['BatchMode=yes', 'StrictHostKeyChecking=yes', 'ForwardAgent=no']);
+    assert.doesNotMatch(call.command, /private|Second line|PATH=|export|profile|zshrc/);
+    const input = JSON.parse(call.input);
+    assert.equal(input.handoff.request.message, 'A "private" brief\nSecond line');
     assert.equal(input.handoff.source, null);
-    assert.equal(json(sent).next, `ssh ${host} shepherd messages ${IDLE}`);
+    assert.deepEqual(h.runs(), [{ stub, args: FORWARD, input: call.input }], 'the far Shepherd ran once and read the payload whole');
     assert.equal(app.received.some((m) => m.type === 'send_message'), false);
+
+    const { next } = json(sent);
+    assert.ok(next.startsWith(`ssh ${FAR} '`) && next.endsWith(`' messages ${IDLE}`), next);
+    assert.equal(await h.run(next), 0);
+    assert.deepEqual(h.runs().at(-1).args, ['messages', IDLE], 'the printed check finds the same Shepherd under the bare PATH');
+    assert.equal(h.ssh().length, 2);
+  });
+});
+
+test('send --via prefers Shepherd on the SSH PATH, and its enqueue receipt command runs that one', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const h = farHost(home, '<far>/bin:/usr/bin:/bin');
+    const onPath = h.install(path.join(h.far, 'bin', 'shepherd'));
+    h.install(path.join(h.far, '.local', 'bin', 'shepherd'));
+    h.answer({ ok: true, status: 'queued', delivery_state: 'accepted', session_id: IDLE, request_id: 'request', receipt_state: 'queued', next: 'read it later' });
+    const sent = await cli(viaSend(appHome, ['--delivery', 'enqueue']), { home, env: h.env });
+    assert.equal(sent.status, 0, sent.stderr);
+    assert.deepEqual(h.runs().map((r) => [r.stub, r.args]), [[onPath, FORWARD]]);
+    const { next } = json(sent);
+    assert.ok(next.startsWith(`ssh ${FAR} '`) && next.endsWith(`' messages ${IDLE} --request-id request`), next);
+    assert.equal(await h.run(next), 0);
+    assert.deepEqual(h.runs().map((r) => [r.stub, r.args]), [[onPath, FORWARD], [onPath, ['messages', IDLE, '--request-id', 'request']]]);
+  });
+});
+
+test('send --via runs Housesitter\'s release folder with node by its absolute path when nothing else is installed', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const h = farHost(home, '/usr/bin:/bin:<far>/node-bin');
+    fs.mkdirSync(path.join(h.far, 'node-bin'));
+    fs.symlinkSync(process.execPath, path.join(h.far, 'node-bin', 'node'));
+    const release = h.install(path.join(h.far, ...RELEASE), { shim: false });
+    const sent = await cli(viaSend(appHome), { home, env: h.env });
+    assert.equal(sent.status, 0, sent.stderr);
+    assert.equal(json(sent).delivery_state, 'accepted');
+    assert.deepEqual(h.runs().map((r) => [r.stub, r.args]), [[release, FORWARD]]);
+  });
+});
+
+test('send --via runs an older ~/.local/bin symlink to a Node script with node by its absolute path, not its shebang', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const h = farHost(home, '/usr/bin:/bin:<far>/node-bin');
+    fs.mkdirSync(path.join(h.far, 'node-bin'));
+    fs.symlinkSync(process.execPath, path.join(h.far, 'node-bin', 'node'));
+    const script = path.join(h.far, 'checkout', 'bin', 'shepherd.mjs');
+    h.install(script, { shim: false });
+    fs.writeFileSync(script, fs.readFileSync(script, 'utf8').replace('#!/usr/bin/env node', '#!/no/such/node'), { mode: 0o755 });
+    fs.mkdirSync(path.join(h.far, '.local', 'bin'), { recursive: true });
+    fs.symlinkSync(script, path.join(h.far, '.local', 'bin', 'shepherd'));
+    const sent = await cli(viaSend(appHome), { home, env: h.env });
+    assert.equal(sent.status, 0, sent.stderr);
+    assert.equal(json(sent).delivery_state, 'accepted');
+    assert.deepEqual(h.runs().map((r) => r.args), [FORWARD]);
+    assert.equal(await h.run(json(sent).next), 0);
+    assert.deepEqual(h.runs().map((r) => r.args), [FORWARD, ['messages', IDLE]]);
+  });
+});
+
+test('send --via refuses before the payload leaves when the host has no Shepherd to run', async () => {
+  await withApp(async ({ appHome, home, app }) => {
+    const h = farHost(home, '/usr/bin:/bin');
+    const sent = await cli(viaSend(appHome), { home, env: h.env });
+    assert.equal(sent.status, 1, sent.stderr);
+    assert.equal(json(sent).code, 'no-remote-shepherd');
+    assert.match(sent.stderr, /^shepherd: no-remote-shepherd: .*far\.invalid.*nothing was sent\. Fix: .*install --cli.*housesitter deploy shepherd/m);
+    const calls = h.ssh();
+    assert.equal(calls.length, 1, 'one ssh call, never repeated');
+    assert.equal(calls[0].input, '', 'not one byte of the payload was written');
+    assert.deepEqual(h.runs(), []);
+    assert.equal(app.received.some((m) => m.type === 'send_message'), false);
+  });
+});
+
+test('send --via reports unknown, never not sent, when the far Shepherd fails after it starts, and never sends again', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const h = farHost(home, '/usr/bin:/bin');
+    h.install(path.join(h.far, '.local', 'bin', 'shepherd'));
+    for (const [n, [stdout, exit]] of [['not json', 1], ['', 127], ['{"ok":true', 0]].entries()) {
+      h.answer(stdout, exit);
+      const sent = await cli(viaSend(appHome), { home, env: h.env });
+      assert.equal(sent.status, 1, sent.stderr);
+      const r = json(sent);
+      assert.equal(r.delivery_state, 'unknown', `exit ${exit} after launch is not a refusal`);
+      assert.equal(r.code, undefined);
+      assert.equal(h.ssh().length, n + 1, 'no second ssh call');
+      assert.deepEqual(h.runs().map((x) => x.args), Array(n + 1).fill(FORWARD), 'the far Shepherd ran once per send');
+      assert.ok(h.runs().at(-1).input.includes('"handoff"'));
+      assert.match(r.error, /Do not resend.*Nothing was resent/);
+      assert.ok(r.next.startsWith(`ssh ${FAR} '`) && r.next.endsWith(`' sessions --json`), r.next);
+      const candidate = /then (ssh .*) messages <candidate-id> --json/.exec(r.error)?.[1];
+      assert.equal(`${candidate} sessions --json`, r.next, 'the recovery text names the same far command');
+    }
+    assert.equal(await h.run(json(await cli(viaSend(appHome), { home, env: h.env })).next), 0);
+    assert.deepEqual(h.runs().at(-1).args, ['sessions', '--json'], 'the printed recovery command runs under the bare PATH');
+  });
+});
+
+test('send --via rewrites the far side\'s own follow-up commands to run that same Shepherd', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const h = farHost(home, '/usr/bin:/bin');
+    h.install(path.join(h.far, '.local', 'bin', 'shepherd'));
+    h.answer({ ok: false, status: 'accepted', session_id: IDLE, request_id: 'request', delivery_state: 'accepted', reply_state: 'timed_out', error: `No reply yet. Check shepherd messages ${IDLE} later; nothing was resent` }, 1);
+    const sent = await cli(viaSend(appHome, ['--wait']), { home, env: h.env });
+    assert.equal(sent.status, 1, sent.stderr);
+    const r = json(sent);
+    assert.equal(r.delivery_state, 'accepted');
+    const check = /Check (ssh .*) later;/.exec(r.error)?.[1];
+    assert.ok(check?.startsWith(`ssh ${FAR} '`) && check.endsWith(`' messages ${IDLE}`), r.error);
+    h.answer('');
+    assert.equal(await h.run(check), 0);
+    assert.deepEqual(h.runs().at(-1).args, ['messages', IDLE]);
+    assert.equal(h.ssh().length, 2);
   });
 });
 
