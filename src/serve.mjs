@@ -21,43 +21,58 @@ export function servePath(copilotHome) {
   return path.join(os.tmpdir(), `shepherd-${process.getuid?.() ?? 'u'}-${key}.sock`);
 }
 
-// An `exchange` over one connection that stays open: same contract as socket.exchange, but a second call reuses the socket,
-// so the app sees one connection however many reads are asked. Calls queue; a dropped socket is opened again on the next call.
+// Queued reads reuse one socket. A dropped connection or an incomplete untagged exchange needs a fresh one on the next call.
 export function heldExchange(copilotHome) {
-  let ws = null;
+  let current = null;
   let opening = null;
-  let listener = null;
   let queue = Promise.resolve();
+  const close = (connection) => {
+    if (current === connection) current = null;
+    try { connection?.socket.close(); } catch { /* closed */ }
+  };
   const open = () => {
-    if (ws) return Promise.resolve(ws);
+    if (current) return Promise.resolve(current);
     opening ??= new Promise((resolve) => {
       let url;
       try { url = socketUrl(copilotHome); } catch { resolve(null); return; }
       let socket;
       try { socket = new WebSocket(url); } catch { resolve(null); return; }
+      const connection = { socket, listener: null };
       const timer = setTimeout(() => { try { socket.close(); } catch { /* closed */ } resolve(null); }, CONNECT_MS);
-      const drop = () => { if (ws === socket) ws = null; listener?.({ type: 'socket_error', message: 'the app closed the held socket' }); };
-      socket.addEventListener('open', () => { clearTimeout(timer); ws = socket; resolve(socket); });
-      socket.addEventListener('message', (e) => { try { listener?.(JSON.parse(String(e.data))); } catch { /* not JSON */ } });
+      const drop = () => {
+        if (current === connection) current = null;
+        connection.listener?.({ type: 'socket_error', message: 'the app closed the held socket' });
+      };
+      socket.addEventListener('open', () => { clearTimeout(timer); current = connection; resolve(connection); });
+      socket.addEventListener('message', (e) => { try { connection.listener?.(JSON.parse(String(e.data))); } catch { /* not JSON */ } });
       socket.addEventListener('error', () => { clearTimeout(timer); drop(); resolve(null); });
       socket.addEventListener('close', () => { clearTimeout(timer); drop(); resolve(null); });
     }).finally(() => { opening = null; });
     return opening;
   };
-  const once = async (messages, { done = () => false, waitMs = 10000, keep = () => true } = {}) => {
-    const socket = await open();
-    if (!socket) return [{ type: 'socket_error', message: `the app is not serving. Fix: ${APP_DOWN}.` }];
+  const once = async (messages, { done = () => false, waitMs = 10000, keep = () => true, beforeSend } = {}) => {
+    const connection = await open();
+    if (!connection) return [{ type: 'socket_error', message: `the app is not serving. Fix: ${APP_DOWN}.` }];
+    if (beforeSend && !beforeSend()) return [];
     return new Promise((resolve) => {
       const got = [];
       let over = false;
-      const finish = () => { if (over) return; over = true; clearTimeout(timer); listener = null; resolve(got); };
+      const finish = (last) => {
+        if (over) return;
+        over = true;
+        clearTimeout(timer);
+        connection.listener = null;
+        // A late untagged reply would otherwise look like the next caller's answer.
+        if ((!last || last.type === 'error' || last.type === 'socket_error') && messages.some((m) => !m.request_id)) close(connection);
+        resolve(got);
+      };
       const timer = setTimeout(finish, waitMs);
-      listener = (j) => {
+      connection.listener = (j) => {
         if (j.type !== 'socket_error' && !keep(j)) return;
         got.push(j);
-        if (j.type === 'socket_error' || done(j, got)) finish();
+        if (j.type === 'socket_error' || done(j, got)) finish(j);
       };
-      try { for (const m of messages) socket.send(JSON.stringify(m)); } catch { listener({ type: 'socket_error' }); }
+      try { for (const m of messages) connection.socket.send(JSON.stringify(m)); } catch { connection.listener({ type: 'socket_error' }); }
     });
   };
   const exchange = (messages, opts) => {
@@ -65,7 +80,7 @@ export function heldExchange(copilotHome) {
     queue = run.catch(() => {});
     return run;
   };
-  exchange.close = () => { try { ws?.close(); } catch { /* closed */ } ws = null; };
+  exchange.close = () => close(current);
   return exchange;
 }
 

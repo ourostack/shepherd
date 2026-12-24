@@ -70,12 +70,13 @@ test('archive: a row with no workspace archives the session; a refusal says why,
   });
 });
 
-test('exchange with no port file: the app is not serving, and the fix is to leave it down', async () => {
+test('exchange with no port file reports the missing socket without guessing why', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-none-'));
   try {
     const [m] = await exchange(home, [{ type: 'x' }]);
     assert.equal(m.type, 'socket_error');
-    assert.match(m.message, /the app is not serving\. Fix: leave the GitHub Copilot app down: .*housesitter#1352/);
+    assert.match(m.message, /the app is not serving\. Fix: .*shepherd sessions/);
+    assert.doesNotMatch(m.message, /held down|hold is lifted|restart|relaunch/i);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -89,7 +90,7 @@ test('exchange reports a closed connection instead of waiting silently for a sen
       keep: (f) => f.type === 'socket_error', waitMs: 1000,
     });
     assert.equal(got.at(-1)?.type, 'socket_error');
-    assert.match(got.at(-1).message, /closed.*before.*confirm/);
+    assert.match(got.at(-1).message, /closed.*before.*confirm.*delivery may have started/);
   });
 });
 

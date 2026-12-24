@@ -788,7 +788,42 @@ test('a send whose sidebar lookup fails was not sent', async () => {
     d.exchange = async (frames) => { assert.ok(frames.every((f) => f.type.startsWith('list_'))); return [{ type: 'socket_error', message: 'app unavailable' }]; };
     const r = await send(d, { session_id: IDLE, message: 'hello' });
     assert.deepEqual([r.ok, r.delivery_state], [false, 'not_sent']);
-    assert.match(r.error, /sidebar-unlisted/);
+    assert.match(r.error, /sidebar-unlisted: app unavailable/);
+    assert.doesNotMatch(r.error, /running|held down|hold is lifted/i);
+  });
+});
+
+test('a running app that greets Shepherd but takes too long to list sessions leaves a send safe to retry', async () => {
+  let slow = true;
+  await withCopilot({ workspaces: sidebar(), reply: () => slow ? [] : null }, async ({ app, d }) => {
+    const exchange = d.exchange;
+    d.exchange = (frames, opts) => exchange(frames, { ...opts, waitMs: 1000 });
+    const args = { session_id: IDLE, message: 'hello' };
+    const result = await send(d, args);
+    assert.equal(result.delivery_state, 'not_sent');
+    assert.match(result.error, /sidebar-unlisted: .*running.*in time/i);
+    assert.match(result.error, /safe to (retry|try again)/i);
+    assert.doesNotMatch(result.error, /held|hold|relaunch|restart/i);
+    assert.deepEqual(app.received.map((m) => m.type), ['list_workspaces', 'list_general_chat_sessions']);
+
+    const remote = await send({ ...d, ssh: async () => ({ exit: 1, output: JSON.stringify(result) }) }, { ...args, as_user: true, via: 'far.invalid' });
+    assert.equal(remote.delivery_state, 'not_sent');
+    assert.match(remote.error, /safe to (retry|try again)/i);
+
+    slow = false;
+    assert.equal((await send(d, args)).delivery_state, 'accepted');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('a socket closed during lookup gives no conflicting suggestion that delivery may have started', async () => {
+  let disconnect;
+  await withCopilot({ reply: () => { queueMicrotask(disconnect); return []; } }, async ({ app, d }) => {
+    disconnect = () => { void app.close(); };
+    const result = await send(d, { session_id: IDLE, message: 'hello' });
+    assert.equal(result.delivery_state, 'not_sent');
+    assert.match(result.error, /closed the socket/);
+    assert.doesNotMatch(result.error, /delivery may have started|running|held down/i);
   });
 });
 

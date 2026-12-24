@@ -2,7 +2,7 @@
 // app's socket (list_workspaces, list_general_chat_sessions), which is where the coordinator, pull request and automation
 // fields are. The history's tail says whether the session is working, waiting on a person, stuck, or idle.
 import fs from 'node:fs';
-import { APP_DOWN, ShepherdError } from './error.mjs';
+import { APP_DOWN, ShepherdError, SidebarTimeout } from './error.mjs';
 import { readTail } from './history.mjs';
 
 export const HUNG_MS = 30 * 60000;
@@ -210,15 +210,25 @@ function factsOf(d, id) {
 }
 
 async function sidebarItems(d) {
+  let opened = false;
+  // Neither list request carries an ID, so an error with a request ID belongs to another operation.
+  const refused = (f) => f.type === 'socket_error' || (f.type === 'error' && !f.request_id);
   const got = await d.exchange([{ type: 'list_workspaces' }, { type: 'list_general_chat_sessions' }], {
-    keep: (f) => /^(workspace_list|general_chat_sessions_list|socket_error)$/.test(String(f.type)),
-    done: (_f, all) => (all.some((f) => f.type === 'workspace_list') && all.some((f) => f.type === 'general_chat_sessions_list')) || all.some((f) => f.type === 'socket_error'),
+    beforeSend: () => { opened = true; return true; },
+    keep: (f) => refused(f) || /^(server_hello|workspace_list|general_chat_sessions_list)$/.test(String(f.type)),
+    done: (f, all) => refused(f) || (all.some((f) => f.type === 'workspace_list') && all.some((f) => f.type === 'general_chat_sessions_list')),
     waitMs: REQUEST_WAIT_MS,
   });
   const workspaces = got.find((f) => f.type === 'workspace_list');
   const chats = got.find((f) => f.type === 'general_chat_sessions_list');
   if (!workspaces || !chats) {
-    throw new ShepherdError({ code: 'sidebar-unlisted', problem: str(got.find((f) => f.type === 'socket_error')?.message) ?? 'the GitHub Copilot app did not list its sessions in time', fix: APP_DOWN });
+    const failure = got.find(refused);
+    const connected = opened || workspaces || chats || got.some((f) => f.type === 'server_hello');
+    if (connected && !failure) throw new SidebarTimeout();
+    const problem = str(failure?.message) ?? str(failure?.error?.message) ?? str(failure?.error) ?? str(failure?.reason) ?? str(failure?.detail)
+      ?? (failure?.type === 'error' ? 'the GitHub Copilot app refused to list its sessions'
+        : connected ? 'lost the connection to the GitHub Copilot app before it listed its sessions' : 'could not reach the GitHub Copilot app');
+    throw new ShepherdError({ code: 'sidebar-unlisted', problem, fix: APP_DOWN });
   }
   return { workspaces: arr(workspaces.workspaces), chats: arr(chats.sessions) };
 }
