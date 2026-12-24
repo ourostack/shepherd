@@ -47,7 +47,7 @@ flowchart LR
 
 ## Installing the `shepherd` CLI on an agent host
 
-- **Managed Macs:** run `housesitter deploy shepherd`. Housesitter installs the newest version tag and manages launch agents. After tests and syntax checks pass on a push to `main`, [CI](.github/workflows/ci.yml) tags that commit with `v` followed by the `package.json` version (for example, `v1.2.3`). It never moves an existing tag. If a version is missing, check the `version` and `tag` jobs on that push.
+- **Managed Macs:** run `housesitter deploy shepherd`. Housesitter installs the newest version tag and manages launch agents. For changes to `bin/`, `src/` or `lib/`, bump the version in `package.json` to an unused version. The required [CI](.github/workflows/ci.yml) job `test` checks for tag reuse on pull requests and again on `main`. A lockfile-only change needs no bump. After tests and syntax checks pass on `main`, the `tag` job creates the missing tag (for example, `v1.2.3`) at the tested commit. It never moves an existing tag.
 - **Any other agent host (macOS or Linux, Node 22.18+):** Shepherd's CLI imports vendored TypeScript (`lib/ouro-ui`), which Node runs only from a checkout or unpacked release folder and refuses from under `node_modules` (so `npx` and `npm install -g` fail). Install from a checkout or release folder instead; neither Housesitter nor the GitHub Copilot app is needed to run `shepherd place`.
 
 On a fresh agent host, clone and install the CLI shim onto `~/.local/bin` in one step:
