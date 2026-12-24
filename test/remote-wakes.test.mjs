@@ -5,12 +5,13 @@
 import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { REMOTE_NODES, REMOTE_SHEPHERD, deliveriesDir, findWake, judgeRemote, markedText, markerLine, payloadDigest, readRecords, remoteCommand, remoteConfig, remoteWakeLines, saveRecord, wakeId } from '../src/remote-wakes.mjs';
-import { parseWakeOutput, runDueWakes, runWakeRunner } from '../src/wakes.mjs';
+import { REMOTE_NODES, REMOTE_SHEPHERD, deliveriesDir, findWake, judgeRemote, markedText, markerLine, payloadDigest, readRecords, remoteCommand, remoteConfig, remoteWakeLines, saveRecord, wakeId, wireOccurrence } from '../src/remote-wakes.mjs';
+import { parseWakeOutput, runDueWakes, runWakeRunner, runWakeRunners, wakeSender } from '../src/wakes.mjs';
 import { historyFile, stateDir } from '../src/sessions.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { copilotReplies } from './fake-copilot.mjs';
@@ -37,7 +38,7 @@ const settle = async (until, ms = 20_000) => {
 // Two Macs in one temporary folder: this Mac's state, and the far Mac's home with its app (one live session, FAR).
 async function withMacs(fn, { reply = null, hosts = null } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-remote-'));
-  const state = path.join(root, 'here-state');
+  const state = stateDir(root);
   const farHome = path.join(root, 'far');
   const appHome = path.join(farHome, '.copilot');
   const base = copilotReplies({ workspaces: [lane('w-far', FAR)] });
@@ -89,11 +90,511 @@ const wake = (occurrence, message = 'Run the nightly sweep.', extra = {}) => ({
 });
 const idOf = (occurrence, message) => wakeId(occurrence, FAR, payloadDigest(message));
 
+// Pause either side of an await while a second runner uses the same files.
+function runnerWorld() {
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'offers-'));
+  const calls = [];
+  const reports = [];
+  const decisions = [];
+  const w = {
+    state, calls, reports, decisions,
+    answer: () => 'present',
+    receipt: () => ({ ok: true, changed: true }),
+    records: () => readRecords(state),
+    go: (wakes, runner = RUNNER) => runWakeRunner(runner, {
+      now: Date.now(),
+      listSessions: w.listSessions,
+      onDecisions: (items) => decisions.push(...items),
+      run: async (argv) => {
+        if (argv[1] === 'poll') return { ok: true, stdout: JSON.stringify({ wakes }) };
+        reports.push(argv);
+        return { ok: true, stdout: JSON.stringify(await w.receipt()), ...w.exit };
+      },
+      send: w.send ?? (async () => assert.fail('unexpected local send')),
+      remote: {
+        state, config: { sessions: new Map([[FAR, { host: 'far' }]]) }, configError: w.configError,
+        call: async (_ssh, record, _hosts, { check }) => {
+          calls.push({ check, record });
+          const result = await w.answer(record, check);
+          return { code: 0, stdout: JSON.stringify({
+            contract: 1, state: result, session_id: record.session, occurrence: wireOccurrence(record),
+            wake_id: record.wakeId, payload_digest: record.digest, ...(result === 'refused' ? { error: 'not live' } : {}),
+          }) };
+        },
+      },
+    }),
+  };
+  return w;
+}
+
+const version = (generation, id = `token-${generation}`) => wake('slot', 'Same text.', { generation, id, done: ['ack', id] });
+
+test('concurrent identical polls before listing finishes make exactly one dispatch claim', async () => {
+  const w = runnerWorld();
+  const listing = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  w.listSessions = () => { listing.resolve(); return release.promise; };
+  w.answer = (_record, check) => check ? 'absent' : 'present';
+  const first = w.go([version(1)]);
+  await listing.promise;
+  delete w.listSessions;
+  await w.go([version(1)]);
+  release.resolve([]);
+  await first;
+  assert.deepEqual(w.calls.map((c) => c.check), [false]);
+  assert.deepEqual(w.reports, [version(1).done]);
+  assert.equal(w.records()[0].phase, 'acked');
+});
+
+test('an identical poll during SSH checks only and does not cancel a confirmed refusal', async () => {
+  const w = runnerWorld();
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  w.answer = (_record, check) => {
+    if (check) return 'absent';
+    started.resolve();
+    return release.promise;
+  };
+  const first = w.go([version(1)]);
+  await started.promise;
+  await w.go([version(1)]);
+  release.resolve('refused');
+  await first;
+  assert.deepEqual(w.calls.map((c) => c.check), [false, true]);
+  assert.deepEqual(w.reports, [[...version(1).done, '--error', 'far refused it, nothing was sent: not live']]);
+  assert.deepEqual(w.records(), []);
+});
+
+test('competing unversioned offers stay distinct from the first poll through reconciliation', async () => {
+  for (const change of [{ done: ['other'] }, { events: ['A', 'B'], done: ['other'] }]) {
+    for (const initial of [true, false]) {
+      const w = runnerWorld();
+      const a = wake('competing', 'Same text.', { events: ['A'] });
+      const b = { ...a, ...change };
+      w.answer = () => 'uncertain';
+      if (!initial) await w.go([a]);
+      await w.go([a, b, b]);
+      w.answer = () => 'present';
+      await w.go([a]);
+      assert.deepEqual(w.reports, [], `competing ${initial ? 'initial' : 'later'} callback cannot be forgotten`);
+      assert.deepEqual(w.records().map((record) => record.done), [a.done, b.done]);
+      assert.ok(w.calls.filter((c) => !c.check).length <= 1);
+      assert.ok(w.decisions.some((entry) => entry.decision === 'held'));
+    }
+  }
+});
+
+test('a nonzero exit with an explicit negative receipt permanently rejects that callback', async () => {
+  for (const result of [{ ok: false }, { ok: true, changed: false }]) {
+    const w = runnerWorld();
+    w.exit = { ok: false, error: 'producer refused this receipt' };
+    w.receipt = () => result;
+    const first = await w.go([version(1)]);
+    assert.equal(first.lastDelivered, 0);
+    delete w.exit;
+    w.receipt = () => ({ ok: true, changed: true });
+    await w.go([version(1)]);
+    assert.deepEqual(w.reports, [version(1).done]);
+    assert.equal(w.records()[0].phase, 'landed');
+    assert.ok(w.decisions.every((entry) => entry.decision === 'held'));
+  }
+});
+
+test('a rejected legacy refusal receipt cannot replay its callback on a later poll', async () => {
+  const w = runnerWorld();
+  const a = wake('rejected');
+  w.answer = () => 'refused';
+  w.exit = { ok: false, error: 'producer refused this receipt' };
+  w.receipt = () => ({ changed: false });
+  await w.go([a]);
+  delete w.exit;
+  w.receipt = () => ({ ok: true, changed: true });
+  await w.go([a]);
+  assert.equal(w.reports.length, 1);
+  assert.deepEqual(w.records(), [], 'the refused attempt is released');
+  const b = { ...a, id: 'replacement', done: ['ack', 'replacement'] };
+  w.answer = () => 'present';
+  await w.go([b]);
+  assert.deepEqual(w.reports.at(-1), b.done);
+});
+
+test('an unclaimed reservation can yield to identical copies of a replacement, but only a fresh poll may dispatch it', async () => {
+  const w = runnerWorld();
+  const listing = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  w.listSessions = () => { listing.resolve(); return release.promise; };
+  const first = w.go([version(1)]);
+  await listing.promise;
+  delete w.listSessions;
+  await w.go([version(2), version(2)]);
+  release.resolve([]);
+  await first;
+  assert.deepEqual(w.calls, []);
+  await w.go([version(2), version(2)]);
+  assert.deepEqual(w.reports, [version(2).done]);
+  assert.equal(w.calls.length, 1);
+  assert.equal(w.calls[0].check, false);
+});
+
+test('an unclaimed reservation never yields to competing copies of a replacement', async () => {
+  const w = runnerWorld();
+  const listing = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  w.listSessions = () => { listing.resolve(); return release.promise; };
+  const first = w.go([version(1)]);
+  await listing.promise;
+  delete w.listSessions;
+  const next = version(2);
+  await w.go([next, { ...next, done: ['different', next.id] }]);
+  release.resolve([]);
+  await first;
+  await w.go([next, next]);
+  assert.deepEqual(w.calls, []);
+  assert.deepEqual(w.reports, []);
+});
+
+test('typed unknown delivery from the production sender cannot release a local replacement on connection closed', async () => {
+  for (const type of ['session_message_delivery_unknown', 'socket_error']) {
+    const w = runnerWorld();
+    w.answer = () => 'refused';
+    await w.go([version(1)]);
+    const local = { ...version(2), session: LOCAL };
+    const replies = copilotReplies({ workspaces: [lane('w-local', LOCAL)] });
+    const sends = [];
+    w.send = wakeSender({
+      state: w.state, now: Date.now, history: () => ({ lines: [] }),
+      exchange: async (messages) => messages.flatMap((m) => {
+        if (m.type !== 'send_message') return replies(m) ?? [];
+        sends.push(m.session_id);
+        return [{ type, session_id: m.session_id, request_id: m.request_id, message: 'connection closed' }];
+      }),
+    });
+    const held = await w.go([local]);
+    assert.equal(held.lastDelivered, 0);
+    assert.match(held.lastError, /held.*connection closed/);
+    await w.go([local]);
+    await w.go([version(3)]);
+    assert.deepEqual(sends, [LOCAL]);
+    assert.equal(w.calls.length, 1, 'no further remote send');
+    assert.equal(w.reports.length, 1, 'only the initial confirmed remote refusal was reported');
+    assert.equal(w.records().find((r) => r.session === LOCAL).phase, 'pending');
+  }
+});
+
+test('a local replacement waits for confirmed remote refusal and a fresh poll, then goes only once', async () => {
+  for (const verdict of ['refused', 'uncertain', 'absent', 'present']) {
+    const w = runnerWorld();
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const local = { ...version(2), session: LOCAL };
+    const sends = [];
+    w.send = async (session, message) => { sends.push([session, message]); return { ok: true }; };
+    w.answer = (_record, check) => {
+      if (check) return 'absent';
+      started.resolve();
+      return release.promise;
+    };
+    const first = w.go([version(1)]);
+    await started.promise;
+    await w.go([local]);
+    release.resolve(verdict);
+    await first;
+    await w.go([version(1)]);
+    assert.deepEqual(sends, []);
+    assert.deepEqual(w.reports, []);
+    const fresh = await w.go([local, local]);
+    await w.go([local]);
+    await w.go([version(1)]);
+    const allowed = verdict === 'refused';
+    assert.equal(fresh.lastDelivered, allowed ? 1 : 0);
+    assert.deepEqual(sends, allowed ? [[LOCAL, local.message]] : []);
+    assert.deepEqual(w.reports, allowed ? [local.done] : []);
+    assert.ok(w.calls.every((c) => c.record.host === 'far'));
+  }
+});
+
+test('a local replacement cannot be inferred from a bad mapping or retried after an uncertain local send', async () => {
+  const w = runnerWorld();
+  w.answer = () => 'refused';
+  await w.go([version(1)]);
+  const local = { ...version(2), session: LOCAL };
+  let sends = 0;
+  w.send = async () => { sends += 1; return { ok: false, reply: 'no reply', error: 'unknown' }; };
+  w.configError = 'invalid mapping';
+  await w.go([local]);
+  assert.equal(sends, 0);
+  delete w.configError;
+  await w.go([local]);
+  await w.go([local]);
+  await w.go([version(3)]);
+  assert.equal(sends, 1);
+  assert.equal(w.calls.length, 1);
+  assert.equal(w.reports.length, 1);
+});
+
+test('a newer held generation fences late landing, rollback, identical reappearance and a stale callback', async () => {
+  const w = runnerWorld();
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const a = version(1);
+  const b = version(2);
+  w.answer = (_record, check) => {
+    if (check) return 'absent';
+    started.resolve();
+    return release.promise;
+  };
+  const first = w.go([a]);
+  await started.promise;
+  assert.equal(w.records()[0].phase, 'pending', 'reserve before dispatch');
+  await w.go([b, b]);
+  release.resolve('present');
+  assert.equal((await first).lastDelivered, 0);
+  w.answer = () => 'present';
+  await w.go([a]);
+  await w.go([version(3, a.id)]);
+  await w.go([b]);
+  assert.deepEqual(w.reports, []);
+  assert.equal(w.calls.filter((c) => !c.check).length, 1);
+  const records = w.records();
+  assert.deepEqual(records.map((r) => r.generation).sort(), [1, 2, 3]);
+  assert.equal(new Set(records.map((r) => r.offerId)).size, 3);
+  assert.equal(new Set(records.map((r) => r.wakeId)).size, 3);
+  assert.ok(w.decisions.some((entry) => entry.decision === 'held' && /stale|generation/.test(entry.reason)));
+});
+
+test('a newer poll fences a late refusal and cannot itself send until a fresh poll after proven non-dispatch', async () => {
+  const w = runnerWorld();
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  w.answer = (_record, check) => {
+    if (check) return 'absent';
+    started.resolve();
+    return release.promise;
+  };
+  const first = w.go([version(1)]);
+  await started.promise;
+  await w.go([version(2)]);
+  release.resolve('refused');
+  await first;
+  assert.deepEqual(w.reports, []);
+  assert.equal(w.calls.filter((c) => !c.check).length, 1);
+  w.answer = () => 'present';
+  await w.go([version(1)]);
+  assert.deepEqual(w.reports, []);
+  await w.go([version(2)]);
+  assert.deepEqual(w.reports, [version(2).done]);
+  assert.equal(w.calls.filter((c) => !c.check).length, 2);
+});
+
+test('a completed poll withdraws old authority before waiting on unrelated local session listing', async () => {
+  const w = runnerWorld();
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const listing = Promise.withResolvers();
+  const listed = Promise.withResolvers();
+  w.answer = (_record, check) => {
+    if (check) return 'absent';
+    started.resolve();
+    return release.promise;
+  };
+  const first = w.go([version(1)]);
+  await started.promise;
+  w.listSessions = () => { listing.resolve(); return listed.promise; };
+  const newer = w.go([version(2)]);
+  await listing.promise;
+  release.resolve('present');
+  await first;
+  listed.resolve([]);
+  await newer;
+  assert.deepEqual(w.reports, []);
+  assert.equal(w.records().length, 2);
+});
+
+test('an omitted offer cannot earn a callback from a pending check', async () => {
+  const w = runnerWorld();
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  w.answer = (_record, check) => {
+    if (check) return 'present';
+    started.resolve();
+    return release.promise;
+  };
+  const first = w.go([version(1)]);
+  await started.promise;
+  await w.go([]);
+  release.resolve('present');
+  await first;
+  assert.deepEqual(w.reports, []);
+  assert.equal(w.records()[0].phase, 'landed');
+  assert.match(w.records()[0].lastError, /no current offer/);
+});
+
+test('receipt rejection, a missing required callback and a conflicting callback never count as delivery', async () => {
+  const w = runnerWorld();
+  const a = version(2);
+  w.receipt = () => ({ ok: true, changed: false, reason: 'not current' });
+  const state = await w.go([a]);
+  assert.equal(state.lastDelivered, 0);
+  assert.match(state.lastError, /not current|rejected/);
+  assert.equal(w.records()[0].phase, 'landed');
+  await w.go([{ ...a, done: undefined }]);
+  await w.go([{ ...a, done: ['other', a.id] }]);
+  assert.deepEqual(w.reports, [a.done]);
+  assert.ok(w.decisions.every((entry) => entry.decision === 'held'));
+  const optional = runnerWorld();
+  assert.equal((await optional.go([wake('optional', 'No receipt.', { done: undefined })])).lastDelivered, 1);
+  assert.equal(optional.records()[0].phase, 'acked');
+  assert.deepEqual(optional.reports, []);
+});
+
+test('a versioned callback must carry its own token and explicitly accept the receipt', async () => {
+  const w = runnerWorld();
+  const a = version(1);
+  await w.go([{ ...a, done: ['ack', 'other'] }]);
+  assert.deepEqual(w.reports, []);
+  assert.equal(w.calls.length, 0);
+  await w.go([version(0)]);
+  assert.equal(w.calls.length, 0, 'a held generation still fences older work');
+  const missing = runnerWorld();
+  missing.receipt = () => undefined;
+  assert.equal((await missing.go([a])).lastDelivered, 0);
+  assert.equal(missing.records()[0].phase, 'landed');
+  const refusal = runnerWorld();
+  refusal.answer = () => 'refused';
+  await refusal.go([a, a]);
+  assert.deepEqual(refusal.reports, [[...a.done, '--error', 'far refused it, nothing was sent: not live']]);
+  assert.deepEqual(refusal.records(), []);
+  await refusal.go([version(0)]);
+  assert.equal(refusal.calls.length, 1);
+  await refusal.go([version(2, a.id)]);
+  assert.equal(refusal.calls.length, 1, 'a token from a refused generation cannot be reused');
+  await refusal.go([version(3)]);
+  assert.equal(refusal.calls.length, 2, 'a fresh offer after proven non-dispatch can send');
+});
+
+test('conflicting current offers do not choose a callback by array position or admit a stale reappearance', async () => {
+  for (const other of [{ ...version(4), done: ['other', 'token-4'] }, version(4, 'another-token')]) {
+    const w = runnerWorld();
+    await w.go([version(1), version(4), other]);
+    await w.go([version(1)]);
+    await w.go([version(4)]);
+    assert.deepEqual(w.reports, []);
+    assert.equal(w.calls.length, 0);
+    assert.ok(w.decisions.every((entry) => entry.decision === 'held'));
+  }
+});
+
+test('a mixed poll cannot revive the original callback by listing it before the replacement', async () => {
+  const w = runnerWorld();
+  const a = wake('mixed');
+  const b = { ...a, id: 'second', events: ['A', 'B'], done: ['ack', 'second'] };
+  w.answer = () => 'uncertain';
+  await w.go([a]);
+  w.answer = () => 'present';
+  await w.go([a, b]);
+  await w.go([a]);
+  assert.deepEqual(w.reports, []);
+  assert.equal(w.records().length, 2);
+});
+
+test('a newer generation on disk prevents both callback paths even if the original pin still exists', async () => {
+  for (const verdict of ['present', 'refused']) {
+    const w = runnerWorld();
+    w.answer = () => {
+      const dir = path.join(w.state, 'remote-wakes');
+      const file = path.join(dir, fs.readdirSync(dir).find((name) => name.endsWith('.json')));
+      const slot = JSON.parse(fs.readFileSync(file, 'utf8'));
+      fs.writeFileSync(file, JSON.stringify({ ...slot, highest: 2 }));
+      return verdict;
+    };
+    const state = await w.go([version(1)]);
+    assert.deepEqual(w.reports, []);
+    assert.equal(state.lastDelivered, 0);
+    assert.match(state.lastError, /stale/);
+  }
+});
+
+test('the producer rejecting a receipt fences a later replay of the same token', async () => {
+  const w = runnerWorld();
+  w.receipt = () => ({ ok: true, changed: false });
+  await w.go([version(1)]);
+  await w.go([version(1)]);
+  assert.deepEqual(w.reports, [version(1).done]);
+  assert.equal(w.records()[0].phase, 'landed');
+});
+
+test('a resumed check cannot approve a modified callback, manifest, destination or generation on disk', async () => {
+  for (const change of [{ done: ['wrong'] }, { host: 'another' }, { generation: 8 }, { manifest: {} }]) {
+    const w = runnerWorld();
+    w.answer = () => 'absent';
+    await w.go([version(1)]);
+    const dir = path.join(w.state, 'remote-wakes');
+    const file = path.join(dir, fs.readdirSync(dir).find((name) => name.endsWith('.json')));
+    const slot = JSON.parse(fs.readFileSync(file, 'utf8'));
+    Object.assign(slot.pin, change);
+    fs.writeFileSync(file, JSON.stringify(slot));
+    w.answer = () => 'present';
+    const result = await w.go([version(1)]);
+    assert.match(result.lastError, /damaged/);
+    assert.equal(w.calls.length, 1);
+    assert.deepEqual(w.reports, []);
+  }
+});
+
+test('a replacement during a callback cannot be overwritten by the old reply', async () => {
+  const w = runnerWorld();
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  w.receipt = () => { started.resolve(); return release.promise; };
+  const first = w.go([version(1)]);
+  await started.promise;
+  await w.go([version(2)]);
+  release.resolve({ ok: true, changed: true });
+  const result = await first;
+  assert.equal(result.lastDelivered, 0);
+  assert.deepEqual(w.reports, [version(1).done]);
+  assert.equal(w.records().length, 2);
+  assert.equal(w.records().find((r) => r.generation === 1).phase, 'landed');
+});
+
+test('the same unversioned offer needs the complete original manifest and current callback', async () => {
+  for (const change of [{ events: ['A', 'B'] }, { replaces: 'Other' }, { nextAt: 'changed' }, { done: ['another'] }, { id: 'other' }]) {
+    const w = runnerWorld();
+    const first = wake('same', 'Same text.', { events: ['A'] });
+    w.answer = () => 'uncertain';
+    await w.go([first, first]);
+    w.answer = () => 'present';
+    const replacement = { ...first, ...change };
+    await w.go([replacement]);
+    await w.go([first]);
+    assert.deepEqual(w.reports, []);
+    assert.equal(w.calls.filter((c) => !c.check).length, 1);
+    assert.equal(w.records().length, 2);
+    assert.deepEqual(w.records()[0].manifest.events, ['A']);
+    assert.deepEqual(w.records()[1].manifest.events, replacement.events);
+  }
+});
+
+test('the occurrence guard survives another runner and an acknowledgement older than 90 days', async () => {
+  const w = runnerWorld();
+  const first = version(1);
+  await w.go([first]);
+  readRecords(w.state, Date.now() + 91 * 86400000);
+  await w.go([version(2)], { ...RUNNER, name: 'other' });
+  await w.go([version(2)]);
+  assert.deepEqual(w.reports, [first.done]);
+  assert.equal(w.calls.filter((c) => !c.check).length, 1);
+  assert.equal(w.records()[0].phase, 'acked');
+});
+
 test('a wake for a session on another Mac arrives byte-exact through the far shell, and is acked once that session\'s log shows it', async () => {
   await withMacs(async (w) => {
     const first = wake('0123456789abcdef', TRICKY);
     const state = await w.go([first]);
-    const id = idOf(first.occurrence, TRICKY);
+    const [call] = w.calls();
+    const wire = JSON.parse(call.input);
+    const id = idOf(wire.occurrence, TRICKY);
+    assert.notEqual(wire.occurrence, first.occurrence, 'the offer, not the shared cause, identifies the wire proof');
     assert.equal(w.sends().length, 1);
     assert.equal(w.sends()[0].session_id, FAR, 'sent to the exact session, never a redirect');
     assert.deepEqual(w.contents().at(-1), markedText(TRICKY, id), 'apostrophes, quotes, parentheses, globs and $ arrive byte-exact');
@@ -101,16 +602,15 @@ test('a wake for a session on another Mac arrives byte-exact through the far she
     assert.deepEqual(w.reports, [first.done]);
     assert.deepEqual(w.localSends, [], 'a remote wake never goes through the local sender');
     assert.equal(state.lastDelivered, 1);
-    const [call] = w.calls();
     assert.deepEqual(call.options, ['BatchMode=yes', 'ConnectTimeout=10']);
     assert.ok(!call.command.includes('sweep') && !call.command.includes(FAR), 'the message and session go on stdin, never on the far command line');
     assert.equal(JSON.parse(call.input).message, TRICKY);
     assert.equal(w.records()[0].phase, 'acked');
 
-    // The scheduler offers the same occurrence again (its ack was not seen yet): nothing is sent twice, and it is acked again.
+    // A repeat can check the marker, but cannot repeat an accepted callback.
     await w.go([first]);
     assert.equal(w.sends().length, 1);
-    assert.deepEqual(w.reports, [first.done, first.done]);
+    assert.deepEqual(w.reports, [first.done]);
     assert.ok(w.calls()[1].command.includes("'--check'"), 'a landed occurrence is only read, never sent');
   });
 });
@@ -123,7 +623,8 @@ test('an ssh client killed mid-send holds the wake; after a restart the same id 
     assert.deepEqual(w.reports, [], 'no done while the answer is unknown');
     assert.match(held.lastError, /timed out; the far side may have sent it/);
     assert.equal(w.records()[0].phase, 'pending');
-    await settle(() => w.sends().length === 1 && w.contents().some((c) => c.includes(idOf(first.occurrence, first.message))));
+    const [record] = w.records();
+    await settle(() => w.sends().length === 1 && w.contents().some((c) => c.includes(record.wakeId)));
     // A restart: nothing in memory, only the record on disk.
     w.setHost('up');
     const lines = remoteWakeLines(w.records(), Date.now());
@@ -134,7 +635,7 @@ test('an ssh client killed mid-send holds the wake; after a restart the same id 
   });
 });
 
-test('a lost answer (the far side sent, the reply never came back) holds, then the next pass finds it and acks without a second send', async () => {
+test('a failed poll can find a lost delivery but cannot authorize its callback', async () => {
   await withMacs(async (w) => {
     const first = wake('2222222222222222');
     w.setHost('cut');
@@ -148,11 +649,15 @@ test('a lost answer (the far side sent, the reply never came back) holds, then t
     await runWakeRunner(RUNNER, failing, {});
     assert.ok(w.calls().at(-1).command.includes("'--check'"));
     assert.equal(w.sends().length, 1);
-    assert.deepEqual(w.reports, [first.done], 'the stored done runs once the log shows it');
+    assert.deepEqual(w.reports, []);
+    assert.equal(w.records()[0].phase, 'landed');
+    assert.match(remoteWakeLines(w.records(), Date.now())[0], /held|waiting/i);
+    await w.go([first]);
+    assert.deepEqual(w.reports, [first.done]);
   });
 });
 
-test('a host that cannot be reached holds the wake with no done and says so in status; once reachable, it is sent and acked', async () => {
+test('an unreachable host holds the wake; reconnecting only checks for the original marker', async () => {
   await withMacs(async (w) => {
     const first = wake('3333333333333333');
     w.setHost('down');
@@ -166,13 +671,19 @@ test('a host that cannot be reached holds the wake with no done and says so in s
     assert.match(line, /on laptop: held since just now \(ssh could not reach laptop.*\); nothing is acked until laptop shows it in that session's log; on laptop, shepherd messages b1000000-/);
     w.setHost('up');
     await w.go([first]);
-    assert.equal(w.sends().length, 1);
+    assert.equal(w.sends().length, 0);
+    assert.deepEqual(w.reports, []);
+    const [record] = w.records();
+    fs.appendFileSync(w.history, `${event('user.message', { content: markedText(first.message, record.wakeId) })}\n`);
+    await w.go([first]);
+    assert.ok(w.calls().slice(1).every((call) => call.command.includes("'--check'")));
+    assert.equal(w.sends().length, 0);
     assert.deepEqual(w.reports, [first.done]);
     assert.deepEqual(remoteWakeLines(w.records(), Date.now()), []);
   });
 });
 
-test('a lost ack, then a re-key in the same slot (another prompt and session), sends nothing new and acks the new offer', async () => {
+test('after a lost ack, the original landing never credits a replacement with a different prompt and session', async () => {
   await withMacs(async (w) => {
     const first = wake('4444444444444444');
     w.reportOk = false;
@@ -182,11 +693,48 @@ test('a lost ack, then a re-key in the same slot (another prompt and session), s
     assert.equal(w.records()[0].phase, 'landed');
     w.reportOk = true;
     const rekeyed = wake('4444444444444444', 'Run the nightly sweep, now with more.', { id: 'w-rekeyed', session: LOCAL, done: ['/bin/desk', 'schedule', 'ack', '--name', 'nightly', '--wake', 'w-rekeyed'] });
-    await w.go([rekeyed]);
-    assert.equal(w.sends().length, 1, 'one occurrence is one message');
+    w.output = { wakes: [rekeyed] };
+    const states = await runWakeRunners(w.state, [RUNNER], w.deps());
+    assert.equal(states.schedules.lastDelivered, 0, 'status must not credit the unseen replacement');
+    const status = (...args) => execFileSync(process.execPath, [BIN, 'wakes', 'status', ...args], {
+      encoding: 'utf8', timeout: 10000, env: { HOME: w.root, SHEPHERD_HOME: w.root, TMPDIR: os.tmpdir() },
+    });
+    const result = JSON.parse(status('--json'));
+    assert.deepEqual(w.reports, [first.done], 'neither the stale callback nor the unseen replacement may settle');
+    assert.ok(result.decisions.some((entry) => entry.decision === 'held'));
+    assert.equal(result.decisions.some((entry) => entry.decision === 'delivered'), false);
+    assert.equal(result.remote.length, 2);
+    assert.ok(result.remote.every((r) => r.offerId && !Object.hasOwn(r, 'manifest')));
+    const lines = status();
+    assert.match(lines, /landed, receipt held/);
+    assert.match(lines, /held, not sent/);
+    assert.equal(w.sends().length, 1);
     assert.deepEqual(w.localSends, [], 'the pinned record wins over today\'s routing');
-    assert.deepEqual(w.reports.at(-1), rekeyed.done);
-    assert.equal(w.records()[0].message, first.message);
+    const [send, check] = w.calls();
+    assert.ok(check.command.includes("'--check'"));
+    assert.equal(check.host, send.host);
+    assert.equal(check.input, send.input);
+    const original = w.records().find((r) => r.message === first.message);
+    assert.deepEqual(original.done, first.done);
+    assert.equal(original.phase, 'landed');
+  });
+});
+
+test('a reoffer carrying another event cannot spend the original landing, even with the same text and session', async () => {
+  await withMacs(async (w) => {
+    const first = wake('events', 'Review changes.', { events: ['A'], done: ['ack', 'A'] });
+    const next = { ...first, id: 'next', events: ['A', 'B'], done: ['ack', 'A,B'] };
+    w.setHost('down');
+    await w.go([first]);
+    const [original] = w.records();
+    fs.appendFileSync(w.history, `${event('user.message', { content: markedText(first.message, original.wakeId) })}\n`);
+    w.setHost('up');
+    const state = await w.go([next]);
+    assert.deepEqual(w.reports, []);
+    assert.equal(state.lastDelivered, 0);
+    assert.equal(w.sends().length, 0);
+    assert.ok(w.calls().at(-1).command.includes("'--check'"));
+    assert.deepEqual(w.records().find((r) => r.wakeId === original.wakeId).done, first.done);
   });
 });
 
@@ -223,7 +771,8 @@ test('a queued-only send and a journal with no event never ack, never send twice
     assert.deepEqual(w.reports, [later.done]);
     assert.equal(w.records().find((r) => r.occurrence === first.occurrence).phase, 'pending');
     // The app admits the queued one at last: the next read finds it and acks it with its own done.
-    fs.appendFileSync(w.history, `${event('user.message', { content: markedText(first.message, idOf(first.occurrence, first.message)) })}\n`);
+    const original = w.records().find((r) => r.occurrence === first.occurrence);
+    fs.appendFileSync(w.history, `${event('user.message', { content: markedText(first.message, original.wakeId) })}\n`);
     await w.go([first]);
     assert.deepEqual(w.reports, [later.done, first.done]);
     assert.equal(w.sends().length, 2);
@@ -232,23 +781,19 @@ test('a queued-only send and a journal with no event never ack, never send twice
 
 for (const phase of ['pending', 'landed', 'acked']) {
   test(`a refused check keeps the ${phase} record and never reports failure for the earlier attempt`, async () => {
-    await withMacs(async (w) => {
-      const first = wake('check-refused');
-      if (phase === 'pending') w.setHost('down');
-      w.reportOk = phase !== 'landed';
-      await w.go([first]);
-      const [record] = w.records();
-      assert.equal(record.phase, phase);
-      const before = w.reports.length;
-      // Validation refuses this check before the far side can read the log or journal.
-      saveRecord(w.state, { ...record, delivery: 'invalid' });
-      w.setHost('up');
-      const state = await w.go(phase === 'pending' ? [] : [first]);
-      assert.ok(w.calls().at(-1).command.includes("'--check'"));
-      assert.equal(w.reports.length, before);
-      assert.equal(w.records()[0].phase, phase);
-      assert.match(state.lastError, /held.*delivery_mode/);
-    });
+    const w = runnerWorld();
+    const first = wake('check-refused');
+    w.answer = () => phase === 'pending' ? 'uncertain' : 'present';
+    w.receipt = () => ({ ok: true, changed: phase !== 'landed' });
+    await w.go([first]);
+    assert.equal(w.records()[0].phase, phase);
+    const before = w.reports.length;
+    w.answer = () => 'refused';
+    const state = await w.go(phase === 'pending' ? [] : [first]);
+    assert.equal(w.calls.at(-1).check, true);
+    assert.equal(w.reports.length, before);
+    assert.equal(w.records()[0].phase, phase);
+    assert.match(state.lastError, /held.*not live/);
   });
 }
 
@@ -257,7 +802,7 @@ test('a journal seen on a later check prevents resending even after the journal 
     const first = wake('journal-only');
     w.setHost('down');
     await w.go([first]);
-    const id = idOf(first.occurrence, first.message);
+    const id = w.records()[0].wakeId;
     const dir = deliveriesDir(stateDir(w.farHome));
     const journal = path.join(dir, `${id}.json`);
     fs.mkdirSync(dir, { recursive: true });
@@ -274,34 +819,43 @@ test('a journal seen on a later check prevents resending even after the journal 
     assert.ok(w.calls().slice(1).every((c) => c.command.includes("'--check'")));
     fs.appendFileSync(w.history, `${event('user.message', { content: markedText(first.message, id) })}\n`);
     await w.go([]);
+    assert.deepEqual(w.reports, [], 'no current offer authorizes a late receipt');
+    assert.equal(w.records()[0].phase, 'landed');
+    await w.go([first]);
     assert.deepEqual(w.reports, [first.done]);
     assert.equal(w.records()[0].phase, 'acked');
   });
 });
 
-test('legacy dispatch evidence survives a missing journal and a check that replaces the last error', async () => {
+test('legacy pins remain check-only across a missing journal, a changed mapping and a restart', async () => {
   await withMacs(async (w) => {
     const queued = wake('queued');
     const unconfirmed = wake('unconfirmed');
     const journal = wake('journal', 'Missing target.', { session: GONE });
-    const outage = wake('outage', 'Retry after the outage.');
-    w.setHost('down');
-    await w.go([queued, unconfirmed, journal, outage]);
+    const outage = wake('outage');
     const errors = {
       queued: "the app took it (session_message_queued) but it is not in the session's log yet; held, never sent twice",
       unconfirmed: 'the app did not confirm it (no reply); held, never sent twice',
       journal: `it was dispatched before but is not in the session's log; held, never sent twice. Check shepherd messages ${GONE} on this Mac`,
+      outage: 'ssh could not reach laptop',
     };
-    for (const rec of w.records()) {
-      if (errors[rec.occurrence]) saveRecord(w.state, { ...rec, lastError: errors[rec.occurrence] });
+    for (const { occurrence, session, message, done } of [queued, unconfirmed, journal, outage]) {
+      const digest = payloadDigest(message);
+      saveRecord(w.state, {
+        occurrence, runner: RUNNER.name, host: 'laptop', session, message, delivery: 'immediate',
+        digest, wakeId: wakeId(occurrence, session, digest), done, firstAt: new Date().toISOString(),
+        phase: 'pending', attempts: 1, lastError: errors[occurrence],
+      });
     }
-    w.setHost('up');
-    await w.go([queued]);
-    await w.go([queued, unconfirmed, journal, outage]);
-    assert.deepEqual(w.reports, [outage.done]);
-    assert.equal(w.sends().length, 1);
-    assert.ok(w.sends()[0].prompt.startsWith(outage.message));
-    assert.ok(w.calls().slice(4).every((c) => JSON.parse(c.input).occurrence === 'outage' || c.command.includes("'--check'")));
+    await w.go([]);
+    const deps = w.deps();
+    deps.remote.config.sessions.set(FAR, { host: 'moved' });
+    w.output = { wakes: [queued, unconfirmed, journal, outage] };
+    await runWakeRunner(RUNNER, deps);
+    assert.deepEqual(w.reports, []);
+    assert.equal(w.sends().length, 0);
+    assert.equal(w.calls().length, 8);
+    assert.ok(w.calls().every((c) => c.host === 'laptop' && c.command.includes("'--check'")));
     assert.equal(w.records().filter((r) => r.phase === 'pending' && r.dispatched).length, 3);
   });
 });
@@ -345,7 +899,7 @@ test('a refused offer without done can use the callback of an identical duplicat
   });
 });
 
-test('a later refusal uses the saved done and surfaces a failed report without retrying it', async () => {
+test('SSH loss followed by an absent check never authorizes another send or a refusal report', async () => {
   await withMacs(async (w) => {
     const gone = wake('9999999999999999', 'For a missing session.', { session: GONE });
     w.setHost('down');
@@ -353,14 +907,13 @@ test('a later refusal uses the saved done and surfaces a failed report without r
     w.setHost('up');
     await w.go([]);
     assert.deepEqual(w.reports, [], 'neither a connection failure nor an absent check proves refusal');
-    w.reportOk = false;
-    const state = await w.go([{ ...gone, done: undefined }]);
-    assert.match(state.lastError, /could not report a wake's delivery: desk failed: state is locked/);
-    assert.deepEqual(w.records(), []);
+    const state = await w.go([gone]);
+    assert.match(state.lastError, /held/);
     await w.go([]);
-    assert.equal(w.reports.length, 1);
-    assert.deepEqual(w.reports[0].slice(0, -1), [...gone.done, '--error']);
-    assert.match(w.reports[0].at(-1), /is not a live session/);
+    assert.deepEqual(w.reports, []);
+    assert.equal(w.records()[0].phase, 'pending');
+    assert.equal(w.calls().length, 4);
+    assert.ok(w.calls().slice(1).every((call) => call.command.includes("'--check'")));
     assert.equal(w.sends().length, 0);
   });
 });
