@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { MAX_HISTORY_BYTES, deps, pickTargets, resume, resumeText, stateDir } from '../src/index.mjs';
+import { MAX_HISTORY_BYTES, TAIL_BYTES, deps, pickTargets, resume, resumeText, snapshot, stateDir } from '../src/index.mjs';
 import { startFakeApp, writeHistory } from './fake-app.mjs';
 import { realHomes } from './setup.mjs';
 
@@ -40,6 +40,129 @@ test('resumeText says when, why, the lanes it had said were running, and what to
   assert.match(resumeText({ at, why: 'an app update' }), /^The app was restarted at 13:05 for an app update; resume where you left off\./);
   assert.match(resumeText({ at, why: null, lanes: { lanes: 3, minutes: 45 } }), /You had said 3 lanes were still running \(about 45 min from done\): the restart went ahead without waiting longer, so those lanes were stopped; restart them from their pushed state\.$/);
   assert.doesNotMatch(resumeText({ at, why: null }), /You had said/);
+});
+
+test('restart: a frozen running flag keeps the safe-point wait, but only unfinished work gets a resume prompt', async (t) => {
+  const w = world();
+  t.after(w.cleanup);
+  const app = await startFakeApp(w.home, { turns: true });
+  t.after(app.close);
+  const startedAt = Date.now() - 1000;
+  const mid = [ev('user.message', {}, startedAt - 5000), ev('assistant.turn_start', {}, startedAt - 4000)];
+  const done = [...mid, ev('session.task_complete', {}, startedAt - 3000), ev('assistant.turn_end', {}, startedAt - 2000)];
+  const ids = [A, B, C, BIG];
+  w.d.sql = async () => ids.map((id) => ({ id, running: 1 }));
+  writeHistory(w.home, A, done);
+  writeHistory(w.home, B, mid);
+  writeHistory(w.home, C, done);
+  const earlier = [ev('tool.execution_complete', { result: 'x'.repeat(TAIL_BYTES) }, startedAt - 7000), ev('session.resume', { sessionId: BIG }, startedAt - 6000)];
+  writeHistory(w.home, BIG, [...earlier, ...mid]);
+  const before = await snapshot(w.d);
+  assert.deepEqual(before.filter((s) => s.state === 'busy').map((s) => s.id), ids, 'the planned restart still waits for all four');
+
+  // One more prompt landed and another session finished while the restart was waiting.
+  writeHistory(w.home, C, [...done, ev('user.message', {}, startedAt - 500)]);
+  writeHistory(w.home, BIG, [...earlier, ...mid, ev('assistant.message', { content: 'Done.' }, startedAt - 900), ev('assistant.turn_end', {}, startedAt - 500)]);
+  w.d.sql = async () => ids.map((id) => ({ id, running: 0, interrupted: id !== A }));
+  const targets = pickTargets({ before, after: await snapshot(w.d) });
+  const log = [];
+  const results = await resume(w.d, { targets, startedAt, restartedAt: startedAt, t: FAST, log: (line) => log.push(line) });
+  assert.deepEqual(app.received.map((m) => m.session_id).sort(), [B, C], 'only the interrupted turn and the unstarted prompt get one message each');
+  assert.deepEqual(results.map((r) => [r.id, r.outcome]), [[B, 'resumed'], [C, 'resumed']]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(w.state, 'resume-last.json'))).resumed, [B, C]);
+  for (const id of [A, BIG]) assert.ok(log.some((line) => line.includes(id.slice(0, 8)) && /finished/.test(line)), log.join('\n'));
+  assert.doesNotMatch(log.join('\n'), /NOT RESUMED/);
+});
+
+test('restart: incomplete history, outstanding work and explicit requests still get one resume each', async (t) => {
+  const w = world();
+  t.after(w.cleanup);
+  const app = await startFakeApp(w.home, { turns: true });
+  t.after(app.close);
+  const at = Date.now() - 5000;
+  const event = (type, data) => ev(type, data, at);
+  const start = event('assistant.turn_start'), end = event('assistant.turn_end');
+  const done = [start, event('session.task_complete'), end];
+  const cases = {
+    missing: null,
+    orphan: [end],
+    unanswered: [...done, event('user.message'), start, end],
+    tool: [start, event('assistant.message', { toolRequests: [{ name: 'bash' }] }), end],
+    external: [...done, event('external_tool.requested', { toolCallId: 'later' })],
+    pending: [event('external_tool.requested', { toolCallId: 'open' }), ...done],
+    mismatch: [event('session.resume', { sessionId: 'other' }), ...done],
+    background: [event('subagent.started', { executionMode: 'background', toolCallId: 'job' }), ...done],
+    clipped: [event('tool.execution_complete', { result: 'x'.repeat(TAIL_BYTES) }), ...done],
+    partial: done,
+    named: done,
+    deferred: done,
+    late: done,
+  };
+  w.d.sql = async () => Object.keys(cases).map((id) => ({ id, running: 1 }));
+  for (const [id, events] of Object.entries(cases)) if (events) writeHistory(w.home, id, events);
+  fs.appendFileSync(w.d.historyPath('partial'), '{"type":"user.message"');
+  const before = await snapshot(w.d);
+  const targets = pickTargets({ before, after: await snapshot(w.d), also: ['named'] });
+  const startedAt = at + 1000;
+  writeHistory(w.home, 'late', [...done, ev('user.message', {}, startedAt + 500)]);
+  await resume(w.d, { targets, startedAt, restartedAt: startedAt, lanes: new Map([['deferred', { lanes: 2 }]]), t: FAST });
+  assert.deepEqual(app.received.map((m) => m.session_id).sort(), Object.keys(cases).sort());
+});
+
+async function recover(t, histories, startedAt = Date.now()) {
+  const w = world();
+  t.after(w.cleanup);
+  const app = await startFakeApp(w.home, { turns: true });
+  t.after(app.close);
+  w.d.sql = async () => Object.keys(histories).map((id) => ({ id, running: 1 }));
+  for (const [id, events] of Object.entries(histories)) writeHistory(w.home, id, events);
+  const targets = pickTargets({ before: await snapshot(w.d), after: await snapshot(w.d) });
+  const results = await resume(w.d, { targets, startedAt, restartedAt: startedAt, t: FAST });
+  return { sent: app.received.map((m) => m.session_id).sort(), results };
+}
+
+test('restart: the earlier run closing after a queued prompt does not answer it', async (t) => {
+  const prompt = ev('user.message', { interactionId: 'next' });
+  const answer = (interactionId) => [ev('assistant.turn_start', { interactionId }), ev('assistant.message', { interactionId, content: 'Done.' }), ev('assistant.turn_end')];
+  const queued = [prompt, ...answer('earlier')];
+  const { sent } = await recover(t, { queued, answered: [...queued, ...answer('next')] });
+  assert.deepEqual(sent, ['queued']);
+});
+
+test('restart: shutdown after the final answer is not another turn', async (t) => {
+  const start = ev('assistant.turn_start'), shutdown = ev('session.shutdown');
+  const done = [start, ev('assistant.message', { content: 'Done.' }), ev('assistant.turn_end')];
+  const { sent } = await recover(t, { finished: [...done, shutdown], interrupted: [...done, start, shutdown] });
+  assert.deepEqual(sent, ['interrupted']);
+});
+
+test('restart: only a turn following the latest post-restart prompt counts, even in the same millisecond', async (t) => {
+  const at = Date.now() - 1000;
+  const prompt = ev('user.message', {}, at), start = ev('assistant.turn_start', {}, at);
+  const first = [prompt, start, ev('assistant.message', { content: 'Done.' }, at), ev('assistant.turn_end', {}, at)];
+  const { sent, results } = await recover(t, { later: [...first, ev('user.message', {}, at + 1)], tied: [...first, prompt], continued: [...first, prompt, start] }, at - 500);
+  assert.deepEqual(sent, ['later', 'tied']);
+  assert.deepEqual(results.map((r) => r.outcome), ['resumed', 'resumed', 'already continued']);
+});
+
+test('restart: read_bash can confirm the last shell finished before the final answer', async (t) => {
+  const shell = [
+    ev('tool.execution_start', { toolName: 'bash', toolCallId: 'start', arguments: { mode: 'async', shellId: '7' } }),
+    ev('tool.execution_complete', { toolCallId: 'start', result: 'shellId: 7' }),
+    ev('tool.execution_start', { toolName: 'read_bash', toolCallId: 'read', arguments: { shellId: '7' } }),
+  ];
+  const closed = (result) => [...shell, ev('tool.execution_complete', { toolCallId: 'read', result: { content: result } }),
+    ev('assistant.turn_start'), ev('session.task_complete'), ev('assistant.turn_end')];
+  const { sent } = await recover(t, {
+    finished: closed('<shellId: 7 completed with exit code 0>'),
+    failed: closed('dependency not found\n<shellId: 7 completed with exit code 1>'),
+    waiting: closed('still running'),
+    retrying: closed('dependency not found; retrying'),
+    stopped: closed('one step stopped; trying again'),
+    other: closed('<shellId: 8 completed with exit code 0>'),
+    quoted: closed('<shellId: 7 completed with exit code 0>\nstill running'),
+  });
+  assert.deepEqual(sent, ['other', 'quoted', 'retrying', 'stopped', 'waiting']);
 });
 
 test('resume: a session that takes a turn is resumed, and the record the health watch follows is written', async () => {
