@@ -518,12 +518,56 @@ test('a --wait answer counts only with a whole reply, and a reply where none bel
       [[], { ok: false, ...ack, reply_state: 'timed_out' }, 1, 'unknown'],
       [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', reply, error: 'not sent' }, 1, 'unknown'],
       [['--wait'], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', reply_state: 'replied', reply, error: 'not sent' }, 1, 'unknown'],
+      // A whole reply is nonblank text at a time that parses, as send builds it; its text is passed on as it came.
+      [['--wait'], { ok: true, ...ack, reply_state: 'replied', reply: { ...reply, text: '  Done.\n' } }, 0, 'accepted'],
+      [['--wait'], { ok: true, ...ack, reply_state: 'replied', reply: { ...reply, text: ' \n\t ' } }, 0, 'unknown'],
+      [['--wait'], { ok: true, ...ack, reply_state: 'replied', reply: { ...reply, text: '' } }, 0, 'unknown'],
+      [['--wait'], { ok: true, ...ack, reply_state: 'replied', reply: { ...reply, at: 'soon' } }, 0, 'unknown'],
+      [['--wait'], { ok: true, ...ack, reply_state: 'replied', reply: { ...reply, at: '' } }, 0, 'unknown'],
     ];
     for (const [n, [flags, stdout, exit, state]] of cases.entries()) {
       h.answer(stdout, exit);
       const r = json(await cli(viaSend(appHome, flags), { home, env: h.env }));
       assert.equal(r.delivery_state, state, `${flags} ${JSON.stringify(stdout)}`);
       if (state === 'unknown') assert.match(r.error, /^Shepherd on far\.invalid answered in a shape send does not give .*Do not resend.*Nothing was resent$/);
+      if (stdout.reply && state === 'accepted') assert.deepEqual(r.reply, stdout.reply, 'the reply is passed on as it came');
+      assert.equal(h.ssh().length, n + 1, 'one ssh call per send, never repeated');
+      assert.equal(h.runs().length, n + 1);
+    }
+  });
+});
+
+test('only an older Shepherd\'s standalone handoff refusal is not sent; the same refusal with any delivery evidence is unknown', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const h = farHost(home, '/usr/bin:/bin');
+    h.install(path.join(h.far, '.local', 'bin', 'shepherd'));
+    // As an older Shepherd's CLI prints it (src/cli.mjs's AxError JSON), before it dispatches anything.
+    const problem = 'unknown input key "handoff" for send; it takes session_id, message, delivery_mode, timeout_ms, idempotency_key, as_user, wait';
+    const old = { code: 'bad-input', exit: 2, thing: 'send', problem, fix: 'shepherd send --help', message: `send: ${problem}. Fix: shepherd send --help.` };
+    const cases = [
+      [{ error: old }, 2, 'not_sent'],
+      [{ error: { code: 'bad-input', exit: 2, thing: 'send', problem } }, 2, 'not_sent'],
+      [{ error: old, delivery_state: 'accepted', request_id: 'request' }, 2, 'unknown'],
+      [{ error: old, ok: false, status: 'failed', delivery_state: 'not_sent', session_id: IDLE }, 2, 'unknown'],
+      [{ error: old, reply_state: 'replied', reply: { at: new Date().toISOString(), role: 'assistant', text: 'Done.' } }, 2, 'unknown'],
+      [{ error: old, request_id: 'request' }, 2, 'unknown'],
+      [{ error: { ...old, request_id: 'request' } }, 2, 'unknown'],
+      [{ error: { ...old, delivery_state: 'accepted' } }, 2, 'unknown'],
+      [{ error: old }, 1, 'unknown'],
+      [{ error: { ...old, exit: 1 } }, 2, 'unknown'],
+      [{ error: { ...old, thing: 'messages' } }, 2, 'unknown'],
+      [{ ok: false, status: 'failed', delivery_state: 'not_sent', session_id: IDLE, error: 'not sent' }, 2, 'unknown'],
+      [{ ok: false, status: 'failed', delivery_state: 'not_sent', session_id: IDLE, error: { code: 'x' } }, 1, 'unknown'],
+    ];
+    for (const [n, [stdout, exit, state]] of cases.entries()) {
+      h.answer(stdout, exit);
+      const r = json(await cli(viaSend(appHome, ['--wait']), { home, env: h.env }));
+      assert.equal(r.delivery_state, state, `exit ${exit} ${JSON.stringify(stdout)}`);
+      if (state === 'not_sent') assert.equal(r.error, `Not sent: update Shepherd on ${FAR} to a version with send --via`);
+      else {
+        assert.match(r.error, /Do not resend.*Nothing was resent$/);
+        assert.doesNotMatch(r.error, /update Shepherd|send again/, 'no advice to send again');
+      }
       assert.equal(h.ssh().length, n + 1, 'one ssh call per send, never repeated');
       assert.equal(h.runs().length, n + 1);
     }

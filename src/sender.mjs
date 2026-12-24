@@ -11,6 +11,7 @@ import { parseLines, rows } from './rows.mjs';
 const HOST = /^[a-z0-9][a-z0-9._-]*$/i;
 const ID = /^[a-z0-9][a-z0-9-]*$/i;
 const CALL = /^[a-z0-9][a-z0-9_-]*$/i;
+const isRecord = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
 const machine = (d) => (d.hostname ?? os.hostname)();
 const valid = (sender) => typeof sender?.session_id === 'string' && ID.test(sender.session_id)
   && typeof sender.send_id === 'string' && CALL.test(sender.send_id)
@@ -170,7 +171,14 @@ export async function sendVia(d, args, timeoutMs) {
   try {
     const { exit, output } = ran;
     const result = JSON.parse(output);
-    if (exit === 2 && result?.error?.exit === 2 && result.error.code === 'bad-input' && result.error.problem?.startsWith('unknown input key "handoff"')) {
+    // An older Shepherd refuses the handoff key before it dispatches anything. Only that refusal, standing alone as its CLI
+    // prints it, is not sent; an answer that also carries any delivery, ID or reply field is judged below and is unknown.
+    const refusal = result?.error;
+    if (exit === 2 && isRecord(result) && Object.keys(result).length === 1 && isRecord(refusal)
+      && Object.keys(refusal).every((k) => ['code', 'exit', 'thing', 'problem', 'fix', 'message'].includes(k))
+      && refusal.exit === 2 && refusal.code === 'bad-input' && refusal.thing === 'send'
+      && typeof refusal.problem === 'string' && refusal.problem.startsWith('unknown input key "handoff" for send')
+      && ['fix', 'message'].every((k) => refusal[k] === undefined || typeof refusal[k] === 'string')) {
       return { ok: false, status: 'failed', via, session_id: args.session_id, delivery_state: 'not_sent', error: `Not sent: update Shepherd on ${via} to a version with send --via` };
     }
     // A far answer that does not say what happened to the message (a failure with no delivery_state, say) is unknown. Its
@@ -190,8 +198,11 @@ export async function sendVia(d, args, timeoutMs) {
     const wait = args.wait === true;
     const replied = result.reply_state === 'replied';
     const reply = result.reply;
-    const whole = typeof reply === 'object' && reply !== null && reply.role === 'assistant' && typeof reply.text === 'string' && typeof reply.at === 'string';
-    if (typeof result.ok !== 'boolean' || result.ok !== (exit === 0) || (result.ok && !accepted)
+    // As send builds one: the assistant's nonblank text and a time that parses. The text is passed on as it came.
+    const whole = isRecord(reply) && reply.role === 'assistant' && typeof reply.text === 'string' && reply.text.trim() !== ''
+      && typeof reply.at === 'string' && Number.isFinite(Date.parse(reply.at));
+    // send's own results exit 0 or 1 with a string error; exit 2 and an error object are the CLI's usage refusal.
+    if (typeof result.ok !== 'boolean' || result.ok !== (exit === 0) || exit === 2 || (result.error !== undefined && typeof result.error !== 'string') || (result.ok && !accepted)
       || (accepted && (!['accepted', 'queued'].includes(result.status) || typeof result.request_id !== 'string' || !ID.test(result.request_id) || !result.session_id))
       || (reply !== undefined && !(replied && whole)) || (replied && !(result.ok && wait && whole))
       || (result.reply_state !== undefined && !(wait && ['replied', 'timed_out', 'unavailable'].includes(result.reply_state)))
