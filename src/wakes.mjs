@@ -2,7 +2,7 @@
 // command watches whatever it likes and prints one JSON value:
 //
 //   {
-//     "wakes": [{ "name"?, "occurrence"?, "session"?, "role"?, "fallback"?, "fallbackRole"?, "cutover"?: { "from", "to", "confirmedAt", "schedule"? }, "repo"?, "seenAt"?, "message", "done"?, "replaces"? }],
+//     "wakes": [{ "id"?, "name"?, "occurrence"?, "session"?, "role"?, "fallback"?, "fallbackRole"?, "cutover"?: { "from", "to", "confirmedAt", "schedule"? }, "repo"?, "seenAt"?, "message", "done"?, "replaces"? }],
 //     "decisions": [{ "repo"?, "decision", "target"?, "role"?, "session"?, "seenAt"?, "sentAt"?, "at"?, "reason"? }],
 //     "status": ["…"]
 //   }
@@ -30,8 +30,8 @@
 // that start with it (and come from the user side, never another session's or an agent's) are taken back, so a newer wake
 // replaces older undelivered ones instead of queueing behind them.
 //
-// A wake for a session that remote.json places on another Mac is delivered there instead, keyed on its `occurrence`, and its `done`
-// runs only once that Mac reads it in the session's own log (remote-wakes.mjs).
+// A wake for a session that remote.json places on another Mac is delivered there instead, keyed on its `occurrence`. Its `done`
+// reports success on a matching log entry and failure on a refusal before sending (remote-wakes.mjs).
 //
 // Nothing runs unless ~/.config/shepherd/wakes.json (or SHEPHERD_WAKES_CONFIG) says "enabled": true. Each runner's command
 // runs at most every everySeconds (300 by default), and the watch's 60-second pass checks which ones are due. Its state is
@@ -45,6 +45,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { ShepherdError } from './error.mjs';
 import { allSuccessions, successorOf, verifySuccessionChain } from './handoff.mjs';
 import { loopState, readTail } from './history.mjs';
@@ -236,6 +237,7 @@ export function parseWakeOutput(stdout) {
     if (wake.occurrence !== undefined && (typeof wake.occurrence !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(wake.occurrence))) throw new Error(`wakes[${index}].occurrence is not an occurrence id`);
     return {
       message: wake.message,
+      ...(wake.id !== undefined ? { id: wake.id } : {}),
       ...(wake.name !== undefined ? { name: wake.name.trim() } : {}),
       ...(wake.session !== undefined ? { session: wake.session } : {}),
       ...(wake.role !== undefined ? { role: wake.role.trim() } : {}),
@@ -1011,6 +1013,13 @@ function fail(state, reason) {
   return state;
 }
 
+async function reportWake(deps, problems, done, reason = null) {
+  if (!done) return { ok: true };
+  const reported = await deps.run(reason === null ? done : [...done, '--error', reason], WAKE_TIMEOUT_MS);
+  if (!reported.ok) problems.push(`could not report a wake's delivery: ${reported.error ?? 'the command failed'}`);
+  return reported;
+}
+
 // Runs one runner's command, delivers its wakes (resolving roles and falling through to fallback when stopped or archived)
 // and reports each one back. Returns the runner's new state.
 export async function runWakeRunner(runner, deps, previous = {}) {
@@ -1086,14 +1095,11 @@ export async function runWakeRunner(runner, deps, previous = {}) {
   const finishWake = async (wake, reason) => {
     if (reason === UNANSWERED) (state.unanswered ??= []).push(nowIso);
     if (reason) problems.push(`could not deliver a wake: ${reason}`);
-    if (wake.done) {
-      const reported = await deps.run(reason === null ? wake.done : [...wake.done, '--error', reason], WAKE_TIMEOUT_MS);
-      if (!reported.ok) problems.push(`could not report a wake's delivery: ${reported.error ?? 'the command failed'}`);
-    }
+    await reportWake(deps, problems, wake.done, reason);
   };
 
   for (const wake of output.wakes) {
-    if (await remote.deliver(wake)) continue;
+    if (await remote.deliver(wake, output.wakes)) continue;
     const primarySpec = targetSpecOf(wake, runner);
     const fallbackSpec = fallbackSpecOf(wake, runner);
     if (!primarySpec) {
@@ -1252,14 +1258,23 @@ export async function runWakeRunner(runner, deps, previous = {}) {
   return state;
 }
 
-// A runner's wakes for sessions on another Mac (remote-wakes.mjs). deliver(wake) takes a wake whose occurrence already has a record,
+// Older records kept only the first line of the far side's answer. Recover its dispatch evidence before a check replaces it.
+function legacyDispatch(reason) {
+  return typeof reason === 'string' && (
+    reason.startsWith('the app took it (session_message_') ||
+    reason.startsWith('the app did not confirm it (') ||
+    reason.startsWith("it was dispatched before but is not in the session's log; held, never sent twice")
+  );
+}
+
+// A runner's wakes for sessions on another Mac (remote-wakes.mjs). deliver takes a wake whose occurrence already has a record,
 // or whose session remote.json maps to a host, and returns true; any other wake is left to the local path. settle() reads again,
-// without sending, every record of this runner that no wake offered this pass. A wake's done runs only when the far Mac reads its
-// id, with the same payload, in that exact session's own log; every other answer holds it, with no done.
+// without sending, every record of this runner that no wake offered this pass. A check can confirm delivery but never failure.
 function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
   const remote = deps.remote;
   if (!remote?.state) return { deliver: async () => false, settle: async () => {} };
   const touched = new Set();
+  const refused = new Set();
   const decide = (rec, decision, reason, wake) => decisions.push(makeDecision({
     at: nowIso, runner: runner.name, decision, repo: wake?.repo, target: rec.session, targetKind: 'session', resolvedSession: rec.session,
     seenAt: wake?.seenAt, reason,
@@ -1269,8 +1284,10 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
     if (wake) decisions.push(makeDecision({ at: nowIso, runner: runner.name, decision: 'held', repo: wake.repo, seenAt: wake.seenAt, reason: `held: ${reason}` }));
   };
 
-  const settleOne = async (rec, wake, check) => {
+  const settleOne = async (rec, wake, offers) => {
     touched.add(rec.occurrence);
+    if (rec.phase === 'pending' && rec.dispatched === undefined && legacyDispatch(rec.lastError)) rec.dispatched = true;
+    const check = !wake || rec.phase !== 'pending' || rec.dispatched === true;
     const where = `${shortId(rec.session)} on ${rec.host}`;
     const verdict = judgeRemote(await callRemote(remote.ssh, rec, remote.config?.hosts, { check, ...(remote.timeoutMs ? { timeoutMs: remote.timeoutMs } : {}) }), rec);
     rec.attempts = (rec.attempts ?? 0) + 1;
@@ -1280,34 +1297,44 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
       rec.landedAt ??= nowIso;
       delete rec.lastError;
       saveRecord(remote.state, rec);
-      const done = wake?.done ?? rec.done;
-      const reported = done ? await deps.run(done, WAKE_TIMEOUT_MS) : { ok: true };
+      const reported = await reportWake(deps, problems, wake?.done ?? rec.done);
       if (reported.ok) {
         rec.phase = 'acked';
         rec.ackedAt = nowIso;
       } else {
         rec.lastError = `it landed, but its done failed: ${reported.error ?? 'the command failed'}`;
-        problems.push(`could not report a wake's delivery: ${reported.error ?? 'the command failed'}`);
       }
       saveRecord(remote.state, rec);
       if (wake) state.lastDelivered += 1;
       decide(rec, 'delivered', `landed in ${where} (wake ${shortId(rec.wakeId)})`, wake);
       return;
     }
-    if (verdict.state === 'refused') {
-      // Refused before anything reached the far app: nothing was sent, so the occurrence is free again.
+    if (!check && verdict.state === 'refused') {
+      refused.add(rec.occurrence);
       dropRecord(remote.state, rec);
       const reason = `${rec.host} refused it, nothing was sent: ${verdict.reason}`;
+      // A re-key can share the occurrence. Borrow a callback only if the offers otherwise match.
+      const done = wake.done ?? offers.find((other) => other.done && other.occurrence === wake.occurrence &&
+        isDeepStrictEqual(other, { ...wake, done: other.done }))?.done ?? rec.done;
+      // Only the first problem reaches lastError. Keep a failed report visible alongside the refusal decision.
+      await reportWake(deps, problems, done, reason);
       problems.push(`could not deliver a wake: ${reason}`);
       decide(rec, 'undeliverable', reason, wake);
       return;
     }
-    rec.lastError = verdict.state === 'absent' ? 'not sent yet: the far Mac has no record of it' : verdict.reason ?? verdict.state;
+    if (verdict.dispatched) rec.dispatched = true;
+    rec.lastError = verdict.reason ?? verdict.state;
+    if (verdict.state === 'absent') {
+      rec.lastError = rec.dispatched || rec.phase !== 'pending'
+        ? 'the far Mac has no record of the earlier dispatch; checking only'
+        : 'not sent yet: the far Mac has no record of it';
+    }
     saveRecord(remote.state, rec);
     hold(where, rec.lastError, wake ? { ...wake } : null);
   };
 
-  const deliver = async (wake) => {
+  const deliver = async (wake, offers) => {
+    if (refused.has(wake.occurrence)) return true;
     const pinned = wake.occurrence ? readRecord(remote.state, wake.occurrence) : null;
     const raw = wake.session ?? (wake.role ? undefined : runner.session);
     const session = typeof raw === 'string' ? raw.trim().toLowerCase() : null;
@@ -1339,14 +1366,14 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
       }
     }
     if (wake.done) rec.done = wake.done;
-    await settleOne(rec, wake, rec.phase !== 'pending');
+    await settleOne(rec, wake, offers);
     return true;
   };
 
   const settle = async () => {
     for (const rec of readRecords(remote.state, deps.now)) {
       if (rec.runner !== runner.name || rec.phase === 'acked' || touched.has(rec.occurrence)) continue;
-      await settleOne(rec, null, true);
+      await settleOne(rec, null);
     }
   };
   return { deliver, settle };

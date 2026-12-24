@@ -11,8 +11,9 @@
 //
 // Here, on this Mac: before any ssh, one record per occurrence is reserved in `<state>/remote-wakes/` and pins the host,
 // session, message and id. A later offer of the same occurrence (even re-keyed with another prompt or session) reuses the pin,
-// so one occurrence is one message. The wake's `done` runs only when the far side reads that exact session's own log and finds a
-// user message whose content carries the id and whose digest matches (`present`). Anything else holds the wake and runs nothing.
+// so one occurrence is one message. The wake's `done` reports success only when that session's own log shows a user message
+// with the same id and digest (`present`). A refusal of a send attempt before dispatch runs `done --error`. A refused
+// check says nothing about earlier sends. Once we see dispatch or a journal, we only check, even if that journal disappears.
 //
 // There, on the far Mac: `deliver-wake` reads the session's log first. If the id is there, it answers `present`. If a journal
 // in `<state>/wake-deliveries/` says it was dispatched before, it answers `uncertain` and never sends again. Only with neither
@@ -166,7 +167,7 @@ function reserveFile(file, data) {
 
 // The far side of a remote wake: `shepherd deliver-wake`. input: { session_id, message, delivery_mode, occurrence, wake_id,
 // payload_digest }. check: read only. Returns { contract, state, session_id, occurrence, wake_id, payload_digest, dispatched?, error? }
-// with state present | absent (check, never dispatched) | uncertain (dispatched, not in the log) | mismatch | refused (not sent).
+// with state present | absent (check, no evidence here) | uncertain | mismatch | refused (this call sent nothing).
 export async function deliverWake(d, input, { check = false, landWaitMs = LAND_WAIT_MS } = {}) {
   const v = isRecord(input) ? input : {};
   const echo = {
@@ -246,26 +247,34 @@ export function callRemote(ssh, record, hosts, { check = false, timeoutMs = REMO
   });
 }
 
-// What a far answer means for a record: { state, reason }. Only `present`, for exactly this session, occurrence, id and digest,
-// from a far Shepherd that speaks this contract, lets the wake's done run.
+// Both success and refusal require this contract and an exact match on session, occurrence, id and digest.
 export function judgeRemote(ran, record) {
   const lastJson = String(ran.stdout).trim().split('\n').reverse().find((l) => l.trim().startsWith('{'));
   let r = null;
   try { r = lastJson ? JSON.parse(lastJson) : null; } catch { r = null; }
   const stderr = firstLine(ran.stderr);
-  if (!isRecord(r)) {
+  const transportError = () => {
     if (ran.code === 255) return { state: 'unreachable', reason: `ssh could not reach ${record.host}${stderr ? `: ${stderr}` : ''}` };
     if (ran.killed) return { state: 'uncertain', reason: `ssh to ${record.host} timed out; the far side may have sent it` };
     if (ran.signal) return { state: 'uncertain', reason: `ssh to ${record.host} was cut off (${ran.signal}); the far side may have sent it` };
     if (ran.code === 127) return { state: 'unreadable', reason: `${record.host} has no node or Shepherd where expected${stderr ? `: ${stderr}` : ''}` };
     return { state: 'unreadable', reason: `${record.host} did not answer with deliver-wake's JSON${stderr ? `: ${stderr}` : ''}` };
-  }
+  };
+  if (!isRecord(r)) return transportError();
   if (r.contract !== REMOTE_CONTRACT) return { state: 'unreadable', reason: `Shepherd on ${record.host} has no deliver-wake (contract ${REMOTE_CONTRACT})${r.error ? `: ${firstLine(r.error)}` : ''}; deploy this Shepherd there` };
   const mismatched = [['session_id', record.session], ['occurrence', record.occurrence], ['wake_id', record.wakeId], ['payload_digest', record.digest]].filter(([k, want]) => r[k] !== want).map(([k]) => k);
   if (mismatched.length) return { state: 'unreadable', reason: `${record.host} answered for a different wake (${mismatched.join(', ')} differ)` };
+  // The far side includes journal only when the file exists, even if it could not read it (null).
+  const dispatched = r.dispatched === true || Object.hasOwn(r, 'journal');
   const states = ['present', 'absent', 'uncertain', 'mismatch', 'refused'];
-  if (!states.includes(r.state)) return { state: 'unreadable', reason: `${record.host} answered an unknown state` };
-  return { state: r.state, reason: r.error ? firstLine(r.error) : null, dispatched: r.dispatched === true };
+  if (!states.includes(r.state)) return { state: 'unreadable', dispatched, reason: `${record.host} answered an unknown state` };
+  if (r.state === 'refused') {
+    if (dispatched || (r.dispatched !== undefined && r.dispatched !== false)) {
+      return { state: 'uncertain', dispatched, reason: `${record.host} reported a refusal but did not rule out dispatch` };
+    }
+    if (ran.killed || ran.signal || ran.code === 255) return transportError();
+  }
+  return { state: r.state, reason: r.error ? firstLine(r.error) : null, dispatched };
 }
 
 const recordFile = (stateDir, occurrence) => path.join(remoteWakesDir(stateDir), `${createHash('sha256').update(occurrence).digest('hex').slice(0, 32)}.json`);

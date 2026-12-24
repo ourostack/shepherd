@@ -1,6 +1,6 @@
 // Wakes for sessions on another Mac, offline: a pretend ssh (fake-ssh.mjs) runs the far side's command line under a real zsh with
 // a fake remote home, and the far side is this checkout's own `shepherd deliver-wake` against a pretend app (fake-app.mjs). The
-// runner's `done` runs only when the far session's own log shows the wake's id with the same payload. No real host, app or
+// runner reports success only on a matching log entry, and failure only on a refusal before sending. No real host, app or
 // account is touched, and both Macs' state lives in the test's temporary folder.
 import './setup.mjs';
 import { test } from 'node:test';
@@ -9,9 +9,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { REMOTE_NODES, REMOTE_SHEPHERD, findWake, judgeRemote, markedText, markerLine, payloadDigest, readRecords, remoteCommand, remoteConfig, remoteWakeLines, wakeId } from '../src/remote-wakes.mjs';
+import { REMOTE_NODES, REMOTE_SHEPHERD, deliveriesDir, findWake, judgeRemote, markedText, markerLine, payloadDigest, readRecords, remoteCommand, remoteConfig, remoteWakeLines, saveRecord, wakeId } from '../src/remote-wakes.mjs';
 import { parseWakeOutput, runDueWakes, runWakeRunner } from '../src/wakes.mjs';
-import { historyFile } from '../src/sessions.mjs';
+import { historyFile, stateDir } from '../src/sessions.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { copilotReplies } from './fake-copilot.mjs';
 
@@ -50,7 +50,7 @@ async function withMacs(fn, { reply = null, hosts = null } = {}) {
   const setHost = (mode) => fs.writeFileSync(sshConfig, JSON.stringify({ log, hosts: { laptop: { home: farHome, mode } } }));
   setHost('up');
   const remoteFile = path.join(root, 'remote.json');
-  fs.writeFileSync(remoteFile, JSON.stringify({ sessions: { [FAR]: { host: 'laptop' } }, hosts: hosts ?? { laptop: { node: process.execPath, shepherd: BIN } } }));
+  fs.writeFileSync(remoteFile, JSON.stringify({ sessions: { [FAR]: { host: 'laptop' }, [GONE]: { host: 'laptop' } }, hosts: hosts ?? { laptop: { node: process.execPath, shepherd: BIN } } }));
   const w = {
     root, state, farHome, appHome, app, history, setHost,
     reports: [],
@@ -210,6 +210,7 @@ test('a queued-only send and a journal with no event never ack, never send twice
     assert.match(s1.lastError, /the app took it \(session_message_queued\) but it is not in the session's log yet; held, never sent twice/);
     const s2 = await w.go([first]);
     assert.equal(w.sends().length, 1, 'a journal says it was dispatched: never again');
+    assert.ok(w.calls()[1].command.includes("'--check'"), 'the first answer already confirmed dispatch');
     assert.deepEqual(w.reports, [], 'a cached outcome is no proof');
     assert.match(s2.lastError, /dispatched before but is not in the session's log; held, never sent twice/);
     // A text-only match (same words, no id, or another id) earns no credit.
@@ -229,23 +230,147 @@ test('a queued-only send and a journal with no event never ack, never send twice
   }, { reply: (m) => (queued++ < 1 ? [{ type: 'session_message_queued', session_id: m.session_id, request_id: m.request_id, message_id: 'm-q' }] : null) });
 });
 
-test('a session the far app does not list as itself is refused before sending; a wake without an occurrence is never sent', async () => {
+for (const phase of ['pending', 'landed', 'acked']) {
+  test(`a refused check keeps the ${phase} record and never reports failure for the earlier attempt`, async () => {
+    await withMacs(async (w) => {
+      const first = wake('check-refused');
+      if (phase === 'pending') w.setHost('down');
+      w.reportOk = phase !== 'landed';
+      await w.go([first]);
+      const [record] = w.records();
+      assert.equal(record.phase, phase);
+      const before = w.reports.length;
+      // Validation refuses this check before the far side can read the log or journal.
+      saveRecord(w.state, { ...record, delivery: 'invalid' });
+      w.setHost('up');
+      const state = await w.go(phase === 'pending' ? [] : [first]);
+      assert.ok(w.calls().at(-1).command.includes("'--check'"));
+      assert.equal(w.reports.length, before);
+      assert.equal(w.records()[0].phase, phase);
+      assert.match(state.lastError, /held.*delivery_mode/);
+    });
+  });
+}
+
+test('a journal seen on a later check prevents resending even after the journal disappears', async () => {
   await withMacs(async (w) => {
-    const remote = path.join(w.root, 'remote.json');
-    fs.writeFileSync(remote, JSON.stringify({ sessions: { [FAR]: { host: 'laptop' }, [GONE]: { host: 'laptop' } }, hosts: { laptop: { node: process.execPath, shepherd: BIN } } }));
+    const first = wake('journal-only');
+    w.setHost('down');
+    await w.go([first]);
+    const id = idOf(first.occurrence, first.message);
+    const dir = deliveriesDir(stateDir(w.farHome));
+    const journal = path.join(dir, `${id}.json`);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(journal, JSON.stringify({ phase: 'dispatching', wake_id: id, note: 'far side only' }));
+    w.setHost('up');
+    await w.go([]);
+    assert.doesNotMatch(JSON.stringify(w.records()), /far side only/);
+    fs.renameSync(journal, `${journal}.old`);
+    await w.go([first]);
+    const held = await w.go([first]);
+    assert.equal(w.sends().length, 0);
+    assert.deepEqual(w.reports, []);
+    assert.match(held.lastError, /held.*earlier dispatch/);
+    assert.ok(w.calls().slice(1).every((c) => c.command.includes("'--check'")));
+    fs.appendFileSync(w.history, `${event('user.message', { content: markedText(first.message, id) })}\n`);
+    await w.go([]);
+    assert.deepEqual(w.reports, [first.done]);
+    assert.equal(w.records()[0].phase, 'acked');
+  });
+});
+
+test('legacy dispatch evidence survives a missing journal and a check that replaces the last error', async () => {
+  await withMacs(async (w) => {
+    const queued = wake('queued');
+    const unconfirmed = wake('unconfirmed');
+    const journal = wake('journal', 'Missing target.', { session: GONE });
+    const outage = wake('outage', 'Retry after the outage.');
+    w.setHost('down');
+    await w.go([queued, unconfirmed, journal, outage]);
+    const errors = {
+      queued: "the app took it (session_message_queued) but it is not in the session's log yet; held, never sent twice",
+      unconfirmed: 'the app did not confirm it (no reply); held, never sent twice',
+      journal: `it was dispatched before but is not in the session's log; held, never sent twice. Check shepherd messages ${GONE} on this Mac`,
+    };
+    for (const rec of w.records()) {
+      if (errors[rec.occurrence]) saveRecord(w.state, { ...rec, lastError: errors[rec.occurrence] });
+    }
+    w.setHost('up');
+    await w.go([queued]);
+    await w.go([queued, unconfirmed, journal, outage]);
+    assert.deepEqual(w.reports, [outage.done]);
+    assert.equal(w.sends().length, 1);
+    assert.ok(w.sends()[0].prompt.startsWith(outage.message));
+    assert.ok(w.calls().slice(4).every((c) => JSON.parse(c.input).occurrence === 'outage' || c.command.includes("'--check'")));
+    assert.equal(w.records().filter((r) => r.phase === 'pending' && r.dispatched).length, 3);
+  });
+});
+
+test('a refusal before sending reports the reason once per occurrence per poll and releases the record', async () => {
+  await withMacs(async (w) => {
     const decisions = [];
     const gone = wake('9999999999999999', 'For a session the far app does not list.', { session: GONE });
-    const state = await w.go([gone], { onDecisions: (d) => decisions.push(...d) });
+    const state = await w.go([gone, gone], { onDecisions: (d) => decisions.push(...d) });
+    const reason = `laptop refused it, nothing was sent: ${GONE} is not a live session in this app; a wake is never redirected`;
+    assert.deepEqual(w.reports, [[...gone.done, '--error', reason]]);
+    assert.equal(w.calls().length, 1);
     assert.equal(w.sends().length, 0);
-    assert.deepEqual(w.reports, [], 'the owed offer is left alone');
-    assert.match(state.lastError, /laptop refused it, nothing was sent: b3000000-.* is not a live session in this app; a wake is never redirected/);
+    assert.equal(state.lastDelivered, 0);
+    assert.equal(state.lastError, `could not deliver a wake: ${reason}`);
+    assert.equal(decisions.length, 1);
     assert.equal(decisions[0].decision, 'undeliverable');
+    assert.equal(decisions[0].reason, reason);
     assert.deepEqual(w.records(), [], 'nothing was sent, so nothing is pinned');
+    await w.go([gone]);
+    assert.equal(w.reports.length, 2, 'a new poll may offer the same occurrence again');
+  });
+});
 
+test('a refused offer without done can use the callback of an identical duplicate only', async () => {
+  await withMacs(async (w) => {
+    const gone = wake('duplicate', 'Missing target.', { session: GONE });
+    const bare = { ...gone, done: undefined };
+    const otherTarget = { ...gone, session: FAR, done: ['wrong-target'] };
+    const otherMessage = { ...gone, message: 'Another wake.', done: ['wrong-message'] };
+    const rekeyed = { ...gone, id: 'new-offer', done: ['wrong-offer'] };
+    await w.go([bare, otherTarget, otherMessage, rekeyed]);
+    assert.deepEqual(w.reports, []);
+    w.reportOk = false;
+    const state = await w.go([bare, rekeyed, gone, gone]);
+    assert.deepEqual(w.reports, [[...gone.done, '--error', `laptop refused it, nothing was sent: ${GONE} is not a live session in this app; a wake is never redirected`]]);
+    assert.match(state.lastError, /could not report a wake's delivery/);
+    assert.equal(w.calls().length, 2);
+    assert.equal(w.sends().length, 0);
+    assert.deepEqual(w.records(), []);
+  });
+});
+
+test('a later refusal uses the saved done and surfaces a failed report without retrying it', async () => {
+  await withMacs(async (w) => {
+    const gone = wake('9999999999999999', 'For a missing session.', { session: GONE });
+    w.setHost('down');
+    await w.go([gone]);
+    w.setHost('up');
+    await w.go([]);
+    assert.deepEqual(w.reports, [], 'neither a connection failure nor an absent check proves refusal');
+    w.reportOk = false;
+    const state = await w.go([{ ...gone, done: undefined }]);
+    assert.match(state.lastError, /could not report a wake's delivery: desk failed: state is locked/);
+    assert.deepEqual(w.records(), []);
+    await w.go([]);
+    assert.equal(w.reports.length, 1);
+    assert.deepEqual(w.reports[0].slice(0, -1), [...gone.done, '--error']);
+    assert.match(w.reports[0].at(-1), /is not a live session/);
+    assert.equal(w.sends().length, 0);
+  });
+});
+
+test('a remote wake without an occurrence is never sent; unmapped sessions still get local wakes', async () => {
+  await withMacs(async (w) => {
     const { occurrence: _o, ...bare } = wake('x');
     const held = await w.go([bare]);
     assert.match(held.lastError, /needs its schedule's occurrence id \(wake.occurrence\); nothing was sent/);
-    assert.equal(w.calls().length, 1, 'no ssh for a wake that cannot be keyed');
+    assert.equal(w.calls().length, 0, 'no ssh for a wake that cannot be keyed');
     assert.deepEqual(w.reports, []);
 
     // A session that is not mapped is delivered here, as before.
@@ -312,6 +437,16 @@ test('judgeRemote acks only a present answer for exactly this session, occurrenc
     assert.match(v.reason, why);
   }
   for (const state of ['uncertain', 'mismatch', 'absent', 'refused']) assert.equal(judgeRemote(answer({ state, ok: false, request_id: 'r1' }), rec).state, state);
+  for (const evidence of [{ dispatched: true }, { journal: { phase: 'dispatching' } }, { journal: null }]) {
+    const verdict = judgeRemote(answer({ state: 'refused', ...evidence }), rec);
+    assert.equal(verdict.state, 'uncertain');
+    assert.equal(verdict.dispatched, true);
+  }
+  const unknown = judgeRemote(answer({ state: 'unknown', dispatched: true }), rec);
+  assert.equal(unknown.state, 'unreadable');
+  assert.equal(unknown.dispatched, true);
+  assert.equal(judgeRemote({ ...answer({ state: 'refused' }), code: null, killed: true }, rec).state, 'uncertain');
+  assert.equal(judgeRemote({ ...answer({ state: 'refused' }), code: 255 }, rec).state, 'unreachable');
   assert.equal(judgeRemote({ code: 1, stdout: '', stderr: 'shepherd: unknown-command: deliver-wake\n' }, rec).state, 'unreadable');
   assert.equal(judgeRemote({ code: 255, stdout: '', stderr: 'ssh: Could not resolve hostname laptop\n' }, rec).state, 'unreachable');
   assert.equal(judgeRemote({ code: null, killed: true, stdout: '', stderr: '' }, rec).state, 'uncertain');
