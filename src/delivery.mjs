@@ -77,7 +77,10 @@ async function snapshot(d, id, waitMs, checkRuntime = false) {
 // A completed async tool call can leave a shell running after the last
 // answer. Only the app can tell us whether the runtime still has work.
 function recentFacts(file, id, size) {
-  const lines = readTail(file, TAIL_BYTES);
+  return recentHistoryFacts(readTail(file, TAIL_BYTES), id, size);
+}
+
+export function recentHistoryFacts(lines, id, size) {
   if (lines.at(-1) !== '') return null;
   const events = parseLines(lines);
   if (events.length !== lines.filter(Boolean).length || events.some((e) => typeof e.type !== 'string'

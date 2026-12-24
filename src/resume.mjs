@@ -2,7 +2,9 @@
 // took a turn. The caller takes the snapshot (after its grace wait and its skip list) and passes pickTargets' result in.
 import fs from 'node:fs';
 import path from 'node:path';
-import { continuedSince, deadWork, tookTurnSince } from './history.mjs';
+import { recentHistoryFacts } from './delivery.mjs';
+import { deadWork, loopState, tookTurnSince } from './history.mjs';
+import { parseLines } from './rows.mjs';
 import { sendTo } from './socket.mjs';
 import { stateDir } from './sessions.mjs';
 
@@ -24,7 +26,7 @@ export const deadNote = (dead) => {
 };
 export const resumeText = ({ at, why, lanes = null, dead = null }) => `The app was restarted at ${hhmm(at)}${why ? ` for ${why}` : ''}; resume where you left off. Anything that was in flight when it stopped (a shell command, a subagent, a send or a push) was interrupted: re-check its real state before relying on it, and redo it if it did not finish. Your background subagents and shell jobs were stopped; restart any unfinished ones from their pushed state.${deadNote(dead)}${lanesNote(lanes)}`;
 
-// Who gets a resume message. before/after: [{ id, state: 'busy'|'idle', interrupted }]. A flag the app set before the
+// Candidates for a resume message. before/after: [{ id, state: 'busy'|'idle', interrupted }]. A flag the app set before the
 // restart (an old crash nobody resumed) is not this restart's doing and is left alone. Each target also says whether it is
 // still a live session (known), and whether its history is over the resume cap (oversize: its bytes, sizeWhy: why).
 export function pickTargets({ before, after, also = [] }) {
@@ -37,6 +39,7 @@ export function pickTargets({ before, after, also = [] }) {
   for (const id of also) add(id, 'named with --also');
   return out.map((t) => {
     const s = now.get(t.id);
+    if (was.get(t.id)?.state === 'busy' && !also.includes(t.id)) t.checkFinished = true;
     return { ...t, known: now.has(t.id), title: (s || was.get(t.id))?.title || null, oversize: s?.oversize ?? null, sizeWhy: s?.oversize ? s.why : null };
   });
 }
@@ -51,7 +54,61 @@ async function pooled(items, limit, fn) {
   return out;
 }
 
-// Sends the resume message to each target (not the held ones), then waits for a turn. Returns one result per target:
+// A queued prompt can precede the previous run's last turn. Use file order for
+// events in the same millisecond and the interaction ID when the app supplies it.
+function latestPrompt(events) {
+  const i = events.findLastIndex((e) => e.agentId === undefined && e.type === 'user.message');
+  if (i < 0) return null;
+  const run = events[i].data?.interactionId;
+  const started = events.slice(i + 1).some((e) => e.agentId === undefined && (!run || e.data?.interactionId === run)
+    && (e.type === 'assistant.turn_start' || (run && e.type === 'assistant.message')));
+  return { at: Date.parse(events[i].timestamp), started };
+}
+
+// The watch can infer a stop from ordinary output. Skipping recovery needs a
+// terminal receipt for the same shell, not words printed by the command.
+function shellsFinished(events) {
+  const calls = new Map(), pending = new Set();
+  const boundary = events.findLastIndex((e) => e.agentId === undefined && (e.type === 'session.start' || e.type === 'session.resume'));
+  for (const { type, data, agentId } of events.slice(boundary + 1)) {
+    if (agentId !== undefined) continue;
+    if (type === 'system.notification' && data?.kind?.type === 'shell_completed' && data.kind.shellId != null) pending.delete(String(data.kind.shellId));
+    if (type === 'tool.execution_start' && ((data?.toolName === 'bash' && data.arguments?.mode === 'async') || data?.toolName === 'read_bash' || data?.toolName === 'stop_bash')) {
+      if (!data.toolCallId || calls.has(data.toolCallId)) return false;
+      calls.set(data.toolCallId, data);
+    }
+    if (type !== 'tool.execution_complete') continue;
+    const call = calls.get(data?.toolCallId);
+    if (!call) continue;
+    calls.delete(data.toolCallId);
+    const output = typeof data.result === 'string' ? data.result : data.result?.content;
+    if (call.toolName === 'stop_bash') {
+      if (data.success === true && call.arguments?.shellId != null) pending.delete(String(call.arguments.shellId));
+      continue;
+    }
+    if (typeof output !== 'string') return false;
+    const exit = /(?:^|\n)<shellId: ([\w-]+) completed with exit code -?\d+>\s*$/.exec(output)?.[1];
+    const shell = call.arguments?.shellId;
+    if (call.toolName === 'bash') {
+      const handle = /(?:^|\n)<?shellId:\s*([\w-]+)>?\s*$/.exec(output)?.[1];
+      const id = String(shell ?? handle ?? exit ?? '');
+      if (!id || (handle && handle !== id)) return false;
+      if (exit !== id) pending.add(id);
+    } else if (shell != null && exit === String(shell)) pending.delete(exit);
+  }
+  return !calls.size && !pending.size;
+}
+
+function finishedTurn(lines, events, id, size, dead) {
+  if (!size || dead.subagents.length) return false;
+  // Shutdown closes the runtime, not a turn. Only recovery looks immediately before it.
+  const [last] = parseLines(lines.slice(-2, -1));
+  if (last?.type === 'session.shutdown' && last.agentId === undefined) lines = lines.toSpliced(-2, 1);
+  if (!recentHistoryFacts(lines, id, size)?.turnEnded) return false;
+  return !loopState(lines).working && shellsFinished(events);
+}
+
+// Logs and skips finished turns. Sends the resume message to the remaining targets (not the held ones), then waits for a turn.
 // { id, title, why, outcome, tries?, last?, successor_id? } where outcome is 'resumed', 'already continued', 'handed off',
 // 'gone: ...' or 'NOT RESUMED ...'.
 // A target over the cap is handed off when `handoff` (or `deps.handoff`) is provided; otherwise it is logged and handed to
@@ -85,17 +142,27 @@ export async function resume(deps, { targets, startedAt, restartedAt, why = null
     if (held.length) deps.heldBack?.(held.map((tg) => ({ id: tg.id, title: tg.title, bytes: tg.oversize })));
   }
   const normalResults = await pooled(targets.filter((tg) => !tg.oversize), Math.max(1, tt.concurrency || 1), async (tg) => {
-    const text = resumeText({ at: restartedAt, why, lanes: lanes.get(tg.id) || null, dead: deadWork(deps.history(tg.id).lines) });
     const rec = { id: tg.id, title: tg.title, why: tg.why };
     if (!tg.known) return { ...rec, outcome: 'gone: the app has no such live session (archived or deleted)' };
-    if (continuedSince(deps.history(tg.id).lines, startedAt)) {
+    const { lines } = deps.history(tg.id);
+    const dead = deadWork(lines);
+    const events = parseLines(lines);
+    let prompt = latestPrompt(events);
+    if (prompt?.at > startedAt) {
       // Another resumer got there first: only its turn counts. If none starts, we send our own.
-      for (const end = deps.now() + tt.retry; deps.now() < end;) {
-        if (tookTurnSince(deps.history(tg.id).lines, startedAt)) return { ...rec, outcome: 'already continued' };
+      const end = deps.now() + tt.retry;
+      while (deps.now() < end && !prompt?.started) {
         await deps.sleep(3000);
+        prompt = latestPrompt(parseLines(deps.history(tg.id).lines));
       }
+      if (prompt?.started) return { ...rec, outcome: 'already continued' };
       log(`${short(tg.id)}: continued by someone else but no turn followed; sending our own`);
+    } else if (tg.checkFinished && !lanes.has(tg.id) && (!prompt || prompt.started) && finishedTurn(lines, events, tg.id, deps.historySize(tg.id), dead)) {
+      // A frozen app can leave the running flag set. Check here, after the safe-point wait and both snapshots.
+      log(`${short(tg.id)}${tg.title ? ` "${tg.title}"` : ''}: left alone: its last turn finished and no new work followed`);
+      return null;
     }
+    const text = resumeText({ at: restartedAt, why, lanes: lanes.get(tg.id) || null, dead });
     for (let tries = 1; tries <= tt.tries; tries++) {
       const at = deps.now();
       const s = await sendTo(deps, tg.id, text, tt.delivery);
@@ -115,7 +182,7 @@ export async function resume(deps, { targets, startedAt, restartedAt, why = null
     }
     return { ...rec, outcome: `NOT RESUMED after ${tt.tries} tries (${rec.last || 'no reply'})` };
   });
-  const results = [...handoffResults, ...normalResults];
+  const results = [...handoffResults, ...normalResults.filter((r) => r !== null)];
   const failed = results.filter((r) => !/^(resumed|already continued|handed off|gone)/.test(r.outcome));
   if (failed.length) log(`NOT RESUMED: ${failed.length} of ${results.length} session(s): ${failed.map((r) => `${short(r.id)}${r.title ? ` "${r.title}"` : ''}: ${r.outcome}`).join('; ')}`);
   const resumed = results.filter((r) => r.outcome === 'resumed' || r.outcome === 'already continued' || r.outcome === 'handed off').map((r) => r.successor_id ?? r.id);
