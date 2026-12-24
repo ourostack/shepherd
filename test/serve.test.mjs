@@ -65,11 +65,9 @@ test('reads asked of the resident server share one app connection', async () => 
   });
 });
 
-test('a slow second listing on the resident connection needs no second greeting', async (t) => {
+async function withHeld(t, reply) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-held-'));
-  const reply = copilotReplies({ workspaces });
-  let slow = false;
-  const app = await startFakeApp(home, { reply: (m) => slow ? [] : reply(m) });
+  const app = await startFakeApp(home, { reply });
   const held = heldExchange(home);
   t.after(async () => {
     held.close();
@@ -77,10 +75,34 @@ test('a slow second listing on the resident connection needs no second greeting'
     fs.rmSync(home, { recursive: true, force: true });
   });
   const d = { ...deps({ copilotHome: home }), exchange: (frames, opts) => held(frames, { ...opts, waitMs: 1000 }) };
+  return { app, d };
+}
+
+test('a slow second listing on the resident connection needs no second greeting', async (t) => {
+  const reply = copilotReplies({ workspaces });
+  let slow = false;
+  const { app, d } = await withHeld(t, (m) => slow ? [] : reply(m));
   assert.equal((await rows(d))[0].id, LANE);
   slow = true;
   await assert.rejects(rows(d), (e) => e.code === 'sidebar-unlisted' && /running.*in time/.test(e.problem) && /retry.*lookup/.test(e.fix));
   assert.equal(app.connections, 1);
+});
+
+for (const refused of [true, false]) test(`a late chat list after a ${refused ? 'refusal' : 'timeout'} cannot complete the next queued read`, async (t) => {
+  const fresh = copilotReplies({ workspaces, chats: [{ id: 'fresh' }] });
+  let late;
+  const { d } = await withHeld(t, (m, say) => {
+    if (!late) {
+      if (m.type === 'list_workspaces') return refused ? [{ type: 'error', message: 'workspace listing refused' }] : [];
+      late = () => say({ type: 'general_chat_sessions_list', sessions: [{ id: 'stale' }] });
+      return [];
+    }
+    if (m.type === 'list_workspaces') late();
+    return fresh(m);
+  });
+  const first = assert.rejects(rows(d), refused ? /workspace listing refused/ : /running.*in time/);
+  const [, listed] = await Promise.all([first, rows(d)]);
+  assert.deepEqual(listed.map((r) => r.id), [LANE, 'fresh']);
 });
 
 test('the CLI reads through the resident server instead of opening its own connection', async () => {

@@ -61,9 +61,11 @@ async function setShown(deps, projectId, show, waitMs) {
     done: () => true,
     waitMs,
   });
-  const hit = got.find((j) => j.type === 'project_updated');
-  const refused = got.find((j) => j.type === 'error' || j.type === 'socket_error');
-  return { ok: Boolean(hit), error: hit ? null : refused ? String(refused.message || refused.type).slice(0, 200) : UNCONFIRMED };
+  if (got.some((j) => j.type === 'project_updated')) return { ok: true, error: null };
+  const failure = got.find((j) => j.type === 'error' || j.type === 'socket_error');
+  if (failure?.type === 'error') return { ok: false, error: String(failure.message || failure.type).slice(0, 200) };
+  const reason = String(failure?.message || '').split('. Fix: ')[0].slice(0, 200);
+  return { ok: false, error: reason ? `${reason}; ${UNCONFIRMED}` : UNCONFIRMED };
 }
 
 // An app whose protocol has no sidebar visibility request answers it with this. Shepherd cannot read the app's version, so
@@ -119,7 +121,7 @@ export function renderSidebar(out, { enabled = true, file = sidebarFile(), now =
   for (const p of out.plan) {
     const change = out.done.find((d) => d.id === p.id);
     const state = `${p.show ? 'show' : 'hide'}  ${p.name || p.id}  (${p.why})`;
-    const failure = change?.error === UNCONFIRMED ? UNCONFIRMED : `refused: ${change?.error}`;
+    const failure = change?.error?.endsWith(UNCONFIRMED) ? change.error : `refused: ${change?.error}`;
     lines.push(`  ${state}${change ? (change.ok ? '  changed' : `  ${failure}`) : p.changes ? '  not applied' : ''}`);
   }
   return lines.join('\n');

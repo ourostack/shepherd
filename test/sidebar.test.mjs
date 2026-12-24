@@ -63,6 +63,10 @@ test('an unconfirmed sidebar change calls for checking the plan before another c
   assert.equal(result.ok, false);
   assert.match(result.done[0].error, /did not confirm.*shepherd sidebar/);
   assert.doesNotMatch(renderSidebar(result), /held down|refused|sidebar apply|retry/i);
+  d.exchange = async () => [{ type: 'socket_error', message: 'the app closed the socket' }];
+  const disconnected = await sidebarTidy(d, { homes: ['/h'], apply: true });
+  assert.match(disconnected.done[0].error, /closed the socket.*shepherd sidebar/);
+  assert.doesNotMatch(renderSidebar(disconnected), /refused|sidebar apply|retry/i);
 });
 
 // The app's reply when its protocol has no sidebar visibility request (seen from a real app, abridged).
