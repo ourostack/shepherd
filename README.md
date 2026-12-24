@@ -157,10 +157,10 @@ What `send --via` reports:
 
 - **Refused, nothing sent:** `no-remote-shepherd` when none of them is there, and `no-remote-node` when one is a node script with no node to run it. Both come before the message leaves this machine. Install Shepherd, or Node 22.18 or later, there (see [Installing](#installing-the-shepherd-cli-on-an-agent-host)) and send again.
 - **`not_sent`:** the far Shepherd started and said, with `status: "failed"` and no request or message ID, that it did not send, or it predates `--via`. Read `error`, fix it and send again.
-- **`accepted`:** the far Shepherd acknowledged it with `status` `accepted` or `queued` and both IDs. With `--wait`, a reply that timed out or could not be read stays `accepted`, with `ok: false` and `reply_state`. Don't resend; read later with `next`.
-- **`unknown`:** anything else once a far Shepherd has started. That covers a lost connection, exit 127, an answer with no `delivery_state`, and one whose parts don't fit together, such as `accepted` with a failed or missing `status`. The message may have arrived. Nothing is resent. Check with `next` before you think about sending again.
+- **`accepted`:** the far Shepherd acknowledged it with `status` `accepted` or `queued` and both IDs. With `--wait`, success also needs `reply_state: "replied"` and the whole `reply`; a reply that timed out or could not be read stays `accepted`, with `ok: false` and `reply_state`. Don't resend; read later with `next`.
+- **`unknown`:** anything else once a far Shepherd has started. That covers a lost connection, exit 127, an answer with no `delivery_state`, and one whose parts don't fit together, such as `accepted` with a failed or missing `status`, a `--wait` success with no reply, or a reply on a `not_sent`. The message may have arrived. Nothing is resent. Check with `next` before you think about sending again.
 
-`next` and the commands named in `error` run the far Shepherd the same way, with the same SSH options, as in the example below. A far `Fix:` meant for that machine's own terminal is left out.
+`next` and the reads named in `error` (`messages`, `sessions`, `session`) run the far Shepherd the same way, with the same SSH options and `--json`, as in the example below. A far `Fix:` meant for that machine's own terminal is left out, and any other far step, such as `open`, shows as "(a step for that machine, left out)".
 
 To check the handoff, use an independently trusted route to the source machine. Run `shepherd messages <full-source-session-id> --sent <send-id> --json` there. From another machine, use an SSH host alias you trust for the source machine, never a machine a label names, and the same lookup and SSH options `send --via` uses:
 

@@ -395,7 +395,7 @@ test('send --via reports unknown, never not sent, when the far Shepherd fails, a
       ['not json', 1], ['', 127], ['{"ok":true', 0],
       [{ ok: false, code: 'no-session', error: 'no session matches. Fix: list the sessions with shepherd sessions.' }, 1, undefined, `Shepherd on ${FAR} answered without a delivery state (no-session: no session matches); `],
       [{ error: { code: 'needs-why', exit: 2, thing: 'send', problem: 'needs --why', fix: 'run shepherd send --help' } }, 2, undefined, `Shepherd on ${FAR} answered without a delivery state (needs-why: needs --why); `],
-      [{ ok: false, code: 'odd', error: 'try shepherd send again' }, 1, undefined, `Shepherd on ${FAR} answered without a delivery state (odd); `],
+      [{ ok: false, code: 'odd', error: 'try shepherd send again' }, 1, undefined, `Shepherd on ${FAR} answered without a delivery state (odd: try (a step for that machine, left out) again); `],
       // Valid IDs, but not an acknowledgement send gives: a contradictory, missing or unknown status, or a not-sent that is not failed.
       [{ ok: true, status: 'failed', delivery_state: 'accepted', session_id: IDLE, request_id: 'request' }, 0, undefined, `Shepherd on ${FAR} answered in a shape send does not give (ok true, status failed, delivery_state accepted, exit 0); `],
       [{ ok: true, delivery_state: 'accepted', session_id: IDLE, request_id: 'request' }, 0, undefined, `Shepherd on ${FAR} answered in a shape send does not give (ok true, status missing, delivery_state accepted, exit 0); `],
@@ -457,6 +457,76 @@ test('a real far Shepherd\'s refusal names only far reads, and its real accepted
     assert.doesNotMatch(t.error.replaceAll(farCommand(FAR), '<far>'), /\bshepherd [a-z]/);
     assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1, 'delivered once, never again');
     assert.equal(h.ssh().length, 2);
+  });
+});
+
+test('far text in every real result shape keeps its diagnosis, drops the far Fix and names only far reads', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const h = farHost(home, '/usr/bin:/bin');
+    h.install(path.join(h.far, '.local', 'bin', 'shepherd'));
+    const local = (text) => text.replaceAll(farCommand(FAR), '<far>');
+    // The texts src/model-fallback.mjs, operate's sidebar-unlisted refusal and deliver's history_preserved give.
+    const cases = [
+      [{ ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', error: `not sent: model fallback for ${IDLE}: no model fits (check: shepherd session ${IDLE})` },
+        'not_sent', `not sent: model fallback for ${IDLE}: no model fits (check: <far> session ${IDLE} --json)`],
+      [{ ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', error: 'not sent: sidebar-unlisted: the app did not list its sessions in time. Fix: leave the app down until its hold is lifted.' },
+        'not_sent', 'not sent: sidebar-unlisted: the app did not list its sessions in time'],
+      [{ ok: false, status: 'failed', session_id: IDLE, request_id: 'request', delivery_state: 'unknown', error: `the app reported history_preserved for session ${IDLE}; delivery is unknown. Run shepherd messages ${IDLE}, then shepherd open ${IDLE} to inspect the conversation` },
+        'unknown', `the app reported history_preserved for session ${IDLE}; delivery is unknown. Run <far> messages ${IDLE} --json, then (a step for that machine, left out) to inspect the conversation`],
+    ];
+    for (const [stdout, state, error] of cases) {
+      h.answer(stdout, 1);
+      const r = json(await cli(viaSend(appHome), { home, env: h.env }));
+      assert.deepEqual([r.delivery_state, local(r.error)], [state, error]);
+      assert.doesNotMatch(local(r.error), /Fix:|\bshepherd [a-z]/);
+    }
+    assert.equal(h.ssh().length, cases.length);
+  });
+  // The real far Shepherd, with no app serving there: its sidebar-unlisted refusal, without the Fix meant for that machine.
+  await withApp(async ({ appHome, home, app }) => {
+    const h = farHost(home, '<far>/node-bin:/usr/bin:/bin');
+    h.node('node-bin');
+    fs.mkdirSync(path.join(h.far, '.local', 'bin'), { recursive: true });
+    fs.symlinkSync(path.join(CHECKOUT, 'bin', 'shepherd.mjs'), path.join(h.far, '.local', 'bin', 'shepherd'));
+    const r = json(await cli(viaSend(appHome), { home, env: h.env }));
+    assert.equal(r.delivery_state, 'not_sent', JSON.stringify(r));
+    assert.match(r.error, /^not sent: sidebar-unlisted: no ws\.port or ws\.token in .*: the app is not serving$/);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 0);
+  });
+});
+
+test('a --wait answer counts only with a whole reply, and a reply where none belongs makes it unknown', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const h = farHost(home, '/usr/bin:/bin');
+    h.install(path.join(h.far, '.local', 'bin', 'shepherd'));
+    const ack = { status: 'accepted', delivery_state: 'accepted', session_id: IDLE, request_id: 'request' };
+    const reply = { at: new Date().toISOString(), role: 'assistant', text: 'Done.' };
+    const cases = [
+      // Kept: the shapes send gives.
+      [['--wait'], { ok: true, ...ack, reply_state: 'replied', reply }, 0, 'accepted'],
+      [['--wait'], { ok: false, ...ack, reply_state: 'timed_out', error: 'no reply' }, 1, 'accepted'],
+      [['--wait'], { ok: false, ...ack, error: 'could not save the receipt' }, 1, 'accepted'],
+      [['--wait'], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', reply_state: 'unavailable', error: 'not sent' }, 1, 'not_sent'],
+      [[], { ok: true, ...ack }, 0, 'accepted'],
+      // Unknown: a wait that succeeds without a whole reply, or a reply or reply state that does not belong.
+      [['--wait'], { ok: true, ...ack }, 0, 'unknown'],
+      [['--wait'], { ok: true, ...ack, reply_state: 'replied' }, 0, 'unknown'],
+      [['--wait'], { ok: true, ...ack, reply_state: 'replied', reply: { at: reply.at, role: 'assistant' } }, 0, 'unknown'],
+      [['--wait'], { ok: true, ...ack, reply_state: 'timed_out' }, 0, 'unknown'],
+      [['--wait'], { ok: false, ...ack, reply_state: 'timed_out', reply }, 1, 'unknown'],
+      [[], { ok: true, ...ack, reply_state: 'replied', reply }, 0, 'unknown'],
+      [[], { ok: false, ...ack, reply_state: 'timed_out' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', reply, error: 'not sent' }, 1, 'unknown'],
+      [['--wait'], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', reply_state: 'replied', reply, error: 'not sent' }, 1, 'unknown'],
+    ];
+    for (const [n, [flags, stdout, exit, state]] of cases.entries()) {
+      h.answer(stdout, exit);
+      const r = json(await cli(viaSend(appHome, flags), { home, env: h.env }));
+      assert.equal(r.delivery_state, state, `${flags} ${JSON.stringify(stdout)}`);
+      if (state === 'unknown') assert.match(r.error, /^Shepherd on far\.invalid answered in a shape send does not give .*Do not resend.*Nothing was resent$/);
+      assert.equal(h.ssh().length, n + 1, 'one ssh call per send, never repeated');
+      assert.equal(h.runs().length, n + 1);
+    }
   });
 });
 

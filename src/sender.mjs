@@ -144,14 +144,13 @@ export async function sendVia(d, args, timeoutMs) {
   const far = farCommand(via);
   const read = (id, more = '') => `${far} messages ${id}${more} --json`;
   const unconfirmed = (error) => `SSH did not confirm the result on ${via} (${error.code ?? 'unreadable response'})`;
-  // Far text as it reads here: its reads become the same far reads, with --json. A local `Fix:` and any other bare local
-  // command are dropped, so no step points at this machine.
-  const farText = (text, { fix = true } = {}) => {
-    const kept = fix ? text : text.split(/\.? Fix: /)[0];
-    const out = kept.replace(/\bshepherd (messages|open|sessions)((?: (?:--(?:request-id|sent|count) [\w-]+|--json|<[\w-]+>|[0-9a-f]{8}[\w-]*))*)/g,
-      (_, verb, more) => `${far} ${verb}${more}${verb !== 'open' && !/ --json\b/.test(more) ? ' --json' : ''}`);
-    return fix || !/\bshepherd [a-z]/.test(out) ? out : null;
-  };
+  // Far text as it reads here. A `Fix:` is for the far machine's own terminal, so it goes. A read (`shepherd messages`,
+  // `sessions` or `session`) becomes the same read on the far host, with --json. Any other `shepherd <verb>`, such as `open`,
+  // is a step on that machine, so it is named as left out, never offered here.
+  const farText = (text) => text.split(/\.? Fix: /)[0]
+    .replace(/\bshepherd (messages|sessions|session)\b((?: (?:--(?:request-id|sent|count|state) [\w-]+|--json|<[\w-]+>|[0-9a-f]{8}[\w-]*))*)/g,
+      (_, verb, more) => `${far} ${verb}${more}${/ --json\b/.test(more) ? '' : ' --json'}`)
+    .replace(/\bshepherd [a-z][\w-]*(?: (?:--[\w-]+(?: [\w-]+)?|<[\w-]+>|[0-9a-f]{8}[\w-]*))*/g, '(a step for that machine, left out)');
   const lost = (why) => {
     const next = `${far} sessions --json`;
     return { ok: false, status: 'failed', session_id: args.session_id, via, delivery_state: 'unknown', next,
@@ -179,18 +178,25 @@ export async function sendVia(d, args, timeoutMs) {
     if (!['accepted', 'not_sent', 'unknown'].includes(result?.delivery_state)) {
       const code = result?.code ?? result?.error?.code;
       const said = typeof result?.error === 'string' ? result.error : result?.error?.problem;
-      const problem = typeof said === 'string' ? farText(said.replace(/[\p{Cc}\p{Cf}]/gu, ' ').slice(0, 300), { fix: false }) : null;
+      const problem = typeof said === 'string' ? farText(said.replace(/[\p{Cc}\p{Cf}]/gu, ' ').slice(0, 300)) : null;
       const why = typeof code === 'string' && /^[a-z0-9-]{1,40}$/.test(code) ? ` (${code}${problem ? `: ${problem}` : ''})` : '';
       return lost(`Shepherd on ${via} answered without a delivery state${why}`);
     }
-    // Keep only an answer shaped as Shepherd's send gives it. Accepted: status accepted or queued with both IDs, and when not
-    // ok, only a reply wait that timed out or could not read. Not sent: a failed status and no sign of dispatch (a request
-    // or message ID, or a reply). Anything else is unknown.
+    // Keep only an answer shaped as Shepherd's send gives it. Accepted: status accepted or queued with both IDs. With --wait,
+    // ok needs reply_state replied and a whole reply; not ok, a wait that timed out or could not read, or none (the receipt
+    // could not be saved). Without --wait, no reply_state or reply. Not sent: a failed status, no request or message ID,
+    // and (as above) no reply. Anything else is unknown.
     const accepted = result.delivery_state === 'accepted';
+    const wait = args.wait === true;
+    const replied = result.reply_state === 'replied';
+    const reply = result.reply;
+    const whole = typeof reply === 'object' && reply !== null && reply.role === 'assistant' && typeof reply.text === 'string' && typeof reply.at === 'string';
     if (typeof result.ok !== 'boolean' || result.ok !== (exit === 0) || (result.ok && !accepted)
-      || (accepted && (!['accepted', 'queued'].includes(result.status) || typeof result.request_id !== 'string' || !ID.test(result.request_id) || !result.session_id
-        || (result.reply_state !== undefined && !(result.ok ? ['replied'] : ['timed_out', 'unavailable']).includes(result.reply_state))))
-      || (result.delivery_state === 'not_sent' && (result.status !== 'failed' || result.request_id !== undefined || result.message_id !== undefined || result.reply_state === 'replied'))
+      || (accepted && (!['accepted', 'queued'].includes(result.status) || typeof result.request_id !== 'string' || !ID.test(result.request_id) || !result.session_id))
+      || (reply !== undefined && !(replied && whole)) || (replied && !(result.ok && wait && whole))
+      || (result.reply_state !== undefined && !(wait && ['replied', 'timed_out', 'unavailable'].includes(result.reply_state)))
+      || (wait && result.ok && !replied)
+      || (result.delivery_state === 'not_sent' && (result.status !== 'failed' || result.request_id !== undefined || result.message_id !== undefined))
       || (result.session_id !== undefined && (typeof result.session_id !== 'string' || !ID.test(result.session_id)))) {
       return lost(`Shepherd on ${via} answered in a shape send does not give (ok ${typeof result.ok === 'boolean' ? result.ok : 'missing'}, status ${/^[a-z_]{1,20}$/.test(result.status ?? '') ? result.status : 'missing'}, delivery_state ${result.delivery_state}, exit ${exit})`);
     }
