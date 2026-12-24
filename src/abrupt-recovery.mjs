@@ -396,6 +396,37 @@ export function listHostProcesses({ psPath = psBinary(), timeoutMs = PS_TIMEOUT_
   });
 }
 
+// When one process started, as ps prints it alone (`ps -o lstart= -p <pid>`), returned untouched. macOS pads it with
+// trailing spaces; collapse whitespace before comparing it with a table's processStartRaw.
+export function readProcessField(pid, field, { psPath = psBinary(), timeoutMs = PS_TIMEOUT_MS } = {}) {
+  return new Promise((resolve, reject) => {
+    if (!isPositiveInt(pid) || field !== 'lstart') return reject(new Error('bad process field read'));
+    const env = { ...process.env, LC_ALL: 'C', TZ: 'UTC' };
+    execFile(psPath, ['-o', `${field}=`, '-p', String(pid)], { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 1 << 16, env }, (err, stdout) => {
+      if (err) return reject(new Error(`ps failed: ${err.message}`));
+      resolve(String(stdout));
+    });
+  });
+}
+
+// The executable one process runs, by its path on disk, never its argv[0]: /proc/<pid>/exe where there is /proc (Linux),
+// else the first `txt` file lsof lists for it (macOS lists the executable first). Rejects when it cannot be read.
+export async function readProcessExe(pid, { lsofPath = lsofBinary(), timeoutMs = PS_TIMEOUT_MS } = {}) {
+  if (!isPositiveInt(pid)) throw new Error('bad process exe read');
+  if (fs.existsSync('/proc/self/exe')) return fs.promises.readlink(`/proc/${pid}/exe`);
+  if (!lsofPath) throw Object.assign(new Error('no /proc and no lsof'), { code: 'ENOENT' });
+  const env = { ...process.env, LC_ALL: 'C' };
+  const out = await new Promise((resolve, reject) => {
+    execFile(lsofPath, ['-a', '-p', String(pid), '-d', 'txt', '-Fn'], { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 1 << 20, env }, (err, stdout) => {
+      if (err) return reject(new Error(`lsof failed: ${err.message}`));
+      resolve(String(stdout));
+    });
+  });
+  const name = out.split('\n').find((line) => line.startsWith('n'));
+  if (!name) throw new Error('lsof listed no executable');
+  return name.slice(1);
+}
+
 // Inspects one live non-zombie process by PID on the local host; returns null if not running.
 export async function inspectProcess(pid, { listProcesses = listHostProcesses } = {}) {
   if (!isPositiveInt(pid)) return null;

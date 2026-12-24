@@ -52,11 +52,9 @@ export async function callingRuntime(d, listed) {
   for (const { row, pid } of locks) {
     if (!parents.has(pid)) continue;
     const file = path.join(path.dirname(d.historyPath(row.id)), `inuse.${pid}.lock`);
-    const { startMs: start, command, rawCommand } = live.get(pid);
-    // The app's own runtime counts only by its exact file name, read from the column as ps printed it: not another case,
-    // not with any space around it, and not a folder of that name.
-    const runtimeName = String(rawCommand ?? command ?? '').split('/').pop() === 'copilot-runtime';
-    if (!/^(node|copilot|copilot-cli)$/i.test(path.basename(command ?? '')) && !runtimeName) continue;
+    const proc = live.get(pid);
+    const { startMs: start, command } = proc;
+    if (!/^(node|copilot|copilot-cli)$/i.test(path.basename(command ?? '')) && !(await isAppRuntime(d, proc))) continue;
     let lock;
     try { lock = fs.lstatSync(file, { throwIfNoEntry: false }); }
     catch (error) {
@@ -68,6 +66,28 @@ export async function callingRuntime(d, listed) {
   if (matches.size !== 1) return null;
   const [[row, start]] = matches;
   return { session_id: row.id, name: row.name, machine: machine(d), start };
+}
+
+// The app's own runtime counts only by its exact file name, copilot-runtime, on evidence that reads one way. The process
+// table only says which rows to check: its name column is argv[0] on macOS, cut to 15 characters on Linux, and has any
+// space before it absorbed, so it can name copilot-runtime for a process that is something else. A row counts only if
+// the process's own executable, read by its path on disk (readProcessExe), is an absolute path ending in
+// /copilot-runtime, and ps says it started when the table says. A failed read, or a row with no start time, is not the
+// runtime.
+async function isAppRuntime(d, proc) {
+  const NAME = 'copilot-runtime';
+  if (String(proc.rawCommand ?? proc.command ?? '').split('/').pop() !== NAME) return false;
+  if (typeof proc.processStartRaw !== 'string') return false;
+  const { readProcessExe, readProcessField } = await import('./abrupt-recovery.mjs');
+  try {
+    const exe = await (d.processExe ?? readProcessExe)(proc.pid);
+    const lstart = await (d.processField ?? readProcessField)(proc.pid, 'lstart');
+    return typeof exe === 'string' && exe.startsWith('/') && exe.endsWith(`/${NAME}`)
+      && typeof lstart === 'string' && lstart.replace(/\s+/g, ' ').trim() === proc.processStartRaw;
+  } catch (error) {
+    d.log?.(`could not read the runtime's executable (${error.code ?? 'unavailable'})`);
+    return false;
+  }
 }
 
 export function callingSession(d, runtime, args) {

@@ -3,6 +3,7 @@
 import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -361,12 +362,16 @@ test('send names a caller whose app runtime is copilot-runtime by that exact nam
     const lock = (id, pid) => path.join(path.dirname(d.historyPath(id)), `inuse.${pid}.lock`);
     const call = (message, ref, extra = {}) => fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start',
       { toolCallId: ref, toolName: 'bash', arguments: { command: `shepherd send ${IDLE} --message '${message}' --why handoff` } }, Date.now(), extra));
-    // The calling shell's parent is the runtime, which holds WORKING's lock and is not a zombie.
+    // The calling shell's parent is the runtime, which holds WORKING's lock and is not a zombie. Its executable and start
+    // time, read alone, confirm the name.
+    const started = 'Mon Dec 21 10:00:00 2026';
     const chain = (command, over = {}) => [
       { pid: process.ppid, ppid: over.parent ?? runtime, startMs: at(1000) },
-      { pid: runtime, ppid: over.grandparent ?? 1, startMs: at(2000), command },
-      { pid: outer, ppid: 1, startMs: at(3000), command },
+      { pid: runtime, ppid: over.grandparent ?? 1, startMs: at(2000), processStartRaw: started, command },
+      { pid: outer, ppid: 1, startMs: at(3000), processStartRaw: started, command },
     ];
+    d.processExe = async () => '/opt/app/bin/copilot-runtime';
+    d.processField = async () => `${started}\n`;
     const label = async (message) => {
       await send(d, { session_id: IDLE, message });
       return app.received.at(-1).prompt.split('\n')[0];
@@ -417,7 +422,7 @@ test('send names a caller whose app runtime is copilot-runtime by that exact nam
   });
 });
 
-test('a runtime read from the raw ps table counts as copilot-runtime only when its command column is exactly that name, untrimmed', async () => {
+test('a runtime read from the raw ps table counts as copilot-runtime only when its own executable is that file', async () => {
   await withCopilot({ workspaces: sidebar() }, async ({ d, home, app }) => {
     histories(d, home);
     d.hostname = () => 'source.invalid';
@@ -425,32 +430,88 @@ test('a runtime read from the raw ps table counts as copilot-runtime only when i
     fs.writeFileSync(path.join(path.dirname(d.historyPath(WORKING)), `inuse.${runtime}.lock`), '');
     fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start',
       { toolCallId: 'call-raw', toolName: 'bash', arguments: { command: `shepherd send ${IDLE} --message 'Brief' --why handoff` } }));
-    // `ps -A -ww -o pid=,ppid=,pgid=,stat=,lstart=,comm=` lines in UTC: the calling shell, then its parent runtime.
+    // `ps -A -ww -o pid=,ppid=,pgid=,stat=,lstart=,comm=` lines in UTC, five spaces before the name column: the calling
+    // shell, then its parent runtime. Then that runtime's executable on disk and `ps -o lstart= -p <pid>`, as given.
     const started = new Date(Date.now() - 60_000);
     const lstart = started.toUTCString().replace(/^(\w{3}), (\d{2}) (\w{3}) (\d{4}) (\S+) GMT$/, (_, day, date, month, year, time) => `${day} ${month} ${String(Number(date)).padStart(2)} ${time} ${year}`);
     const table = (comm) => [
       `${String(process.ppid).padStart(5)} ${String(runtime).padStart(5)} ${String(process.ppid).padStart(5)} S    ${lstart}     /bin/zsh`,
       `${String(runtime).padStart(5)}     1 ${String(runtime).padStart(5)} S    ${lstart}     ${comm}`,
     ].join('\n');
-    const label = async (comm) => {
+    const reads = [];
+    const label = async (comm, own = {}) => {
       d.listProcesses = async () => parseProcessTable(table(comm));
+      d.processExe = async (pid) => {
+        reads.push([pid, 'exe']);
+        if (own.exe === null) throw Object.assign(new Error('unreadable'), { code: 'ENOENT' });
+        return own.exe ?? '/opt/app/copilot-runtime';
+      };
+      d.processField = async (pid, field) => {
+        reads.push([pid, field]);
+        if (own.fail) throw Object.assign(new Error('ps failed'), { code: 'EPERM' });
+        return own.lstart ?? `${lstart}    \n`;
+      };
       await send(d, { session_id: IDLE, message: 'Brief' });
       return app.received.at(-1).prompt.split('\n')[0];
     };
+    const named = (line) => line.includes(WORKING) && !/unknown/i.test(line);
     assert.equal(parseProcessTable(table('copilot-runtime')).length, 2, 'the synthetic table parses');
-    for (const comm of ['copilot-runtime', '/opt/app/copilot-runtime']) {
-      const line = await label(comm);
-      assert.ok(line.includes(WORKING) && !/unknown/i.test(line), `${JSON.stringify(comm)}: ${line}`);
+
+    // The table only picks the row; the executable on disk and the start time settle it, full path or bare name alike.
+    for (const comm of ['/opt/app/copilot-runtime', 'copilot-runtime', './copilot-runtime', '/Users/someone/Library/Application Support/app/copilot-runtime']) {
+      reads.length = 0;
+      assert.ok(named(await label(comm)), JSON.stringify(comm));
+      assert.deepEqual(reads, [[runtime, 'exe'], [runtime, 'lstart']], JSON.stringify(comm));
     }
-    for (const comm of ['/opt/app/copilot-runtime ', '/opt/app/copilot-runtime\t', 'copilot-runtime ', 'copilot-runtime\t', 'copilot-runtime\r', '/opt/app/copilot-runtime  ', '/opt/copilot-runtime/']) {
+    // A table name of copilot-runtime from something else: an argv[0] set to that path, a leading space or a no-break
+    // space the table absorbed, or a longer name Linux cut to 15 characters. The executable shows it, so it is unknown.
+    for (const [comm, exe] of [['/opt/app/copilot-runtime', '/bin/sleep'], ['/opt/app/copilot-runtime', '/opt/app/copilot-runtime-helper'],
+      [' copilot-runtime', '/opt/app/ copilot-runtime'], ['  copilot-runtime', '/opt/app/  copilot-runtime'],
+      ['\u00a0copilot-runtime', '/opt/app/\u00a0copilot-runtime'], ['\tcopilot-runtime', '/opt/app/\tcopilot-runtime'],
+      ['copilot-runtime', '/opt/app/copilot-runtime-helper'], ['copilot-runtime', '/opt/app/copilot-runtimes']]) {
+      if (comm !== '/opt/app/copilot-runtime') assert.equal(parseProcessTable(table(comm))[1].rawCommand, 'copilot-runtime', `${JSON.stringify(comm)} reads as the bare name in the table`);
+      assert.match(await label(comm, { exe }), /unknown/i, `${JSON.stringify(comm)} running ${JSON.stringify(exe)}`);
+    }
+    // The executable must be an absolute path to exactly that file, readable, from the process that started when the
+    // table says.
+    for (const own of [{ exe: null }, { exe: 'copilot-runtime' }, { exe: '/opt/app/copilot-runtime (deleted)' }, { exe: '/opt/app/Copilot-Runtime' },
+      { exe: '/opt/copilot-runtime/' }, { exe: '/opt/app/copilot-runtime ' }, { lstart: 'Thu Jan  1 00:00:00 1970\n' }, { lstart: '' }, { fail: true }]) {
+      assert.match(await label('copilot-runtime', own), /unknown/i, JSON.stringify(own));
+    }
+    // A table name that is not copilot-runtime is never read further: trailing space, tabs, carriage returns, a folder.
+    reads.length = 0;
+    for (const comm of ['/opt/app/copilot-runtime ', '/opt/app/copilot-runtime\t', 'copilot-runtime ', 'copilot-runtime\t', 'copilot-runtime\r',
+      '/opt/app/copilot-runtime  ', '/opt/copilot-runtime/', '\u200bcopilot-runtime', 'Copilot-Runtime', 'copilot-runtimex']) {
       assert.match(await label(comm), /unknown/i, JSON.stringify(comm));
     }
-    // The existing names keep reading the trimmed column, as before.
-    for (const comm of ['/usr/local/bin/node ', 'copilot\t', 'Copilot-CLI']) {
-      const line = await label(comm);
-      assert.ok(line.includes(WORKING) && !/unknown/i.test(line), `${JSON.stringify(comm)}: ${line}`);
-    }
+    assert.deepEqual(reads, []);
+    // The existing names keep reading the trimmed column, as before, with no further read.
+    for (const comm of ['/usr/local/bin/node ', 'copilot\t', 'Copilot-CLI', ' node']) assert.ok(named(await label(comm)), JSON.stringify(comm));
+    assert.deepEqual(reads, []);
   });
+});
+
+test('the single reads match this process: its start time from ps, and its executable on disk', async () => {
+  const { readProcessExe, readProcessField } = await import('../src/abrupt-recovery.mjs');
+  const [self] = parseProcessTable((await new Promise((resolve) => execFile('ps', ['-A', '-ww', '-o', 'pid=,ppid=,pgid=,stat=,lstart=,comm='],
+    { env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } }, (_, out) => resolve(out)))).split('\n').filter((l) => Number(l.trim().split(/\s+/)[0]) === process.pid).join('\n'));
+  const lstart = await readProcessField(process.pid, 'lstart');
+  assert.equal(lstart.replace(/\s+/g, ' ').trim(), self.processStartRaw);
+  await assert.rejects(readProcessField(process.pid, 'comm'), 'only the start time is read alone');
+  assert.equal(await readProcessExe(process.pid), fs.realpathSync(process.execPath));
+  // A child started with argv[0] set to a copilot-runtime path: ps shows that path, the executable read does not.
+  const sleep = ['/bin/sleep', '/usr/bin/sleep'].find((p) => fs.existsSync(p));
+  const child = spawn(sleep, ['30'], { argv0: '/fake/dir/copilot-runtime', stdio: 'ignore' });
+  try {
+    await new Promise((resolve) => child.once('spawn', resolve));
+    let shown = '';
+    for (let i = 0; i < 50 && !shown.includes('copilot-runtime'); i++) {
+      shown = await new Promise((resolve) => execFile('ps', ['-o', 'args=', '-p', String(child.pid)], (_, out) => resolve(String(out))));
+      if (!shown.includes('copilot-runtime')) await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.match(shown, /^\/fake\/dir\/copilot-runtime/, 'ps shows the argv[0] it was given');
+    assert.equal(await readProcessExe(child.pid), fs.realpathSync(sleep));
+  } finally { child.kill(); }
 });
 
 test('a keyed wait keeps the original attribution after its caller exits', async () => {
