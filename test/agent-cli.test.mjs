@@ -3,12 +3,17 @@
 import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { toolArgs } from '../src/agent-cli.mjs';
+import { RETURN_ROUTE, toolArgs } from '../src/agent-cli.mjs';
+import { farCommand, refusal, remoteShepherd } from '../src/far.mjs';
+import { formatForApp } from '../src/format.mjs';
+import { promptHash } from '../src/history.mjs';
+import { cliShim } from '../src/install.mjs';
+import { agentLabel } from '../src/sender.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { CHAT_SESSION, WORKSPACE_SESSION, copilotReplies } from './fake-copilot.mjs';
 import { writeHistory } from './fake-sidebar.mjs';
@@ -109,31 +114,535 @@ test('a remote-only call has no local caller, and sender text cannot become an a
   });
 });
 
-test('send --via sends only JSON on stdin to a fixed remote command; a dry run names the host and never runs it', async () => {
-  await withApp(async ({ appHome, home, app }) => {
-    const host = 'destination.invalid';
-    const args = ['send', IDLE, '--via', host, '--message', 'A "private" brief\nSecond line', '--json', '--copilot-home', appHome];
-    const env = { PATH: home };
-    const wire = path.join(home, 'wire.json');
-    fs.writeFileSync(path.join(home, 'ssh'), `#!${process.execPath}
-      const fs = require('node:fs');
-      fs.writeFileSync(${JSON.stringify(wire)}, JSON.stringify({ args: process.argv.slice(2), input: JSON.parse(fs.readFileSync(0, 'utf8')) }));
-      console.log(JSON.stringify({ ok: true, status: 'accepted', delivery_state: 'accepted', session_id: '${IDLE}', request_id: 'request', next: 'remote read' }));
-    `, { mode: 0o700 });
-    const plan = await cli([...args, '--dry-run'], { home, env });
+// A far host for --via, offline: the pretend ssh (fake-ssh.mjs) runs the far line under a real login shell (`shell`, zsh by
+// default) in a fake far home, with `farPath` as its whole PATH, as a short non-interactive SSH PATH can be. Stub Shepherds
+// there log their arguments and stdin, then answer with the far home's stub.json; the real one is this checkout's bin.
+// Printed commands run through the same pretend ssh, from /bin/sh as a person would paste them.
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const FAKE_SSH = path.join(HERE, 'fake-ssh.mjs');
+const CHECKOUT = path.join(HERE, '..');
+const FAR = 'far.invalid';
+const STRICT = { flags: ['-T'], options: ['BatchMode=yes', 'StrictHostKeyChecking=yes', 'ForwardAgent=no'] };
+const FORWARD = ['send', '--json', '--input', '-', '--why', 'Forward a Shepherd send from the calling session'];
+const RELEASE = ['Library', 'Application Support', 'housesitter', 'releases', 'shepherd', 'current'];
+const STUB = `#!/usr/bin/env node
+import fs from 'node:fs';
+const input = fs.readFileSync(0, 'utf8');
+fs.appendFileSync(process.env.HOME + '/stub.log', JSON.stringify({ stub: process.argv[1], args: process.argv.slice(2), input }) + '\\n');
+const { exit = 0, stdout = '' } = JSON.parse(fs.readFileSync(process.env.HOME + '/stub.json', 'utf8'));
+process.stdout.write(stdout, () => process.exit(exit));
+`;
+// Every login shell installed here, one per real binary. CI installs all but fish, and fails if one is missing there; fish
+// runs only where it is installed.
+const INSTALLED = ['/bin/zsh', '/usr/bin/zsh', '/bin/bash', '/bin/sh', '/bin/dash', '/usr/bin/dash', '/bin/ksh', '/usr/bin/ksh', '/bin/csh', '/usr/bin/csh', '/bin/tcsh', '/usr/bin/tcsh', '/usr/bin/fish', '/usr/local/bin/fish', '/opt/homebrew/bin/fish']
+  .filter((p) => fs.existsSync(p));
+const SHELLS = [...new Map(INSTALLED.map((p) => [fs.realpathSync(p), p])).values()];
+const missingShells = () => ['zsh', 'bash', 'dash', 'ksh', 'csh', 'tcsh'].filter((name) => !INSTALLED.some((p) => path.basename(p) === name)).filter(() => process.env.CI);
+const quote = (v) => `'${v.replace(/'/g, `'\\''`)}'`;
+function farHost(home, farPath, { shell, mode = 'up' } = {}) {
+  const root = path.join(home, 'hosts');
+  const far = path.join(root, 'far');
+  const local = path.join(root, 'local-bin');
+  fs.mkdirSync(far, { recursive: true });
+  fs.mkdirSync(local, { recursive: true });
+  const config = path.join(root, 'ssh.json');
+  const sshLog = path.join(root, 'ssh.log');
+  fs.writeFileSync(path.join(local, 'ssh'), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(FAKE_SSH)} ${quote(config)} "$@"\n`, { mode: 0o755 });
+  const lines = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+  const h = {
+    far,
+    env: { PATH: local },
+    host: (over) => fs.writeFileSync(config, JSON.stringify({ log: sshLog, hosts: { [FAR]: { home: far, mode, path: farPath.replaceAll('<far>', far), ...(shell ? { shell } : {}), ...over } } })),
+    answer: (stdout, exit = 0) => fs.writeFileSync(path.join(far, 'stub.json'), JSON.stringify({ stdout: typeof stdout === 'string' ? stdout : JSON.stringify(stdout), exit })),
+    // A stub Shepherd at `file`; `shim` puts it behind a shim like the one `install --cli` writes, which pins node by path.
+    install: (file, { shim = true } = {}) => {
+      const stub = shim ? path.join(far, 'stubs', `${path.basename(path.dirname(file))}.mjs`) : file;
+      fs.mkdirSync(path.dirname(stub), { recursive: true });
+      fs.writeFileSync(stub, STUB);
+      if (shim) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, cliShim({ node: process.execPath, bin: stub }), { mode: 0o755 });
+      }
+      return stub;
+    },
+    // A `node` in <far>/<dir> that notes its name, then runs this node.
+    node: (dir) => {
+      fs.mkdirSync(path.join(far, dir), { recursive: true });
+      fs.writeFileSync(path.join(far, dir, 'node'), `#!/bin/sh\necho ${dir} >> "$HOME/node.log"\nexec ${quote(process.execPath)} "$@"\n`, { mode: 0o755 });
+      return path.join(far, dir, 'node');
+    },
+    nodes: () => (fs.existsSync(path.join(far, 'node.log')) ? fs.readFileSync(path.join(far, 'node.log'), 'utf8').trim().split('\n') : []),
+    ssh: () => lines(sshLog),
+    runs: () => lines(path.join(far, 'stub.log')),
+    // A printed command, run as a person would paste it, through the same pretend ssh.
+    run: (command) => new Promise((resolve) => {
+      const child = spawn('/bin/sh', ['-c', command], { env: { PATH: local } });
+      let stdout = '';
+      child.stdout.on('data', (c) => { stdout += c; });
+      child.on('close', (status) => resolve({ status, stdout }));
+      child.stdin.end();
+    }),
+  };
+  h.host();
+  h.answer({ ok: true, status: 'accepted', delivery_state: 'accepted', session_id: IDLE, request_id: 'request', next: `shepherd messages ${IDLE}` });
+  return h;
+}
+const MESSAGE = 'A "private" brief\nSecond line';
+const viaSend = (appHome, extra = []) => ['send', IDLE, '--via', FAR, '--message', MESSAGE, ...extra, '--json', '--copilot-home', appHome];
+// The far Shepherd reads the same pretend app as this one, through its own ~/.copilot.
+const shareApp = (h, appHome) => fs.symlinkSync(appHome, path.join(h.far, '.copilot'));
+
+test('the far line runs a ~/.local/bin install under a bare SSH PATH in every login shell here, writes the payload once, and its receipt command keeps the strict SSH options', async () => {
+  assert.deepEqual(missingShells(), [], 'CI runs every login shell the README names');
+  assert.ok(SHELLS.length >= 2, `shells here: ${SHELLS}`);
+  for (const shell of SHELLS) {
+    await withApp(async ({ appHome, home, app }) => {
+      const h = farHost(home, '/usr/bin:/bin', { shell });
+      const stub = h.install(path.join(h.far, '.local', 'bin', 'shepherd'));
+      const sent = await cli(viaSend(appHome), { home, env: h.env });
+      assert.equal(sent.status, 0, `${shell}: ${sent.stderr}`);
+      assert.equal(json(sent).delivery_state, 'accepted', shell);
+      const [call, ...again] = h.ssh();
+      assert.deepEqual(again, [], `${shell}: one ssh call`);
+      assert.deepEqual([call.flags, call.options], [STRICT.flags, STRICT.options]);
+      assert.doesNotMatch(call.command, /private|Second line|PATH=|export|profile|rc\b/);
+      const input = JSON.parse(call.input);
+      assert.deepEqual([input.handoff.request.message, input.handoff.source], [MESSAGE, null]);
+      assert.deepEqual(h.runs(), [{ stub, args: FORWARD, input: call.input }], `${shell}: the far Shepherd ran once and read the payload whole`);
+      assert.equal(app.received.some((m) => m.type === 'send_message'), false);
+      const { next } = json(sent);
+      assert.equal(next, `${farCommand(FAR)} messages ${IDLE} --json`);
+      assert.equal((await h.run(next)).status, 0);
+      assert.deepEqual(h.runs().at(-1).args, ['messages', IDLE, '--json'], `${shell}: the printed check finds the same Shepherd`);
+      const read = h.ssh().at(-1);
+      assert.deepEqual([read.flags, read.options, h.ssh().length], [STRICT.flags, STRICT.options, 2], 'the printed check keeps the strict SSH options');
+    });
+  }
+});
+
+test('the far script runs under each POSIX /bin/sh here, dash included, and skips a Shepherd or node found only by a relative PATH entry', () => {
+  const script = /^exec \/bin\/sh -c '(.*)' shepherd$/.exec(remoteShepherd())[1];
+  const inner = [...new Map(['/bin/sh', '/bin/dash', '/usr/bin/dash', '/bin/bash', '/bin/ksh'].filter((p) => fs.existsSync(p)).map((p) => [fs.realpathSync(p), p])).values()];
+  for (const sh of inner) {
+    const far = fs.mkdtempSync(path.join(os.tmpdir(), 'far-sh-'));
+    const run = (env = {}) => spawnSync(sh, ['-c', script, 'shepherd', 'messages', IDLE, '--json'], { cwd: far, env: { HOME: far, PATH: 'bin:/usr/bin:/bin', ...env }, encoding: 'utf8' });
+    assert.equal(run().status, 127, `${sh}: nothing installed`);
+    fs.mkdirSync(path.join(far, 'bin'));
+    fs.writeFileSync(path.join(far, 'bin', 'shepherd'), '#!/bin/sh\necho relative "$@"\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(far, 'bin', 'node'), '#!/bin/sh\necho relative-node "$@"\n', { mode: 0o755 });
+    fs.mkdirSync(path.join(far, '.local', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(far, 'script.mjs'), '#!/usr/bin/env node\nconsole.log("absolute node");\n');
+    fs.symlinkSync(path.join(far, 'script.mjs'), path.join(far, '.local', 'bin', 'shepherd'));
+    // Only a fixed absolute node, if this machine has one, may run the script; the relative ones never run.
+    const skipped = run();
+    assert.ok([0, 127].includes(skipped.status), `${sh}: ${skipped.stdout}${skipped.stderr}`);
+    assert.doesNotMatch(skipped.stdout, /relative/, `${sh}: a relative shepherd and a relative node are both skipped`);
+    fs.unlinkSync(path.join(far, '.local', 'bin', 'shepherd'));
+    fs.writeFileSync(path.join(far, '.local', 'bin', 'shepherd'), '#!/bin/sh\necho shim "$@"\n', { mode: 0o755 });
+    assert.equal(run().stdout, `shim messages ${IDLE} --json\n`, sh);
+    // A node script with no node to run it is its own refusal, before any payload.
+    fs.unlinkSync(path.join(far, '.local', 'bin', 'shepherd'));
+    fs.symlinkSync(path.join(far, 'script.mjs'), path.join(far, '.local', 'bin', 'shepherd'));
+    fs.mkdirSync(path.join(far, 'empty'));
+    const gated = /^exec \/bin\/sh -c '(.*)' shepherd$/.exec(remoteShepherd({ gate: true, nodes: [] }))[1];
+    const noNode = spawnSync(sh, ['-c', gated, 'shepherd', 'messages'], { cwd: far, env: { HOME: far, PATH: path.join(far, 'empty') }, encoding: 'utf8' });
+    assert.deepEqual([noNode.status, noNode.stdout, refusal(null, noNode.status, noNode.stdout)], [127, 'shepherd-via:no-node\n', null], sh);
+    assert.equal(refusal('shepherd-via:no-node', noNode.status, noNode.stdout), 'node');
+    assert.match(noNode.stderr, /no node to run .*\.local\/bin\/shepherd: /);
+    fs.rmSync(far, { recursive: true, force: true });
+  }
+});
+
+test('send --via delivers through a real far Shepherd from the install --cli shim, an older symlink and the release folder, on Node 22.18 or later', async () => {
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  assert.ok(major > 22 || (major === 22 && minor >= 18), `Node ${process.versions.node}`);
+  const layouts = {
+    shim: (h) => {
+      const r = spawnSync(process.execPath, [path.join(CHECKOUT, 'bin', 'shepherd.mjs'), 'install', '--cli', '--bin-dir', path.join(h.far, '.local', 'bin'), '--json'], { env: { ...process.env, HOME: h.far }, encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+    },
+    symlink: (h) => {
+      fs.mkdirSync(path.join(h.far, '.local', 'bin'), { recursive: true });
+      fs.symlinkSync(path.join(CHECKOUT, 'bin', 'shepherd.mjs'), path.join(h.far, '.local', 'bin', 'shepherd'));
+    },
+    release: (h) => {
+      fs.mkdirSync(path.join(h.far, ...RELEASE.slice(0, -1)), { recursive: true });
+      fs.symlinkSync(CHECKOUT, path.join(h.far, ...RELEASE));
+    },
+  };
+  for (const [layout, install] of Object.entries(layouts)) {
+    await withApp(async ({ appHome, home, app }) => {
+      const h = farHost(home, '<far>/node-bin:/usr/bin:/bin');
+      h.node('node-bin');
+      shareApp(h, appHome);
+      install(h);
+      const sent = await cli(viaSend(appHome), { home, env: h.env });
+      assert.equal(sent.status, 0, `${layout}: ${sent.stdout}${sent.stderr}`);
+      const r = json(sent);
+      assert.deepEqual([r.delivery_state, r.via, r.session_id], ['accepted', FAR, IDLE], layout);
+      const sends = app.received.filter((m) => m.type === 'send_message');
+      assert.equal(sends.length, 1, `${layout}: delivered once`);
+      assert.ok(sends[0].prompt.includes('Second line'), layout);
+      assert.equal(h.ssh().length, 1);
+      if (layout !== 'shim') assert.deepEqual(h.nodes(), ['node-bin'], `${layout}: the PATH node ran it, not a fixed one`);
+      const read = await h.run(r.next);
+      assert.equal(read.status, 0, layout);
+      assert.equal(JSON.parse(read.stdout).session_id, IDLE, `${layout}: the printed check ran the real far Shepherd`);
+    });
+  }
+});
+
+test('a node-script Shepherd runs with the node its first line names, else the PATH node, never a fixed node ahead of them', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const h = farHost(home, '<far>/path-node:/usr/bin:/bin');
+    h.node('path-node');
+    const named = h.node('named-node');
+    const script = path.join(h.far, 'checkout', 'bin', 'shepherd.mjs');
+    h.install(script, { shim: false });
+    fs.mkdirSync(path.join(h.far, '.local', 'bin'), { recursive: true });
+    fs.symlinkSync(script, path.join(h.far, '.local', 'bin', 'shepherd'));
+    const shebang = (line) => fs.writeFileSync(script, fs.readFileSync(script, 'utf8').replace(/^#!.*/, line), { mode: 0o755 });
+    for (const [line, used] of [[`#!${named}`, 'named-node'], ['#!/usr/bin/env node', 'path-node'], ['#!/no/such/node', 'path-node']]) {
+      shebang(line);
+      const sent = await cli(viaSend(appHome), { home, env: h.env });
+      assert.equal(sent.status, 0, `${line}: ${sent.stderr}`);
+      assert.equal(h.nodes().at(-1), used, line);
+    }
+    assert.deepEqual(h.runs().map((r) => r.args), [FORWARD, FORWARD, FORWARD]);
+  });
+});
+
+test('send --via prefers Shepherd on the SSH PATH, and its enqueue receipt command runs that one with --json', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const h = farHost(home, '<far>/bin:/usr/bin:/bin');
+    const onPath = h.install(path.join(h.far, 'bin', 'shepherd'));
+    h.install(path.join(h.far, '.local', 'bin', 'shepherd'));
+    h.answer({ ok: true, status: 'queued', delivery_state: 'accepted', session_id: IDLE, request_id: 'request', receipt_state: 'queued', next: 'read it later' });
+    const plan = await cli([...viaSend(appHome, ['--delivery', 'enqueue']), '--dry-run'], { home, env: h.env });
     assert.equal(plan.status, 0, plan.stderr);
-    assert.match(plan.stdout, /destination\.invalid/);
-    assert.equal(fs.existsSync(wire), false);
-    const sent = await cli(args, { home, env });
-    assert.equal(sent.status, 0, sent.stderr);
-    const { args: argv, input } = JSON.parse(fs.readFileSync(wire));
-    assert.equal(argv.at(-2), host);
-    assert.match(argv.at(-1), /^shepherd send .*--input -/);
-    assert.doesNotMatch(argv.join(' '), /private|Second line/);
-    assert.equal(input.handoff.request.message, args[5]);
-    assert.equal(input.handoff.source, null);
-    assert.equal(json(sent).next, `ssh ${host} shepherd messages ${IDLE}`);
-    assert.equal(app.received.some((m) => m.type === 'send_message'), false);
+    assert.match(plan.stdout, /far\.invalid/, 'a dry run names the host');
+    assert.deepEqual([h.ssh(), h.runs()], [[], []], 'a dry run never runs ssh or the far Shepherd');
+    const sent = await cli(viaSend(appHome, ['--delivery', 'enqueue']), { home, env: h.env });
+    assert.equal(sent.status, 0, sent.stdout + sent.stderr);
+    assert.deepEqual(h.runs().map((r) => [r.stub, r.args]), [[onPath, FORWARD]]);
+    const { next } = json(sent);
+    assert.equal(next, `${farCommand(FAR)} messages ${IDLE} --request-id request --json`);
+    assert.equal((await h.run(next)).status, 0);
+    assert.deepEqual(h.runs().map((r) => [r.stub, r.args]), [[onPath, FORWARD], [onPath, ['messages', IDLE, '--request-id', 'request', '--json']]]);
+  });
+});
+
+test('the README and --sent help show one return route to the source, and it reads the real send record there under a bare SSH PATH', async () => {
+  const readme = fs.readFileSync(path.join(CHECKOUT, 'README.md'), 'utf8');
+  assert.equal(RETURN_ROUTE, `${farCommand('<trusted-source-alias>')} messages <full-source-session-id> --sent <send-id> --json`);
+  assert.ok(readme.includes(`\n${RETURN_ROUTE}\n`), 'the README shows it whole, on its own line');
+  const help = await cli(['messages', '--help', '--json'], { home: os.tmpdir() });
+  assert.ok(JSON.parse(help.stdout).inputSchema.properties.sent.description.includes(RETURN_ROUTE), 'the --sent help shows it whole');
+  await withApp(async ({ appHome, home }) => {
+    // The far host is the source machine here: its session WORKING ran two literal sends to IDLE over --via.
+    const h = farHost(home, '<far>/node-bin:/usr/bin:/bin');
+    h.node('node-bin');
+    shareApp(h, appHome);
+    fs.mkdirSync(path.join(h.far, '.local', 'bin'), { recursive: true });
+    fs.symlinkSync(path.join(CHECKOUT, 'bin', 'shepherd.mjs'), path.join(h.far, '.local', 'bin', 'shepherd'));
+    const RESOLVED = 'a6000000-0000-4000-8000-000000000006';
+    const command = () => `shepherd send ${IDLE} --message 'Brief' --why 'handoff' --via ${FAR} --json`;
+    // The full labelled text the destination got, as the source computes it for that send ID.
+    const digestOf = (ref) => promptHash(`${agentLabel({ session_id: WORKING, name: 'Lane w-work', machine: os.hostname(), send_id: ref, unverified: true })}\n${formatForApp('Brief')}`);
+    const digest = digestOf('toolu_sent');
+    const result = { ok: true, status: 'accepted', delivery_state: 'accepted', session_id: RESOLVED, requested_session_id: IDLE, resolved_session_id: RESOLVED,
+      request_id: 'req-1', message_id: 'msg-1', sender: { session_id: WORKING, name: 'Lane w-work', machine: os.hostname(), send_id: 'toolu_sent', unverified: true }, via: FAR, prompt_sha256: digest };
+    writeHistory(appHome, WORKING, [
+      { type: 'session.start', data: { sessionId: WORKING }, at: at(60_000) },
+      { type: 'tool.execution_start', data: { toolName: 'bash', toolCallId: 'toolu_sent', arguments: { command: command() } }, at: at(50_000) },
+      { type: 'tool.execution_complete', data: { toolCallId: 'toolu_sent', success: true, result: { content: JSON.stringify(result) } }, at: at(40_000) },
+      { type: 'tool.execution_start', data: { toolName: 'bash', toolCallId: 'toolu_intent', arguments: { command: command() } }, at: at(30_000) },
+    ]);
+    const check = async (ref) => {
+      const pasted = RETURN_ROUTE.replace('<trusted-source-alias>', FAR).replace('<full-source-session-id>', WORKING).replace('<send-id>', ref);
+      const r = await h.run(pasted);
+      assert.equal(r.status, 0, r.stdout);
+      return JSON.parse(r.stdout);
+    };
+    const intent = await check('toolu_intent');
+    assert.deepEqual([intent.evidence, intent.delivery_state, intent.session_id, intent.send_id, intent.requested_session_id, intent.via, intent.prompt_sha256, intent.request_id],
+      ['recorded_intent', 'unknown', WORKING, 'toolu_intent', IDLE, FAR, digestOf('toolu_intent'), undefined], 'a recorded intent is not an arrival');
+    const sent = await check('toolu_sent');
+    assert.deepEqual([sent.evidence, sent.delivery_state, sent.session_id, sent.send_id, sent.requested_session_id, sent.to, sent.prompt_sha256, sent.request_id, sent.message_id],
+      ['recorded_send', 'accepted', WORKING, 'toolu_sent', IDLE, RESOLVED, digest, 'req-1', 'msg-1']);
+    for (const call of h.ssh()) assert.deepEqual([call.flags, call.options], [STRICT.flags, STRICT.options]);
+  });
+});
+
+test('send --via refuses before the payload leaves when the host has no Shepherd to run, in every login shell here', async () => {
+  for (const shell of SHELLS) {
+    await withApp(async ({ appHome, home, app }) => {
+      const h = farHost(home, '/usr/bin:/bin', { shell });
+      const sent = await cli(viaSend(appHome), { home, env: h.env });
+      assert.equal(sent.status, 1, `${shell}: ${sent.stderr}`);
+      assert.equal(json(sent).code, 'no-remote-shepherd', shell);
+      assert.match(sent.stderr, /^shepherd: no-remote-shepherd: .*far\.invalid.*nothing was sent\. Fix: .*install --cli.*housesitter deploy shepherd/m);
+      const calls = h.ssh();
+      assert.equal(calls.length, 1, 'one ssh call, never repeated');
+      assert.equal(calls[0].input, '', `${shell}: not one byte of the payload was written`);
+      assert.deepEqual(h.runs(), []);
+      assert.equal(app.received.some((m) => m.type === 'send_message'), false);
+    });
+  }
+});
+
+test('send --via reports unknown, never not sent, when the far Shepherd fails, answers incompletely or loses the connection after the payload, and never sends again', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const h = farHost(home, '/usr/bin:/bin');
+    h.install(path.join(h.far, '.local', 'bin', 'shepherd'));
+    const cases = [
+      ['not json', 1], ['', 127], ['{"ok":true', 0],
+      [{ ok: false, code: 'no-session', error: 'no session matches. Fix: list the sessions with shepherd sessions.' }, 1, undefined, `Shepherd on ${FAR} answered without a delivery state (no-session: no session matches); `],
+      [{ error: { code: 'needs-why', exit: 2, thing: 'send', problem: 'needs --why', fix: 'run shepherd send --help' } }, 2, undefined, `Shepherd on ${FAR} answered without a delivery state (needs-why: needs --why); `],
+      [{ ok: false, code: 'odd', error: 'try shepherd send again' }, 1, undefined, `Shepherd on ${FAR} answered without a delivery state (odd: try (a step for that machine, left out) again); `],
+      // Valid IDs, but not an acknowledgement send gives: a contradictory, missing or unknown status, or a not-sent that is not failed.
+      [{ ok: true, status: 'failed', delivery_state: 'accepted', session_id: IDLE, request_id: 'request' }, 0, undefined, `Shepherd on ${FAR} answered in a shape send does not give (ok true, status failed, delivery_state accepted, exit 0); `],
+      [{ ok: true, delivery_state: 'accepted', session_id: IDLE, request_id: 'request' }, 0, undefined, `Shepherd on ${FAR} answered in a shape send does not give (ok true, status missing, delivery_state accepted, exit 0); `],
+      [{ ok: true, status: 'delivered', delivery_state: 'accepted', session_id: IDLE, request_id: 'request' }, 0, undefined, `Shepherd on ${FAR} answered in a shape send does not give (ok true, status delivered, delivery_state accepted, exit 0); `],
+      [{ ok: false, status: 'accepted', delivery_state: 'accepted', session_id: IDLE, request_id: 'request', reply_state: 'replied' }, 1, undefined, `Shepherd on ${FAR} answered in a shape send does not give (ok false, status accepted, delivery_state accepted, exit 1); `],
+      [{ ok: false, delivery_state: 'not_sent', session_id: IDLE, error: 'Not sent' }, 1, undefined, `Shepherd on ${FAR} answered in a shape send does not give (ok false, status missing, delivery_state not_sent, exit 1); `],
+      [{ ok: false, status: 'failed', delivery_state: 'not_sent', session_id: IDLE, request_id: 'request', error: 'Not sent' }, 1, undefined, `Shepherd on ${FAR} answered in a shape send does not give (ok false, status failed, delivery_state not_sent, exit 1); `],
+      [{ ok: false, status: 'failed', session_id: IDLE, error: 'failed' }, 1, undefined, `Shepherd on ${FAR} answered without a delivery state; `],
+      [{ ok: true, status: 'accepted', delivery_state: 'accepted', session_id: IDLE, request_id: 'request' }, 0, 'cut'],
+    ];
+    for (const [n, [stdout, exit, mode, why]] of cases.entries()) {
+      h.host(mode ? { mode } : {});
+      h.answer(stdout, exit);
+      const sent = await cli(viaSend(appHome), { home, env: h.env });
+      assert.equal(sent.status, 1, sent.stderr);
+      const r = json(sent);
+      assert.equal(r.delivery_state, 'unknown', `${JSON.stringify(stdout)} exit ${exit} ${mode ?? ''}: not a refusal`);
+      assert.equal(r.code, undefined);
+      const call = h.ssh().at(-1);
+      assert.equal(h.ssh().length, n + 1, 'no second ssh call');
+      assert.equal(JSON.parse(call.input).handoff.request.message, MESSAGE, 'the payload went once');
+      assert.deepEqual(h.runs().map((x) => x.args), Array(n + 1).fill(FORWARD), 'the far Shepherd ran once per send');
+      assert.equal(h.runs().at(-1).input, call.input);
+      assert.match(r.error, /Do not resend.*Nothing was resent/);
+      if (why !== undefined) assert.ok(r.error.startsWith(why), r.error);
+      assert.doesNotMatch(r.error.replaceAll(farCommand(FAR), '<far>'), /Fix:|\bshepherd [a-z]/, 'no step points at this machine');
+      assert.equal(r.next, `${farCommand(FAR)} sessions --json`);
+      assert.ok(r.error.includes(`then ${farCommand(FAR)} messages <candidate-id> --json`), r.error);
+    }
+    h.host();
+    h.answer('');
+    assert.equal((await h.run(`${farCommand(FAR)} sessions --json`)).status, 0);
+    assert.deepEqual(h.runs().at(-1).args, ['sessions', '--json'], 'the printed recovery command runs under the bare PATH');
+  });
+});
+
+test('a real far Shepherd\'s refusal names only far reads, and its real accepted timeout is kept as accepted', async () => {
+  await withApp(async ({ appHome, home, app }) => {
+    const h = farHost(home, '<far>/node-bin:/usr/bin:/bin');
+    h.node('node-bin');
+    shareApp(h, appHome);
+    fs.mkdirSync(path.join(h.far, '.local', 'bin'), { recursive: true });
+    fs.symlinkSync(path.join(CHECKOUT, 'bin', 'shepherd.mjs'), path.join(h.far, '.local', 'bin', 'shepherd'));
+    const GONE = 'a9000000-0000-4000-8000-000000000009';
+    const missing = await cli(['send', GONE, '--via', FAR, '--message', MESSAGE, '--json', '--copilot-home', appHome], { home, env: h.env });
+    assert.equal(missing.status, 1, missing.stderr);
+    const r = json(missing);
+    assert.equal(r.delivery_state, 'unknown');
+    assert.ok(r.error.startsWith(`Shepherd on ${FAR} answered without a delivery state (no-session: no session '${GONE}' in the Copilot app); `), r.error);
+    assert.doesNotMatch(r.error.replaceAll(farCommand(FAR), '<far>'), /Fix:|\bshepherd [a-z]/, 'the far side\'s local Fix is dropped');
+    assert.equal(r.next, `${farCommand(FAR)} sessions --json`);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 0);
+
+    const timedOut = await cli(viaSend(appHome, ['--wait', '--timeout', '1s']), { home, env: h.env });
+    assert.equal(timedOut.status, 1, timedOut.stderr);
+    const t = json(timedOut);
+    assert.deepEqual([t.ok, t.status, t.delivery_state, t.reply_state, t.session_id], [false, 'accepted', 'accepted', 'timed_out', IDLE], JSON.stringify(t));
+    assert.equal(t.next, `${farCommand(FAR)} messages ${IDLE} --json`);
+    assert.doesNotMatch(t.error.replaceAll(farCommand(FAR), '<far>'), /\bshepherd [a-z]/);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1, 'delivered once, never again');
+    assert.equal(h.ssh().length, 2);
+  });
+});
+
+test('far text in every real result shape keeps its diagnosis, drops the far Fix and names only far reads', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const h = farHost(home, '/usr/bin:/bin');
+    h.install(path.join(h.far, '.local', 'bin', 'shepherd'));
+    const local = (text) => text.replaceAll(farCommand(FAR), '<far>');
+    // The texts src/model-fallback.mjs, operate's sidebar-unlisted refusal and deliver's history_preserved give.
+    const cases = [
+      [{ ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', error: `not sent: model fallback for ${IDLE}: no model fits (check: shepherd session ${IDLE})` },
+        'not_sent', `not sent: model fallback for ${IDLE}: no model fits (check: <far> session ${IDLE} --json)`],
+      [{ ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', error: 'not sent: sidebar-unlisted: the app did not list its sessions in time. Fix: leave the app down until its hold is lifted.' },
+        'not_sent', 'not sent: sidebar-unlisted: the app did not list its sessions in time'],
+      [{ ok: false, status: 'failed', session_id: IDLE, request_id: 'request', delivery_state: 'unknown', error: `the app reported history_preserved for session ${IDLE}; delivery is unknown. Run shepherd messages ${IDLE}, then shepherd open ${IDLE} to inspect the conversation` },
+        'unknown', `the app reported history_preserved for session ${IDLE}; delivery is unknown. Run <far> messages ${IDLE} --json, then (a step for that machine, left out) to inspect the conversation`],
+    ];
+    for (const [stdout, state, error] of cases) {
+      h.answer(stdout, 1);
+      const r = json(await cli(viaSend(appHome), { home, env: h.env }));
+      assert.deepEqual([r.delivery_state, local(r.error)], [state, error]);
+      assert.doesNotMatch(local(r.error), /Fix:|\bshepherd [a-z]/);
+    }
+    assert.equal(h.ssh().length, cases.length);
+  });
+  // The real far Shepherd, with no app serving there: its sidebar-unlisted refusal, without the Fix meant for that machine.
+  await withApp(async ({ appHome, home, app }) => {
+    const h = farHost(home, '<far>/node-bin:/usr/bin:/bin');
+    h.node('node-bin');
+    fs.mkdirSync(path.join(h.far, '.local', 'bin'), { recursive: true });
+    fs.symlinkSync(path.join(CHECKOUT, 'bin', 'shepherd.mjs'), path.join(h.far, '.local', 'bin', 'shepherd'));
+    const r = json(await cli(viaSend(appHome), { home, env: h.env }));
+    assert.equal(r.delivery_state, 'not_sent', JSON.stringify(r));
+    assert.match(r.error, /^not sent: sidebar-unlisted: no ws\.port or ws\.token in .*: the app is not serving$/);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 0);
+  });
+});
+
+test('a --wait answer counts only with a whole reply, and a reply where none belongs makes it unknown', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const h = farHost(home, '/usr/bin:/bin');
+    h.install(path.join(h.far, '.local', 'bin', 'shepherd'));
+    const ack = { status: 'accepted', delivery_state: 'accepted', session_id: IDLE, request_id: 'request' };
+    const reply = { at: new Date().toISOString(), role: 'assistant', text: 'Done.' };
+    const cases = [
+      // Kept: the shapes send gives.
+      [['--wait'], { ok: true, ...ack, reply_state: 'replied', reply }, 0, 'accepted'],
+      [['--wait'], { ok: false, ...ack, reply_state: 'timed_out', error: 'no reply' }, 1, 'accepted'],
+      [['--wait'], { ok: false, ...ack, error: 'could not save the receipt' }, 1, 'accepted'],
+      [['--wait'], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', reply_state: 'unavailable', error: 'not sent' }, 1, 'not_sent'],
+      [[], { ok: true, ...ack }, 0, 'accepted'],
+      // Unknown: a wait that succeeds without a whole reply, or a reply or reply state that does not belong.
+      [['--wait'], { ok: true, ...ack }, 0, 'unknown'],
+      [['--wait'], { ok: true, ...ack, reply_state: 'replied' }, 0, 'unknown'],
+      [['--wait'], { ok: true, ...ack, reply_state: 'replied', reply: { at: reply.at, role: 'assistant' } }, 0, 'unknown'],
+      [['--wait'], { ok: true, ...ack, reply_state: 'timed_out' }, 0, 'unknown'],
+      [['--wait'], { ok: false, ...ack, reply_state: 'timed_out', reply }, 1, 'unknown'],
+      [[], { ok: true, ...ack, reply_state: 'replied', reply }, 0, 'unknown'],
+      [[], { ok: false, ...ack, reply_state: 'timed_out' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', reply, error: 'not sent' }, 1, 'unknown'],
+      [['--wait'], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', reply_state: 'replied', reply, error: 'not sent' }, 1, 'unknown'],
+      // A whole reply is nonblank text at a time that parses, as send builds it; its text is passed on as it came.
+      [['--wait'], { ok: true, ...ack, reply_state: 'replied', reply: { ...reply, text: '  Done.\n' } }, 0, 'accepted'],
+      [['--wait'], { ok: true, ...ack, reply_state: 'replied', reply: { ...reply, text: ' \n\t ' } }, 0, 'unknown'],
+      [['--wait'], { ok: true, ...ack, reply_state: 'replied', reply: { ...reply, text: '' } }, 0, 'unknown'],
+      [['--wait'], { ok: true, ...ack, reply_state: 'replied', reply: { ...reply, at: 'soon' } }, 0, 'unknown'],
+      [['--wait'], { ok: true, ...ack, reply_state: 'replied', reply: { ...reply, at: '' } }, 0, 'unknown'],
+      // Kept: an enqueue whose deadline passed before dispatch (mode and time noted, nothing sent), and an accepted enqueue
+      // with its receipt fields and a separate receipt_error.
+      [['--wait', '--delivery', 'enqueue'], { ok: false, status: 'failed', session_id: IDLE, name: 'Lane', delivery_state: 'not_sent', effective_delivery_mode: 'enqueue', sent_at: reply.at, busy_at_send: false, reply_state: 'timed_out', error: 'reply-timeout; no automatic resend was made' }, 1, 'not_sent'],
+      [['--delivery', 'enqueue'], { ok: true, ...ack, status: 'queued', effective_delivery_mode: 'enqueue', receipt_state: 'queued', ahead: 0, checked_at: reply.at, history_activity: 'work_in_progress', receipt_error: 'Could not save the delivery check. Do not resend.' }, 0, 'accepted'],
+      // Unknown: a not_sent with any sign the message went out, and a success that carries an error.
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', receipt_state: 'received', checked_at: reply.at, error: 'not sent' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', receipt_state: 'queued', ahead: 0, error: 'not sent' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', awaiting_permission: true, error: 'not sent' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', receipt_note: 'Do not resend.', error: 'not sent' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', reused: true, error: 'not sent' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', message_id: 'm1', error: 'not sent' }, 1, 'unknown'],
+      [[], { ok: true, ...ack, error: 'something went wrong' }, 0, 'unknown'],
+      [['--wait'], { ok: true, ...ack, reply_state: 'replied', reply, error: 'something went wrong' }, 0, 'unknown'],
+      [[], { ok: true, ...ack, error: '' }, 0, 'unknown'],
+      // Kept: each pre-dispatch refusal as send gives it, addressed and with a reason, the requested or the resolved session.
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', error: 'not sent: sidebar-unlisted: the app did not list its sessions' }, 1, 'not_sent'],
+      [['--wait'], { ok: false, status: 'failed', session_id: WAITING, name: 'Lane', delivery_state: 'not_sent', reply_state: 'unavailable', error: 'not sent: could not open the target history (EACCES)' }, 1, 'not_sent'],
+      [[], { ok: false, status: 'failed', session_id: WAITING, name: 'Lane', delivery_state: 'not_sent', busy_at_send: false, requested_session_id: IDLE, resolved_session_id: WAITING, error: 'not sent: model fallback failed' }, 1, 'not_sent'],
+      // Kept: a dispatch the app did not confirm, with the permission it saw afterwards.
+      [[], { ok: false, status: 'failed', session_id: IDLE, name: 'Lane', delivery_state: 'unknown', request_id: 'request', awaiting_permission: true, error: 'no answer in time. After the timeout, Shepherd saw the session waiting for permission.' }, 1, 'unknown', 'kept'],
+      // Unknown: a not_sent without its session or its reason, or with a session that is not an ID.
+      [[], { ok: false, status: 'failed', delivery_state: 'not_sent', error: 'not sent' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', delivery_state: 'not_sent' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', error: '  ' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: '', delivery_state: 'not_sent', error: 'not sent' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: null, delivery_state: 'not_sent', error: 'not sent' }, 1, 'unknown'],
+      // Unknown: an accepted failure that does not say why.
+      [['--wait'], { ok: false, ...ack, reply_state: 'timed_out' }, 1, 'unknown'],
+      [['--wait'], { ok: false, ...ack }, 1, 'unknown'],
+      // Unknown: awaiting_permission on an acknowledgement, a refusal, or not as true.
+      [[], { ok: true, ...ack, awaiting_permission: true }, 0, 'unknown'],
+      [[], { ok: true, ...ack, status: 'queued', awaiting_permission: true }, 0, 'unknown'],
+      [['--wait'], { ok: false, ...ack, reply_state: 'timed_out', awaiting_permission: true, error: 'no reply' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', awaiting_permission: true, error: 'not sent' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'unknown', request_id: 'request', awaiting_permission: false, error: 'no answer' }, 1, 'unknown'],
+    ];
+    for (const [n, [flags, stdout, exit, state, kept]] of cases.entries()) {
+      h.answer(stdout, exit);
+      const r = json(await cli(viaSend(appHome, flags), { home, env: h.env }));
+      assert.equal(r.delivery_state, state, `${flags} ${JSON.stringify(stdout)}`);
+      if (kept) {
+        assert.deepEqual([r.awaiting_permission, r.request_id, r.next], [true, 'request', `${farCommand(FAR)} messages ${IDLE} --json`], 'the far unknown is passed on, with only a far read');
+        assert.doesNotMatch(r.error, /send again|update Shepherd/);
+      } else if (state === 'unknown') {
+        assert.match(r.error, /^Shepherd on far\.invalid answered in a shape send does not give .*Do not resend.*Nothing was resent$/);
+        assert.doesNotMatch(r.error, /send again|update Shepherd/, 'no advice to send again');
+      }
+      if (stdout.reply && state === 'accepted') assert.deepEqual(r.reply, stdout.reply, 'the reply is passed on as it came');
+      assert.equal(h.ssh().length, n + 1, 'one ssh call per send, never repeated');
+      assert.equal(h.runs().length, n + 1);
+    }
+  });
+});
+
+test('only an older Shepherd\'s standalone handoff refusal is not sent; the same refusal with any delivery evidence is unknown', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const h = farHost(home, '/usr/bin:/bin');
+    h.install(path.join(h.far, '.local', 'bin', 'shepherd'));
+    // As an older Shepherd's CLI prints it (src/cli.mjs's AxError JSON), before it dispatches anything.
+    const problem = 'unknown input key "handoff" for send; it takes session_id, message, delivery_mode, timeout_ms, idempotency_key, as_user, wait';
+    const old = { code: 'bad-input', exit: 2, thing: 'send', problem, fix: 'shepherd send --help', message: `send: ${problem}. Fix: shepherd send --help.` };
+    const cases = [
+      [{ error: old }, 2, 'not_sent'],
+      [{ error: { code: 'bad-input', exit: 2, thing: 'send', problem } }, 2, 'not_sent'],
+      [{ error: old, delivery_state: 'accepted', request_id: 'request' }, 2, 'unknown'],
+      [{ error: old, ok: false, status: 'failed', delivery_state: 'not_sent', session_id: IDLE }, 2, 'unknown'],
+      [{ error: old, reply_state: 'replied', reply: { at: new Date().toISOString(), role: 'assistant', text: 'Done.' } }, 2, 'unknown'],
+      [{ error: old, request_id: 'request' }, 2, 'unknown'],
+      [{ error: { ...old, request_id: 'request' } }, 2, 'unknown'],
+      [{ error: { ...old, delivery_state: 'accepted' } }, 2, 'unknown'],
+      [{ error: old }, 1, 'unknown'],
+      [{ error: { ...old, exit: 1 } }, 2, 'unknown'],
+      [{ error: { ...old, thing: 'messages' } }, 2, 'unknown'],
+      [{ error: { ...old, problem: 'unknown input key "handoff" for sender; it takes session_id' } }, 2, 'unknown'],
+      [{ error: { ...old, problem: 'unknown input key "handoff" for send-wake' } }, 2, 'unknown'],
+      [{ error: { ...old, problem: 'unknown input key "handoff" for send; it takes ' } }, 2, 'unknown'],
+      [{ error: { ...old, problem: 'unknown input key "handoff" for send; it takes session_id. Sent anyway' } }, 2, 'unknown'],
+      [{ error: { ...old, problem: 'unknown input key "handoff" for send (and request abc)' } }, 2, 'unknown'],
+      [{ ok: false, status: 'failed', delivery_state: 'not_sent', session_id: IDLE, error: 'not sent' }, 2, 'unknown'],
+      [{ ok: false, status: 'failed', delivery_state: 'not_sent', session_id: IDLE, error: { code: 'x' } }, 1, 'unknown'],
+    ];
+    for (const [n, [stdout, exit, state]] of cases.entries()) {
+      h.answer(stdout, exit);
+      const r = json(await cli(viaSend(appHome, ['--wait']), { home, env: h.env }));
+      assert.equal(r.delivery_state, state, `exit ${exit} ${JSON.stringify(stdout)}`);
+      if (state === 'not_sent') assert.equal(r.error, `Not sent: update Shepherd on ${FAR} to a version with send --via`);
+      else {
+        assert.match(r.error, /Do not resend.*Nothing was resent$/);
+        assert.doesNotMatch(r.error, /update Shepherd|send again/, 'no advice to send again');
+      }
+      assert.equal(h.ssh().length, n + 1, 'one ssh call per send, never repeated');
+      assert.equal(h.runs().length, n + 1);
+    }
+  });
+});
+
+test('send --via keeps the far side\'s not-sent refusals and accepted timeouts, and rewrites its follow-up commands to run that same Shepherd', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const h = farHost(home, '/usr/bin:/bin');
+    h.install(path.join(h.far, '.local', 'bin', 'shepherd'));
+    h.answer({ ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', error: 'Not sent: the session is archived' }, 1);
+    const refused = json(await cli(viaSend(appHome), { home, env: h.env }));
+    assert.deepEqual([refused.delivery_state, refused.error], ['not_sent', 'Not sent: the session is archived']);
+    h.answer({ ok: false, status: 'accepted', session_id: IDLE, request_id: 'request', delivery_state: 'accepted', reply_state: 'timed_out', error: `No reply yet. Check shepherd messages ${IDLE} later; nothing was resent` }, 1);
+    const sent = await cli(viaSend(appHome, ['--wait']), { home, env: h.env });
+    assert.equal(sent.status, 1, sent.stderr);
+    const r = json(sent);
+    assert.deepEqual([r.delivery_state, r.reply_state], ['accepted', 'timed_out']);
+    const check = /Check (ssh .*) later;/.exec(r.error)?.[1];
+    assert.equal(check, `${farCommand(FAR)} messages ${IDLE} --json`);
+    h.answer('');
+    assert.equal((await h.run(check)).status, 0);
+    assert.deepEqual(h.runs().at(-1).args, ['messages', IDLE, '--json']);
+    assert.equal(h.ssh().length, 3);
   });
 });
 

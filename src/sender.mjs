@@ -5,11 +5,13 @@ import path from 'node:path';
 import { ShepherdError } from './error.mjs';
 import { formatForApp } from './format.mjs';
 import { promptHash, readTail } from './history.mjs';
+import { READY, SSH_OPTIONS, farCommand, refusal, remoteShepherd } from './far.mjs';
 import { parseLines, rows } from './rows.mjs';
 
 const HOST = /^[a-z0-9][a-z0-9._-]*$/i;
 const ID = /^[a-z0-9][a-z0-9-]*$/i;
 const CALL = /^[a-z0-9][a-z0-9_-]*$/i;
+const isRecord = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
 const machine = (d) => (d.hostname ?? os.hostname)();
 const valid = (sender) => typeof sender?.session_id === 'string' && ID.test(sender.session_id)
   && typeof sender.send_id === 'string' && CALL.test(sender.send_id)
@@ -96,18 +98,39 @@ export function forwardedSession(claim) {
   return { session_id: claim.session_id, name: claim.name, machine: claim.machine, send_id: claim.send_id, unverified: true };
 }
 
+// Fields send gives only once the message went to the app (operate.mjs send and finish, delivery.mjs observeDelivery).
+const DISPATCHED = ['request_id', 'message_id', 'reply', 'receipt_state', 'receipt_note', 'receipt_error', 'checked_at', 'ahead', 'history_activity', 'awaiting_permission', 'reused'];
+
+const FORWARD = 'send --json --input - --why "Forward a Shepherd send from the calling session"';
+
 // SSH runs only a fixed command. Message text and keys never enter a shell or
 // appear in its argument list. There is no retry after a broken connection.
+// The payload goes only after the far side says a Shepherd is starting.
 function ssh(host, input, timeout) {
   return new Promise((resolve, reject) => {
-    const child = execFile('ssh', ['-T', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oForwardAgent=no', '--', host,
-      'shepherd send --json --input - --why "Forward a Shepherd send from the calling session"'],
+    let head = '';
+    let gate = null;
+    const open = (line) => {
+      gate = line;
+      child.stdin.end(line === READY ? input : undefined);
+    };
+    const child = execFile('ssh', [...SSH_OPTIONS, '--', host,
+      `${remoteShepherd({ gate: true })} ${FORWARD}`],
     { timeout, maxBuffer: 64 << 20 }, (error, output) => {
+      const missing = refusal(gate, error?.code, output);
+      if (missing) return resolve({ missing });
+      if (gate !== READY) return reject(error ?? new Error('no Shepherd started'));
       if (error && ![1, 2].includes(error.code)) return reject(error);
-      resolve({ exit: error?.code ?? 0, output });
+      resolve({ exit: error?.code ?? 0, output: output.slice(READY.length + 1) });
     });
+    child.stdout.on('data', (chunk) => {
+      if (gate !== null) return;
+      head += chunk;
+      const end = head.indexOf('\n');
+      if (end >= 0) open(head.slice(0, end));
+    });
+    child.stdout.on('end', () => { if (gate === null) open(''); });
     child.stdin.on('error', reject);
-    child.stdin.end(input);
   });
 }
 
@@ -122,28 +145,91 @@ export async function sendVia(d, args, timeoutMs) {
   const handoff = { request, source: sender };
   if (!sender && runtime && request.idempotency_key) handoff.unverified_replay_hint = replayHint(request.idempotency_key, runtime);
   const input = JSON.stringify({ handoff });
-  const read = (id) => `ssh ${via} shepherd messages ${id}`;
+  const far = farCommand(via);
+  const read = (id, more = '') => `${far} messages ${id}${more} --json`;
+  const unconfirmed = (error) => `SSH did not confirm the result on ${via} (${error.code ?? 'unreadable response'})`;
+  // Far text as it reads here. A `Fix:` is for the far machine's own terminal, so it goes. A read (`shepherd messages`,
+  // `sessions` or `session`) becomes the same read on the far host, with --json. Any other `shepherd <verb>`, such as `open`,
+  // is a step on that machine, so it is named as left out, never offered here.
+  const farText = (text) => text.split(/\.? Fix: /)[0]
+    .replace(/\bshepherd (messages|sessions|session)\b((?: (?:--(?:request-id|sent|count|state) [\w-]+|--json|<[\w-]+>|[0-9a-f]{8}[\w-]*))*)/g,
+      (_, verb, more) => `${far} ${verb}${more}${/ --json\b/.test(more) ? '' : ' --json'}`)
+    .replace(/\bshepherd [a-z][\w-]*(?: (?:--[\w-]+(?: [\w-]+)?|<[\w-]+>|[0-9a-f]{8}[\w-]*))*/g, '(a step for that machine, left out)');
+  const lost = (why) => {
+    const next = `${far} sessions --json`;
+    return { ok: false, status: 'failed', session_id: args.session_id, via, delivery_state: 'unknown', next,
+      error: `${why}; delivery and the actual destination are unknown. ${args.session_id} may have a successor. Run ${next}, then ${far} messages <candidate-id> --json to look for ${sender ? `send ${sender.send_id}` : 'the message'} in each likely session. Do not resend on missing history. Nothing was resent` };
+  };
+  let ran;
+  try { ran = await (d.ssh ?? ssh)(via, input, Math.min(2147483647, timeoutMs + 30000)); }
+  catch (error) { return lost(unconfirmed(error)); }
+  if (ran.missing === 'node') {
+    throw new ShepherdError({ code: 'no-remote-node', problem: `${via} has a Shepherd that needs node, but no node to run it: none named by its first line, on its SSH PATH, at /opt/homebrew/bin/node or at /usr/local/bin/node; nothing was sent`,
+      fix: `install Node 22.18 or later on ${via} at one of those, or run node <checkout>/bin/shepherd.mjs install --cli there, then send again` });
+  }
+  if (ran.missing) {
+    throw new ShepherdError({ code: 'no-remote-shepherd', problem: `${via} has no Shepherd to run: none on its SSH PATH, in ~/.local/bin or in the Housesitter release folder; nothing was sent`,
+      fix: `install Shepherd on ${via} with node <checkout>/bin/shepherd.mjs install --cli, or housesitter deploy shepherd, then send again` });
+  }
   try {
-    const { exit, output } = await (d.ssh ?? ssh)(via, input, Math.min(2147483647, timeoutMs + 30000));
+    const { exit, output } = ran;
     const result = JSON.parse(output);
-    if (exit === 2 && result?.error?.exit === 2 && result.error.code === 'bad-input' && result.error.problem?.startsWith('unknown input key "handoff"')) {
+    // An older Shepherd refuses the handoff key before it dispatches anything. Only that refusal, standing alone as its CLI
+    // prints it, is not sent; an answer that also carries any delivery, ID or reply field is judged below and is unknown.
+    const refusal = result?.error;
+    if (exit === 2 && isRecord(result) && Object.keys(result).length === 1 && isRecord(refusal)
+      && Object.keys(refusal).every((k) => ['code', 'exit', 'thing', 'problem', 'fix', 'message'].includes(k))
+      && refusal.exit === 2 && refusal.code === 'bad-input' && refusal.thing === 'send'
+      && typeof refusal.problem === 'string' && /^unknown input key "handoff" for send(?:; it takes [a-z_]+(?:, [a-z_]+)*)?$/.test(refusal.problem)
+      && ['fix', 'message'].every((k) => refusal[k] === undefined || typeof refusal[k] === 'string')) {
       return { ok: false, status: 'failed', via, session_id: args.session_id, delivery_state: 'not_sent', error: `Not sent: update Shepherd on ${via} to a version with send --via` };
     }
-    if (result?.ok !== (exit === 0) || (result.ok && result.delivery_state !== 'accepted')
-      || (result.delivery_state === 'accepted' && (typeof result.request_id !== 'string' || !ID.test(result.request_id) || !result.session_id))
+    // A far answer that does not say what happened to the message (a failure with no delivery_state, say) is unknown. Its
+    // own code and problem, as `{ ok: false, code, error }` or `{ error: { code, problem } }`, say why.
+    if (!['accepted', 'not_sent', 'unknown'].includes(result?.delivery_state)) {
+      const code = result?.code ?? result?.error?.code;
+      const said = typeof result?.error === 'string' ? result.error : result?.error?.problem;
+      const problem = typeof said === 'string' ? farText(said.replace(/[\p{Cc}\p{Cf}]/gu, ' ').slice(0, 300)) : null;
+      const why = typeof code === 'string' && /^[a-z0-9-]{1,40}$/.test(code) ? ` (${code}${problem ? `: ${problem}` : ''})` : '';
+      return lost(`Shepherd on ${via} answered without a delivery state${why}`);
+    }
+    // Keep only an answer shaped as Shepherd's send gives it. Accepted: status accepted or queued with both IDs. With --wait,
+    // ok needs reply_state replied and a whole reply; not ok, a wait that timed out or could not read, or none (the receipt
+    // could not be saved). Without --wait, no reply_state or reply. Not sent: a failed status, no request or message ID,
+    // and (as above) no reply. Anything else is unknown.
+    const accepted = result.delivery_state === 'accepted';
+    const wait = args.wait === true;
+    const replied = result.reply_state === 'replied';
+    const reply = result.reply;
+    // As send builds one: the assistant's nonblank text and a time that parses. The text is passed on as it came.
+    const whole = isRecord(reply) && reply.role === 'assistant' && typeof reply.text === 'string' && reply.text.trim() !== ''
+      && typeof reply.at === 'string' && Number.isFinite(Date.parse(reply.at));
+    // send's own results exit 0 or 1 with a string error; exit 2 and an error object are the CLI's usage refusal. A success
+    // has no error. A not_sent comes before dispatch, so it has none of the fields only a dispatched message gets.
+    if (typeof result.ok !== 'boolean' || result.ok !== (exit === 0) || exit === 2 || (result.error !== undefined && typeof result.error !== 'string') || (result.ok && !accepted)
+      || (accepted && (!['accepted', 'queued'].includes(result.status) || typeof result.request_id !== 'string' || !ID.test(result.request_id) || !result.session_id))
+      || (reply !== undefined && !(replied && whole)) || (replied && !(result.ok && wait && whole))
+      || (result.reply_state !== undefined && !(wait && ['replied', 'timed_out', 'unavailable'].includes(result.reply_state)))
+      || (wait && result.ok && !replied)
+      || (result.ok && result.error !== undefined)
+      // A failure says why, and a not_sent names the session it refused: both always, as send gives them.
+      || (!result.ok && !(typeof result.error === 'string' && result.error.trim() !== ''))
+      || (result.delivery_state === 'not_sent' && !(typeof result.session_id === 'string' && ID.test(result.session_id)))
+      // awaiting_permission comes only after a dispatch the app did not confirm, so only with unknown.
+      || (result.awaiting_permission !== undefined && !(result.awaiting_permission === true && result.delivery_state === 'unknown'))
+      || (result.delivery_state === 'not_sent' && (result.status !== 'failed' || DISPATCHED.some((k) => result[k] !== undefined)))
       || (result.session_id !== undefined && (typeof result.session_id !== 'string' || !ID.test(result.session_id)))) {
-      throw new Error('unexpected remote result');
+      return lost(`Shepherd on ${via} answered in a shape send does not give (ok ${typeof result.ok === 'boolean' ? result.ok : 'missing'}, status ${/^[a-z_]{1,20}$/.test(result.status ?? '') ? result.status : 'missing'}, delivery_state ${result.delivery_state}, exit ${exit})`);
     }
     const conflict = replayConflict(result, runtime, args);
     if (conflict) return { ...conflict, via };
     const check = args.delivery_mode === 'enqueue' && result.receipt_state && !result.receipt_error && ID.test(result.request_id ?? '');
-    const next = read(result.session_id ?? args.session_id) + (check ? ` --request-id ${result.request_id}` : '');
-    if (typeof result.error === 'string') result.error = result.error.replace(/\bshepherd (messages|open|sessions)\b/g, `ssh ${via} shepherd $1`);
+    const next = read(result.session_id ?? args.session_id, check ? ` --request-id ${result.request_id}` : '');
+    // The far side's own commands run there, the same way, and its reads show their JSON fields.
+    if (typeof result.error === 'string') result.error = farText(result.error);
     return { ...result, via, ...(result.next || !result.ok ? { next } : {}) };
   } catch (error) {
-    const next = `ssh ${via} shepherd sessions --json`;
-    return { ok: false, status: 'failed', session_id: args.session_id, via, delivery_state: 'unknown', next,
-      error: `SSH did not confirm the result on ${via} (${error.code ?? 'unreadable response'}); delivery and the actual destination are unknown. ${args.session_id} may have a successor. Run ${next}, then ssh ${via} shepherd messages <candidate-id> --json to look for ${sender ? `send ${sender.send_id}` : 'the message'} in each likely session. Do not resend on missing history. Nothing was resent` };
+    return lost(unconfirmed(error));
   }
 }
 
