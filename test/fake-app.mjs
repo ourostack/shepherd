@@ -30,7 +30,7 @@ function* frames(buf) {
 
 // refuse: ids the app answers with an error. silent: ids it takes the message for but never confirms. turns: a send also
 // writes the session's history (a user message, then a new turn 30 ms later), except for ids in drop, which never take a turn.
-// reply(request) may answer any request with frames of its own (or null to fall through to the defaults below).
+// reply(request, say) may return frames, use say(frame) to reply later on the same connection, or return null for the defaults.
 // push(frame) sends a frame to every connected client, as the app announces a question or plan.
 export async function startFakeApp(home, { token = 'tok', refuse = [], silent = [], turns = false, drop = [], reply = null } = {}) {
   fs.mkdirSync(path.join(home, 'run'), { recursive: true });
@@ -53,7 +53,7 @@ export async function startFakeApp(home, { token = 'tok', refuse = [], silent = 
       for (const text of frames(buf)) {
         const m = JSON.parse(text);
         received.push(m);
-        const own = reply?.(m);
+        const own = reply?.(m, say);
         if (own) { for (const f of own) say(f); continue; }
         const id = m.session_id || m.workspace_id;
         if (refuse.includes(id)) { say({ type: 'error', request_id: m.request_id, message: `${id} is archived` }); continue; }

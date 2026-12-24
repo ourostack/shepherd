@@ -1126,7 +1126,43 @@ test('shepherd open <id> --json shows the session in the app', async () => {
   });
 });
 
-test('a bad agent verb is a usage error with the fix, and an app that is not running says so', async () => {
+for (const type of ['error', 'socket_error']) test(`a hold reported by ${type} survives the sidebar error, without advice to send again`, async () => {
+  await withApp(async ({ appHome, home, app }) => {
+    const flags = ['--json', '--copilot-home', appHome];
+    const read = await cli(['session', IDLE, ...flags], { home });
+    assert.equal(read.status, 1);
+    assert.equal(json(read).code, 'sidebar-unlisted');
+    assert.match(read.stderr, /held down for maintenance/);
+    const sent = await cli(['send', IDLE, '--message', 'hello', ...flags], { home });
+    assert.equal(json(sent).delivery_state, 'not_sent');
+    assert.match(json(sent).error, /held down for maintenance/);
+    assert.doesNotMatch(json(sent).error, /running|try again|retry|restart|relaunch/i);
+    assert.ok(!app.received.some((m) => m.type === 'send_message'));
+  }, { reply: () => [{ type, message: 'the app is held down for maintenance' }] });
+});
+
+test('a refusal for another request cannot stop the sidebar lookup', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const read = await cli(['session', IDLE, '--json', '--copilot-home', appHome], { home });
+    assert.equal(read.status, 0, read.stderr);
+    assert.equal(json(read).id, IDLE);
+  }, { reply: (m) => m.type === 'list_general_chat_sessions' ? [
+    { type: 'error', request_id: 'other', message: 'unrelated refusal' },
+    { type: 'general_chat_sessions_list', sessions: [] },
+  ] : null });
+});
+
+test('losing the send acknowledgement leaves delivery unknown and calls for checking the session', async () => {
+  await withApp(async ({ appHome, home, app }) => {
+    const sent = await cli(['send', IDLE, '--message', 'hello', '--json', '--copilot-home', appHome], { home });
+    assert.equal(json(sent).delivery_state, 'unknown');
+    assert.match(json(sent).error, /shepherd messages/);
+    assert.doesNotMatch(json(sent).error, /safe to (retry|try again)|held down/i);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  }, { reply: (m) => m.type === 'send_message' ? [{ type: 'socket_error', message: 'lost acknowledgement' }] : null });
+});
+
+test('a bad agent verb is a usage error with the fix, and a missing socket does not prove a hold', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-agent-none-'));
   try {
     const bad = await cli(['send', IDLE, '--delivery', 'sometimes'], { home });
@@ -1135,6 +1171,7 @@ test('a bad agent verb is a usage error with the fix, and an app that is not run
     const down = await cli(['sessions', '--json', '--copilot-home', path.join(home, 'nothing')], { home });
     assert.equal(down.status, 1);
     assert.match(down.stderr, /^shepherd: sidebar-unlisted: .*no ws\.port/m);
+    assert.doesNotMatch(down.stderr, /running|held down|hold is lifted/i);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

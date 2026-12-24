@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { APP_DOWN, ShepherdError } from './error.mjs';
+import { ShepherdError, SidebarTimeout } from './error.mjs';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
 import { canSendNow, checkDelivery, checkpoint, dispatchIds, observeDelivery, saveCheck, stillIdle } from './delivery.mjs';
 import { allSuccessions, claimants, liveRivalClaimants, liveSuccessorOf, mergeSuccessions, refreshSuccessions, succeedsAny } from './handoff.mjs';
@@ -764,7 +764,8 @@ export async function send(d, args) {
   try { found = await resolved(d, args.session_id); }
   catch (error) {
     if (!(error instanceof ShepherdError) || error.code !== 'sidebar-unlisted') throw error;
-    return { ok: false, status: 'failed', delivery_state: 'not_sent', session_id: args.session_id, error: `not sent: ${error.code}: ${error.message}` };
+    const reason = error instanceof SidebarTimeout ? `${error.problem}. It is safe to retry this send.` : error.message;
+    return { ok: false, status: 'failed', delivery_state: 'not_sent', session_id: args.session_id, error: `not sent: ${error.code}: ${reason}` };
   }
   let row = found.row;
   let via = followed(found);
