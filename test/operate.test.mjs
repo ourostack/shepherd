@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { deps } from '../src/index.mjs';
+import { deps, parseProcessTable } from '../src/index.mjs';
 import { approveStalePlans } from '../src/plan-backstop.mjs';
 import { AGENT_LABEL, answer, archiveSession, automation, automationOf, create, deliver, findSession, messages, plan, readMessages, RELAYED_LABEL, runOperation, runWorkflow, send, session, sessions, show, workflows } from '../src/operate.mjs';
 import { toolArgs } from '../src/agent-cli.mjs';
@@ -414,6 +414,42 @@ test('send names a caller whose app runtime is copilot-runtime by that exact nam
     call('Twice', 'call-twice-2');
     assert.match(await label('Twice'), /unknown/i, 'two matching calls');
     assert.ok(named(await label('Brief')), 'the original call still names the caller');
+  });
+});
+
+test('a runtime read from the raw ps table counts as copilot-runtime only when its command column is exactly that name, untrimmed', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, home, app }) => {
+    histories(d, home);
+    d.hostname = () => 'source.invalid';
+    const runtime = process.ppid + 1;
+    fs.writeFileSync(path.join(path.dirname(d.historyPath(WORKING)), `inuse.${runtime}.lock`), '');
+    fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start',
+      { toolCallId: 'call-raw', toolName: 'bash', arguments: { command: `shepherd send ${IDLE} --message 'Brief' --why handoff` } }));
+    // `ps -A -ww -o pid=,ppid=,pgid=,stat=,lstart=,comm=` lines in UTC: the calling shell, then its parent runtime.
+    const started = new Date(Date.now() - 60_000);
+    const lstart = started.toUTCString().replace(/^(\w{3}), (\d{2}) (\w{3}) (\d{4}) (\S+) GMT$/, (_, day, date, month, year, time) => `${day} ${month} ${String(Number(date)).padStart(2)} ${time} ${year}`);
+    const table = (comm) => [
+      `${String(process.ppid).padStart(5)} ${String(runtime).padStart(5)} ${String(process.ppid).padStart(5)} S    ${lstart}     /bin/zsh`,
+      `${String(runtime).padStart(5)}     1 ${String(runtime).padStart(5)} S    ${lstart}     ${comm}`,
+    ].join('\n');
+    const label = async (comm) => {
+      d.listProcesses = async () => parseProcessTable(table(comm));
+      await send(d, { session_id: IDLE, message: 'Brief' });
+      return app.received.at(-1).prompt.split('\n')[0];
+    };
+    assert.equal(parseProcessTable(table('copilot-runtime')).length, 2, 'the synthetic table parses');
+    for (const comm of ['copilot-runtime', '/opt/app/copilot-runtime']) {
+      const line = await label(comm);
+      assert.ok(line.includes(WORKING) && !/unknown/i.test(line), `${JSON.stringify(comm)}: ${line}`);
+    }
+    for (const comm of ['/opt/app/copilot-runtime ', '/opt/app/copilot-runtime\t', 'copilot-runtime ', 'copilot-runtime\t', 'copilot-runtime\r', '/opt/app/copilot-runtime  ', '/opt/copilot-runtime/']) {
+      assert.match(await label(comm), /unknown/i, JSON.stringify(comm));
+    }
+    // The existing names keep reading the trimmed column, as before.
+    for (const comm of ['/usr/local/bin/node ', 'copilot\t', 'Copilot-CLI']) {
+      const line = await label(comm);
+      assert.ok(line.includes(WORKING) && !/unknown/i.test(line), `${JSON.stringify(comm)}: ${line}`);
+    }
   });
 });
 
