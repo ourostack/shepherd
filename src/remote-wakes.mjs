@@ -1,0 +1,338 @@
+// Wakes for sessions that live on another Mac. `~/.config/shepherd/remote.json` (SHEPHERD_REMOTE_CONFIG) names which full
+// session ids live on which SSH host:
+//
+//   { "sessions": { "<full session id>": { "host": "<ssh alias>" } }, "hosts"?: { "<ssh alias>": { "node"?, "shepherd"? } } }
+//
+// A wake for a mapped session is never sent from here. The runner asks the far Mac's own Shepherd, over
+// `ssh -o BatchMode=yes`, to run `shepherd deliver-wake`, with every input on stdin so no remote shell parses the message.
+// Each wake is keyed on its schedule's due occurrence (`wake.occurrence`), and its id is a UUIDv5 of that occurrence, the
+// exact session and the payload digest. The id travels as the message's last line (`<!-- shepherd-wake: <id> -->`), because
+// the app assigns its own message ids.
+//
+// Here, on this Mac: before any ssh, one record per occurrence is reserved in `<state>/remote-wakes/` and pins the host,
+// session, message and id. A later offer of the same occurrence (even re-keyed with another prompt or session) reuses the pin,
+// so one occurrence is one message. The wake's `done` runs only when the far side reads that exact session's own log and finds a
+// user message whose content carries the id and whose digest matches (`present`). Anything else holds the wake and runs nothing.
+//
+// There, on the far Mac: `deliver-wake` reads the session's log first. If the id is there, it answers `present`. If a journal
+// in `<state>/wake-deliveries/` says it was dispatched before, it answers `uncertain` and never sends again. Only with neither
+// does it check that the exact id is a live session (never following a hand-off), write the journal, and send.
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileGroup } from './group-exec.mjs';
+import { ShepherdError } from './error.mjs';
+import { rows } from './rows.mjs';
+import { sendOnce } from './socket.mjs';
+import { readJson, writeJson } from './store.mjs';
+import { stoppedReason } from './wakes.mjs';
+
+export const REMOTE_CONTRACT = 1;
+export const SSH_CONNECT_SECONDS = 10;
+// The app's own send wait (wakes.mjs WAKE_SEND_MS), and the whole ssh call's deadline around it.
+const SEND_MS = 120000;
+export const REMOTE_TIMEOUT_MS = SEND_MS + 60000;
+export const ACKED_KEEP_MS = 90 * 24 * 3600000;
+export const LAND_WAIT_MS = 5000;
+// The far Mac's Shepherd, as Housesitter deploys it, and the node it runs with: the stable links Shepherd's own installer prefers.
+export const REMOTE_SHEPHERD = 'Library/Application Support/housesitter/releases/shepherd/current/bin/shepherd.mjs';
+export const REMOTE_NODES = ['/opt/homebrew/bin/node', '/usr/local/bin/node'];
+export const WAKE_WHY = 'a wake runner on another Mac is delivering a scheduled wake to a session here';
+const NAMESPACE = '6d1f3a52-58c1-4a8e-9a4e-3f0b9c7d2e11';
+const FULL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const HOST = /^[A-Za-z0-9_][A-Za-z0-9._@-]*$/;
+const OCCURRENCE = /^[A-Za-z0-9._:-]{1,128}$/;
+const MAX_LINE = 300;
+const CHUNK = 4 << 20;
+
+const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+const shQuote = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
+const short = (id) => String(id ?? '').slice(0, 8);
+const firstLine = (text) => String(text ?? '').trim().split('\n')[0].slice(0, MAX_LINE);
+
+export const remoteFile = (env = process.env, home = os.homedir()) => env.SHEPHERD_REMOTE_CONFIG || path.join(home, '.config', 'shepherd', 'remote.json');
+export const remoteWakesDir = (stateDir) => path.join(stateDir, 'remote-wakes');
+export const deliveriesDir = (stateDir) => path.join(stateDir, 'wake-deliveries');
+
+// The remote sessions: { sessions: Map<id, { host }>, hosts: { alias: { node?, shepherd? } } }. No file: none. A bad file is an error.
+export function remoteConfig(file = remoteFile()) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if (e.code === 'ENOENT') return { sessions: new Map(), hosts: {} };
+    throw new ShepherdError({ code: 'remote-config', problem: `${file} could not be read (${e.message})`, fix: 'check the file, or delete it to deliver every wake on this Mac' });
+  }
+  const bad = (what) => new ShepherdError({ code: 'remote-config', problem: `${file}: ${what}`, fix: 'regenerate the file from its source, or delete it to deliver every wake on this Mac' });
+  let obj;
+  try { obj = JSON.parse(text); } catch (e) { throw bad(`not valid JSON (${e.message})`); }
+  if (!isRecord(obj) || !isRecord(obj.sessions)) throw bad('"sessions" must be an object of { "<full session id>": { "host": "<ssh alias>" } }');
+  const hosts = {};
+  if (obj.hosts !== undefined) {
+    if (!isRecord(obj.hosts)) throw bad('"hosts" must be an object');
+    for (const [alias, entry] of Object.entries(obj.hosts)) {
+      if (!HOST.test(alias)) throw bad(`hosts key "${alias}" is not an ssh alias`);
+      if (!isRecord(entry)) throw bad(`hosts.${alias} must be an object`);
+      for (const key of ['node', 'shepherd']) {
+        const v = entry[key];
+        if (v !== undefined && (typeof v !== 'string' || !(v.startsWith('/') || v.startsWith('~/')))) throw bad(`hosts.${alias}.${key} must be an absolute path or start with ~/`);
+      }
+      hosts[alias] = { ...(entry.node ? { node: entry.node } : {}), ...(entry.shepherd ? { shepherd: entry.shepherd } : {}) };
+    }
+  }
+  const sessions = new Map();
+  for (const [id, entry] of Object.entries(obj.sessions)) {
+    if (!FULL_ID.test(id)) throw bad(`sessions key "${id}" is not a full lower-case Copilot session id`);
+    if (!isRecord(entry) || typeof entry.host !== 'string' || !HOST.test(entry.host)) throw bad(`sessions.${id}.host must be an ssh alias`);
+    sessions.set(id, { host: entry.host });
+  }
+  return { sessions, hosts };
+}
+
+export const payloadDigest = (message) => createHash('sha256').update(String(message), 'utf8').digest('hex');
+
+// RFC 4122 version 5: the wake's id from its occurrence, its exact session and its payload digest.
+export function wakeId(occurrence, session, digest) {
+  const ns = Buffer.from(NAMESPACE.replace(/-/g, ''), 'hex');
+  const hash = createHash('sha1').update(Buffer.concat([ns, Buffer.from(JSON.stringify([occurrence, session, digest]), 'utf8')])).digest();
+  hash[6] = (hash[6] & 0x0f) | 0x50;
+  hash[8] = (hash[8] & 0x3f) | 0x80;
+  const h = hash.subarray(0, 16).toString('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+export const markerLine = (id) => `<!-- shepherd-wake: ${id} -->`;
+export const markedText = (message, id) => `${message}\n\n${markerLine(id)}`;
+
+// What a session's own log says of a wake id: 'present' (a user message whose own content ends with the id's line and whose
+// rest has the payload's digest), 'mismatch' (the id with another payload), or 'absent'. Only `data.content` counts: never
+// `transformedContent`, and never an app message or request id.
+export function findWake(file, id, digest) {
+  let fd;
+  try { fd = fs.openSync(file, 'r'); } catch (e) {
+    if (e.code === 'ENOENT') return 'absent';
+    throw e;
+  }
+  const needle = Buffer.from(id);
+  const hits = [];
+  const take = (line) => { if (line.includes(needle)) hits.push(line.toString('utf8')); };
+  try {
+    const buf = Buffer.alloc(CHUNK);
+    let rest = Buffer.alloc(0);
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, CHUNK, null);
+      const data = Buffer.concat([rest, buf.subarray(0, n)]);
+      let start = 0;
+      for (let nl = data.indexOf(10); nl !== -1; nl = data.indexOf(10, start)) {
+        take(data.subarray(start, nl));
+        start = nl + 1;
+      }
+      rest = data.subarray(start);
+      if (!n) {
+        if (rest.length) take(rest);
+        break;
+      }
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  const line = markerLine(id);
+  let verdict = 'absent';
+  for (const text of hits) {
+    let event;
+    try { event = JSON.parse(text); } catch { continue; }
+    const content = isRecord(event) && event.type === 'user.message' && isRecord(event.data) && typeof event.data.content === 'string' ? event.data.content : null;
+    if (content === null) continue;
+    const trimmed = content.replace(/\s+$/, '');
+    if (!trimmed.endsWith(line)) continue;
+    const body = trimmed.slice(0, -line.length);
+    if (payloadDigest(body.endsWith('\n\n') ? body.slice(0, -2) : body) === digest) return 'present';
+    verdict = 'mismatch';
+  }
+  return verdict;
+}
+
+function reserveFile(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const staged = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}`;
+  try {
+    fs.writeFileSync(staged, JSON.stringify(data, null, 2), { flag: 'wx', mode: 0o600 });
+    fs.linkSync(staged, file);
+  } finally {
+    fs.rmSync(staged, { force: true });
+  }
+}
+
+// The far side of a remote wake: `shepherd deliver-wake`. input: { session_id, message, delivery_mode, occurrence, wake_id,
+// payload_digest }. check: read only. Returns { contract, state, session_id, occurrence, wake_id, payload_digest, dispatched?, error? }
+// with state present | absent (check, never dispatched) | uncertain (dispatched, not in the log) | mismatch | refused (not sent).
+export async function deliverWake(d, input, { check = false, landWaitMs = LAND_WAIT_MS } = {}) {
+  const v = isRecord(input) ? input : {};
+  const echo = {
+    contract: REMOTE_CONTRACT,
+    session_id: typeof v.session_id === 'string' ? v.session_id : null,
+    occurrence: typeof v.occurrence === 'string' ? v.occurrence : null,
+    wake_id: typeof v.wake_id === 'string' ? v.wake_id : null,
+    payload_digest: typeof v.payload_digest === 'string' ? v.payload_digest : null,
+  };
+  const answer = (state, extra = {}) => ({ ...echo, state, ...extra });
+  const refuse = (error) => answer('refused', { error });
+  if (!FULL_ID.test(echo.session_id ?? '')) return refuse('session_id must be a full lower-case Copilot session id');
+  if (typeof v.message !== 'string' || !v.message.trim()) return refuse('the message is empty');
+  if (v.delivery_mode !== 'immediate' && v.delivery_mode !== 'enqueue') return refuse('delivery_mode must be immediate or enqueue');
+  if (!OCCURRENCE.test(echo.occurrence ?? '')) return refuse('occurrence must be the schedule\'s occurrence id');
+  if (echo.payload_digest !== payloadDigest(v.message)) return refuse('payload_digest is not the sha256 of the message');
+  if (echo.wake_id !== wakeId(echo.occurrence, echo.session_id, echo.payload_digest)) return refuse('wake_id does not belong to this occurrence, session and payload');
+  const id = echo.wake_id;
+  const look = () => findWake(d.historyPath(echo.session_id), id, echo.payload_digest);
+  const MISMATCH = 'the session\'s log has this wake id with a different payload';
+  let seen;
+  try { seen = look(); } catch (e) { return answer('uncertain', { error: `could not read the session's log (${e.code ?? e.message})` }); }
+  if (seen === 'present') return answer('present');
+  if (seen === 'mismatch') return answer('mismatch', { error: MISMATCH });
+  const journal = path.join(deliveriesDir(d.state), `${id}.json`);
+  const earlier = () => answer('uncertain', { journal: readJson(journal, null), error: `it was dispatched before but is not in the session's log; held, never sent twice. Check shepherd messages ${echo.session_id} on this Mac` });
+  if (fs.existsSync(journal)) return earlier();
+  if (check) return answer('absent');
+  let listed;
+  try { listed = await rows(d); } catch (e) { return refuse(`could not list the app's sessions (${e.problem ?? e.message})`); }
+  const row = listed.find((r) => r.id === echo.session_id);
+  if (!row) return refuse(`${echo.session_id} is not a live session in this app; a wake is never redirected`);
+  const stopped = stoppedReason(d, row);
+  if (stopped) return refuse(`session "${row.name}" (${short(row.id)}) ${stopped}`);
+  try {
+    reserveFile(journal, { at: new Date(d.now()).toISOString(), session_id: echo.session_id, occurrence: echo.occurrence, wake_id: id, payload_digest: echo.payload_digest, phase: 'dispatching' });
+  } catch (e) {
+    if (e.code === 'EEXIST') return earlier();
+    return refuse(`could not write the delivery journal (${e.code ?? e.message})`);
+  }
+  const sent = await sendOnce(d, echo.session_id, markedText(v.message, id), SEND_MS, v.delivery_mode).catch((e) => ({ ok: false, reply: 'no reply', error: e.message }));
+  if (sent.reply === 'model_fallback_failed') {
+    fs.rmSync(journal, { force: true });
+    return refuse(sent.error);
+  }
+  writeJson(journal, { ...readJson(journal, {}), phase: 'answered', reply: sent.reply, ...(sent.error ? { error: sent.error } : {}), answeredAt: new Date(d.now()).toISOString() });
+  for (const until = d.now() + landWaitMs; ;) {
+    try { seen = look(); } catch { seen = 'absent'; }
+    if (seen === 'present') return answer('present', { dispatched: true });
+    if (seen === 'mismatch') return answer('mismatch', { dispatched: true, error: MISMATCH });
+    if (d.now() >= until) break;
+    await d.sleep(250);
+  }
+  const why = sent.ok ? `the app took it (${sent.reply}) but it is not in the session's log yet` : `the app did not confirm it (${sent.error ?? sent.reply})`;
+  return answer('uncertain', { dispatched: true, error: `${why}; held, never sent twice` });
+}
+
+// The shell line ssh runs on the far Mac: its Shepherd with its node, and fixed arguments only (everything else is on stdin).
+export function remoteCommand(host = {}, { check = false } = {}) {
+  const fixed = ['deliver-wake', '--input', '-', '--json', '--why', WAKE_WHY, ...(check ? ['--check'] : [])].map(shQuote).join(' ');
+  const at = (p) => (p.startsWith('~/') ? `"$HOME"/${shQuote(p.slice(2))}` : shQuote(p));
+  const bin = host.shepherd ? at(host.shepherd) : `"$HOME"/${shQuote(REMOTE_SHEPHERD)}`;
+  if (host.node) return `exec ${at(host.node)} ${bin} ${fixed}`;
+  return `for n in ${REMOTE_NODES.map(shQuote).join(' ')} node; do if command -v "$n" >/dev/null 2>&1; then exec "$n" ${bin} ${fixed}; fi; done; echo 'shepherd: no node on this Mac' >&2; exit 127`;
+}
+
+export const sshArgs = (alias, host, opts) => ['-o', 'BatchMode=yes', '-o', `ConnectTimeout=${SSH_CONNECT_SECONDS}`, alias, remoteCommand(host, opts)];
+
+// Runs the far side for a record. ssh is an argv prefix (['ssh'] by default; the tests give a stub).
+export function callRemote(ssh, record, hosts, { check = false, timeoutMs = REMOTE_TIMEOUT_MS } = {}) {
+  const input = JSON.stringify({ session_id: record.session, message: record.message, delivery_mode: record.delivery, occurrence: record.occurrence, wake_id: record.wakeId, payload_digest: record.digest });
+  const [program, ...pre] = ssh;
+  return new Promise((resolve) => {
+    execFileGroup(program, [...pre, ...sshArgs(record.host, hosts?.[record.host] ?? {}, { check })], { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 1 << 20, env: process.env, input }, (error, stdout, stderr) => {
+      resolve({ code: error ? error.code ?? null : 0, killed: Boolean(error?.killed), signal: error?.signal ?? null, stdout: String(stdout), stderr: String(stderr), error: error ? error.message : null });
+    });
+  });
+}
+
+// What a far answer means for a record: { state, reason }. Only `present`, for exactly this session, occurrence, id and digest,
+// from a far Shepherd that speaks this contract, lets the wake's done run.
+export function judgeRemote(ran, record) {
+  const lastJson = String(ran.stdout).trim().split('\n').reverse().find((l) => l.trim().startsWith('{'));
+  let r = null;
+  try { r = lastJson ? JSON.parse(lastJson) : null; } catch { r = null; }
+  const stderr = firstLine(ran.stderr);
+  if (!isRecord(r)) {
+    if (ran.code === 255) return { state: 'unreachable', reason: `ssh could not reach ${record.host}${stderr ? `: ${stderr}` : ''}` };
+    if (ran.killed) return { state: 'uncertain', reason: `ssh to ${record.host} timed out; the far side may have sent it` };
+    if (ran.signal) return { state: 'uncertain', reason: `ssh to ${record.host} was cut off (${ran.signal}); the far side may have sent it` };
+    if (ran.code === 127) return { state: 'unreadable', reason: `${record.host} has no node or Shepherd where expected${stderr ? `: ${stderr}` : ''}` };
+    return { state: 'unreadable', reason: `${record.host} did not answer with deliver-wake's JSON${stderr ? `: ${stderr}` : ''}` };
+  }
+  if (r.contract !== REMOTE_CONTRACT) return { state: 'unreadable', reason: `Shepherd on ${record.host} has no deliver-wake (contract ${REMOTE_CONTRACT})${r.error ? `: ${firstLine(r.error)}` : ''}; deploy this Shepherd there` };
+  const mismatched = [['session_id', record.session], ['occurrence', record.occurrence], ['wake_id', record.wakeId], ['payload_digest', record.digest]].filter(([k, want]) => r[k] !== want).map(([k]) => k);
+  if (mismatched.length) return { state: 'unreadable', reason: `${record.host} answered for a different wake (${mismatched.join(', ')} differ)` };
+  const states = ['present', 'absent', 'uncertain', 'mismatch', 'refused'];
+  if (!states.includes(r.state)) return { state: 'unreadable', reason: `${record.host} answered an unknown state` };
+  return { state: r.state, reason: r.error ? firstLine(r.error) : null, dispatched: r.dispatched === true };
+}
+
+const recordFile = (stateDir, occurrence) => path.join(remoteWakesDir(stateDir), `${createHash('sha256').update(occurrence).digest('hex').slice(0, 32)}.json`);
+
+// The occurrence's record, or null when there is none. A record that cannot be read fails closed: { unreadable: reason }.
+export function readRecord(stateDir, occurrence) {
+  const file = recordFile(stateDir, occurrence);
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    return { unreadable: `could not read ${file} (${e.code})` };
+  }
+  try {
+    const rec = JSON.parse(text);
+    if (!isRecord(rec) || rec.occurrence !== occurrence || !rec.wakeId || !rec.session || !rec.host || typeof rec.message !== 'string') throw new Error('incomplete');
+    return rec;
+  } catch {
+    return { unreadable: `${file} is damaged; it pins what was sent for this occurrence, so the wake is held. Move it aside only after checking the far session` };
+  }
+}
+
+// Reserves the occurrence's record (pinning host, session, message and id), or adopts the one another pass reserved first.
+export function reserveRecord(stateDir, fresh) {
+  const file = recordFile(stateDir, fresh.occurrence);
+  try {
+    reserveFile(file, fresh);
+    return fresh;
+  } catch (e) {
+    if (e.code !== 'EEXIST') return { unreadable: `could not record the wake before sending (${e.code ?? e.message})` };
+    return readRecord(stateDir, fresh.occurrence);
+  }
+}
+
+export const saveRecord = (stateDir, rec) => writeJson(recordFile(stateDir, rec.occurrence), rec);
+export const dropRecord = (stateDir, rec) => fs.rmSync(recordFile(stateDir, rec.occurrence), { force: true });
+
+// Every record, oldest first; acked ones past ACKED_KEEP_MS are forgotten.
+export function readRecords(stateDir, now = Date.now()) {
+  const dir = remoteWakesDir(stateDir);
+  let names;
+  try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')); } catch { return []; }
+  const out = [];
+  for (const name of names) {
+    const rec = readJson(path.join(dir, name), null);
+    if (!isRecord(rec) || !rec.occurrence) continue;
+    if (rec.phase === 'acked' && now - Date.parse(rec.ackedAt) > ACKED_KEEP_MS) {
+      fs.rmSync(path.join(dir, name), { force: true });
+      continue;
+    }
+    out.push(rec);
+  }
+  return out.sort((a, b) => String(a.firstAt).localeCompare(String(b.firstAt)));
+}
+
+const ago = (iso, now) => {
+  const minutes = Math.max(0, Math.round((now - Date.parse(iso)) / 60000));
+  return minutes < 1 ? 'just now' : minutes < 90 ? `${minutes}m ago` : `${Math.round(minutes / 60)}h ago`;
+};
+
+// One `shepherd wakes` line per occurrence not yet acked: what it is, where it is pinned, how long it has waited and why.
+export function remoteWakeLines(records, now) {
+  return records.filter((r) => r.phase !== 'acked').map((r) => {
+    const what = `remote wake ${r.name ?? '(unnamed)'} [${r.runner}] occurrence ${short(r.occurrence)} -> ${short(r.session)} on ${r.host}`;
+    const phase = r.phase === 'landed' ? 'landed, its done has not run yet' : `held since ${ago(r.firstAt, now)}`;
+    const next = r.phase === 'landed'
+      ? 'the next pass runs its done'
+      : `nothing is acked until ${r.host} shows it in that session's log; on ${r.host}, shepherd messages ${r.session} shows that session`;
+    return `${what}: ${phase}${r.lastError ? ` (${r.lastError})` : ''}; ${next}`;
+  });
+}

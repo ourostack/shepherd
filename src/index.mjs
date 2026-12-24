@@ -14,6 +14,7 @@ export { SESSION_STATES, answer, archiveSession, automation, automationOf, creat
 export { clearAutomationSupersession, readAutomationSupersessions, retireDeps, retireSessions, retireSupersessionsFile, supersedeAutomation, watchRetire } from './retire.mjs';
 export { SOFT_ROTATE_BYTES, noticeOversizedSessions, softRotateNudge, whereItLeftOff } from './size-watch.mjs';
 export { coldHandoff, coldHandoffPrompt, latestCheckpoint, nextSessionName, predecessorMeta, tailSummary } from './cold-handoff.mjs';
+export { REMOTE_CONTRACT, deliverWake, readRecords as readRemoteWakes, remoteConfig, remoteFile, remoteWakeLines } from './remote-wakes.mjs';
 export { MAX_WAKE_DECISIONS, UNANSWERED, WAKE_DECISIONS, explicitStopReason, formatFallbackMessage, formatWakeDecision, planWakes, readWakeDecisions, readWakeStates, recordWakeDecisions, resolveWakeTarget, runDueWakes, runWakeRunners, runnerDeps, stoppedReason, unansweredWakes, wakeDecisionsFile, wakeStatusLines, wakesConfig, wakesFile } from './wakes.mjs';
 export { verifySuccessionChain } from './handoff.mjs';
 export { resumeStuck, stuckPlan, stuckResumeConfig, stuckResumeFile } from './stuck-resume.mjs';

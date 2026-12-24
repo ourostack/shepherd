@@ -11,7 +11,7 @@ import { BASE_EXIT_CODES, defineExitCodes } from '../lib/ouro-ui/registry/ouro/a
 import { runCli } from '../lib/ouro-ui/registry/ouro/ax/cli.ts';
 import { AxError } from '../lib/ouro-ui/registry/ouro/ax/problem.ts';
 import { outcome } from '../lib/ouro-ui/registry/ouro/ax/outcome.ts';
-import { ShepherdError, abruptRecoveryConfig, abruptRecoveryFile, applyAbruptRecovery, deps, inboxConfig, inboxFile, inboxStatus, inspectHostRelease, pollInboxes, renderAbruptRecovery, renderInbox, planAbruptRecovery, planWakes, quotaConfig, quotaRead, quotaStatus, quotaTick, readWakeDecisions, readWakeStates, rows, restoreHistory, runWakeRunners, runnerDeps, sidebarConfig, sidebarFile, sidebarTidy, renderSidebar, snapshot, stateDir, stuckPlan, stuckResumeConfig, stuckResumeFile, trustAll, trustConfig, trustFile, untrusted, verifyHostReleaseReceipt, wakeStatusLines, wakesConfig, wakesFile } from './index.mjs';
+import { ShepherdError, deliverWake, readRemoteWakes, remoteWakeLines, abruptRecoveryConfig, abruptRecoveryFile, applyAbruptRecovery, deps, inboxConfig, inboxFile, inboxStatus, inspectHostRelease, pollInboxes, renderAbruptRecovery, renderInbox, planAbruptRecovery, planWakes, quotaConfig, quotaRead, quotaStatus, quotaTick, readWakeDecisions, readWakeStates, rows, restoreHistory, runWakeRunners, runnerDeps, sidebarConfig, sidebarFile, sidebarTidy, renderSidebar, snapshot, stateDir, stuckPlan, stuckResumeConfig, stuckResumeFile, trustAll, trustConfig, trustFile, untrusted, verifyHostReleaseReceipt, wakeStatusLines, wakesConfig, wakesFile } from './index.mjs';
 import { render as renderResponsiveness, status as responsivenessStatus } from './responsiveness.mjs';
 import { clearAutomationSupersession, renderRetire, retireDeps, supersedeAutomation, watchRetire } from './retire.mjs';
 import { healthDeps, pass, renderWatch, watchStatus } from './health-watch.mjs';
@@ -218,7 +218,7 @@ export const COMMANDS = [
   command({
     name: 'wakes', summary: 'each wake runner\'s last run, wakes delivered, open wakes, recent decisions and status lines (status); poll runs each now and sends only when wakes.json says "enabled": true', effect: 'private',
     args: [sub('wakes', ['status', 'poll'], 'status')],
-    output: '{ enabled, file, runners: [{ name, state }], decisions }; poll while off: { enabled, file, plans }',
+    output: '{ enabled, file, runners: [{ name, state }], decisions, remote: [held remote wakes] }; poll while off: { enabled, file, plans }',
     exit: () => 'ok',
     text: (r) => textOf(r),
     async run(input) {
@@ -239,7 +239,8 @@ export const COMMANDS = [
       }
       const states = id === 'poll' ? await runWakeRunners(d.state, cfg.runners, runnerDeps(d, now)) : readWakeStates(d.state);
       const decisions = readWakeDecisions(d.state, { limit: 20 });
-      return withText({ enabled: cfg.enabled, file, runners: cfg.runners.map((r) => ({ name: r.name, state: states[r.name] ?? null })), decisions }, lines(!cfg.enabled ? `wakes are off: ${file} does not say "enabled": true` : null, !cfg.runners.length ? `no wake runners in ${file}` : null, wakeStatusLines(cfg.runners, states, now, decisions)));
+      const remote = readRemoteWakes(d.state, now).filter((r) => r.phase !== 'acked');
+      return withText({ enabled: cfg.enabled, file, runners: cfg.runners.map((r) => ({ name: r.name, state: states[r.name] ?? null })), decisions, remote }, lines(!cfg.enabled ? `wakes are off: ${file} does not say "enabled": true` : null, !cfg.runners.length ? `no wake runners in ${file}` : null, wakeStatusLines(cfg.runners, states, now, decisions), remoteWakeLines(remote, now)));
     },
   }),
   command({
@@ -603,6 +604,23 @@ export const COMMANDS = [
       const r = await install({ dry: false });
       if (!r.ok) throw new AxError({ code: 'launchctl', exit: 1, thing: 'install', problem: `launchctl could not load ${r.label}: ${r.error || 'no reason given'}`, fix: `check ${r.plist} and run shepherd install on macOS, or run shepherd install --cli to install only the CLI` });
       return r;
+    },
+  }),
+  command({
+    name: 'deliver-wake', summary: 'deliver one wake to a session on this Mac at most once, and read whether it is in the session\'s log; another Mac\'s wake runner calls it over ssh', effect: 'others',
+    flags: {
+      input: { type: 'string', stdin: true, placeholder: '<json>', description: 'One JSON object: session_id (full), message, delivery_mode, occurrence, wake_id, payload_digest.' },
+      check: { type: 'boolean', description: 'Only read the session\'s log and the delivery journal; never send.' },
+    },
+    output: '{ contract, state: present|absent|uncertain|mismatch|refused, session_id, occurrence, wake_id, payload_digest, dispatched?, error? }',
+    exit: (r) => (r.state === 'present' || r.state === 'absent' ? 'ok' : 'error'),
+    text: (r) => `${r.state}: wake ${String(r.wake_id ?? '').slice(0, 8)} for ${String(r.session_id ?? '').slice(0, 8)}${r.error ? ` (${r.error})` : ''}`,
+    plan: () => outcome({ action: 'deliver-wake', state: 'planned', effect: 'others', audience: { only: false, who: 'the session it names' }, summary: 'Would deliver the wake unless the session\'s log or the delivery journal already has it. Nothing was sent. The session it names will see it.' }),
+    async run(input) {
+      if (input.input === undefined) throw usage('deliver-wake', 'needs --input with the wake as one JSON object', 'shepherd deliver-wake --input - --why "<why>" with the JSON on stdin');
+      let parsed;
+      try { parsed = JSON.parse(input.input); } catch { throw usage('deliver-wake', '--input needs one JSON object', 'shepherd deliver-wake --input - --why "<why>" with the JSON on stdin'); }
+      return deliverWake(deps({ copilotHome: copilotHome(input) }), parsed, { check: input.check === true });
     },
   }),
   command({

@@ -9,12 +9,13 @@ const signalGroup = (pid, signal) => {
   try { process.kill(-pid, signal); } catch { /* the group is already gone */ }
 };
 
-// Same callback shape as execFile: (error, stdout, stderr). A timeout gives error.killed true and error.code null.
+// Same callback shape as execFile: (error, stdout, stderr). A timeout gives error.killed true and error.code null. `input`, when
+// given, is written to the child's stdin, which is then closed.
 export function execFileGroup(file, args, opts = {}, cb = () => {}) {
-  const { timeout = 0, maxBuffer = 1 << 20, encoding = 'utf8', ...spawnOpts } = opts;
+  const { timeout = 0, maxBuffer = 1 << 20, encoding = 'utf8', input, ...spawnOpts } = opts;
   let child;
   try {
-    child = spawn(file, args, { ...spawnOpts, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    child = spawn(file, args, { ...spawnOpts, detached: true, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
   } catch (e) {
     queueMicrotask(() => cb(e, '', ''));
     return null;
@@ -49,6 +50,10 @@ export function execFileGroup(file, args, opts = {}, cb = () => {}) {
   child.stdout.on('data', take('out'));
   child.stderr.on('data', take('err'));
   child.on('error', (e) => finish(e));
+  if (input !== undefined) {
+    child.stdin.on('error', () => { /* the child exited before reading it all */ });
+    child.stdin.end(input);
+  }
   const result = (code, signal) => {
     if (code === 0) return finish(null);
     finish(Object.assign(new Error(`Command failed: ${file}`), { code, signal }));

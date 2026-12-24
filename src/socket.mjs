@@ -74,7 +74,7 @@ export function sendError(last) {
 
 const NOT_FOUND = /not found/i;
 
-async function sendOnce(deps, id, prompt, waitMs, delivery) {
+export async function sendOnce(deps, id, prompt, waitMs, delivery) {
   // Best effort: a session restored after its history was compressed gets it back before it resumes. A restore that
   // can't run (deps without historyPath, an id that isn't a session id, a failed gunzip) never stops the send.
   if (typeof deps.historyPath === 'function') await restoreHistory(deps, id);

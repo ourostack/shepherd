@@ -2,7 +2,7 @@
 // command watches whatever it likes and prints one JSON value:
 //
 //   {
-//     "wakes": [{ "name"?, "session"?, "role"?, "fallback"?, "fallbackRole"?, "cutover"?: { "from", "to", "confirmedAt", "schedule"? }, "repo"?, "seenAt"?, "message", "done"?, "replaces"? }],
+//     "wakes": [{ "name"?, "occurrence"?, "session"?, "role"?, "fallback"?, "fallbackRole"?, "cutover"?: { "from", "to", "confirmedAt", "schedule"? }, "repo"?, "seenAt"?, "message", "done"?, "replaces"? }],
 //     "decisions": [{ "repo"?, "decision", "target"?, "role"?, "session"?, "seenAt"?, "sentAt"?, "at"?, "reason"? }],
 //     "status": ["…"]
 //   }
@@ -30,6 +30,9 @@
 // that start with it (and come from the user side, never another session's or an agent's) are taken back, so a newer wake
 // replaces older undelivered ones instead of queueing behind them.
 //
+// A wake for a session that remote.json places on another Mac is delivered there instead, keyed on its `occurrence`, and its `done`
+// runs only once that Mac reads it in the session's own log (remote-wakes.mjs).
+//
 // Nothing runs unless ~/.config/shepherd/wakes.json (or SHEPHERD_WAKES_CONFIG) says "enabled": true. Each runner's command
 // runs at most every everySeconds (300 by default), and the watch's 60-second pass checks which ones are due. Its state is
 // <state>/wake-runners.json. A command gets WAKE_TIMEOUT_MS to print its wakes.
@@ -49,6 +52,7 @@ import { sendTo } from './socket.mjs';
 import { followSession, resolveRoleSession, resolveSession } from './operate.mjs';
 import { lookupSessionIds, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
 import { isOversizeSession, readJson, writeJson } from './store.mjs';
+import { callRemote, dropRecord, judgeRemote, payloadDigest, readRecord, readRecords, remoteConfig, reserveRecord, saveRecord, wakeId } from './remote-wakes.mjs';
 
 export const WAKE_DEFAULT_SECONDS = 300;
 export const WAKE_TIMEOUT_MS = 2 * 60000;
@@ -229,6 +233,7 @@ export function parseWakeOutput(stdout) {
     const seenAt = validateTimestamp(wake.seenAt, `wakes[${index}].seenAt`, err);
     if (wake.done !== undefined && (!Array.isArray(wake.done) || wake.done.length === 0 || wake.done.some((part) => typeof part !== 'string'))) throw new Error(`wakes[${index}].done is not an argv`);
     if (wake.replaces !== undefined && (typeof wake.replaces !== 'string' || !wake.replaces.trim())) throw new Error(`wakes[${index}].replaces is not a message prefix`);
+    if (wake.occurrence !== undefined && (typeof wake.occurrence !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(wake.occurrence))) throw new Error(`wakes[${index}].occurrence is not an occurrence id`);
     return {
       message: wake.message,
       ...(wake.name !== undefined ? { name: wake.name.trim() } : {}),
@@ -241,6 +246,7 @@ export function parseWakeOutput(stdout) {
       ...(seenAt !== undefined ? { seenAt } : {}),
       ...(wake.done !== undefined ? { done: wake.done } : {}),
       ...(wake.replaces !== undefined ? { replaces: wake.replaces } : {}),
+      ...(wake.occurrence !== undefined ? { occurrence: wake.occurrence } : {}),
     };
   });
   let decisions = [];
@@ -886,9 +892,16 @@ async function resolveWakeTargetWithDb(d, listed, spec, { write = false, now = d
   return { ok: false, code: match.archived ? 'archived' : 'no-session', session: match.sessionId, name: match.name ?? undefined, target: rawId, targetKind: 'session', reason };
 }
 
-// The deps a runner uses, over the app: the command runner, the sender, the delivery check, the sidebar resolver, and the clock.
-export const runnerDeps = (d, now, run = runCommand) => ({
+// The deps a runner uses, over the app: the command runner, the sender, the delivery check, the sidebar resolver, the clock, and
+// the remote sessions (remote.json, the records in the state folder, and the ssh to reach them).
+// A remote.json that cannot be read never stops a runner: its error holds the wakes that carry an occurrence (any of them may be
+// for another Mac, and must not fall through to a local fallback), and the others go on as before.
+const remoteConfigOrError = () => {
+  try { return { config: remoteConfig() }; } catch (error) { return { config: { sessions: new Map(), hosts: {} }, configError: error.problem ?? error.message }; }
+};
+export const runnerDeps = (d, now, run = runCommand, { remote, ssh = ['ssh'], remoteTimeoutMs } = {}) => ({
   run,
+  remote: { ...(remote ? { config: remote } : remoteConfigOrError()), state: d.state, ssh, ...(remoteTimeoutMs ? { timeoutMs: remoteTimeoutMs } : {}) },
   send: wakeSender(d),
   delivered: (session, message, sinceMs) => wakeDelivered(d, session, message, sinceMs),
   listSessions: () => rowsWithArchivedMeta(d, now).then(({ live, archived }) => [...live, ...archived]),
@@ -1007,19 +1020,27 @@ export async function runWakeRunner(runner, deps, previous = {}) {
   if (unanswered.length) state.unanswered = unanswered;
   const open = openWakes(previous, deps);
   if (Object.keys(open).length) state.open = open;
+  const decisions = [];
+  const problems = [];
+  const remote = remoteWakes(runner, deps, state, nowIso, decisions, problems);
+  const failed = async (reason) => {
+    await remote.settle();
+    if (decisions.length && typeof deps.onDecisions === 'function') deps.onDecisions(decisions);
+    return fail(state, reason);
+  };
   const ran = await deps.run(runner.command, WAKE_TIMEOUT_MS);
-  if (!ran.ok) return fail(state, ran.error ?? 'the command failed');
+  if (!ran.ok) return failed(ran.error ?? 'the command failed');
   let output;
   try {
     output = parseWakeOutput(ran.stdout);
   } catch (error) {
-    return fail(state, error.message);
+    return failed(error.message);
   }
   state.status = output.status;
   state.lastWakes = output.wakes.length;
   state.lastDelivered = 0;
 
-  const decisions = output.decisions.map((item) => makeDecision({
+  decisions.push(...output.decisions.map((item) => makeDecision({
     at: item.at ?? nowIso,
     runner: runner.name,
     decision: item.decision,
@@ -1029,7 +1050,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     seenAt: item.seenAt,
     sentAt: item.sentAt,
     reason: item.reason,
-  }));
+  })));
 
   let listed = null;
   let listError = null;
@@ -1062,7 +1083,6 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     return { ok: true, session: rawSession, target: rawSession, targetKind: 'session' };
   };
 
-  const problems = [];
   const finishWake = async (wake, reason) => {
     if (reason === UNANSWERED) (state.unanswered ??= []).push(nowIso);
     if (reason) problems.push(`could not deliver a wake: ${reason}`);
@@ -1073,6 +1093,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
   };
 
   for (const wake of output.wakes) {
+    if (await remote.deliver(wake)) continue;
     const primarySpec = targetSpecOf(wake, runner);
     const fallbackSpec = fallbackSpecOf(wake, runner);
     if (!primarySpec) {
@@ -1225,9 +1246,110 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     }
   }
 
+  await remote.settle();
   if (decisions.length && typeof deps.onDecisions === 'function') deps.onDecisions(decisions);
   if (problems.length) state.lastError = problems[0];
   return state;
+}
+
+// A runner's wakes for sessions on another Mac (remote-wakes.mjs). deliver(wake) takes a wake whose occurrence already has a record,
+// or whose session remote.json maps to a host, and returns true; any other wake is left to the local path. settle() reads again,
+// without sending, every record of this runner that no wake offered this pass. A wake's done runs only when the far Mac reads its
+// id, with the same payload, in that exact session's own log; every other answer holds it, with no done.
+function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
+  const remote = deps.remote;
+  if (!remote?.state) return { deliver: async () => false, settle: async () => {} };
+  const touched = new Set();
+  const decide = (rec, decision, reason, wake) => decisions.push(makeDecision({
+    at: nowIso, runner: runner.name, decision, repo: wake?.repo, target: rec.session, targetKind: 'session', resolvedSession: rec.session,
+    seenAt: wake?.seenAt, reason,
+  }));
+  const hold = (where, reason, wake) => {
+    problems.push(`a wake for ${where} is held: ${reason}`);
+    if (wake) decisions.push(makeDecision({ at: nowIso, runner: runner.name, decision: 'held', repo: wake.repo, seenAt: wake.seenAt, reason: `held: ${reason}` }));
+  };
+
+  const settleOne = async (rec, wake, check) => {
+    touched.add(rec.occurrence);
+    const where = `${shortId(rec.session)} on ${rec.host}`;
+    const verdict = judgeRemote(await callRemote(remote.ssh, rec, remote.config?.hosts, { check, ...(remote.timeoutMs ? { timeoutMs: remote.timeoutMs } : {}) }), rec);
+    rec.attempts = (rec.attempts ?? 0) + 1;
+    rec.lastTriedAt = nowIso;
+    if (verdict.state === 'present') {
+      rec.phase = 'landed';
+      rec.landedAt ??= nowIso;
+      delete rec.lastError;
+      saveRecord(remote.state, rec);
+      const done = wake?.done ?? rec.done;
+      const reported = done ? await deps.run(done, WAKE_TIMEOUT_MS) : { ok: true };
+      if (reported.ok) {
+        rec.phase = 'acked';
+        rec.ackedAt = nowIso;
+      } else {
+        rec.lastError = `it landed, but its done failed: ${reported.error ?? 'the command failed'}`;
+        problems.push(`could not report a wake's delivery: ${reported.error ?? 'the command failed'}`);
+      }
+      saveRecord(remote.state, rec);
+      if (wake) state.lastDelivered += 1;
+      decide(rec, 'delivered', `landed in ${where} (wake ${shortId(rec.wakeId)})`, wake);
+      return;
+    }
+    if (verdict.state === 'refused') {
+      // Refused before anything reached the far app: nothing was sent, so the occurrence is free again.
+      dropRecord(remote.state, rec);
+      const reason = `${rec.host} refused it, nothing was sent: ${verdict.reason}`;
+      problems.push(`could not deliver a wake: ${reason}`);
+      decide(rec, 'undeliverable', reason, wake);
+      return;
+    }
+    rec.lastError = verdict.state === 'absent' ? 'not sent yet: the far Mac has no record of it' : verdict.reason ?? verdict.state;
+    saveRecord(remote.state, rec);
+    hold(where, rec.lastError, wake ? { ...wake } : null);
+  };
+
+  const deliver = async (wake) => {
+    const pinned = wake.occurrence ? readRecord(remote.state, wake.occurrence) : null;
+    const raw = wake.session ?? (wake.role ? undefined : runner.session);
+    const session = typeof raw === 'string' ? raw.trim().toLowerCase() : null;
+    const mapped = session ? remote.config?.sessions?.get(session) : null;
+    if (!pinned && remote.configError && wake.occurrence) {
+      hold(`occurrence ${shortId(wake.occurrence)}`, `${remote.configError}; fix remote.json, and the next pass delivers it`, wake);
+      return true;
+    }
+    if (!pinned && !mapped) return false;
+    if (pinned?.unreadable) {
+      hold(`occurrence ${shortId(wake.occurrence)}`, pinned.unreadable, wake);
+      return true;
+    }
+    let rec = pinned;
+    if (!rec) {
+      if (!wake.occurrence) {
+        hold(`${shortId(session)} on ${mapped.host}`, 'a wake for a session on another Mac needs its schedule\'s occurrence id (wake.occurrence); nothing was sent', wake);
+        return true;
+      }
+      const digest = payloadDigest(wake.message);
+      rec = reserveRecord(remote.state, {
+        occurrence: wake.occurrence, runner: runner.name, ...(wake.name ? { name: wake.name } : {}), host: mapped.host, session,
+        delivery: runner.delivery ?? 'immediate', message: wake.message, digest, wakeId: wakeId(wake.occurrence, session, digest),
+        ...(wake.done ? { done: wake.done } : {}), firstAt: nowIso, phase: 'pending', attempts: 0,
+      });
+      if (!rec || rec.unreadable) {
+        hold(`${shortId(session)} on ${mapped.host}`, rec?.unreadable ?? 'its record could not be read back', wake);
+        return true;
+      }
+    }
+    if (wake.done) rec.done = wake.done;
+    await settleOne(rec, wake, rec.phase !== 'pending');
+    return true;
+  };
+
+  const settle = async () => {
+    for (const rec of readRecords(remote.state, deps.now)) {
+      if (rec.runner !== runner.name || rec.phase === 'acked' || touched.has(rec.occurrence)) continue;
+      await settleOne(rec, null, true);
+    }
+  };
+  return { deliver, settle };
 }
 
 // Runs the runners named in `only` (all by default) at the same time, so a slow one never holds up the rest, and writes their states.
