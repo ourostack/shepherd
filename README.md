@@ -139,7 +139,7 @@ If creation times out, `create` exits 1 with `created: "unknown"`, the request I
 
 If a kickoff fails, `create` exits 1 with `created: true`, the session ID and the kickoff's delivery state. For `not_sent`, fix the error and repeat the keyed create to deliver the pending prompt. For `unknown`, check `shepherd messages <id>`; the same key will not send again.
 
-Read-only except `restore-history`, `watch`, `install`, an applied quota tick, `sidebar apply`, `retire apply` and `wakes poll` (their own state, log and waiting files, the app's sidebar, the archive log, and, for `wakes poll`, the wakes it sends only when `wakes.json` enables them). `quota read`, `quota plan`, `quota status`, `sidebar` (plan), `retire plan`, `wakes` (status) and `stuck` (plan) change nothing. Exit codes: 0 ok, 1 the app's data could not be read, the history could not be restored, the agent could not load, or the app refused a sidebar change, 2 usage.
+Read-only except `restore-history`, `watch`, `install`, an applied quota tick, `sidebar apply`, `retire apply`, `wakes poll` and `deliver-wake` (their own state, log and waiting files, the app's sidebar, the archive log, and, for `wakes poll`, the wakes it sends only when `wakes.json` enables them; for `deliver-wake` without `--check`, its delivery journal and the one wake it sends). `quota read`, `quota plan`, `quota status`, `sidebar` (plan), `retire plan`, `wakes` (status) and `stuck` (plan) change nothing. Exit codes: 0 ok, 1 the app's data could not be read, the history could not be restored, the agent could not load, or the app refused a sidebar change, 2 usage.
 
 ## Run it always
 
@@ -232,6 +232,34 @@ Write `~/.config/shepherd/wakes.json`:
 - A session gets one wake at a time: while the last one has not reached its log, the next is held and offered again on the next run. A wake still missing after 30 minutes is taken as lost.
 
 `SHEPHERD_WAKES_CONFIG` overrides the file. `shepherd wakes` shows each runner's last run, wakes delivered, open wakes, and recent wake decisions. `shepherd wakes poll` runs each command now: it sends the wakes only when the config enables them, and otherwise shows what it would send.
+
+### Wakes for sessions on another Mac
+
+Some wakes are for a session that lives on another Mac, reached over non-interactive SSH, where Shepherd is also installed. `~/.config/shepherd/remote.json` (`SHEPHERD_REMOTE_CONFIG` overrides it) says which sessions those are. Generate it from source, like the rest of this config, rather than writing it by hand on one Mac:
+
+```json
+{
+  "sessions": { "<full session id>": { "host": "<ssh alias>" } },
+  "hosts": { "<ssh alias>": { "node": "/opt/homebrew/bin/node", "shepherd": "~/Library/Application Support/housesitter/releases/shepherd/current/bin/shepherd.mjs" } }
+}
+```
+
+- `sessions`: full lower-case Copilot session IDs, each with the SSH alias of its Mac. A wake whose `session` (or the runner's) is listed here is never sent from this Mac. With no file, every wake is delivered here, as before.
+- `hosts` (optional): where that Mac's `node` and Shepherd are, as absolute or `~/` paths. By default Shepherd is at the path Housesitter deploys to, `~/Library/Application Support/housesitter/releases/shepherd/current/bin/shepherd.mjs`, and node is the first of `/opt/homebrew/bin/node`, `/usr/local/bin/node` and `node`.
+
+Such a wake needs its schedule's due occurrence as `occurrence` (Desk's schedule wakes carry `occurrence`, `sha1(JSON.stringify([name, nextAt])).slice(0, 16)`, and `nextAt`). Without one it is held and nothing is sent. Delivery works like this:
+
+1. Before any SSH, the runner reserves one record per occurrence in `<state>/remote-wakes/`. The record pins the host, the session, the message and the wake's ID: a UUIDv5 of the occurrence, the exact session and the message's SHA-256. A later offer of the same occurrence, even one re-keyed with another prompt or session, reuses the record. One occurrence is one message.
+2. The runner runs `ssh -o BatchMode=yes -o ConnectTimeout=10 <alias> … shepherd deliver-wake --input - --json --why "…"`, with a 3-minute deadline. The far command line has only fixed, quoted words. The session, message and IDs go as JSON on stdin, so no remote shell parses them.
+3. On the far Mac, `deliver-wake` reads that session's own `events.jsonl` first. It looks for a `user.message` whose own `content` ends with the line `<!-- shepherd-wake: <id> -->` and whose rest has the same SHA-256. It never reads `transformedContent` or relies on an app ID, because the app assigns its own message IDs.
+   - If that message is there, the answer is `present`.
+   - If the ID is there with another payload, the answer is `mismatch`.
+   - If its journal in `<state>/wake-deliveries/` says the wake was dispatched before, the answer is `uncertain`, and nothing is sent twice.
+   - Only with none of those does it check that the exact ID is a live, healthy session (it never follows a hand-off or a project-session ID). It then writes the journal and sends the message with that final line, raw, as a local wake is sent.
+4. The wake's `done` runs only on `present`, and only for exactly this session, occurrence, ID and digest, from a far Shepherd that speaks contract 1. A queued or accepted send, a journal entry, a timeout, an SSH failure, a text-only match, an older far Shepherd or anything unknown holds the wake and runs nothing. If the far side refuses before sending (for example, the session is not live there), the wake is reported `undeliverable` and its record is dropped. Its `done` is not run, so the scheduler keeps offering it.
+5. Each pass reads every held record of the runner again. When the scheduler offers that occurrence again, the far side may send it, but only if it never dispatched it. Otherwise the read is `--check`, which never sends. Acked records are kept for 90 days, so a late re-offer is acked again without sending.
+
+`shepherd wakes` lists each held remote wake: its occurrence, session and host, how long it has waited, the last reason, and the command that shows the far session (`shepherd messages <id>`, run on that Mac). A wake that the far journal says was dispatched but that never shows in the log stays held until it does. Check the far session before moving its record aside.
 
 ## The morning sign-in queue
 

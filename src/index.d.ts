@@ -428,6 +428,15 @@ export function readWakeDecisions(stateDir: string, opts?: { runner?: string | n
 
 /** The wake runners from wakes.json (SHEPHERD_WAKES_CONFIG overrides the path). No file: { enabled: false, runners: [] }. */
 export function wakesConfig(file?: string): { enabled: boolean; runners: WakeRunner[] };
+/** The sessions that live on another Mac, from remote.json (SHEPHERD_REMOTE_CONFIG): full session id -> ssh alias, and optional per-host node and Shepherd paths. */
+export function remoteConfig(file?: string): { sessions: Map<string, { host: string }>; hosts: Record<string, { node?: string; shepherd?: string }> };
+export function remoteFile(env?: Record<string, string | undefined>, home?: string): string;
+export const REMOTE_CONTRACT: 1;
+/** The far side of a remote wake: reads the exact session's log and the delivery journal, and sends only when neither has it (never with check). */
+export function deliverWake(deps: Deps, input: { session_id: string; message: string; delivery_mode: 'immediate' | 'enqueue'; occurrence: string; wake_id: string; payload_digest: string }, opts?: { check?: boolean; landWaitMs?: number }): Promise<{ contract: 1; state: 'present' | 'absent' | 'uncertain' | 'mismatch' | 'refused'; session_id: string | null; occurrence: string | null; wake_id: string | null; payload_digest: string | null; dispatched?: boolean; error?: string }>;
+/** The remote wake records in <state>/remote-wakes/, one per occurrence, oldest first. */
+export function readRemoteWakes(stateDir: string, now?: number): Array<{ occurrence: string; runner: string; name?: string; host: string; session: string; wakeId: string; digest: string; phase: 'pending' | 'landed' | 'acked'; firstAt: string; lastError?: string }>;
+export function remoteWakeLines(records: ReturnType<typeof readRemoteWakes>, now: number): string[];
 export function wakesFile(env?: Record<string, string | undefined>, home?: string): string;
 export function runWakeRunners(stateDir: string, runners: WakeRunner[], runnerDeps: object, only?: Set<string>): Promise<Record<string, WakeState>>;
 export function runnerDeps(deps: Deps, now: number): object;
