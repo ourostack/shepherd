@@ -136,7 +136,8 @@ export async function sendVia(d, args, timeoutMs) {
     }
     const conflict = replayConflict(result, runtime, args);
     if (conflict) return { ...conflict, via };
-    const next = read(result.session_id ?? args.session_id);
+    const check = args.delivery_mode === 'enqueue' && result.receipt_state && !result.receipt_error && ID.test(result.request_id ?? '');
+    const next = read(result.session_id ?? args.session_id) + (check ? ` --request-id ${result.request_id}` : '');
     if (typeof result.error === 'string') result.error = result.error.replace(/\bshepherd (messages|open|sessions)\b/g, `ssh ${via} shepherd $1`);
     return { ...result, via, ...(result.next || !result.ok ? { next } : {}) };
   } catch (error) {

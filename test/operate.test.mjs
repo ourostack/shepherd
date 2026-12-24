@@ -12,6 +12,7 @@ import { approveStalePlans } from '../src/plan-backstop.mjs';
 import { AGENT_LABEL, answer, archiveSession, automation, automationOf, create, deliver, findSession, messages, plan, readMessages, RELAYED_LABEL, runOperation, runWorkflow, send, session, sessions, show, workflows } from '../src/operate.mjs';
 import { toolArgs } from '../src/agent-cli.mjs';
 import { formatForApp } from '../src/format.mjs';
+import { agentLabel } from '../src/sender.mjs';
 import { writePending } from '../src/store.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { CHAT_SESSION, WORKSPACE_SESSION, copilotReplies } from './fake-copilot.mjs';
@@ -356,6 +357,37 @@ test('a forwarded key binds the originating machine and session, not the title o
     assert.equal(retry.request_id, first.request_id);
     assert.deepEqual(retry.sender, first.sender);
     assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('two pre-upgrade forwarded enqueue receipts cannot both claim an ID-less answer on replay', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, home, app, state }) => {
+    const sender = { session_id: WORKING, machine: 'source.invalid', name: 'Source', send_id: 'same-call', unverified: true };
+    const label = agentLabel(sender);
+    const content = `${label}\nQuestion`;
+    const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+    const file = writeHistory(home, IDLE, []);
+    const { dev, ino, size } = fs.statSync(file);
+    const dir = path.join(state, 'send-receipts');
+    fs.mkdirSync(dir, { recursive: true });
+    for (const key of ['a', 'b']) {
+      fs.writeFileSync(path.join(dir, `${hash(key)}.json`), JSON.stringify({
+        fingerprint: hash([home, IDLE, 'Question', 'enqueue', false]),
+        result: { ok: true, status: 'accepted', delivery_state: 'accepted', request_id: key, message_id: `msg-${key}`, session_id: IDLE,
+          sender, prompt_sha256: createHash('sha256').update(content).digest('hex'), sent_at: new Date().toISOString() },
+        cursor: { identity: `${dev}:${ino}`, offset: size, timeoutMs: 1000, label },
+      }));
+    }
+    const retry = (key) => send(d, { session_id: IDLE, message: 'Question', delivery_mode: 'enqueue', idempotency_key: key, wait: true, forwarded: sender });
+    fs.appendFileSync(file, entry('user.message', { content, interactionId: 'unknown' }) + turn('unknown', 'Unattributed'));
+    for (const key of ['a', 'b']) {
+      const replay = await retry(key);
+      assert.deepEqual([replay.reused, replay.request_id, replay.delivery_state, replay.reply_state, replay.reply], [true, key, 'accepted', 'unavailable', undefined]);
+    }
+    fs.appendFileSync(file, entry('user.message', { content, requestId: 'b', interactionId: 'identified' }) + turn('identified', 'Only for B'));
+    assert.equal((await retry('a')).reply, undefined);
+    assert.equal((await retry('b')).reply?.text, 'Only for B');
+    assert.equal(app.received.length, 0);
   });
 });
 
@@ -782,7 +814,7 @@ test('a separate sender and a retried brief keep their own request, receipt and 
     const again = await send({ ...d }, brief);
     assert.equal(again.request_id, result.request_id);
     assert.deepEqual(again.reply, result.reply);
-    assert.deepEqual(app.received.filter((m) => m.type === 'send_message').map((m) => m.prompt), [`${AGENT_LABEL}\nA question`, `${AGENT_LABEL}\nThe brief`]);
+    assert.deepEqual(app.received.filter((m) => m.type === 'send_message').map((m) => m.prompt), [`${AGENT_LABEL}\nA question`, `${AGENT_LABEL} <!-- shepherd-request: ${result.request_id} -->\nThe brief`]);
   });
 });
 
@@ -1278,6 +1310,292 @@ test('formatForApp wraps paths and commands in code and escapes a stray tilde', 
   assert.equal(formatForApp('```\n~/a\n```'), '```\n~/a\n```');
 });
 
+test('enqueue keeps its place when a finished turn is not enough evidence to go first', async () => {
+  const closed = turn('previous', 'Done');
+  const cases = [
+    ['active turn', closed + entry('assistant.turn_start')],
+    ['between tool turns', turn('work', 'Checking', { tools: ['bash'] })],
+    ['pending permission', closed + entry('permission.requested', { requestId: 'pending' })],
+    ['pending input', entry('tool.execution_start', { toolCallId: 'ask', toolName: 'ask_user' }) + closed],
+    ['active subagent', entry('subagent.started', { executionMode: 'background' }, undefined, { agentId: 'child' }) + closed],
+    ['pending external tool', closed + entry('external_tool.requested', { toolCallId: 'external' })],
+    ['new message', closed + entry('user.message', { content: 'First' })],
+    ['only a nested agent finished', entry('assistant.turn_start') + entry('assistant.message', { content: 'Done' }, undefined, { agentId: 'child' }) + entry('assistant.turn_end', {}, undefined, { agentId: 'child' })],
+    ['a new runtime', closed + entry('session.resume')],
+    ['incomplete close', closed + entry('assistant.turn_start') + entry('assistant.turn_end')],
+    ['partial last event', closed + '{"type":"assistant.turn_start"'],
+    ['no history', ''],
+    ['runtime reports running', closed],
+    ['liveness is unavailable', closed],
+    ['queue incomplete', closed],
+    ['queue reports failure', closed],
+    ['queue returned for another session', closed],
+    ['item ahead', closed],
+    ['queue unavailable', closed],
+    ['work starts during the check', closed],
+  ];
+  let current, file;
+  await withCopilot({ workspaces: sidebar(), reply: (m) => {
+    const ids = { request_id: m.request_id, session_id: m.session_id };
+    if (m.type === 'probe_session_liveness') return [{ ...ids, type: 'session_liveness_result', status: current === 'liveness is unavailable' ? 'unavailable' : 'responsive', is_running: current === 'runtime reports running' }];
+    if (m.type === 'get_session_queue') {
+      if (current === 'queue unavailable') return [{ ...ids, type: 'error', message: 'unavailable' }];
+      if (current === 'queue incomplete') return [{ ...ids, type: 'session_queue', data: { items: [], partial: true } }];
+      if (current === 'queue reports failure') return [{ ...ids, type: 'session_queue', data: { items: [], success: false } }];
+      if (current === 'queue returned for another session') return [{ ...ids, type: 'session_queue', session_id: WORKING, data: { items: [] } }, { ...ids, type: 'error' }];
+      if (current === 'work starts during the check') fs.appendFileSync(file, entry('assistant.turn_start'));
+      return [{ ...ids, type: 'session_queue', data: { items: current === 'item ahead' ? [{ kind: 'message', id: 'first' }] : [] } }];
+    }
+  } }, async ({ d, home, app }) => {
+    file = writeHistory(home, IDLE, []);
+    for (const [name, history] of cases) {
+      current = name;
+      fs.writeFileSync(file, history);
+      const start = app.received.length;
+      const result = await send(d, { session_id: IDLE, message: 'Another job', delivery_mode: 'enqueue', as_user: true });
+      assert.equal(result.ok, true, name);
+      assert.deepEqual(app.received.slice(start).filter((m) => m.type === 'send_message').map((m) => m.delivery_mode), ['enqueue'], name);
+    }
+  });
+});
+
+test('enqueue needs a complete runtime boundary even when tool output hid a background agent', async () => {
+  const started = entry('subagent.started', { executionMode: 'background' }, undefined, { agentId: 'worker' });
+  const output = entry('tool.execution_complete', { result: 'x'.repeat(600 * 1024) });
+  const ended = turn('last', 'Done');
+  await withCopilot({ workspaces: sidebar(), reply: (m) => {
+    if (m.type === 'probe_session_liveness') return [{ request_id: m.request_id, type: 'session_liveness_result', status: 'responsive', is_running: false }];
+  } }, async ({ d, home, app }) => {
+    const file = writeHistory(home, IDLE, []);
+    for (const [prefix, expected] of [
+      [started + output, 'enqueue'],
+      [started + output.repeat(8), 'enqueue'],
+      [started + output.repeat(8) + entry('session.resume'), 'immediate'],
+      [output, 'immediate'],
+    ]) {
+      fs.writeFileSync(file, prefix + ended);
+      await send(d, { session_id: IDLE, message: 'Review', delivery_mode: 'enqueue' });
+      assert.equal(app.received.filter((m) => m.type === 'send_message').at(-1).delivery_mode, expected);
+    }
+  });
+});
+
+test('an explicitly truncated queue is never evidence of an empty queue', async () => {
+  let envelope = true;
+  await withCopilot({ workspaces: sidebar(), reply: (m) => {
+    if (m.type === 'probe_session_liveness') return [{ request_id: m.request_id, type: 'session_liveness_result', status: 'responsive', is_running: false }];
+    if (m.type === 'get_session_queue') return [{ request_id: m.request_id, type: 'session_queue', truncated: envelope, data: { items: [], truncated: !envelope } }];
+  } }, async ({ d, home, app }) => {
+    fs.appendFileSync(writeHistory(home, IDLE, []), turn('last', 'Done'));
+    for (envelope of [true, false]) {
+      const result = await send(d, { session_id: IDLE, message: 'Review', delivery_mode: 'enqueue' });
+      assert.equal(result.receipt_state, 'unavailable');
+    }
+    assert.deepEqual(app.received.filter((m) => m.type === 'send_message').map((m) => m.delivery_mode), ['enqueue', 'enqueue']);
+  });
+});
+
+test('a reused source send ID cannot credit two forwarded enqueues for one message or answer', async () => {
+  let queued = [];
+  await withCopilot({ workspaces: sidebar(), reply: (m) => {
+    if (m.type === 'get_session_queue') return [{ request_id: m.request_id, type: 'session_queue', data: { items: queued } }];
+    if (m.type === 'send_message') return [{ type: 'session_message_queued', request_id: m.request_id, message_id: `msg-${m.request_id}` }];
+  } }, async ({ d, home, app }) => {
+    const file = writeHistory(home, IDLE, []);
+    const forwarded = { session_id: WORKING, machine: 'source.invalid', name: 'Source', send_id: 'reused' };
+    const args = { session_id: IDLE, forwarded, message: 'Same task', delivery_mode: 'enqueue' };
+    const a = await send(d, args);
+    const b = await send(d, args);
+    const [first, second] = app.received.filter((m) => m.type === 'send_message');
+    assert.equal(first.prompt, second.prompt);
+    assert.notEqual(a.request_id, b.request_id);
+    const check = (sent) => runOperation('messages', { session_id: IDLE, request_id: sent.request_id }, d);
+    queued = [{ kind: 'message', id: a.message_id, display_text: first.prompt }];
+    for (const sent of [a, b]) assert.equal((await check(sent)).receipt_state, 'ambiguous');
+    queued[0].message_id = b.message_id;
+    assert.equal((await check(b)).receipt_state, 'queued');
+    assert.equal((await check(a)).receipt_state, 'not_observed');
+    queued = [];
+    fs.appendFileSync(file, entry('user.message', { content: first.prompt }));
+    for (const sent of [a, b]) assert.equal((await check(sent)).receipt_state, 'ambiguous');
+    fs.writeFileSync(file, '\n' + entry('user.message', { content: first.prompt, requestId: a.request_id }));
+    assert.equal((await check(a)).receipt_state, 'received');
+    assert.equal((await check(b)).receipt_state, 'not_observed');
+    let now = Date.now();
+    d.now = () => now;
+    d.sleep = async (ms) => {
+      now += ms;
+      fs.appendFileSync(file, entry('user.message', { content: first.prompt, interactionId: 'shared' }, now) + turn('shared', 'Whose answer?', { at: now }));
+    };
+    const waited = await send(d, { ...args, wait: true, timeout_ms: 1000 });
+    assert.equal(waited.reply_state, 'unavailable');
+    assert.equal(waited.reply, undefined);
+    assert.equal(waited.receipt_state, 'ambiguous');
+  });
+});
+
+test('an enqueue lookup follows the original dispatch, not an identical job, a new successor or a reused queue ID', async () => {
+  let items = [], error = false;
+  const reply = (m) => {
+    const ids = { session_id: m.session_id, request_id: m.request_id };
+    if (m.type === 'get_session_queue') return error ? [{ ...ids, type: 'error' }] : [{ ...ids, type: 'session_queue', data: { items } }];
+    if (m.type !== 'send_message') return;
+    items.push({ kind: 'message', id: `queue-${items.length}`, display_text: m.prompt });
+    return [{ ...ids, type: 'session_message_sent', message_id: `message-${items.length}` }];
+  };
+  await withCopilot({ workspaces: [lane('w-old', OLD), lane('w-new', NEWER)], reply }, async ({ d, app, home, state }) => {
+    fs.mkdirSync(state, { recursive: true });
+    fs.writeFileSync(path.join(state, 'lineage.json'), JSON.stringify({ sessions: { [NEWER]: { predecessor: OLD, marker: 'structured', at: new Date().toISOString() } } }));
+    const file = writeHistory(home, NEWER, [{ type: 'assistant.turn_start' }]);
+    const args = { session_id: OLD, message: 'Same task', delivery_mode: 'enqueue', idempotency_key: 'private-key' };
+    const first = await send(d, args);
+    const second = await send(d, { ...args, idempotency_key: 'other-key' });
+    assert.equal(first.status, 'accepted');
+    assert.equal(first.receipt_state, 'queued');
+    assert.equal(first.next, `shepherd messages ${NEWER} --request-id ${first.request_id}`);
+    assert.equal(second.ahead, 1);
+    const [a, b] = items;
+    assert.notEqual(a.display_text, b.display_text);
+    assert.doesNotMatch(a.display_text, /private-key/);
+    const check = () => runOperation('messages', { session_id: NEWER, request_id: first.request_id }, d);
+    fs.writeFileSync(path.join(state, 'lineage.json'), JSON.stringify({ sessions: { [OLD]: { predecessor: NEWER } } }));
+    items = [a, a];
+    assert.equal((await check()).receipt_state, 'ambiguous');
+    items = [{ ...a, display_text: a.display_text.slice(0, -2) }, { ...a, request_id: second.request_id }, { ...b, id: first.message_id }];
+    items.push({ ...a, requestId: first.request_id, request_id: second.request_id });
+    fs.appendFileSync(file, entry('user.message', { content: b.display_text }) + turn('other', 'Unrelated'));
+    assert.equal((await check()).receipt_state, 'not_observed');
+    error = true;
+    assert.equal((await check()).receipt_state, 'unavailable');
+    fs.appendFileSync(file, entry('user.message', { content: a.display_text }));
+    const retry = await send(d, args);
+    assert.equal(retry.receipt_state, 'received');
+    assert.equal(retry.reused, true);
+    assert.equal(retry.request_id, first.request_id);
+    assert.equal(retry.session_id, NEWER);
+    assert.equal((await send(d, { ...args, delivery_mode: 'immediate' })).delivery_state, 'not_sent');
+    fs.appendFileSync(file, entry('user.message', { content: a.display_text }));
+    assert.equal((await check()).receipt_state, 'ambiguous');
+    fs.renameSync(file, file + '.old');
+    fs.writeFileSync(file, fs.readFileSync(file + '.old'));
+    assert.equal((await check()).receipt_state, 'unavailable');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 2);
+    for (const name of fs.readdirSync(path.join(state, 'send-checks'))) {
+      const record = path.join(state, 'send-checks', name);
+      assert.equal(fs.statSync(record).mode & 0o077, 0);
+      assert.doesNotMatch(fs.readFileSync(record, 'utf8'), /Same task|private-key|Unrelated/);
+    }
+  });
+});
+
+test('new work at socket open keeps enqueue, and the reported state follows the actual acknowledgement and queue', async () => {
+  let items = [], file;
+  const reply = (m) => {
+    const ids = { session_id: m.session_id, request_id: m.request_id };
+    if (m.type === 'probe_session_liveness') return [{ ...ids, type: 'session_liveness_result', status: 'responsive', is_running: false }];
+    if (m.type === 'get_session_queue') return [{ ...ids, type: 'session_queue', data: { items } }];
+    if (m.type === 'send_message') {
+      items.push({ kind: 'message', id: 'q', display_text: m.prompt });
+      return [{ ...ids, type: 'session_message_queued', message_id: 'm' }];
+    }
+  };
+  await withCopilot({ workspaces: sidebar(), reply }, async ({ d, home, app }) => {
+    file = writeHistory(home, IDLE, []);
+    fs.appendFileSync(file, turn('old', 'Done'));
+    const exchange = d.exchange;
+    d.exchange = (frames, opts) => {
+      if (frames[0].type === 'send_message') fs.appendFileSync(file, entry('assistant.turn_start'));
+      return exchange(frames, opts);
+    };
+    d.exchange.supportsBeforeSend = true;
+    const sent = await send(d, { session_id: IDLE, message: 'New job', delivery_mode: 'enqueue', as_user: true });
+    assert.equal(sent.effective_delivery_mode, 'enqueue');
+    assert.equal(sent.receipt_state, 'queued');
+    assert.equal(sent.history_activity, 'work_in_progress');
+    assert.deepEqual(app.received.filter((m) => m.type === 'send_message').map((m) => m.delivery_mode), ['enqueue']);
+  });
+});
+
+test('a late enqueue acknowledgement does not reset --wait or trigger another send after the deadline', async () => {
+  let now = Date.now();
+  const started = now;
+  await withCopilot({ workspaces: sidebar(), reply: (m) => {
+    if (m.type === 'probe_session_liveness') {
+      now += 40;
+      return [{ type: 'session_liveness_result', status: 'responsive', is_running: false, request_id: m.request_id }];
+    }
+    if (m.type === 'send_message') {
+      now += 60;
+      return [{ type: 'session_message_queued', request_id: m.request_id, message_id: 'queued-at-boundary' }];
+    }
+  } }, async ({ d, home, app }) => {
+    d.now = () => now;
+    d.sleep = async (ms) => { now += ms; };
+    const file = writeHistory(home, IDLE, []);
+    fs.appendFileSync(file, turn('previous', 'Done'));
+    const args = { session_id: IDLE, message: 'Another', delivery_mode: 'enqueue', wait: true, timeout_ms: 100, idempotency_key: 'deadline' };
+    const result = await send(d, args);
+    assert.equal(result.reply_state, 'timed_out');
+    assert.equal(result.status, 'queued');
+    assert.equal(result.receipt_state, 'unavailable');
+    assert.equal(result.sent_at, new Date(started + 40).toISOString());
+    assert.equal(now, started + 100);
+    const wire = app.received.find((m) => m.type === 'send_message');
+    assert.equal(wire.delivery_mode, 'immediate');
+    fs.appendFileSync(file, entry('user.message', { content: wire.prompt, interactionId: 'later' }, now + 1) + turn('later', 'Late', { at: now + 10 }));
+    now += 20;
+    const again = await send(d, { ...args, timeout_ms: 2000 });
+    assert.equal(again.reply_state, 'timed_out');
+    assert.equal(again.receipt_state, 'received');
+    assert.equal(again.status, 'queued');
+    assert.equal(again.request_id, result.request_id);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('a promoted enqueue remains checkable at the source during --wait and on the actual host after timeout', async () => {
+  for (const via of [undefined, 'destination.invalid']) {
+    let target, intent, now = Date.now();
+    const reply = (m) => {
+      const ids = { session_id: m.session_id, request_id: m.request_id };
+      if (m.type === 'probe_session_liveness') return [{ ...ids, type: 'session_liveness_result', status: 'responsive', is_running: false }];
+      if (m.type === 'send_message') {
+        fs.appendFileSync(target, entry('user.message', { content: m.prompt, requestId: m.request_id }, now));
+        return [{ ...ids, type: 'session_message_sent', message_id: 'original' }];
+      }
+    };
+    await withCopilot({ workspaces: sidebar(), reply }, async ({ d, home, app }) => {
+      const command = `shepherd send ${IDLE} ${via ? `--via ${via} ` : ''}--delivery enqueue --message Brief --wait --timeout 1s --idempotency-key brief --why handoff --json`;
+      const history = writeHistory(home, WORKING, [{ type: 'tool.execution_start', data: { toolName: 'bash', toolCallId: 'source', arguments: { command } }, at: now }]);
+      fs.writeFileSync(path.join(path.dirname(history), `inuse.${process.ppid}.lock`), '');
+      d.listProcesses = async () => [{ pid: process.ppid, ppid: 1, startMs: now - 1000, command: 'node' }];
+      d.hostname = () => 'source.invalid';
+      d.now = () => now;
+      target = writeHistory(home, IDLE, []);
+      fs.appendFileSync(target, turn('previous', 'Finished'));
+      const verify = () => runOperation('messages', { session_id: WORKING, sent: 'source' }, d);
+      d.sleep = async (ms) => { intent ??= await verify(); now += ms; };
+      d.ssh = async (host, input) => {
+        assert.equal(host, via);
+        const sent = await send(d, toolArgs('send', { input }));
+        return { exit: sent.ok ? 0 : 1, output: JSON.stringify(sent) };
+      };
+      const args = { session_id: IDLE, message: 'Brief', delivery_mode: 'enqueue', via, wait: true, timeout_ms: 1000, idempotency_key: 'brief' };
+      const sent = await send(d, args);
+      assert.equal(sent.effective_delivery_mode, 'immediate');
+      assert.equal(sent.reply_state, 'timed_out');
+      assert.equal(sent.receipt_state, 'received');
+      assert.equal(sent.next, `${via ? `ssh ${via} ` : ''}shepherd messages ${IDLE} --request-id ${sent.request_id}`);
+      assert.equal(intent.evidence, 'recorded_intent');
+      assert.equal(intent.prompt_sha256, sent.prompt_sha256);
+      fs.appendFileSync(history, entry('tool.execution_complete', { toolCallId: 'source', success: false, result: JSON.stringify(sent) }));
+      assert.equal((await verify()).evidence, 'recorded_send');
+      assert.equal((await send(d, args)).request_id, sent.request_id);
+      assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+    });
+  }
+});
+
 test('send --wait times out without resending and reports busy age unaffected by inbound peers', async () => {
   await withCopilot({ workspaces: sidebar() }, async ({ d, home, app }) => {
     let now = Date.parse('2026-12-01T12:00:00Z');
@@ -1429,7 +1747,7 @@ test('send delivers immediately by default, queues when asked, and reports a ref
     assert.equal(app.received.at(-1).delivery_mode, 'immediate');
     const queued = await send(d, { session_id: WORKING, message: 'after', delivery_mode: 'enqueue', as_user: true });
     assert.equal(queued.ok, true);
-    assert.equal(app.received.at(-1).delivery_mode, 'enqueue');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').at(-1).delivery_mode, 'enqueue');
     const refused = await send(d, { session_id: IDLE, message: 'hi', as_user: true });
     assert.equal(refused.ok, false);
     assert.equal(refused.status, 'failed');

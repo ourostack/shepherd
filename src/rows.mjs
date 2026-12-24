@@ -128,17 +128,31 @@ export function parseLines(lines) {
 export function tailFacts(events) {
   const tools = new Map();
   const permissions = new Map();
+  let turn = null, turnEnded = false;
   let last = null, lastActivity = null, askedTools = false, finished = false, busySince = null, busyTools = null, busyBoundary = false;
   for (const event of events) {
     if (event.agentId !== undefined) continue;
     const type = str(event.type) ?? '';
     const data = isRecord(event.data) ? event.data : {};
-    if (type === 'session.shutdown' || type === 'session.resume' || type === 'session.start') { tools.clear(); permissions.clear(); busySince = null; busyTools = null; busyBoundary = true; }
+    if (type === 'session.shutdown' || type === 'session.resume' || type === 'session.start') { tools.clear(); permissions.clear(); busySince = null; busyTools = null; busyBoundary = true; turn = null; turnEnded = false; }
     if (type === 'tool.execution_start' && str(data.toolCallId)) tools.set(data.toolCallId, str(data.toolName) ?? '');
     if (type === 'tool.execution_complete' && str(data.toolCallId)) tools.delete(data.toolCallId);
     if (type === 'permission.requested' && str(data.requestId) && data.resolvedByHook !== true) permissions.set(data.requestId, { requestId: data.requestId, what: describePermission(data.permissionRequest), at: str(event.timestamp) });
     if (type === 'permission.completed' && str(data.requestId)) permissions.delete(data.requestId);
     if (!LOOP.has(type)) continue;
+    // An idle-looking tail is not proof of a finished run. A tool call in
+    // any chunk keeps its turn open for the next step, even after turn_end.
+    if (type === 'assistant.turn_start') turn = { run: data.interactionId, answered: false, tools: false, complete: false };
+    if (type === 'abort' || (turn?.run && data.interactionId && data.interactionId !== turn.run)) turn = null;
+    if (turn && type === 'user.message') turn.answered = turn.complete = false;
+    if (turn && type === 'assistant.message') {
+      turn.answered ||= Boolean(str(data.content)?.trim());
+      turn.tools ||= data.toolRequests != null && (!Array.isArray(data.toolRequests) || data.toolRequests.length > 0);
+    }
+    if (turn && type === 'tool.execution_start') turn.tools = true;
+    if (turn && type === 'session.task_complete') turn.complete = true;
+    turnEnded = type === 'assistant.turn_end' && !!turn && (turn.complete || (turn.answered && !turn.tools));
+    if (type === 'assistant.turn_end') turn = null;
     // Only a person's stop counts; a runtime shutdown cancels sub-agents with other reasons.
     if (type === 'abort' && str(data.reason) && data.reason !== 'user_initiated') continue;
     if (type === 'assistant.message') { askedTools = Array.isArray(data.toolRequests) && data.toolRequests.length > 0; busyTools = askedTools; finished = false; }
@@ -159,7 +173,8 @@ export function tailFacts(events) {
     detail = askedTools ? 'between turns (its last turn called tools and no next turn started)' : 'its turn ended';
   } else if (last) { loopCut = true; detail = `mid-turn (last ${last})`; }
   const prompt = permissions.values().next().value;
-  return { awaiting, loopCut, detail, lastActivity, busySince, busyBoundary, ...(prompt ? { prompt } : {}) };
+  return { awaiting, loopCut, detail, lastActivity, busySince, busyBoundary,
+    turnEnded: turnEnded && !tools.size && !awaiting, turnActive: !!turn || tools.size > 0, ...(prompt ? { prompt } : {}) };
 }
 
 export function classify(isRunning, facts, nowMs, writtenAtMs = null) {

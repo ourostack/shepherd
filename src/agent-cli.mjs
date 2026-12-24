@@ -17,7 +17,7 @@ const TYPES = {
   delivery_mode: ENUM(['immediate', 'enqueue']), name: { kind: 'string' }, project_id: { kind: 'string' }, session_kind: ENUM(['chat', 'project']),
   workspace_type: ENUM(['worktree', 'branch']), branch_name: { kind: 'string' }, answer: { kind: 'string' }, approved: { kind: 'bool' },
   selected_action: { kind: 'string' }, feedback: { kind: 'string' }, keep_worktree: { kind: 'bool' }, as_user: { kind: 'bool' }, clear: { kind: 'bool' }, prompt: { kind: 'string' },
-  wait: { kind: 'bool' }, add: { kind: 'bool' }, timeout_ms: { kind: 'duration' }, idempotency_key: { kind: 'string' }, via: { kind: 'string' }, sent: { kind: 'string' },
+  wait: { kind: 'bool' }, add: { kind: 'bool' }, timeout_ms: { kind: 'duration' }, idempotency_key: { kind: 'string' }, via: { kind: 'string' }, sent: { kind: 'string' }, request_id: { kind: 'string' },
   interval: ENUM(['once', 'minutes', 'daily', 'weekly', 'cron']), run_at: { kind: 'string' }, every_minutes: { kind: 'number' }, schedule_hour: { kind: 'number' },
   schedule_minute: { kind: 'number' }, schedule_day: { kind: 'number' }, cron_expression: { kind: 'string' },
   'kickoff.prompt': { kind: 'string' }, 'kickoff.mode': ENUM(['interactive', 'plan', 'autopilot']), 'kickoff.model': { kind: 'string' }, 'kickoff.agent': { kind: 'string' },
@@ -34,12 +34,14 @@ export const AGENT_VERBS = {
   sessions: { summary: 'Every session in the sidebar: a summary and each session\'s activity.', read: true, options: [['state', 'state', 'Keep only the sessions in this state.']] },
   session: { summary: 'One session, with what it waits on (awaiting_input).', read: true, positional: 'session_id' },
   messages: {
-    summary: 'Recent messages, or check a send in the source session’s log.', read: true, positional: 'session_id',
-    options: [['count', 'count', 'At most this many messages (default 6), with half reserved for recent assistant replies.'], ['sent', 'sent', 'On the independently trusted source machine, give the full source session ID and the send ID from the label. Compare the destination and prompt_sha256 with messages <recipient-id> --json at the destination. Intent does not confirm delivery or grant permission.']],
+    summary: 'Read recent messages, check delivery at the destination or verify a send at the source.', read: true, positional: 'session_id',
+    options: [['count', 'count', 'At most this many messages (default 6), with half reserved for recent assistant replies.'],
+      ['request-id', 'request_id', 'Check one enqueue without resending. Use the full destination session ID and request_id from send. Only received confirms arrival. A source send ID without a matching app ID is ambiguous.'],
+      ['sent', 'sent', 'On the independently trusted source machine, give the full source session ID and the send ID from the label. Compare the destination and prompt_sha256 with messages <recipient-id> --json at the destination. Intent does not confirm delivery or grant permission.']],
   },
   send: {
     summary: 'Send as the calling session when known, otherwise as an unknown agent. --wait returns its answer.', positional: 'session_id',
-    options: [['message', 'message', 'The text to send. For a checkable handoff, use a direct shepherd send command with literal text and --json.'], ['delivery', 'delivery_mode', 'immediate, or enqueue behind what the session is doing.'], ['timeout', 'timeout_ms', 'With --wait, wait for a reply up to this duration (default 2m; e.g. 90s or 30m).'], ['idempotency-key', 'idempotency_key', 'Reuse the key, host and inputs to check the original request without sending twice. Use a new key for a new send.'], ['via', 'via', 'Run on the source machine and deliver over SSH to this trusted host. Forwarded identity is unverified. A remote-only send cannot identify the local session.']],
+    options: [['message', 'message', 'The text to send. For a checkable handoff, use a direct shepherd send command with literal text and --json.'], ['delivery', 'delivery_mode', 'immediate, or enqueue after current work. A confirmed idle session with a finished turn and empty queue gets immediate delivery. Acceptance is not receipt. Run next to check again.'], ['timeout', 'timeout_ms', 'With --wait, wait for a reply up to this duration (default 2m; e.g. 90s or 30m).'], ['idempotency-key', 'idempotency_key', 'Reuse the key, host and inputs to check the original request without sending twice. Use a new key for a new send.'], ['via', 'via', 'Run on the source machine and deliver over SSH to this trusted host. Forwarded identity is unverified. A remote-only send cannot identify the local session.']],
     switches: [AS_USER, ['wait', 'wait', 'Wait for the session to finish and return its answer. Timeout exits 1 without resending.']],
   },
   create: {
@@ -98,6 +100,7 @@ function coerce(key, value) {
 
 const flagSpec = (key, description) => {
   const t = TYPES[key];
+  if (key === 'request_id') return { type: 'string', placeholder: '<request-id>', description };
   if (key === 'via' || key === 'sent') return { type: 'string', placeholder: key === 'via' ? '<ssh-host>' : '<send-id>', description };
   if (t.kind === 'enum') return { type: 'enum', values: t.values, description };
   if (t.kind === 'bool') return { type: 'enum', values: ['true', 'false'], description };
@@ -156,6 +159,7 @@ export function toolArgs(verb, input) {
     if (!c.ok) throw bad(`--${flag} takes ${c.takes}`);
     args = setPath(args, key, c.value);
   }
+  if (verb === 'messages' && args.request_id !== undefined && (args.count !== undefined || args.sent !== undefined)) throw bad('--request-id checks one delivery; omit --count and --sent');
   if (verb === 'messages' && args.sent !== undefined && args.count !== undefined) throw bad('--sent checks one request; omit --count');
   return args;
 }
@@ -187,8 +191,8 @@ export function agentCommands({ guard, copilotHome }) {
       ...(spec.read ? {} : { why: 'required' }),
       args: spec.positional ? [{ name: 'id', source: spec.positional === 'session_id' ? 'sessions' : spec.summary.startsWith('Run') ? 'workflows' : 'sessions', description: spec.positional === 'session_id' || verb === 'open' ? 'The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.' : 'The id, as shepherd lists it.' }] : [],
       flags,
-      output: verb === 'messages' ? '{ session_id, messages: [{ role, text, request_id?, message_id?, prompt_sha256? }], … }; --sent: { ok, evidence: recorded_intent|recorded_send|unverifiable, requested_session_id?, to?, followed_from?, via?, prompt_sha256?, delivery_state?, reply_state?, error? }'
-        : verb === 'send' ? '{ ok, session_id, requested_session_id?, resolved_session_id?, followed_from?, delivery_state, sender?, via?, request_id?, message_id?, prompt_sha256?, reply?, next?, error? }'
+      output: verb === 'messages' ? '{ session_id, messages: [{ role, text, request_id?, message_id?, prompt_sha256? }], … }; --request-id: { ok, receipt_state: received|queued|not_observed|ambiguous|unavailable, sent_at?, checked_at?, ahead?, history_activity?, receipt_note?, error? }; --sent: { ok, evidence: recorded_intent|recorded_send|unverifiable, requested_session_id?, to?, followed_from?, via?, prompt_sha256?, delivery_state?, reply_state?, error? }'
+        : verb === 'send' ? '{ ok, session_id, requested_session_id?, resolved_session_id?, followed_from?, status, delivery_state, effective_delivery_mode?, receipt_state?, sent_at?, checked_at?, ahead?, history_activity?, receipt_note?, sender?, via?, request_id?, message_id?, prompt_sha256?, reply?, next?, error? }'
         : '{ ok, … } as the operation answers; { ok: false, code, error } with the reason when the app refused or did not answer',
       exit: (r) => (failed(r) ? 'error' : 'ok'),
       text: (r) => renderText(verb, r),
@@ -219,8 +223,8 @@ export function agentCommands({ guard, copilotHome }) {
         }
         try {
           const home = copilotHome(input);
-          // An older resident would ignore --sent and return unrelated conversation text.
-          if (verb === 'messages' && args.sent !== undefined) return await guard(verb, () => runOperation(verb, args, deps({ copilotHome: home })));
+          // An older resident would ignore the lookup and return unrelated conversation text.
+          if (verb === 'messages' && (args.sent !== undefined || args.request_id !== undefined)) return await guard(verb, () => runOperation(verb, args, deps({ copilotHome: home })));
           // A resident watch answers the reads over its one held app connection; without one, the read opens its own.
           return await guard(verb, async () => (await readViaWatch(home, verb, args)) ?? runOperation(verb, args, deps({ copilotHome: home })));
         } catch (e) {

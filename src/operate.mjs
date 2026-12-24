@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { APP_DOWN, ShepherdError } from './error.mjs';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
+import { canSendNow, checkDelivery, checkpoint, dispatchIds, observeDelivery, saveCheck, stillIdle } from './delivery.mjs';
 import { allSuccessions, claimants, liveRivalClaimants, liveSuccessorOf, mergeSuccessions, refreshSuccessions, succeedsAny } from './handoff.mjs';
 import { messagesIn, promptHash, readFrom, readTail, TAIL_BYTES } from './history.mjs';
 import { restoreHistory } from './compress.mjs';
@@ -511,12 +512,12 @@ export async function messages(d, id, count = 6) {
 
 // Puts a message into a session, as its message box does, and waits for the app to accept it (a session that is not loaded loads
 // first). A message the app began to deliver and did not confirm in time is not called lost: the caller reads the session first.
-export async function deliver(d, id, message, mode) {
+export async function deliver(d, id, message, mode, request_id) {
   await restoreHistory(d, id).catch(() => undefined);
   const error = await prepareSend(d, id);
   if (error) return { ok: false, frame: null, delivery_state: 'not_sent', error };
   let interim = false;
-  const sent = await ask(d, { type: 'send_message', session_id: id, prompt: message, delivery_mode: mode }, (reply, requestId) => {
+  const sent = await ask(d, { type: 'send_message', session_id: id, prompt: message, delivery_mode: mode, request_id }, (reply, requestId) => {
     if (reply.session_id && reply.session_id !== id) return 'ignore';
     if (/^session_message_(sent|queued)$/.test(String(reply.type)) && reply.request_id === requestId) return 'ok';
     if (reply.type === 'session_dispatch_state' && reply.request_id === requestId) {
@@ -593,17 +594,19 @@ async function permissionAfterTimeout(d, id, cursor) {
 // Feeds a session's history to find the answer to `prompt`: the closing words of the run that took it, which is a turn that called no
 // further tools, or its task_complete summary. The app gives a run one interactionId, on the prompt too, also when the prompt joined a
 // run under way; so an earlier run's answer never counts, and neither does a progress note.
-function answerReader(prompt, result) {
+function answerReader(prompt, result, requireId) {
   let run, turn = null, answer = null, correlated = false, ambiguous = false;
   return (events) => {
     for (const { type, timestamp, agentId, data } of events) {
       if (agentId !== undefined || !isRecord(data)) continue;
       if (type === 'user.message' && !correlated && str(data.content)?.trim() === prompt.trim()) {
-        const request = data.requestId ?? data.request_id;
-        const message = data.messageId ?? data.message_id;
-        if (request && request !== result.request_id) continue;
-        if (message && result.message_id && message !== result.message_id) continue;
-        correlated = Boolean(request || (message && result.message_id));
+        const ids = dispatchIds(data, result);
+        if (ids === 'conflict') continue;
+        correlated = ids === 'matched';
+        if (!correlated && requireId) {
+          ambiguous = true;
+          continue;
+        }
         if (run !== undefined && !correlated) {
           if (!run || run !== data.interactionId) ambiguous = true;
           continue;
@@ -632,8 +635,7 @@ function answerReader(prompt, result) {
   };
 }
 
-async function waitForReply(d, row, result, cursor, since, timeoutMs, prompt, remember) {
-  const answerIn = answerReader(prompt, result);
+async function waitForReply(d, row, result, cursor, since, timeoutMs, answerIn, remember) {
   const file = d.historyPath(row.id);
   const deadline = since + timeoutMs;
   let offset = cursor.offset, identity = cursor.identity, snapshotEnd = null;
@@ -712,7 +714,7 @@ function sendReceipt(d, args, mode) {
     return { ...saved, result: { ...saved.result, reused: true } };
   };
   const reserve = (result) => reserveJson(file, { fingerprint, result });
-  const save = (result, cursor) => writeJson(file, { fingerprint, result, cursor }, { strict: true });
+  const save = (result, cursor, check) => writeJson(file, { fingerprint, result, cursor, check }, { strict: true });
   return { read, reserve, save, cancel: () => fs.unlinkSync(file) };
 }
 
@@ -729,7 +731,7 @@ export async function send(d, args) {
   const forwarded = args.forwarded === undefined ? undefined : forwardedSession(args.forwarded);
   if (forwarded && args.as_user === true) throw new ShepherdError({ code: 'bad-handoff', problem: 'a forwarded session cannot stand in for the owner', fix: 'omit --as-user for an agent message' });
   const receipt = sendReceipt(d, args, mode);
-  const finish = async ({ result, cursor }, caller = forwarded) => {
+  const finish = async ({ result, cursor, check }, caller = forwarded) => {
     // Keep the old fingerprint for pre-attribution receipts. Check the caller
     // before replaying any result, including a concurrent reservation.
     if (result.reused && result.sender) {
@@ -737,13 +739,24 @@ export async function send(d, args) {
       const conflict = replayConflict(result, current, args);
       if (conflict) return conflict;
     }
-    if (!wait) return { ...result, ...(result.ok ? { next: `shepherd messages ${result.session_id}` } : {}) };
-    const since = Date.parse(result.sent_at);
-    if (!result.ok) return { ...result, reply_state: d.now() >= since + timeoutMs ? 'timed_out' : 'unavailable' };
-    if (!cursor || !Number.isFinite(since)) return { ...result, ok: false, reply_state: 'unavailable', error: `the original send did not wait for a reply. Run shepherd messages ${result.session_id}; nothing was resent` };
-    // A keyed lookup can outlive the calling runtime or even a label change.
-    const prompt = labelled(message, args.as_user === true, cursor.label ?? legacyLabel(args.as_user === true));
-    return waitForReply(d, { id: result.session_id }, result, cursor, since, cursor.timeoutMs, prompt, () => receipt?.save(result, cursor));
+    const since = cursor?.startedAt ?? Date.parse(result.sent_at);
+    const read = `shepherd messages ${result.session_id}`;
+    let out = result;
+    if (!wait) out = { ...result, ...(result.ok ? { next: read } : {}) };
+    else if (!result.ok) out = { ...result, reply_state: d.now() >= since + timeoutMs ? 'timed_out' : 'unavailable' };
+    else if (!cursor || !Number.isFinite(since)) out = { ...result, ok: false, reply_state: 'unavailable', error: `the original send did not wait for a reply. Run ${read}; nothing was resent` };
+    else {
+      // A keyed lookup can outlive the calling runtime or even a label change.
+      const prompt = labelled(message, args.as_user === true, cursor.label ?? legacyLabel(args.as_user === true));
+      // The fingerprint binds the requested mode even on receipts that predate dispatch markers.
+      const answerIn = answerReader(prompt, result, mode === 'enqueue' && check?.marked !== true);
+      out = await waitForReply(d, { id: result.session_id }, result, cursor, since, cursor.timeoutMs, answerIn, () => receipt?.save(result, cursor, check));
+    }
+    if (!check) return out;
+    const remaining = result.reused ? undefined : !result.ok ? 0 : wait ? since + timeoutMs - d.now() : undefined;
+    const observed = await observeDelivery(d, check, remaining);
+    const next = result.receipt_error ? read : `${read} --request-id ${result.request_id}`;
+    return { ...out, ...observed, next };
   };
   const previous = receipt?.read();
   if (previous) return finish(previous);
@@ -763,7 +776,12 @@ export async function send(d, args) {
   }
   const runtime = args.as_user === true || forwarded !== undefined ? null : await callingRuntime(d, found.listed);
   const sender = forwarded ?? callingSession(d, runtime, args);
-  const label = args.as_user === true ? RELAYED_LABEL : agentLabel(sender);
+  const enqueue = mode === 'enqueue';
+  const ref = enqueue ? randomUUID() : undefined;
+  // Keep the source label reconstructible while the sender is waiting.
+  // Without our own marker the app must supply a matching dispatch ID.
+  const origin = args.as_user === true ? RELAYED_LABEL : agentLabel(sender);
+  const label = enqueue && !sender ? `${origin} <!-- shepherd-request: ${ref} -->` : origin;
   const prompt = labelled(message, args.as_user === true, label);
   const busy = busyAtSend(d, row, d.now());
   let cursor;
@@ -776,32 +794,44 @@ export async function send(d, args) {
     }
   }
   const since = d.now();
+  if (enqueue && cursor) cursor.startedAt = since;
   const addressed = via.followed_from ?? row.id;
   const address = addressed === args.session_id ? {} : { requested_session_id: args.session_id, resolved_session_id: addressed };
   const context = { ...via, ...busy, ...(sender ? { sender, ...address, prompt_sha256: promptHash(prompt) } : {}), ...(wait ? { sent_at: new Date(since).toISOString() } : {}) };
-  let requestId;
+  let requestId, start;
   const sending = {
     ...d, sendWaitMs: wait ? Math.min(d.sendWaitMs ?? SEND_WAIT_MS, timeoutMs) : d.sendWaitMs,
-    exchange(frames, options = {}) {
+    async exchange(frames, options = {}) {
       let remaining = since + timeoutMs - d.now();
       if (wait && remaining <= 0) throw new ShepherdError({ code: 'reply-timeout', problem: 'the reply deadline passed before dispatch', fix: `shepherd messages ${row.id}` });
       const frame = frames.find((f) => f.type === 'send_message');
-      if (frame) {
+      const before = frame && enqueue ? checkpoint(d, row.id) : null;
+      const idle = before?.identity && await canSendNow(d, row, remaining, before.offset);
+      const dispatch = () => {
+        if (enqueue) {
+          start = checkpoint(d, row.id);
+          if (idle && stillIdle(d, row.id, before, start)) frame.delivery_mode = 'immediate';
+          context.effective_delivery_mode = frame.delivery_mode;
+          context.sent_at = new Date(d.now()).toISOString();
+        }
         receipt?.reserve({ ok: false, status: 'failed', delivery_state: 'unknown', session_id: row.id, request_id: frame.request_id, ...context, error: `delivery is unknown: no acknowledgement yet. Run shepherd messages ${row.id} or check again with the same key` });
-        if (wait && receipt) {
+        if (wait) {
           remaining = since + timeoutMs - d.now();
           if (remaining <= 0) {
-            receipt.cancel();
+            receipt?.cancel();
             throw new ShepherdError({ code: 'reply-timeout', problem: 'the reply deadline passed before dispatch', fix: `shepherd messages ${row.id}` });
           }
         }
         requestId = frame.request_id;
-      }
-      return d.exchange(frames, wait ? { ...options, waitMs: Math.min(options.waitMs ?? REQUEST_WAIT_MS, remaining) } : options);
+        return true;
+      };
+      if (frame && !enqueue) dispatch();
+      const opts = wait ? { ...options, waitMs: Math.min(options.waitMs ?? REQUEST_WAIT_MS, since + timeoutMs - d.now()) } : options;
+      return frame && enqueue ? guardedExchange(d, frames, opts, dispatch) : d.exchange(frames, opts);
     },
   };
   let sent;
-  try { sent = await deliver(sending, row.id, prompt, mode); }
+  try { sent = await deliver(sending, row.id, prompt, mode, ref); }
   catch (error) {
     if (!requestId && error.code === 'EEXIST') {
       const concurrent = receipt?.read();
@@ -815,11 +845,18 @@ export async function send(d, args) {
     result.awaiting_permission = true;
     result.error += '. After the timeout, Shepherd saw the session waiting for permission. Review the request in the Copilot app. If the message is missing, do not resend: it may still arrive.';
   }
+  let check;
+  if (enqueue && requestId) {
+    check = { session_id: row.id, request_id: requestId, message_id: result.message_id, status: result.status, delivery_state: result.delivery_state,
+      sent_at: context.sent_at, effective_delivery_mode: context.effective_delivery_mode, hash: promptHash(prompt), marked: !sender, cursor: start };
+    try { saveCheck(d, check); }
+    catch (error) { result.receipt_error = `Could not save the delivery check (${error.code ?? 'storage unavailable'}). Do not resend.`; }
+  }
   if (receipt && requestId) {
-    try { receipt.save(result, cursor); }
+    try { receipt.save(result, cursor, check); }
     catch (error) { return { ...result, ok: false, error: `delivery is ${result.delivery_state}; could not save the receipt (${error.message}). Run shepherd messages ${row.id} before sending again` }; }
   }
-  return finish({ result, cursor });
+  return finish({ result, cursor, check });
 }
 
 const badRepository = (problem) => new ShepherdError({ code: 'bad-repository', problem, fix: 'use shepherd create --project with an existing absolute path, ./directory or GitHub owner/repo; use --add only with permission to register or clone it' });
@@ -1525,7 +1562,9 @@ export function runOperation(verb, args, d) {
   switch (verb) {
     case 'sessions': return sessions(d, { state: args.state });
     case 'session': return session(d, args.session_id);
-    case 'messages': return args.sent === undefined ? messages(d, args.session_id, args.count ?? 6) : recordedSend(d, args.session_id, args.sent);
+    case 'messages':
+      if (args.request_id !== undefined) return checkDelivery(d, args.session_id, args.request_id);
+      return args.sent === undefined ? messages(d, args.session_id, args.count ?? 6) : recordedSend(d, args.session_id, args.sent);
     case 'send': return send(d, args);
     case 'create': return create(d, args);
     case 'answer': return answer(d, args);
