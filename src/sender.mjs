@@ -144,6 +144,14 @@ export async function sendVia(d, args, timeoutMs) {
   const far = farCommand(via);
   const read = (id, more = '') => `${far} messages ${id}${more} --json`;
   const unconfirmed = (error) => `SSH did not confirm the result on ${via} (${error.code ?? 'unreadable response'})`;
+  // Far text as it reads here: its reads become the same far reads, with --json. A local `Fix:` and any other bare local
+  // command are dropped, so no step points at this machine.
+  const farText = (text, { fix = true } = {}) => {
+    const kept = fix ? text : text.split(/\.? Fix: /)[0];
+    const out = kept.replace(/\bshepherd (messages|open|sessions)((?: (?:--(?:request-id|sent|count) [\w-]+|--json|<[\w-]+>|[0-9a-f]{8}[\w-]*))*)/g,
+      (_, verb, more) => `${far} ${verb}${more}${verb !== 'open' && !/ --json\b/.test(more) ? ' --json' : ''}`);
+    return fix || !/\bshepherd [a-z]/.test(out) ? out : null;
+  };
   const lost = (why) => {
     const next = `${far} sessions --json`;
     return { ok: false, status: 'failed', session_id: args.session_id, via, delivery_state: 'unknown', next,
@@ -170,25 +178,28 @@ export async function sendVia(d, args, timeoutMs) {
     // own code and problem, as `{ ok: false, code, error }` or `{ error: { code, problem } }`, say why.
     if (!['accepted', 'not_sent', 'unknown'].includes(result?.delivery_state)) {
       const code = result?.code ?? result?.error?.code;
-      const problem = typeof result?.error === 'string' ? result.error : result?.error?.problem;
-      const why = typeof code === 'string' && /^[a-z0-9-]{1,40}$/.test(code)
-        ? ` (${code}${typeof problem === 'string' ? `: ${problem.replace(/[\p{Cc}\p{Cf}]/gu, ' ').slice(0, 300)}` : ''})` : '';
+      const said = typeof result?.error === 'string' ? result.error : result?.error?.problem;
+      const problem = typeof said === 'string' ? farText(said.replace(/[\p{Cc}\p{Cf}]/gu, ' ').slice(0, 300), { fix: false }) : null;
+      const why = typeof code === 'string' && /^[a-z0-9-]{1,40}$/.test(code) ? ` (${code}${problem ? `: ${problem}` : ''})` : '';
       return lost(`Shepherd on ${via} answered without a delivery state${why}`);
     }
-    if (result.ok !== (exit === 0) || (result.ok && result.delivery_state !== 'accepted')
-      || (result.delivery_state === 'accepted' && (typeof result.request_id !== 'string' || !ID.test(result.request_id) || !result.session_id))
+    // Keep only an answer shaped as Shepherd's send gives it. Accepted: status accepted or queued with both IDs, and when not
+    // ok, only a reply wait that timed out or could not read. Not sent: a failed status and no sign of dispatch (a request
+    // or message ID, or a reply). Anything else is unknown.
+    const accepted = result.delivery_state === 'accepted';
+    if (typeof result.ok !== 'boolean' || result.ok !== (exit === 0) || (result.ok && !accepted)
+      || (accepted && (!['accepted', 'queued'].includes(result.status) || typeof result.request_id !== 'string' || !ID.test(result.request_id) || !result.session_id
+        || (result.reply_state !== undefined && !(result.ok ? ['replied'] : ['timed_out', 'unavailable']).includes(result.reply_state))))
+      || (result.delivery_state === 'not_sent' && (result.status !== 'failed' || result.request_id !== undefined || result.message_id !== undefined || result.reply_state === 'replied'))
       || (result.session_id !== undefined && (typeof result.session_id !== 'string' || !ID.test(result.session_id)))) {
-      throw new Error('unexpected remote result');
+      return lost(`Shepherd on ${via} answered in a shape send does not give (ok ${typeof result.ok === 'boolean' ? result.ok : 'missing'}, status ${/^[a-z_]{1,20}$/.test(result.status ?? '') ? result.status : 'missing'}, delivery_state ${result.delivery_state}, exit ${exit})`);
     }
     const conflict = replayConflict(result, runtime, args);
     if (conflict) return { ...conflict, via };
     const check = args.delivery_mode === 'enqueue' && result.receipt_state && !result.receipt_error && ID.test(result.request_id ?? '');
     const next = read(result.session_id ?? args.session_id, check ? ` --request-id ${result.request_id}` : '');
     // The far side's own commands run there, the same way, and its reads show their JSON fields.
-    if (typeof result.error === 'string') {
-      result.error = result.error.replace(/\bshepherd (messages|open|sessions)((?: (?:--(?:request-id|sent|count) [\w-]+|--json|<[\w-]+>|[0-9a-f]{8}[\w-]*))*)/g,
-        (_, verb, more) => `${far} ${verb}${more}${verb !== 'open' && !/ --json\b/.test(more) ? ' --json' : ''}`);
-    }
+    if (typeof result.error === 'string') result.error = farText(result.error);
     return { ...result, via, ...(result.next || !result.ok ? { next } : {}) };
   } catch (error) {
     return lost(unconfirmed(error));

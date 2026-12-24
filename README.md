@@ -151,7 +151,16 @@ For a cross-machine handoff, run `shepherd send <recipient-id> --via <ssh-host> 
 2. The `install --cli` shim, `~/.local/bin/shepherd`.
 3. Housesitter's release folder, `~/Library/Application Support/housesitter/releases/shepherd/current/bin/shepherd.mjs`.
 
-One whose first line names node (the release folder, or an older symlink to `bin/shepherd.mjs`) runs with the node its first line names, else the node in an absolute folder on that PATH, else the first of `/opt/homebrew/bin/node` and `/usr/local/bin/node`. That node must be 22.18 or later. Shepherd never changes the far PATH or a startup file. If none of them is there, `send` refuses with `no-remote-shepherd` before the message leaves this machine. Install Shepherd there (see [Installing](#installing-the-shepherd-cli-on-an-agent-host)) and send again. Once a far Shepherd has started, any failure, a lost connection or an answer without `delivery_state` is `unknown`, even with exit 127, and nothing is resent. `next` and the commands named in `error` run the far Shepherd the same way, with the same SSH options, as in the example below.
+One whose first line names node (the release folder, or an older symlink to `bin/shepherd.mjs`) runs with the node its first line names, else the node in an absolute folder on that PATH, else the first of `/opt/homebrew/bin/node` and `/usr/local/bin/node`. That node must be 22.18 or later. Shepherd never changes the far PATH or a startup file.
+
+What `send --via` reports:
+
+- **Refused, nothing sent:** `no-remote-shepherd` when none of them is there, and `no-remote-node` when one is a node script with no node to run it. Both come before the message leaves this machine. Install Shepherd, or Node 22.18 or later, there (see [Installing](#installing-the-shepherd-cli-on-an-agent-host)) and send again.
+- **`not_sent`:** the far Shepherd started and said, with `status: "failed"` and no request or message ID, that it did not send, or it predates `--via`. Read `error`, fix it and send again.
+- **`accepted`:** the far Shepherd acknowledged it with `status` `accepted` or `queued` and both IDs. With `--wait`, a reply that timed out or could not be read stays `accepted`, with `ok: false` and `reply_state`. Don't resend; read later with `next`.
+- **`unknown`:** anything else once a far Shepherd has started. That covers a lost connection, exit 127, an answer with no `delivery_state`, and one whose parts don't fit together, such as `accepted` with a failed or missing `status`. The message may have arrived. Nothing is resent. Check with `next` before you think about sending again.
+
+`next` and the commands named in `error` run the far Shepherd the same way, with the same SSH options, as in the example below. A far `Fix:` meant for that machine's own terminal is left out.
 
 To check the handoff, use an independently trusted route to the source machine. Run `shepherd messages <full-source-session-id> --sent <send-id> --json` there. From another machine, use an SSH host alias you trust for the source machine, never a machine a label names, and the same lookup and SSH options `send --via` uses:
 

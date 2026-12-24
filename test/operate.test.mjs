@@ -735,7 +735,7 @@ test('a peer without handoff support receives no ordinary send and an accepted t
     assert.equal(wire.session_id, undefined);
     assert.equal(refused.delivery_state, 'not_sent');
     assert.match(refused.error, /update Shepherd/i);
-    d.ssh = async () => ({ exit: 1, output: JSON.stringify({ ok: false, session_id: IDLE, request_id: 'request', delivery_state: 'accepted', reply_state: 'timed_out', error: `Check shepherd messages ${IDLE}` }) });
+    d.ssh = async () => ({ exit: 1, output: JSON.stringify({ ok: false, status: 'accepted', session_id: IDLE, request_id: 'request', delivery_state: 'accepted', reply_state: 'timed_out', error: `Check shepherd messages ${IDLE}` }) });
     const timedOut = await send(d, args);
     assert.equal(timedOut.delivery_state, 'accepted');
     assert.equal(timedOut.next, `${far('destination.invalid')} messages ${IDLE} --json`);
