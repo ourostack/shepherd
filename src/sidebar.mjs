@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { APP_DOWN, ShepherdError } from './error.mjs';
+import { readJson, statePath, writeJson } from './store.mjs';
 
 export const SIDEBAR_DEFAULTS = { enabled: false, homes: [], everyMinutes: 30 };
 
@@ -63,20 +64,53 @@ async function setShown(deps, projectId, show, waitMs) {
   return { ok: Boolean(hit), error: hit ? null : refused ? String(refused.message || refused.type).slice(0, 200) : `the app did not answer. Fix: ${APP_DOWN}.` };
 }
 
-// Plans the sidebar from the app's database and, with apply, sends only the changes. Reads the database only.
+// An app whose protocol has no sidebar visibility request answers it with this. Shepherd cannot read the app's version, so
+// it remembers the refusal in its state folder and asks again once SIDEBAR_RECHECK_MS has passed: a newer app that takes the
+// request again is tidied from that pass on.
+export const SIDEBAR_UNSUPPORTED = /unknown variant .?set_project_sidebar_visibility/i;
+export const SIDEBAR_RECHECK_MS = 24 * 3600000;
+
+// The remembered refusal, { since, checkedAt, recheckAt, error }, or null. Without a state folder nothing is remembered.
+export function sidebarUnsupported(d) {
+  if (!d?.state) return null;
+  const r = readJson(statePath(d, 'sidebarUnsupported'), null);
+  return r && typeof r.recheckAt === 'string' ? r : null;
+}
+
+const recheckText = (u, now) => (now >= Date.parse(u.recheckAt) ? 'rechecks on the next tidy' : `rechecks after ${u.recheckAt.slice(0, 16).replace('T', ' ')} UTC`);
+export const unsupportedLine = (u, now = Date.now()) => `sidebar tidy: this app version has no project sidebar visibility control; skipped (${recheckText(u, now)})`;
+
+// Plans the sidebar from the app's database and, with apply, sends only the changes. Reads the database only. When the app
+// says it has no such request, the pass stops sending, the refusal is remembered, and `unsupported` says so instead of one
+// error per project; while it is remembered and not yet due for a recheck, apply sends nothing.
 export async function tidy(deps, { homes = [], apply = false, waitMs = 8000 } = {}) {
   const projects = await deps.sql(PROJECTS);
   const sessions = await deps.sql(SIDEBAR_SESSIONS);
   const plan = sidebarPlan(projects, sessions, { homes });
+  const now = deps.now ? deps.now() : Date.now();
+  let unsupported = sidebarUnsupported(deps);
   const done = [];
-  if (apply) {
-    for (const p of plan.filter((x) => x.changes)) done.push({ id: p.id, name: p.name, show: p.show, ...(await setShown(deps, p.id, p.show, waitMs)) });
+  if (apply && !(unsupported && now < Date.parse(unsupported.recheckAt))) {
+    for (const p of plan.filter((x) => x.changes)) {
+      const r = await setShown(deps, p.id, p.show, waitMs);
+      if (!r.ok && SIDEBAR_UNSUPPORTED.test(r.error)) {
+        unsupported = { since: unsupported?.since ?? new Date(now).toISOString(), checkedAt: new Date(now).toISOString(), recheckAt: new Date(now + SIDEBAR_RECHECK_MS).toISOString(), error: r.error, fresh: true };
+        if (deps.state) writeJson(statePath(deps, 'sidebarUnsupported'), { since: unsupported.since, checkedAt: unsupported.checkedAt, recheckAt: unsupported.recheckAt, error: r.error });
+        break;
+      }
+      if (r.ok && unsupported) {
+        if (deps.state) fs.rmSync(statePath(deps, 'sidebarUnsupported'), { force: true });
+        unsupported = null;
+      }
+      done.push({ id: p.id, name: p.name, show: p.show, ...r });
+    }
   }
-  return { ok: done.every((d) => d.ok), applied: apply, plan, done };
+  return { ok: done.every((d) => d.ok), applied: apply, plan, done, ...(unsupported ? { unsupported } : {}) };
 }
 
-export function renderSidebar(out, { enabled = true, file = sidebarFile() } = {}) {
+export function renderSidebar(out, { enabled = true, file = sidebarFile(), now = Date.now() } = {}) {
   const lines = [];
+  if (out.unsupported) lines.push(unsupportedLine(out.unsupported, now));
   if (!enabled) lines.push(`(the sidebar tidy is off: set "enabled": true in ${file} to let it change the sidebar)`);
   const shown = out.plan.filter((p) => p.show).length;
   lines.push(`sidebar: ${shown} shown, ${out.plan.length - shown} hidden, ${out.plan.filter((p) => p.changes).length} to change`);

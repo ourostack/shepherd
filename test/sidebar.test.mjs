@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { deps } from '../src/sessions.mjs';
 import { watchDuties } from '../src/resident.mjs';
+import { renderWatch, watchStatus } from '../src/health-watch.mjs';
 import { renderSidebar, sidebarConfig, sidebarPlan, sidebarTidy } from '../src/index.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-sidebar-'));
@@ -51,6 +52,108 @@ test('apply sends only the changes, leaves other projects alone, and reports a r
   assert.equal(r.ok, false);
   assert.deepEqual(r.done.map((x) => [x.id, x.ok, x.error]), [['home', true, null], ['empty', false, 'project is busy']]);
   assert.match(renderSidebar(r), /refused: project is busy/);
+});
+
+// The app's reply when its protocol has no sidebar visibility request (seen from a real app, abridged).
+const UNKNOWN = 'Invalid message format: unknown variant `set_project_sidebar_visibility`, expected one of `acknowledge_session_history_frame`, `cancel_materialize_tool_output`, `materialize_tool_output`';
+const PROJECTS3 = [
+  { id: 'a', name: 'a', main_repo_path: '/a', show_in_sidebar: 0 },
+  { id: 'b', name: 'b', main_repo_path: '/b', show_in_sidebar: 1 },
+  { id: 'c', name: 'c', main_repo_path: '/c', show_in_sidebar: 1 },
+];
+function fakeApp({ state, clock, accepts }) {
+  const sent = [];
+  return {
+    sent,
+    d: {
+      state,
+      now: () => clock.t,
+      sql: async (q) => (q.startsWith('SELECT id, name, main_repo_path') ? PROJECTS3 : [{ id: 's', project_id: 'a' }]),
+      exchange: async (messages) => {
+        sent.push(messages[0].project_id);
+        if (!accepts()) return [{ type: 'error', message: UNKNOWN }];
+        return [{ type: 'project_updated', project: { id: messages[0].project_id } }];
+      },
+    },
+  };
+}
+
+test('an app without the sidebar request: the pass stops at the first refusal, remembers it, and shows one line instead of one per project', async () => {
+  const state = fs.mkdtempSync(path.join(dir, 'state-'));
+  const clock = { t: Date.parse('2026-12-24T03:00:00Z') };
+  const app = fakeApp({ state, clock, accepts: () => false });
+  const r = await sidebarTidy(app.d, { homes: [], apply: true });
+  assert.deepEqual(app.sent, ['a'], 'nothing more is sent once the app says it has no such request');
+  assert.deepEqual(r.done, [], 'the refusal is not a per-project error');
+  assert.equal(r.ok, true);
+  assert.equal(r.unsupported.recheckAt, '2026-12-25T03:00:00.000Z');
+  const saved = JSON.parse(fs.readFileSync(path.join(state, 'sidebar-unsupported.json'), 'utf8'));
+  assert.equal(saved.recheckAt, '2026-12-25T03:00:00.000Z');
+  const text = renderSidebar(r, { now: clock.t });
+  assert.equal(text.split('\n').filter((l) => /no project sidebar visibility control/.test(l)).length, 1);
+  assert.match(text, /^sidebar tidy: this app version has no project sidebar visibility control; skipped \(rechecks after 2026-12-25 03:00 UTC\)$/m);
+  assert.doesNotMatch(text, /refused/);
+
+  // The next pass, a fresh process even, sends nothing until the recheck is due; plan shows the same line.
+  clock.t += 23 * 3600000;
+  const again = await sidebarTidy(app.d, { homes: [], apply: true });
+  assert.deepEqual(app.sent, ['a'], 'no retry before the recheck');
+  assert.equal(again.unsupported.fresh, undefined, 'already known, so the watch logs nothing new');
+  assert.match(renderSidebar(await sidebarTidy(app.d, { homes: [] }), { now: clock.t }), /no project sidebar visibility control; skipped/);
+
+  // watch --status carries the same one line.
+  const st = watchStatus(state, { now: clock.t, signinCfg: { enabled: false } });
+  assert.equal(st.sidebar.unsupported.recheckAt, '2026-12-25T03:00:00.000Z');
+  assert.match(renderWatch(st, clock.t), /^sidebar tidy: this app version has no project sidebar visibility control; skipped \(rechecks after 2026-12-25 03:00 UTC\)$/m);
+});
+
+test('after the recheck window the tidy asks again: a still-old app pushes the recheck out a day; a newer app is tidied and forgotten', async () => {
+  const state = fs.mkdtempSync(path.join(dir, 'state-'));
+  const clock = { t: Date.parse('2026-12-24T03:00:00Z') };
+  let accepts = false;
+  const app = fakeApp({ state, clock, accepts: () => accepts });
+  await sidebarTidy(app.d, { homes: [], apply: true });
+  clock.t += 24 * 3600000;
+  assert.match(renderSidebar(await sidebarTidy(app.d, { homes: [] }), { now: clock.t }), /rechecks on the next tidy/);
+  const still = await sidebarTidy(app.d, { homes: [], apply: true });
+  assert.deepEqual(app.sent, ['a', 'a']);
+  assert.deepEqual([still.unsupported.since, still.unsupported.recheckAt], ['2026-12-24T03:00:00.000Z', '2026-12-26T03:00:00.000Z']);
+
+  clock.t += 24 * 3600000;
+  accepts = true;
+  const fixed = await sidebarTidy(app.d, { homes: [], apply: true });
+  assert.deepEqual(app.sent.slice(2), ['a', 'b', 'c']);
+  assert.deepEqual(fixed.done.map((x) => x.ok), [true, true, true]);
+  assert.equal(fixed.unsupported, undefined);
+  assert.equal(fs.existsSync(path.join(state, 'sidebar-unsupported.json')), false);
+  assert.equal(watchStatus(state, { now: clock.t, signinCfg: { enabled: false } }).sidebar, undefined);
+});
+
+test('the watch logs the unsupported app once, with no per-project lines; any other refusal still logs per project and is not remembered', async () => {
+  const saved = process.env.SHEPHERD_SIDEBAR_CONFIG;
+  const file = path.join(dir, 'on.json');
+  fs.writeFileSync(file, JSON.stringify({ enabled: true, homes: [], everyMinutes: 1 }));
+  process.env.SHEPHERD_SIDEBAR_CONFIG = file;
+  try {
+    const clock = { t: Date.parse('2026-12-24T03:00:00Z') };
+    const state = fs.mkdtempSync(path.join(dir, 'state-'));
+    const app = fakeApp({ state, clock, accepts: () => false });
+    const logs = [];
+    const duty = watchDuties({ copilotHome: dir, makeDeps: () => app.d, log: (l) => logs.push(l), now: () => clock.t }).find((x) => x.name === 'sidebar tidy');
+    for (let i = 0; i < 3; i += 1) { await duty.run(); clock.t += 60000; }
+    assert.deepEqual(logs, ['shepherd: sidebar tidy: this app version has no project sidebar visibility control; skipped (rechecks after 2026-12-25 03:00 UTC)']);
+    assert.deepEqual(app.sent, ['a']);
+
+    const other = fs.mkdtempSync(path.join(dir, 'state-'));
+    const busy = { ...fakeApp({ state: other, clock, accepts: () => true }).d, exchange: async () => [{ type: 'error', message: 'project is busy' }] };
+    const busyLogs = [];
+    await watchDuties({ copilotHome: dir, makeDeps: () => busy, log: (l) => busyLogs.push(l), now: () => clock.t }).find((x) => x.name === 'sidebar tidy').run();
+    assert.deepEqual(busyLogs, ['a', 'b', 'c'].map((n) => `shepherd: sidebar tidy: ${n} was not changed: project is busy`));
+    assert.equal(fs.existsSync(path.join(other, 'sidebar-unsupported.json')), false);
+  } finally {
+    if (saved === undefined) delete process.env.SHEPHERD_SIDEBAR_CONFIG;
+    else process.env.SHEPHERD_SIDEBAR_CONFIG = saved;
+  }
 });
 
 test('the sidebar query runs on the app schema: a cloud session counts, an archived one does not', { skip: spawnSync('/usr/bin/sqlite3', ['-version']).status !== 0 && 'needs /usr/bin/sqlite3' }, async () => {
