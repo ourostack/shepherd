@@ -6,7 +6,7 @@ import { ShepherdError } from './error.mjs';
 import { formatForApp } from './format.mjs';
 import { promptHash, readTail } from './history.mjs';
 import { READY, SSH_OPTIONS, farCommand, refusal, remoteShepherd } from './far.mjs';
-import { parseLines, rows } from './rows.mjs';
+import { listedWhole, parseLines, rows } from './rows.mjs';
 
 const HOST = /^[a-z0-9][a-z0-9._-]*$/i;
 const ID = /^[a-z0-9][a-z0-9-]*$/i;
@@ -36,6 +36,12 @@ export async function callingRuntime(d, listed) {
       return null;
     }
   }
+  // A listing with a collection missing, not an array or holding something other than a session lists fewer sessions,
+  // and the one left out may hold a lock. A whole listing that is empty is fine.
+  if (!listedWhole(listed)) {
+    d.log?.('the source app listed its sessions incompletely; caller unknown');
+    return null;
+  }
   const { ancestorsOfPid, listHostProcesses, readInuseLockPids } = await import('./abrupt-recovery.mjs');
   // Every lock of every local session, read whole: a session folder that cannot be listed leaves the caller unknown.
   const lockPids = (row) => readInuseLockPids(d.copilotHome, row.id, { strict: true });
@@ -45,18 +51,23 @@ export async function callingRuntime(d, listed) {
     d.log?.(`could not list the session locks (${error.code ?? 'unreadable'}); caller unknown`);
     return null;
   }
-  let processes;
-  try { processes = await (d.listProcesses ?? listHostProcesses)({ commands: false }); }
-  catch (error) {
-    d.log?.(`could not identify the calling session (${error.code ?? 'process list unavailable'})`);
-    return null;
-  }
-  const live = new Map(processes.filter((p) => !p.zombie && p.pid > 1).map((p) => [p.pid, p]));
-  const parents = ancestorsOfPid(process.ppid, live);
-  // The fresh locks the caller's ancestors hold right now across the given sessions, each with the file it is. A missing
-  // or stale lock is no lock; a lock whose freshness cannot be judged (no start time for its process), a session folder
-  // that cannot be listed or a lock that cannot be checked leaves the caller unknown (null).
-  const freshLocks = (sessions) => {
+  // The live processes and the caller's ancestors among them, or null when the table cannot be read.
+  const ancestry = async () => {
+    let processes;
+    try { processes = await (d.listProcesses ?? listHostProcesses)({ commands: false }); }
+    catch (error) {
+      d.log?.(`could not identify the calling session (${error.code ?? 'process list unavailable'})`);
+      return null;
+    }
+    const live = new Map(processes.filter((p) => !p.zombie && p.pid > 1).map((p) => [p.pid, p]));
+    return { live, parents: ancestorsOfPid(process.ppid, live) };
+  };
+  const first = await ancestry();
+  if (!first) return null;
+  // The fresh locks the caller's ancestors hold across the given sessions, each with the file it is and the process
+  // that holds it. A missing or stale lock is no lock; a lock whose freshness cannot be judged (no start time for its
+  // process), a session folder that cannot be listed or a lock that cannot be checked leaves the caller unknown (null).
+  const freshLocks = (sessions, { live, parents }) => {
     const held = new Map();
     for (const row of localOf(sessions)) {
       let pids;
@@ -74,17 +85,19 @@ export async function callingRuntime(d, listed) {
           return null;
         }
         if (!lock?.isFile()) continue;
-        const { startMs: start } = live.get(pid);
+        const proc = live.get(pid);
+        const { startMs: start } = proc;
         if (!Number.isFinite(start)) {
           d.log?.('a locked ancestor has no start time; caller unknown');
           return null;
         }
-        if (lock.mtimeMs >= start) held.set(`${row.id}\n${pid}`, { row, pid, start, file: `${lock.dev}:${lock.ino}` });
+        if (lock.mtimeMs >= start) held.set(`${row.id}\n${pid}`, { row, pid, start, proc, file: `${lock.dev}:${lock.ino}` });
       }
     }
     return held;
   };
-  const held = freshLocks(listed);
+  const { live } = first;
+  const held = freshLocks(listed, first);
   if (!held) return null;
   // One identity read per process for this decision, shared by every session row it locks.
   const identities = new Map();
@@ -96,8 +109,9 @@ export async function callingRuntime(d, listed) {
   for (const [pid, read] of identities) answers.set(pid, await read);
   // A fresh lock on an ancestor that cannot be ruled out leaves the caller unknown, whoever else matches.
   if ([...answers.values()].includes('unknown')) return null;
-  // While those reads ran, a lock may have gone, been replaced or appeared. Only the same locks, as the same files, count.
-  // The sessions are listed again too, so a session listed meanwhile, with a lock on an ancestor, is seen.
+  // While those reads ran, a lock may have gone, been replaced or appeared, a session may have been listed and a process
+  // may have exited. So the sessions are listed again, then the processes, and only then are the locks checked, with no
+  // wait after: the same locks, as the same files, held by the same live ancestors, each still the process it was.
   if (identities.size) {
     let relisted;
     try { relisted = await rows(d); }
@@ -105,8 +119,16 @@ export async function callingRuntime(d, listed) {
       d.log?.(`the source app did not list its sessions again (${error.code ?? 'unanswered'}); caller unknown`);
       return null;
     }
-    const now = freshLocks(relisted);
-    if (!now || now.size !== held.size || [...held].some(([key, lock]) => now.get(key)?.file !== lock.file)) {
+    if (!listedWhole(relisted)) {
+      d.log?.('the source app listed its sessions incompletely the second time; caller unknown');
+      return null;
+    }
+    const again = await ancestry();
+    if (!again) return null;
+    const same = (a, b) => a.startMs === b.startMs && a.processStartRaw === b.processStartRaw && a.command === b.command;
+    const now = freshLocks(relisted, again);
+    if (!now || now.size !== held.size
+      || [...held].some(([key, lock]) => now.get(key)?.file !== lock.file || !same(now.get(key).proc, lock.proc))) {
       d.log?.('the calling session locks changed while they were checked; caller unknown');
       return null;
     }

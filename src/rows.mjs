@@ -19,6 +19,11 @@ const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const str = (v) => (typeof v === 'string' && v.length > 0 ? v : null);
 const arr = (v) => (Array.isArray(v) ? v.filter(isRecord) : []);
 const strArr = (v) => (Array.isArray(v) ? v.map(str).filter(Boolean) : []);
+// A listing whose two collections came back whole: each an array of records. A payload that is missing, not an array or
+// holds anything but records lists as fewer sessions, which most readers can live with; caller attribution cannot.
+const WHOLE = new WeakSet();
+const whole = (v) => Array.isArray(v) && v.every(isRecord);
+export const listedWhole = (listed) => WHOLE.has(listed);
 
 // Every id that names a sidebar row: its Copilot session id first, then any project-session id, workspace id and aliases.
 export function rowIds(row) {
@@ -230,7 +235,7 @@ async function sidebarItems(d) {
         : connected ? 'lost the connection to the GitHub Copilot app before it listed its sessions' : 'could not reach the GitHub Copilot app');
     throw new ShepherdError({ code: 'sidebar-unlisted', problem, fix: APP_DOWN });
   }
-  return { workspaces: arr(workspaces.workspaces), chats: arr(chats.sessions) };
+  return { workspaces: arr(workspaces.workspaces), chats: arr(chats.sessions), whole: whole(workspaces.workspaces) && whole(chats.sessions) };
 }
 
 export function workspaceMeta(workspace) {
@@ -330,7 +335,7 @@ function chatRow(d, now, chat, meta) {
 
 // Live sidebar rows (with history state) plus lightweight archived metadata from one sidebar exchange, never reading archived histories.
 export async function rowsWithArchivedMeta(d, now = d.now()) {
-  const { workspaces, chats } = await sidebarItems(d);
+  const { workspaces, chats, whole: complete } = await sidebarItems(d);
   const live = [];
   const archived = [];
   const liveIds = new Set();
@@ -358,13 +363,14 @@ export async function rowsWithArchivedMeta(d, now = d.now()) {
     liveIds.add(meta.id);
     live.push(chatRow(d, now, chat, meta));
   }
+  if (complete) WHOLE.add(live);
   return { live, archived };
 }
 
 // Every session in the app's sidebar (not archived, unless `archived` asks for those too, each marked archived: true), with its state, what the state rests on, and what its history says it
 // waits on. Throws ShepherdError when the app is not serving.
 export async function rows(d, now = d.now(), { archived = false } = {}) {
-  const { workspaces, chats } = await sidebarItems(d);
+  const { workspaces, chats, whole: complete } = await sidebarItems(d);
   const out = [];
   const seen = new Set();
   for (const workspace of workspaces) {
@@ -381,6 +387,7 @@ export async function rows(d, now = d.now(), { archived = false } = {}) {
     seen.add(meta.id);
     out.push(chatRow(d, now, chat, meta));
   }
+  if (complete) WHOLE.add(out);
   return out;
 }
 
