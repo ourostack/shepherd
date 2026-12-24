@@ -196,6 +196,23 @@ export function liveRivalClaimants(of, chosen, liveIds, successions) {
   return rivals;
 }
 
+// Follow only ancestors reachable from a live session, including archived
+// intermediates. Read each once, even when several paths share an ancestor.
+export function hydrateLiveAncestors(live, entryOf) {
+  const visited = new Set();
+  let cycle = null;
+  for (const id of live) {
+    const path = new Set();
+    for (let cur = id; cur; cur = entryOf(cur)?.predecessor) {
+      if (path.has(cur)) cycle ??= cur;
+      if (visited.has(cur)) break;
+      path.add(cur);
+      visited.add(cur);
+    }
+  }
+  return cycle;
+}
+
 // Verifies a confirmed succession chain from `from` to `to`:
 // every hop must declare a structured `Succeeds:` marker, have completed its first turn, be acyclic,
 // and have no rival live claimant (or rival branch with a live descendant).
@@ -259,15 +276,7 @@ export function verifySuccessionChain(from, to, successions, { liveIds = [], dep
 
   // Hydrate archived ancestors of live sessions so an archived rival branch with a live descendant is never missed.
   if (deps && typeof deps.historyPath === 'function') {
-    const hydrateQueue = [...live];
-    const hydrated = new Set();
-    while (hydrateQueue.length) {
-      const id = hydrateQueue.shift();
-      if (hydrated.has(id)) continue;
-      hydrated.add(id);
-      const entry = entryOf(id);
-      if (entry?.predecessor && !hydrated.has(entry.predecessor)) hydrateQueue.push(entry.predecessor);
-    }
+    hydrateLiveAncestors(live, entryOf);
   }
 
   for (let i = 0; i < chain.length - 1; i += 1) {

@@ -11,6 +11,7 @@ import { readOversize } from '../src/size-watch.mjs';
 import { archiveRow, drainTargets, statePath, writeJson } from '../src/store.mjs';
 import { fakeApp, NOW, row, sessionHistory, sparseHistory, testDeps, working } from './fake-sidebar.mjs';
 import { startFakeApp } from './fake-app.mjs';
+import { activityReply, retirementDb } from './fake-retire.mjs';
 
 const MB = 1024 ** 2;
 const GB = 1024 ** 3;
@@ -203,18 +204,25 @@ test('size-watch proactively nudges running sessions past 300 MB once, and autoH
   fs.rmSync(home, { recursive: true, force: true });
 });
 
-test('watchRetire without retire runs the size watch alone', async () => {
+test('watchRetire without retire runs the size watch alone without a session list', async (t) => {
   const home = tmp('retire-size-only-');
   sparseHistory(home, SOFT, SOFT_ROTATE_BYTES + 10 * MB);
   const sent = [];
+  const db = retirementDb(t);
+  db.prepare('INSERT INTO sessions (id, is_running, updated_at) VALUES (?, 1, ?)').run(SOFT, new Date(NOW).toISOString());
+  const frames = [];
   const d = {
-    ...testDeps(home, { app: fakeApp({ workspaces: [{ id: 'w-soft', name: 'Soft', session: { sessionId: SOFT, isRunning: true } }] }) }),
+    ...testDeps(home),
+    sql: async (q) => db.prepare(q).all(),
+    exchange: async (messages) => { frames.push(...messages); return messages.flatMap((m) => activityReply(m, { is_running: true })); },
     send: async (id, text) => { sent.push({ id, text }); return { ok: true }; },
   };
   const r = await watchRetire(d, { apply: true, autoHandoff: true });
   assert.deepEqual(r.retire, []);
   assert.deepEqual(Object.keys(r).sort(), ['errors', 'retire', 'size']);
   assert.ok(r.size.some((a) => a.what === 'soft-ask' && a.id === SOFT && a.done === true));
+  assert.deepEqual(sent.map((m) => m.id), [SOFT]);
+  assert.deepEqual(frames.filter((m) => m.type.startsWith('list_')), []);
   fs.rmSync(home, { recursive: true, force: true });
 });
 

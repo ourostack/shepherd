@@ -13,7 +13,7 @@ import { AxError } from '../lib/ouro-ui/registry/ouro/ax/problem.ts';
 import { outcome } from '../lib/ouro-ui/registry/ouro/ax/outcome.ts';
 import { ShepherdError, deliverWake, readRemoteWakes, remoteWakeLines, abruptRecoveryConfig, abruptRecoveryFile, applyAbruptRecovery, deps, inboxConfig, inboxFile, inboxStatus, inspectHostRelease, pollInboxes, renderAbruptRecovery, renderInbox, planAbruptRecovery, planWakes, quotaConfig, quotaRead, quotaStatus, quotaTick, readWakeDecisions, readWakeStates, rows, restoreHistory, runWakeRunners, runnerDeps, sidebarConfig, sidebarFile, sidebarTidy, renderSidebar, snapshot, stateDir, stuckPlan, stuckResumeConfig, stuckResumeFile, trustAll, trustConfig, trustFile, untrusted, verifyHostReleaseReceipt, wakeStatusLines, wakesConfig, wakesFile } from './index.mjs';
 import { render as renderResponsiveness, status as responsivenessStatus } from './responsiveness.mjs';
-import { clearAutomationSupersession, renderRetire, retireDeps, supersedeAutomation, watchRetire } from './retire.mjs';
+import { clearAutomationSupersession, renderRetire, retireDeps, supersedeCurrentAutomation, watchRetire } from './retire.mjs';
 import { healthDeps, pass, renderWatch, watchStatus } from './health-watch.mjs';
 import * as signin from './signin.mjs';
 import { install, installCli, renderCliInstall } from './install.mjs';
@@ -200,7 +200,7 @@ export const COMMANDS = [
         if (!input.to) throw usage('retire', 'supersede needs --to <successor-id>', `shepherd retire supersede ${input.id} --to <successor-id> --why "<how the automation moved or retired>"`);
         if (!input.why?.trim()) throw usage('retire', 'supersede needs --why "<reason>"', `shepherd retire supersede ${input.id} --to ${input.to} --why "<how the automation moved or retired>"`);
         if (input.id.trim().toLowerCase() === input.to.trim().toLowerCase()) throw usage('retire', 'predecessor and successor must be different sessions', 'shepherd retire supersede <predecessor-id> --to <successor-id> --why "<how the automation moved or retired>"');
-        const rec = supersedeAutomation(deps({ copilotHome: copilotHome(input) }), { predecessor: input.id, successor: input.to, why: input.why });
+        const rec = await supersedeCurrentAutomation(deps({ copilotHome: copilotHome(input) }), { predecessor: input.id, successor: input.to, why: input.why });
         return withText(rec, `recorded automation supersession for ${rec.predecessor.slice(0, 8)} -> ${rec.successor.slice(0, 8)}: ${rec.why}`);
       }
       if (action === 'clear-supersede') {

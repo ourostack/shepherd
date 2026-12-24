@@ -70,6 +70,21 @@ test('archive: a row with no workspace archives the session; a refusal says why,
   });
 });
 
+test('an asynchronous archive check that finishes after the socket times out cannot dispatch', { skip }, async () => {
+  await withApp({}, async ({ app, d }) => {
+    d.exchange.supportsBeforeSend = true;
+    let release;
+    const result = await archive(d, { id: SESS }, {
+      compress: false, waitMs: 500, beforeSend: () => new Promise((resolve) => { release = resolve; }),
+    });
+    assert.equal(result.ok, false);
+    assert.ok(release);
+    release(true);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(app.received, []);
+  });
+});
+
 test('exchange with no port file reports the missing socket without guessing why', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-none-'));
   try {

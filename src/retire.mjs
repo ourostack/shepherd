@@ -15,12 +15,13 @@
 import { ShepherdError } from './error.mjs';
 import { tellAgent } from './health-watch.mjs';
 import { coordinatorOf } from './coordinator.mjs';
-import { liveSuccessorOf, mergeSuccessions, readLineage, refreshSuccessions, succeedsAny, successorOf, verifySuccessionChain } from './handoff.mjs';
+import { liveRivalClaimants, liveSuccessorOf, mergeSuccessions, readLineage, refreshSuccessions, succeedsAny, successorOf, verifySuccessionChain } from './handoff.mjs';
 import { plain } from './notice.mjs';
-import { rows } from './rows.mjs';
-import { DELIVER_MS, archiveRow, drainTargets, drainsDir, isOversizeSession, readJson, statePath, writeJson } from './store.mjs';
+import { rowIds } from './rows.mjs';
+import { retirementInventory, timerFingerprint } from './retire-inventory.mjs';
+import { DELIVER_MS, archiveRow, drainTargets, drainsDir, isDrainProtected, isOversizeSession, readJson, statePath, writeJson } from './store.mjs';
 import { deps } from './sessions.mjs';
-import { sendTo } from './socket.mjs';
+import { sendOnce } from './socket.mjs';
 import { landedGate } from './landed.mjs';
 import { explicitStopReason, stoppedReason } from './wakes.mjs';
 
@@ -62,7 +63,8 @@ function validSupersession(entry, expectedKey = null) {
   if (!predecessor || !successor || sameId(predecessor, successor) || !why) return null;
   if (expectedKey !== null && !sameId(expectedKey, predecessor)) return null;
   const at = typeof entry.at === 'string' && entry.at.trim() ? entry.at.trim() : null;
-  return { predecessor, successor, why, ...(at ? { at } : {}) };
+  const fingerprint = typeof entry.timerFingerprint === 'string' && /^[a-f0-9]{64}$/.test(entry.timerFingerprint) ? entry.timerFingerprint : null;
+  return { predecessor, successor, why, ...(at ? { at } : {}), ...(fingerprint ? { timerFingerprint: fingerprint } : {}) };
 }
 
 export const retireSupersessionsFile = (d) => statePath(d, 'retireSupersessions');
@@ -81,7 +83,7 @@ export function readAutomationSupersessions(d) {
 }
 
 // Record an explicit automation supersession bound to one exact (predecessor, successor) pair with a non-empty reason.
-export function supersedeAutomation(d, { predecessor, successor, why } = {}) {
+function recordSupersession(d, { predecessor, successor, why } = {}, inventory = null) {
   if (!d?.state) {
     throw new ShepherdError({ code: 'retire-supersede', problem: 'no Shepherd state folder is configured', fix: 'pass deps with a state folder or run shepherd retire supersede' });
   }
@@ -102,6 +104,12 @@ export function supersedeAutomation(d, { predecessor, successor, why } = {}) {
   }
   const at = new Date(typeof d.now === 'function' ? d.now() : Date.now()).toISOString();
   const record = { predecessor: pred, successor: succ, why: cleanWhy, at };
+  if (inventory) {
+    const row = inventory.listed.find((r) => r.id === pred);
+    const fingerprint = timerFingerprint(row, record);
+    if (!fingerprint) throw new ShepherdError({ code: 'retire-supersede', problem: 'could not verify the current automation', fix: 'check the predecessor and its schedule before running shepherd retire supersede again' });
+    record.timerFingerprint = fingerprint;
+  }
   const sessions = readAutomationSupersessions(d);
   for (const key of Object.keys(sessions)) {
     if (sameId(key, pred)) delete sessions[key];
@@ -113,6 +121,17 @@ export function supersedeAutomation(d, { predecessor, successor, why } = {}) {
     throw new ShepherdError({ code: 'retire-supersede', problem: `could not write ${statePath(d, 'retireSupersessions')} (${error.message})`, fix: 'check permissions on the Shepherd state folder and try again' });
   }
   return record;
+}
+
+// Keep the state-only library call synchronous. Its record cannot authorize a
+// database-backed archive. Only explicit confirmation can bind a timer.
+export function supersedeAutomation(d, options) {
+  return recordSupersession(d, options);
+}
+
+export async function supersedeCurrentAutomation(d, options) {
+  const { timerFingerprint: _fingerprint, ...receipt } = recordSupersession(d, options, await retirementInventory(d));
+  return receipt;
 }
 
 // Remove a previously recorded automation supersession for `predecessor`.
@@ -182,39 +201,76 @@ export function retireDeps({ copilotHome, base = deps({ copilotHome }) } = {}) {
   return { ...base, tell: tellAgent({ state: base.state }) };
 }
 
-const doSend = async (d, id, text) => (d.send ? d.send(id, text) : sendTo(d, id, text, DELIVER_MS));
-const doArchive = async (d, row, reason, note) => {
-  try { return (await (d.archive ? d.archive(row, reason, note) : archiveRow(d, row, reason, note))) === true; } catch { return false; }
-};
+const doSend = async (d, id, text) => (d.send ? d.send(id, text) : sendOnce(d, id, text, DELIVER_MS, 'immediate'));
+const stillAuthorized = (d, authorization) => !authorization ||
+  JSON.stringify(findSupersession(readAutomationSupersessions(d), authorization.predecessor)) === JSON.stringify(authorization);
 
 // Archives the handed-off and the finished sessions among `listed`. Returns one entry per decision: { what: 'archive' |
 // 'hold', id, name, reason, why, done }. apply: false decides the same and changes nothing.
-export async function retireSessions(listed, d, { apply = false, superseded = null } = {}) {
+export async function retireSessions(listed, d, { apply = false, superseded = null, verify = null, orphanBlocker, oversize = null, attempted = new Set() } = {}) {
   const now = d.now();
   const successions = refreshSuccessions(d, listed.map((row) => row.id), { write: apply });
   const supersessions = normalizeSuperseded(d, superseded);
   const byId = new Map(listed.map((row) => [row.id, row]));
   const childrenOf = (id) => listed.filter((row) => recordedCoordinator(row) === id);
-  const busyChildren = (id, except) => childrenOf(id).filter((child) => child.id !== except && !(settled(child) || (child.remote && !child.isRunning)));
+  const busyChildren = (id, except) => childrenOf(id).filter((child) => child.id !== except && !(settled(child) || (!verify && settledRemote(child))));
   const entries = [];
   const gone = new Set();
   const gated = new Set();
-  const targets = d.drainTargets ? d.drainTargets() : drainTargets();
+  const targets = new Set(d.drainTargets ? d.drainTargets() : drainTargets());
+  for (const row of listed) if (rowIds(row).some((id) => targets.has(id))) targets.add(row.id);
   const fullSuccessions = mergeSuccessions(d?.state ? readLineage(d) : {}, successions);
   const liveIds = new Set(listed.map((row) => row.id));
-  for (const row of listed) {
+  const candidates = oversize ? listed.filter((row) => oversize.has(row.id) && !attempted.has(row.id)) : listed;
+  const hold = (row, why) => {
+    gated.add(row.id);
+    entries.push({ what: 'hold', id: row.id, name: row.name, reason: 'unverified', done: false, why, ...(apply ? { error: why } : {}) });
+  };
+  const archiveIfSafe = async (row, reason, why, successor = null, authorization = null, chain = []) => {
+    let gate, holdReason, authorized = false;
+    const checkWork = async () => {
+      gate = row.remote ? null : await landedGate(row, d);
+      return !gate && (!verify || !await isDrainProtected(d, row.id, { reason, listed }));
+    };
+    // The socket may take time to open. On apply run the same checks as a plan
+    // at the write boundary, then reread the exact authorization last.
+    const check = async () => {
+      const ok = verify ? await verify(row, { successor, chain, authorization, checkWork, children: childrenOf(row.id),
+        orphan: !successor, quietBefore: now - (successor ? HANDOFF_QUIET_MS : FINISHED_IDLE_MS),
+        explain: (message) => { holdReason = message; } }) : await checkWork();
+      authorized = ok && (superseded != null || stillAuthorized(d, authorization));
+      return authorized;
+    };
+    try {
+      if (!apply) {
+        if (await check()) return true;
+      } else {
+        attempted.add(row.id);
+        if (d.archive ? await check() && await d.archive(row, reason, why) === true
+          : await archiveRow(d, row, reason, why, listed, check)) return true;
+      }
+    } catch { /* Missing evidence or an unanswered archive keeps the session. */ }
+    gated.add(row.id);
+    if (gate) entries.push(gate);
+    else if (holdReason) hold(row, holdReason);
+    else if (verify || oversize) hold(row, authorized ? 'the app did not confirm the archive; check the session before retrying'
+      : 'could not confirm that the session and its dependencies are safe to archive; retry shepherd retire plan');
+    return false;
+  };
+  for (const row of candidates) {
     if (!settled(row) || !succeedsAny(row.id, targets, fullSuccessions)) continue;
     if (isOversizeSession(d, row.id) && liveSuccessorOf(row.id, liveIds, fullSuccessions)) continue;
     gated.add(row.id);
     entries.push({ what: 'hold', id: row.id, name: row.name, reason: 'drain-target', done: false, why: 'held: an issue drain sends its wakes to this session' });
   }
 
-  for (const row of listed) {
-    if (gated.has(row.id) || !settled(row) || now - quietSince(row) < HANDOFF_QUIET_MS) continue;
+  for (const row of candidates) {
+    if (gated.has(row.id) || !settled(row) || row.wasInterrupted || row.openPullRequest || now - quietSince(row) < HANDOFF_QUIET_MS) continue;
     const direct = Object.entries(successions).find(([, entry]) => entry.predecessor === row.id && entry.turned)?.[0];
     if (!direct) continue;
     const successor = successorOf(row.id, successions);
     if (!successor || !successions[successor]?.turned) continue;
+    if (oversize && successor !== oversize.get(row.id)) continue;
 
     // Preserve intentional person stops: never archive a person-stopped session through hand-off retirement,
     // even if a successor turned or an explicit automation supersession exists.
@@ -230,6 +286,11 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
     if (heirStop) {
       gated.add(row.id);
       entries.push({ what: 'hold', id: row.id, name: row.name, reason: 'successor-stopped', done: false, why: `held: successor ${heir ? `"${plain(heir.name, 60)}" ` : ''}(${short(successor)}) ${heirStop}` });
+      continue;
+    }
+    const chain = verify ? verifySuccessionChain(row.id, successor, fullSuccessions, { liveIds }) : null;
+    if (chain && !chain.ok) {
+      hold(row, 'could not verify a single hand-off to the successor');
       continue;
     }
 
@@ -255,6 +316,13 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
         entries.push({ what: 'hold', id: row.id, name: row.name, reason: 'automation', done: false, why: `held: carries an ongoing automation; succession chain to ${short(successor)} is not verified (${verified.reason})` });
         continue;
       }
+      // Caller-supplied pairs can model a hand-off, never authorize a write.
+      const preview = !apply && !verify && superseded != null;
+      if (!preview && (!verify || superseded != null || !sup.timerFingerprint || sup.timerFingerprint !== timerFingerprint(row, sup))) {
+        gated.add(row.id);
+        entries.push({ what: 'hold', id: row.id, name: row.name, reason: 'automation', done: false, why: `held: the recorded supersession does not confirm the current automation; check its schedule and prompt, then run \`shepherd retire supersede ${row.id} --to ${successor} --why "<how the duty moved or retired>"\` to confirm it` });
+        continue;
+      }
       matchedSupersession = sup;
     }
 
@@ -264,55 +332,68 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
       entries.push({ what: 'hold', id: row.id, name: row.name, reason: 'handed-off', done: false, why: `held while sessions it coordinates still work: ${busy.map((c) => short(c.id)).join(', ')}` });
       continue;
     }
-    const gate = await landedGate(row, d);
-    if (gate) { entries.push(gate); gated.add(row.id); continue; }
     const why = matchedSupersession
       ? `succeeded by "${plain(heir.name, 60)}" (${short(successor)}); automation superseded (${plain(matchedSupersession.why, 160)}); ${whereItLeftOff(row, d)}`
       : `succeeded by "${plain(heir.name, 60)}" (${short(successor)}); ${whereItLeftOff(row, d)}`;
-    if (apply && !(await doArchive(d, row, 'handed-off', why))) continue;
-    if (apply && matchedSupersession && d?.state) {
+    const reason = oversize ? 'oversize-handoff' : 'handed-off';
+    if (!await archiveIfSafe(row, reason, why, heir, matchedSupersession, chain?.chain)) continue;
+    if (apply && matchedSupersession && d?.state && stillAuthorized(d, matchedSupersession)) {
       try { clearAutomationSupersession(d, row.id); } catch { /* best effort cleanup */ }
     }
     gone.add(row.id);
-    entries.push({ what: 'archive', id: row.id, name: row.name, reason: 'handed-off', done: apply, why });
+    entries.push({ what: 'archive', id: row.id, name: row.name, reason, done: apply, why });
     const orphans = childrenOf(row.id).filter((child) => child.id !== direct && child.id !== successor);
     if (apply && orphans.length && heir) await doSend(d, successor, childrenNote(row, orphans)).catch(() => undefined);
   }
 
+  if (oversize) return entries;
   for (const row of listed) {
-    if (gone.has(row.id) || gated.has(row.id) || !(settled(row) || settledRemote(row)) || row.openPullRequest || row.automation) continue;
+    if (gone.has(row.id) || gated.has(row.id) || !(settled(row) || (!verify && settledRemote(row))) || row.wasInterrupted || row.openPullRequest || row.automation) continue;
+    if (verify && (fullSuccessions[row.id]?.predecessor || Object.values(fullSuccessions).some((entry) => entry.predecessor === row.id))) continue;
     const coordinator = recordedCoordinator(row);
-    if (!coordinator || (byId.has(coordinator) && !gone.has(coordinator))) continue;
+    // A coordinator archived in this pass may have a live successor. Resolve
+    // newly orphaned children against the next inventory, never a half-updated one.
+    if (!coordinator || byId.has(coordinator) || now - quietSince(row) < FINISHED_IDLE_MS) continue;
+    if (liveRivalClaimants(coordinator, '', liveIds, fullSuccessions).length) {
+      if (verify) hold(row, 'a live replacement coordinator still owns this session');
+      continue;
+    }
+    const blocker = orphanBlocker?.();
+    if (blocker) { hold(row, blocker); continue; }
     // The recorded coordinator may have handed off: a lane that a live successor or the session it reports to still
     // coordinates is not finished.
-    const live = coordinatorOf(row, listed, { d, successorOf: (id) => successorOf(id, successions) });
-    if (live && 'id' in live && !gone.has(live.id)) continue;
-    if (now - quietSince(row) < FINISHED_IDLE_MS || busyChildren(row.id, null).length) continue;
-    const gate = row.remote ? null : await landedGate(row, d);
-    if (gate) { entries.push(gate); continue; }
+    const live = coordinatorOf(row, listed, { d, successorOf: (id) => successorOf(id, fullSuccessions) });
+    if (live && 'id' in live) {
+      if (verify) hold(row, `this session still reports to ${short(live.id)}`);
+      continue;
+    }
+    if (busyChildren(row.id, null).length) continue;
+    if (explicitStopReason(row, d)) continue;
     const why = `${row.detail || 'idle'}; ${whereItLeftOff(row, d)}`;
-    if (apply && !(await doArchive(d, row, 'finished', why))) continue;
+    if (!await archiveIfSafe(row, 'finished', why)) continue;
     gone.add(row.id);
     entries.push({ what: 'archive', id: row.id, name: row.name, reason: 'finished', done: apply, why });
   }
   return entries;
 }
 
-// One pass over the sidebar: the size watch (size-watch.mjs) and, with `retire`, hand-off and orphan retirement. A failure in
-// one does not stop the other; a failure to list the sidebar stops both.
+// Both duties use the same read-only inventory. Neither needs a sidebar exchange.
 export async function watchRetire(d, { apply = false, retire = false, autoHandoff = false } = {}) {
   const out = { retire: [], size: [], errors: [] };
-  let listed;
+  let inventory;
   try {
-    listed = await rows(d);
+    inventory = await retirementInventory(d);
   } catch (e) {
-    out.errors.push(`could not list the app's sessions: ${e.message}`);
+    out.errors.push(`could not read the retirement inventory: ${e.message}. Check data.db and retry shepherd retire plan`);
     return out;
   }
+  const { listed, verify, orphanBlocker } = inventory;
+  const attempted = new Set();
   if (retire) {
-    try { out.retire = await retireSessions(listed, d, { apply }); } catch (e) { out.errors.push(`retire: ${e.message}`); }
+    try { out.retire = await retireSessions(listed, d, { apply, verify, orphanBlocker, attempted }); } catch (e) { out.errors.push(`retire: ${e.message}`); }
   }
-  try { out.size = (await noticeOversizedSessions(listed, d, { apply, autoHandoff })).actions; } catch (e) { out.errors.push(`size watch: ${e.message}`); }
+  const removed = new Set(out.retire.filter((e) => e.what === 'archive').map((e) => e.id));
+  try { out.size = (await noticeOversizedSessions(listed.filter((r) => !removed.has(r.id)), d, { apply, autoHandoff, verify, attempted })).actions; } catch (e) { out.errors.push(`size watch: ${e.message}`); }
   return out;
 }
 
