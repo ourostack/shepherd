@@ -69,10 +69,13 @@ export function exchange(copilotHome, messages, { done = () => false, waitMs = 1
       else resolve(got);
     };
     const timer = setTimeout(finish, waitMs);
-    ws.addEventListener('open', () => {
+    ws.addEventListener('open', async () => {
       if (over) return;
       try {
-        if (beforeSend && !beforeSend()) return finish();
+        if (beforeSend) {
+          const allowed = beforeSend();
+          if (!(allowed?.then ? await allowed : allowed) || over) return finish();
+        }
         for (const m of messages) ws.send(JSON.stringify(m));
       } catch (error) { finish(error); }
     });
@@ -184,19 +187,25 @@ export async function deleteWorkspace(deps, row, { waitMs = ARCHIVE_WAIT_MS } = 
 
 export const ALREADY_ARCHIVED = /already archived/i;
 
-export async function archive(deps, row, { keepWorktree = false, waitMs = ARCHIVE_WAIT_MS, compress = true } = {}) {
+export async function archive(deps, row, { keepWorktree = false, waitMs = ARCHIVE_WAIT_MS, compress = true, beforeSend } = {}) {
   const request_id = randomUUID();
   const workspace = Boolean(row.workspaceId);
   const msg = workspace
     ? { type: 'archive_workspace', workspace_id: row.workspaceId, delete_worktree: row.workspaceType === 'worktree' && !keepWorktree, request_id }
     : { type: 'archive_session', session_id: row.id, request_id };
   const okType = workspace ? 'workspace_archived' : 'general_chat_sessions_changed';
+  let ready = !beforeSend;
+  const guard = async () => (ready = await beforeSend() === true);
   const verdict = (j) => {
     if (j.type === 'socket_error') return 'fail';
+    if (!ready) return 'ignore';
     if (j.type === okType && (!workspace || j.request_id === request_id)) return 'ok';
     return j.request_id === request_id ? 'fail' : 'ignore';
   };
-  const got = await deps.exchange([msg], { keep: (j) => verdict(j) !== 'ignore', done: (j) => verdict(j) !== 'ignore', waitMs });
+  const options = { keep: (j) => verdict(j) !== 'ignore', done: (j) => verdict(j) !== 'ignore', waitMs };
+  if (beforeSend && deps.exchange.supportsBeforeSend) options.beforeSend = guard;
+  else if (beforeSend && !await guard()) return { ok: false, session_id: row.id, error: 'archive check failed', compressed: null };
+  const got = await deps.exchange([msg], options);
   const hit = got.find((j) => verdict(j) !== 'ignore');
   const ok = hit !== undefined && verdict(hit) === 'ok';
   const out = {

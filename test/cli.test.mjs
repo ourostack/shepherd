@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { stateDir } from '../src/index.mjs';
 import { startFakeApp } from './fake-app.mjs';
-import { copilotReplies } from './fake-copilot.mjs';
+import { activityReply, retirementDb } from './fake-retire.mjs';
+import { sessionHistory } from './fake-sidebar.mjs';
 
 const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'shepherd.mjs');
 const run = (args, env = {}) => spawnSync(process.execPath, [bin, ...args], { encoding: 'utf8', env: { ...process.env, ...env } });
@@ -251,21 +252,52 @@ test('shepherd version and --version print the package version; --json prints it
   assert.deepEqual(JSON.parse(run(['version', '--json']).stdout), { version });
 });
 
-test('shepherd retire: a bad subcommand is a usage error, and a plan or an apply with no app says why', () => {
+test('shepherd retire: a bad subcommand is a usage error, and a missing inventory stops both actions', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-retire-cli-'));
   try {
     assert.equal(run(['retire', 'sweep']).status, 2);
     for (const action of ['plan', 'apply']) {
       const r = run(['retire', action, '--copilot-home', home]);
       assert.equal(r.status, 1, action);
-      assert.match(r.stdout, /error: could not list the app's sessions: .*no ws\.port/, action);
+      assert.match(r.stdout, /error: .*data\.db/, action);
     }
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
 
-test('shepherd retire supersede, plan --json, and clear-supersede gate automated hand-offs end to end', async (t) => {
+test('retire plan and apply check candidates individually when the app never returns a session list', { skip: !haveSqlite }, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'retire-cli-'));
+  const db = retirementDb(t, path.join(home, 'data.db'));
+  const old = Date.now() - 2 * 86400_000;
+  const stamp = new Date(old).toISOString();
+  db.prepare("INSERT INTO sessions(id, archived_at) VALUES ('former', ?)").run(stamp);
+  for (const id of ['finished', 'busy', 'silent', 'unowned']) {
+    db.prepare('INSERT INTO sessions(id, updated_at, parent_session_id) VALUES (?, ?, ?)').run(id, stamp, id === 'unowned' ? null : 'former');
+    sessionHistory(home, id, 'Do the work.', { turned: true, at: old });
+  }
+  const app = await startFakeApp(home, { reply(m) {
+    if (m.type === 'archive_session') {
+      db.prepare('UPDATE sessions SET archived_at = ? WHERE id = ?').run(stamp, m.session_id);
+      fs.renameSync(path.join(home, 'session-state', m.session_id), path.join(home, `archived-${m.session_id}`));
+      return null;
+    }
+    if (m.session_id === 'silent' && m.type === 'probe_session_liveness') return [];
+    return activityReply(m, { is_running: m.session_id === 'busy' });
+  } });
+  t.after(() => app.close());
+  for (const action of ['plan', 'apply']) {
+    const res = await runAsync(['retire', action, '--json', '--copilot-home', home], { HOME: home });
+    assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
+    const { retire } = JSON.parse(res.stdout);
+    assert.deepEqual(retire.filter((e) => e.what === 'archive').map((e) => [e.id, e.reason, e.done]), [['finished', 'finished', action === 'apply']]);
+    assert.deepEqual(app.received.filter((m) => m.type.startsWith('archive_')).map((m) => m.session_id), action === 'plan' ? [] : ['finished']);
+    assert.equal(fs.existsSync(stateDir(home)), action === 'apply');
+  }
+  assert.deepEqual(app.received.filter((m) => m.type.startsWith('list_') || m.session_id === 'unowned'), []);
+});
+
+test('shepherd retire supersede, plan --json, and clear-supersede gate automated hand-offs end to end', { skip: !haveSqlite }, async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-retire-sup-cli-'));
   const appHome = path.join(home, '.copilot');
   fs.mkdirSync(appHome, { recursive: true });
@@ -280,22 +312,20 @@ test('shepherd retire supersede, plan --json, and clear-supersede gate automated
   };
   writeHist(P, [
     { type: 'user.message', data: { content: 'Original.' }, timestamp: oldIso },
+    { type: 'assistant.turn_start', data: {}, timestamp: oldIso },
     { type: 'assistant.message', data: { content: 'Done.' }, timestamp: oldIso },
     { type: 'assistant.turn_end', data: {}, timestamp: oldIso },
   ]);
   writeHist(S, [
     { type: 'user.message', data: { content: `Succeeds: ${P}\n\nTake over.` }, timestamp: nowIso },
+    { type: 'assistant.turn_start', data: {}, timestamp: nowIso },
     { type: 'assistant.message', data: { content: 'On it.' }, timestamp: nowIso },
     { type: 'assistant.turn_end', data: {}, timestamp: nowIso },
   ]);
-  const app = await startFakeApp(appHome, {
-    reply: copilotReplies({
-      chats: [
-        { id: P, title: 'Automated parent', isRunning: false, updatedAt: oldIso, sessionAutomation: { id: 'a1' } },
-        { id: S, title: 'Live successor', isRunning: true, updatedAt: nowIso },
-      ],
-    }),
-  });
+  const db = retirementDb(t, path.join(appHome, 'data.db'));
+  db.prepare('INSERT INTO sessions (id, updated_at, is_running) VALUES (?, ?, 0), (?, ?, 1)').run(P, oldIso, S, nowIso);
+  db.prepare("INSERT INTO session_automations (id, session_id) VALUES ('a1', ?)").run(P);
+  const app = await startFakeApp(appHome, { reply: (m) => activityReply(m, { is_running: m.session_id === S }) });
   t.after(async () => {
     await app.close();
     fs.rmSync(home, { recursive: true, force: true });

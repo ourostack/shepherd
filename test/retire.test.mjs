@@ -6,9 +6,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { archiveRow, statePath } from '../src/store.mjs';
-import { FINISHED_IDLE_MS, HANDOFF_QUIET_MS, childrenNote, clearAutomationSupersession, drainTargets, readAutomationSupersessions, retireSessions, retireSupersessionsFile, supersedeAutomation, watchRetire } from '../src/retire.mjs';
+import { archiveRow, statePath, writeJson } from '../src/store.mjs';
+import { FINISHED_IDLE_MS, HANDOFF_QUIET_MS, childrenNote, clearAutomationSupersession, drainTargets, readAutomationSupersessions, retireSessions, retireSupersessionsFile, supersedeAutomation, supersedeCurrentAutomation, watchRetire } from '../src/retire.mjs';
 import { fakeApp, iso, NOW, row, sessionHistory, sparseHistory, testDeps, working, writeHistory } from './fake-sidebar.mjs';
+import { activityReply, retirementDb } from './fake-retire.mjs';
+import { startFakeApp } from './fake-app.mjs';
+import { deps } from '../src/sessions.mjs';
+import { TAIL_BYTES } from '../src/history.mjs';
 
 const P = 'aaaaaaaa-0000-4000-8000-000000000001';
 const S = 'bbbbbbbb-0000-4000-8000-000000000002';
@@ -130,13 +134,16 @@ test('a lane whose recorded coordinator is archived is kept while a listed sessi
   fs.rmSync(home, { recursive: true, force: true });
 });
 
-test('a pass that cannot list the app changes nothing and says why', async () => {
+test('a pass that cannot verify the inventory changes nothing and says why', async (t) => {
   const home = tmp('retire-down-');
-  const d = testDeps(home, { app: { exchange: async () => [{ type: 'socket_error', message: 'no ws.port' }] } });
+  const db = retirementDb(t);
+  db.exec('DROP TABLE session_automations');
+  const d = { ...testDeps(home), sql: async (q) => db.prepare(q).all() };
   const r = await watchRetire(d, { apply: true });
   assert.deepEqual(r.retire, []);
   assert.deepEqual(r.size, []);
-  assert.match(r.errors[0], /could not list the app's sessions: .*no ws\.port/);
+  assert.match(r.errors[0], /session_automations/);
+  assert.equal(fs.existsSync(d.state), false);
   fs.rmSync(home, { recursive: true, force: true });
 });
 
@@ -156,23 +163,602 @@ function scripted(answers) {
   };
   return { calls, landDeps: { git: answer('git'), gh: answer('gh'), exists: () => true } };
 }
-const REPO = { 'git rev-parse --is-inside-work-tree': 'true', 'git symbolic-ref --short -q HEAD': 'work', 'git rev-parse HEAD': 'abc', 'git status --porcelain': '', 'git stash list': '', 'git symbolic-ref --short -q refs/remotes/origin/HEAD': 'origin/main', 'git rev-list --count origin/main..HEAD': '3', 'git rev-parse --verify -q origin/work': 'abc', 'git rev-list --count origin/work..HEAD': '0', 'gh pr list': '[]' };
+const LOCAL = 'a'.repeat(40), BASE = 'b'.repeat(40), PUSHED = 'c'.repeat(40);
+const AHEAD = `git rev-list --count ${BASE}..${LOCAL}`;
+const UNPUSHED = `git rev-list --count ${PUSHED}..${LOCAL}`;
+const MAIN = `ref: refs/heads/main\tHEAD\n${BASE}\tHEAD`;
+const REPO = {
+  'git rev-parse --is-inside-work-tree': 'true', 'git remote get-url origin': 'https://github.com/example/project.git',
+  'git symbolic-ref --short -q HEAD': 'work', 'git rev-parse HEAD': LOCAL, 'git status --porcelain': '', 'git stash list': '',
+  'git ls-remote': `${MAIN}\n${PUSHED}\trefs/heads/work`, [AHEAD]: '3', [UNPUSHED]: '0', 'gh pr list': '[]',
+};
 const wsRow = (over = {}) => row(P, { path: '/work/tree', ...over });
 
+function inventory(t, { reply = () => null, git = {} } = {}) {
+  const home = tmp('retire-db-');
+  const db = retirementDb(t);
+  const app = fakeApp();
+  const frames = [];
+  const d = {
+    ...testDeps(home), checkLanded: undefined, ...scripted({ ...REPO, [AHEAD]: '0', ...git }),
+    sql: async (q) => db.prepare(q).all(),
+    exchange: async (messages) => {
+      const results = [];
+      for (const m of messages) {
+        frames.push(m);
+        results.push(...(await reply(m, db) ?? (m.type.startsWith('archive_') ? await app.exchange([m]) : activityReply(m))));
+      }
+      return results;
+    },
+  };
+  db.prepare('INSERT INTO sessions(id, archived_at) VALUES (?, ?)').run(GONE, day.updatedAt);
+  db.prepare("INSERT INTO sessions(id, updated_at, session_type) VALUES (?, ?, 'project')").run(P, day.updatedAt);
+  db.prepare(`INSERT INTO workspaces(id, session_id, project_id, name, branch, worktree_id, coordinating_creator_session_id, updated_at)
+    VALUES ('workspace', ?, 'project', 'Finished work', 'work', 'tree', ?, ?)`).run(P, GONE, day.updatedAt);
+  db.exec(`INSERT INTO worktrees VALUES ('tree','/work/tree');
+    INSERT INTO workspace_session_aliases VALUES ('workspace', 'alias');
+    INSERT INTO workspace_repo_contexts VALUES ('workspace', NULL)`);
+  sessionHistory(home, P, 'Original work.', { turned: true, at: NOW - 2 * 86400_000 });
+  const add = (id, parent = null, first = 'Work.') => {
+    db.prepare('INSERT INTO sessions(id, updated_at, parent_session_id) VALUES (?, ?, ?)').run(id, quiet.updatedAt, parent);
+    sessionHistory(home, id, first, { turned: true });
+  };
+  return { home, db, d, frames, app, add };
+}
+
+test('retirement checks a worktree, keeps it on archive and never lists even with drain targets or a failed note', async (t) => {
+  const { d, app, frames, add } = inventory(t, {
+    reply: (m) => m.type === 'send_message' ? [{ type: 'error', request_id: m.request_id, message: 'session not found' }] : null,
+  });
+  add(S, null, `Succeeds: ${P}`);
+  add(CHILD, 'alias');
+  d.drainTargets = () => new Set(['unrelated']);
+  const r = await watchRetire(d, { retire: true, apply: true });
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual(r.retire.map((e) => [e.what, e.id, e.reason, e.done]), [['archive', P, 'handed-off', true]]);
+  assert.deepEqual(app.archived, ['workspace']);
+  assert.equal(frames.find((m) => m.type === 'archive_workspace').delete_worktree, false);
+  assert.equal(frames.find((m) => m.type === 'send_message').session_id, S);
+  assert.deepEqual(frames.filter((m) => /^list_(workspaces|general_chat_sessions)$/.test(m.type)), []);
+});
+
+test('a clean worktree with a confirmed archived coordinator can retire, even with no loaded runtime', async (t) => {
+  const { d, app, frames } = inventory(t, { reply: (m) => m.type === 'probe_session_liveness' ? activityReply(m, { status: 'idle_without_runtime' }) : null });
+  const r = await watchRetire(d, { retire: true, apply: true });
+  assert.deepEqual(r.retire.map((e) => [e.what, e.reason, e.done]), [['archive', 'finished', true]]);
+  assert.deepEqual(app.archived, ['workspace']);
+  assert.equal(d.calls.filter((line) => line.startsWith('gh pr list')).length, 1);
+  assert.equal(frames.filter((m) => m.type === 'probe_session_liveness').length, 2);
+});
+
+test('retirement rechecks the app and checkout when a GitHub lookup returns', async (t) => {
+  for (const change of ['message queued', 'runtime busy', 'checkout dirty', 'new stash', 'different HEAD', 'branch changed']) {
+    await t.test(change, async (t) => {
+      let changed = false;
+      const { d, app } = inventory(t, { reply(m) {
+        if (changed && change === 'message queued' && m.type === 'get_session_queue') {
+          return [{ ...m, type: 'session_queue', data: { items: [{ kind: 'message' }] } }];
+        }
+        if (changed && change === 'runtime busy' && m.type === 'probe_session_liveness') return activityReply(m, { is_running: true });
+      } });
+      const { git, gh } = d.landDeps;
+      d.landDeps.gh = async (...args) => { changed = true; return gh(...args); };
+      d.landDeps.git = async (cwd, args) => {
+        if (changed) {
+          const result = { 'checkout dirty': ['status', ' M file'], 'new stash': ['stash', 'On work: saved'],
+            'different HEAD': ['rev-parse HEAD', PUSHED], 'branch changed': ['symbolic-ref', 'other'] }[change];
+          if (result && args.join(' ').startsWith(result[0])) return { code: 0, stdout: result[1] };
+        }
+        return git(cwd, args);
+      };
+      for (const apply of [false, true]) {
+        changed = false;
+        const r = await watchRetire(d, { retire: true, apply });
+        assert.ok(changed);
+        assert.equal(r.retire[0].what, 'hold');
+      }
+      assert.deepEqual(app.archived, []);
+    });
+  }
+});
+
+test('a running successor needs a completed response to its hand-off and a known empty queue', async (t) => {
+  for (const scenario of ['lone turn end', 'unrelated answer', 'pending permission', 'missing queue', 'queued work', 'completed hand-off']) {
+    await t.test(scenario, async (t) => {
+      const { home, db, add, d, app } = inventory(t, { reply(m) {
+        if (m.session_id !== S) return null;
+        if (m.type === 'get_session_queue' && scenario === 'missing queue') return [];
+        if (m.type === 'get_session_queue' && scenario === 'queued work') return [{ ...m, type: 'session_queue', data: { items: [{ kind: 'message' }] } }];
+        return activityReply(m, { is_running: true });
+      } });
+      add(S, null, `Succeeds: ${P}`);
+      db.prepare('UPDATE sessions SET is_running=1 WHERE id=?').run(S);
+      if (scenario === 'pending permission') fs.appendFileSync(d.historyPath(S), `${JSON.stringify({
+        type: 'permission.requested', data: { requestId: 'q' }, timestamp: iso(NOW),
+      })}\n`);
+      if (scenario === 'lone turn end' || scenario === 'unrelated answer') writeHistory(home, S, [
+        { type: 'user.message', data: { content: `Succeeds: ${P}`, interactionId: 'transfer' } },
+        ...(scenario === 'unrelated answer' ? [
+          { type: 'user.message', data: { content: 'Different job.', interactionId: 'other' } },
+          { type: 'assistant.turn_start', data: { interactionId: 'other' } },
+          { type: 'assistant.message', data: { interactionId: 'other', content: 'Done.' } },
+        ] : []),
+        { type: 'assistant.turn_end' },
+      ]);
+      const result = await watchRetire(d, { retire: true, apply: true });
+      assert.deepEqual(result.errors, []);
+      assert.deepEqual(app.archived, scenario === 'completed hand-off' ? ['workspace'] : []);
+    });
+  }
+});
+
+test('a later archived claimant cannot hide the live replacement coordinator', async (t) => {
+  const { db, d, add, app } = inventory(t);
+  add(S, null, `Succeeds: ${GONE}`);
+  db.prepare('INSERT INTO sessions(id, archived_at) VALUES (?, ?)').run(CHILD, iso(NOW));
+  writeJson(statePath(d, 'lineage'), { sessions: { [CHILD]: { predecessor: GONE, marker: 'structured', turned: true, at: iso(NOW - 1000) } } });
+  for (const apply of [false, true]) {
+    const result = await watchRetire(d, { retire: true, apply });
+    assert.deepEqual(result.retire.filter((e) => e.what === 'archive'), []);
+  }
+  assert.deepEqual(app.archived, []);
+});
+
+test('orphan checks follow a live claim through archived histories, including an unrecorded intermediate hop', async (t) => {
+  for (const scenario of ['replacement', 'unresolved', 'cycle', 'unrelated']) await t.test(scenario, async (t) => {
+    const { home, db, d, app, add } = inventory(t);
+    db.prepare('INSERT INTO sessions(id, archived_at) VALUES (?, ?)').run(CHILD, iso(NOW - 1000));
+    add(S, null, `Succeeds: ${CHILD}`);
+    if (scenario !== 'unresolved') {
+      const first = scenario === 'unrelated' ? 'Another job.' : `Succeeds: ${scenario === 'cycle' ? S : GONE}`;
+      sessionHistory(home, CHILD, first, { turned: true });
+    }
+    for (const apply of [false, true]) {
+      const result = await watchRetire(d, { retire: true, apply });
+      assert.deepEqual(result.errors, []);
+      const decision = result.retire.find((e) => e.id === P);
+      assert.equal(decision.what, scenario === 'unrelated' ? 'archive' : 'hold');
+      if (scenario === 'replacement') assert.match(decision.why, /replacement coordinator/);
+      if (scenario === 'unresolved') assert.match(decision.why, /first message.*cccccccc/);
+      if (scenario === 'cycle') assert.match(decision.why, /cycle/);
+    }
+    assert.deepEqual(app.archived, scenario === 'unrelated' ? ['workspace'] : []);
+  });
+});
+
+test('a missing claimant in a mixed inventory holds orphans individually while verified hand-offs and size notices proceed', async (t) => {
+  const { home, db, d, app, add, frames } = inventory(t);
+  add(CHILD, GONE);
+  db.prepare('UPDATE sessions SET updated_at=? WHERE id=?').run(day.updatedAt, CHILD);
+  sessionHistory(home, CHILD, 'Another orphan.', { turned: true, at: NOW - 2 * 86400_000 });
+  add(ORPHAN, null, 'Hand this job over.');
+  add(S, null, `Succeeds: ${ORPHAN}`);
+  db.prepare("INSERT INTO sessions(id, updated_at, execution_location) VALUES (?, ?, 'cloud')").run(RIVAL, quiet.updatedAt);
+  add('large');
+  const size = d.historySize;
+  d.historySize = (id) => id === 'large' ? 501 * 1024 * 1024 : size(id);
+  const notices = [];
+  d.tell = async (text) => { notices.push(text); return { ok: true }; };
+  const historyPath = d.historyPath;
+  let attempts = 0;
+  d.historyPath = (id) => { if (id === RIVAL) attempts++; return historyPath(id); };
+  for (const apply of [false, true]) {
+    attempts = 0;
+    const result = await watchRetire(d, { retire: true, apply });
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(result.retire.filter((e) => e.what === 'archive').map((e) => [e.id, e.reason, e.done]), [[ORPHAN, 'handed-off', apply]]);
+    for (const id of [P, CHILD]) {
+      const kept = result.retire.find((e) => e.id === id);
+      assert.equal(kept.what, 'hold');
+      assert.match(kept.why, /first message.*99999999/);
+    }
+    assert.ok(attempts <= 2, `read a missing claimant ${attempts} times`);
+    assert.deepEqual(result.size.map((e) => [e.what, e.done]), [['flag', apply], ['owner', apply]]);
+    assert.deepEqual(app.archived, apply ? [ORPHAN] : []);
+    assert.equal(notices.length, apply ? 1 : 0);
+  }
+  assert.deepEqual(frames.filter((m) => /^list_/.test(m.type)), []);
+});
+
+test('restoring a replacement coordinator during the PR check keeps the child', async (t) => {
+  for (const apply of [false, true]) {
+    const { db, d, app, add } = inventory(t);
+    add(S, null, `Succeeds: ${GONE}`);
+    db.prepare('UPDATE sessions SET archived_at=? WHERE id=?').run(iso(NOW - 1000), S);
+    writeJson(statePath(d, 'lineage'), { sessions: { [S]: { predecessor: GONE, marker: 'structured', turned: true, at: quiet.updatedAt } } });
+    let restored = false;
+    d.landDeps.gh = async () => {
+      restored = db.prepare('UPDATE sessions SET archived_at=NULL WHERE id=?').run(S).changes === 1;
+      return { code: 0, stdout: '[]' };
+    };
+    const result = await watchRetire(d, { retire: true, apply });
+    assert.ok(restored);
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.retire[0].what, 'hold');
+    assert.deepEqual(app.archived, []);
+  }
+});
+
+test('a fresh ownership claim by an already listed coordinator also keeps the child', async (t) => {
+  const { d, app, add } = inventory(t);
+  add(S);
+  d.landDeps.gh = async () => {
+    writeJson(statePath(d, 'lineage'), { sessions: { [S]: { predecessor: GONE, marker: 'structured', turned: true, at: iso(NOW) } } });
+    return { code: 0, stdout: '[]' };
+  };
+  const result = await watchRetire(d, { retire: true, apply: true });
+  assert.equal(result.retire[0].what, 'hold');
+  assert.deepEqual(app.archived, []);
+});
+
+test('orphan dispatch needs current claimant histories, records and workspace aliases', async (t) => {
+  for (const change of ['first message', 'workspace alias', 'unreadable lineage', 'unreadable successions', 'removed records', 'missing history', 'unresolved first message', 'first message outside the window', 'unrelated first message']) {
+    await t.test(change, async (t) => {
+      const { home, db, d, app, add } = inventory(t);
+      add(S);
+      if (change.includes('first message')) sessionHistory(home, S, null);
+      if (change === 'workspace alias') {
+        db.prepare("UPDATE sessions SET session_type='project' WHERE id=?").run(S);
+        db.prepare("INSERT INTO workspaces(id, session_id, updated_at) VALUES ('other', ?, ?)").run(S, quiet.updatedAt);
+        writeJson(statePath(d, 'lineage'), { sessions: { [CHILD]: { predecessor: GONE, marker: 'structured', turned: true, at: quiet.updatedAt } } });
+      }
+      d.landDeps.gh = async () => {
+        if (change === 'first message') sessionHistory(home, S, `Succeeds: ${GONE}`);
+        if (change === 'first message outside the window') sessionHistory(home, S, 'x'.repeat(128 * 1024));
+        if (change === 'unrelated first message') sessionHistory(home, S, 'Another job.');
+        if (change === 'workspace alias') db.prepare("INSERT INTO workspace_session_aliases VALUES ('other', ?)").run(CHILD);
+        if (change === 'unreadable lineage') fs.writeFileSync(statePath(d, 'lineage'), '{');
+        if (change === 'unreadable successions') fs.writeFileSync(statePath(d, 'successions'), '{"sessions":null}');
+        if (change === 'removed records') fs.unlinkSync(statePath(d, 'lineage'));
+        if (change === 'missing history') fs.unlinkSync(d.historyPath(S));
+        return { code: 0, stdout: '[]' };
+      };
+      const result = await watchRetire(d, { retire: true, apply: true });
+      assert.equal(result.retire[0].what, change === 'unrelated first message' ? 'archive' : 'hold');
+      assert.deepEqual(app.archived, change === 'unrelated first message' ? ['workspace'] : []);
+    });
+  }
+});
+
+test('only an identified, intact kickoff can rule out a replacement coordinator', async (t) => {
+  for (const change of ['foreign resume', 'missing identity', 'empty kickoff', 'damaged UTF-8', 'incomplete marker', 'identified unrelated kickoff']) {
+    await t.test(change, async (t) => {
+      const { home, d, app, add } = inventory(t);
+      add(S);
+      d.landDeps.gh = async () => {
+        const marker = `Succeeds: ${GONE}`;
+        const text = change === 'empty kickoff' ? '  ' : change === 'damaged UTF-8' ? marker
+          : change === 'incomplete marker' ? marker.slice(0, -1) : 'Unrelated work.';
+        const file = writeHistory(home, S, [
+          { type: 'session.resume', data: { sessionId: change === 'foreign resume' ? CHILD : change === 'missing identity' ? null : S } },
+          { type: 'user.message', data: { content: text } },
+        ]);
+        if (change === 'damaged UTF-8') {
+          const bytes = fs.readFileSync(file);
+          bytes[bytes.indexOf(marker) + 1] = 0xff;
+          fs.writeFileSync(file, bytes);
+        }
+        return { code: 0, stdout: '[]' };
+      };
+      const result = await watchRetire(d, { retire: true, apply: true });
+      const eligible = change === 'identified unrelated kickoff';
+      assert.equal(result.retire[0].what, eligible ? 'archive' : 'hold');
+      assert.deepEqual(app.archived, eligible ? ['workspace'] : []);
+    });
+  }
+});
+
+test('legacy claims resolve archived predecessors recorded only as lineage values, unless the prefix is ambiguous', async (t) => {
+  for (const ambiguous of [false, true]) {
+    const { home, d, app, add } = inventory(t);
+    sessionHistory(home, ORPHAN, 'An unrelated archived root.', { turned: true });
+    const old = ambiguous ? ORPHAN.slice(0, 8) : ORPHAN;
+    add(S, null, `You are the successor of ${old}.`);
+    const sessions = { [CHILD]: { predecessor: ORPHAN, marker: 'structured', turned: true, at: quiet.updatedAt } };
+    if (ambiguous) sessions[RIVAL] = { predecessor: `${old}-1111-4000-8000-000000000001`, marker: 'structured' };
+    writeJson(statePath(d, 'lineage'), { sessions });
+    for (const apply of [false, true]) {
+      const result = await watchRetire(d, { retire: true, apply });
+      assert.equal(result.retire[0].what, ambiguous ? 'hold' : 'archive');
+    }
+    assert.deepEqual(app.archived, ambiguous ? [] : ['workspace']);
+  }
+});
+
+test('an oversized session whose runtime started before the history tail is reported without an automatic archive', async (t) => {
+  const { d, home, app } = inventory(t);
+  const at = NOW - 2 * 86400_000;
+  const events = [{ type: 'session.start', data: { sessionId: P }, at }];
+  for (let i = 0; i < 1024; i++) {
+    const interactionId = `turn-${i}`;
+    events.push({ type: 'user.message', data: { interactionId, content: 'Check the queue.' }, at: at + i },
+      { type: 'assistant.turn_start', data: { interactionId }, at: at + i },
+      { type: 'assistant.message', data: { interactionId, content: 'x'.repeat(4096) }, at: at + i },
+      { type: 'assistant.turn_end', data: { interactionId }, at: at + i });
+  }
+  writeHistory(home, P, events);
+  assert.ok(d.historySize(P) > TAIL_BYTES);
+  d.historySize = () => 501 * 1024 * 1024;
+  const notices = [];
+  d.tell = async (text) => { notices.push(text); return { ok: true }; };
+  d.handoff = async () => { throw new Error('unverified sessions must stay put'); };
+  const run = (apply) => watchRetire(d, { retire: true, autoHandoff: true, apply });
+  assert.deepEqual((await run(false)).size.map((e) => e.what), ['flag', 'owner']);
+  assert.deepEqual(notices, []);
+  assert.deepEqual((await run(true)).size.map((e) => [e.what, e.done]), [['flag', true], ['owner', true]]);
+  await run(true);
+  assert.equal(notices.length, 1);
+  assert.deepEqual(app.archived, []);
+  assert.deepEqual(app.sent, []);
+});
+
+test('the size watch rechecks the original work, successor and liveness before an automatic archive', async (t) => {
+  let answer = false;
+  const { home, db, d, app, frames, add } = inventory(t, {
+    reply: (m) => !answer && m.session_id === P ? [] : null,
+  });
+  add(S, null, `Succeeds: ${P}`);
+  const tail = fs.readFileSync(d.historyPath(P), 'utf8');
+  sparseHistory(home, P, 501 * 1024 * 1024, `\n${tail}`);
+  writeJson(statePath(d, 'oversize'), { sessions: { [P]: { successorId: S, handedOffAt: quiet.updatedAt, to: 'handoff' } } });
+  const run = async () => (await watchRetire(d, { apply: true, autoHandoff: true })).size;
+  db.prepare("INSERT INTO session_automations (id, session_id) VALUES ('a', ?)").run(P);
+  assert.ok((await run()).some((e) => e.reason === 'automation' && !e.done));
+  db.exec('DELETE FROM session_automations');
+  assert.ok((await run()).some((e) => e.what === 'hold'));
+  assert.deepEqual(app.archived, []);
+  answer = true;
+  d.drainTargets = () => new Set(['alias']);
+  assert.ok((await run()).some((e) => e.reason === 'oversize-handoff' && e.done));
+  assert.deepEqual(app.archived, ['workspace']);
+  assert.deepEqual(frames.filter((m) => m.type.startsWith('list_')), []);
+});
+
+test('retirement needs a completed response to the latest prompt in an intact runtime', async (t) => {
+  const at = NOW - 2 * 86400_000;
+  const turn = [
+    { type: 'assistant.turn_start', data: { interactionId: 'first' }, at },
+    { type: 'assistant.message', data: { interactionId: 'first', content: 'Done.' }, at },
+    { type: 'assistant.turn_end', data: { interactionId: 'first' }, at },
+  ];
+  const queued = { type: 'user.message', data: { interactionId: 'second', content: 'And this?' }, at };
+  for (const [name, events] of [
+    ['turn end alone', [turn[2]]],
+    ['undated completion', [{ type: 'user.message', data: { interactionId: 'first', content: 'Work.' }, at },
+      ...turn.slice(0, 2), { ...turn[2], at: null }]],
+    ['queued before the prior answer', [turn[0], queued, ...turn.slice(1)]],
+    ['prior interaction after a queued prompt', [queued, ...turn]],
+    ['clipped pending permission', [{ type: 'permission.requested', data: { requestId: 'q' }, at },
+      { type: 'padding', data: { content: 'x'.repeat(TAIL_BYTES) }, at }, ...turn]],
+  ]) await t.test(name, async (t) => {
+    const { d, app } = inventory(t);
+    fs.writeFileSync(d.historyPath(P), events.map(({ type, data, at }) => JSON.stringify({ type, data, timestamp: at && iso(at) })).join('\n') + '\n');
+    for (const apply of [false, true]) {
+      const r = await watchRetire(d, { retire: true, apply });
+      assert.deepEqual(r.retire.filter((e) => e.what === 'archive'), []);
+    }
+    assert.deepEqual(app.archived, []);
+  });
+});
+
+test('plan and apply both leave a newly orphaned child with its live successor coordinator', async (t) => {
+  const { d, db, home, add, app } = inventory(t, { reply(m, db) {
+    if (m.type === 'archive_workspace') db.prepare('UPDATE sessions SET archived_at=? WHERE id=?').run(iso(NOW), P);
+  } });
+  add(S, null, `Succeeds: ${P}`);
+  add(CHILD, P);
+  db.prepare('UPDATE sessions SET updated_at=? WHERE id=?').run(day.updatedAt, CHILD);
+  sessionHistory(home, CHILD, 'Work.', { turned: true, at: NOW - 2 * 86400_000 });
+  for (const apply of [false, true]) {
+    const r = await watchRetire(d, { apply, retire: true });
+    assert.deepEqual(r.retire.filter((e) => e.what === 'archive').map((e) => e.id), [P]);
+  }
+  assert.deepEqual(app.archived, ['workspace']);
+  assert.deepEqual((await watchRetire(d, { apply: true, retire: true })).retire.filter((e) => e.what === 'archive'), []);
+});
+
+test('automation supersession must still cover this timer at dispatch', async (t) => {
+  for (const [name, change] of [
+    ['revoked', (d) => clearAutomationSupersession(d, P)],
+    ['reauthorized with a different reason', (d) => supersedeCurrentAutomation(d, { predecessor: P, successor: S, why: 'different duty' })],
+    ['replaced', (d, db) => db.exec("UPDATE session_automations SET id='other'")],
+    ['changed revision', (d, db) => db.exec("UPDATE session_automations SET updated_at='2026-02-02T00:00:00Z'")],
+    ['prompt changed in place', (d, db) => db.exec("UPDATE session_automations SET prompt='A new job'")],
+    ['schedule changed in place', (d, db) => db.exec('UPDATE session_automations SET every_minutes=30')],
+    ['execution changed in place', (d, db) => db.exec("UPDATE session_automations SET execution='child_subagent'")],
+    ['unknown revision', (d, db) => db.exec('UPDATE session_automations SET updated_at=NULL')],
+  ]) await t.test(name, async (t) => {
+    const { d, db, add, app } = inventory(t, { async reply(m) {
+      if (m.type === 'probe_session_liveness' && m.session_id === P) await change(d, db);
+    } });
+    add(S, null, `Succeeds: ${P}`);
+    db.prepare("INSERT INTO session_automations (id, session_id) VALUES ('timer', ?)").run(P);
+    await supersedeCurrentAutomation(d, { predecessor: P, successor: S, why: 'moved' });
+    const result = await watchRetire(d, { retire: true, apply: true });
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(app.archived, []);
+  });
+});
+
+test('a supersession cannot retire a timer without verifiable schedule and prompt evidence', async (t) => {
+  const { db, d, add, app } = inventory(t);
+  add(S, null, `Succeeds: ${P}`);
+  db.prepare("INSERT INTO session_automations (id, session_id) VALUES ('timer', ?)").run(P);
+  await supersedeCurrentAutomation(d, { predecessor: P, successor: S, why: 'moved' });
+  db.exec('ALTER TABLE session_automations DROP COLUMN prompt');
+  await assert.rejects(supersedeCurrentAutomation(d, { predecessor: P, successor: S, why: 'moved' }), { code: 'retire-supersede' });
+  const r = await watchRetire(d, { retire: true, apply: true });
+  assert.equal(r.retire[0].what, 'hold');
+  assert.deepEqual(app.archived, []);
+});
+
+test('a same-timestamp timer change stays held across retries until explicitly reconfirmed', async (t) => {
+  let changed = false;
+  const { d, db, add, app } = inventory(t, { reply(m, db) {
+    if (!changed && m.type === 'probe_session_liveness' && m.session_id === P) {
+      db.exec("UPDATE session_automations SET prompt='Replacement duty'");
+      changed = true;
+    }
+  } });
+  add(S, null, `Succeeds: ${P}`);
+  db.prepare("INSERT INTO session_automations (id, session_id) VALUES ('timer', ?)").run(P);
+  const authorize = () => supersedeCurrentAutomation(d, { predecessor: P, successor: S, why: 'moved' });
+  await authorize();
+  const run = () => watchRetire(d, { apply: true, retire: true });
+  assert.equal((await run()).retire[0].what, 'hold');
+  assert.ok(changed);
+  assert.equal((await run()).retire[0].what, 'hold');
+  assert.deepEqual(app.archived, []);
+  await authorize();
+  assert.doesNotMatch(fs.readFileSync(retireSupersessionsFile(d), 'utf8'), /Replacement duty/);
+  assert.equal((await run()).retire[0].what, 'archive');
+  assert.deepEqual(app.archived, ['workspace']);
+});
+
+test('legacy timer authorization stays intact and asks for explicit reconfirmation', async (t) => {
+  const { d, db, add, app } = inventory(t);
+  add(S, null, `Succeeds: ${P}`);
+  db.prepare("INSERT INTO session_automations (id, session_id) VALUES ('timer', ?)").run(P);
+  const prior = { predecessor: P, successor: S, why: 'moved', at: iso(NOW) };
+  writeJson(retireSupersessionsFile(d), { sessions: { [P]: prior } });
+  const result = await watchRetire(d, { retire: true, apply: true });
+  assert.deepEqual(app.archived, []);
+  assert.deepEqual(readAutomationSupersessions(d)[P], prior);
+  assert.match(result.retire[0].why, /retire supersede/);
+});
+
+test('public row-based apply cannot send an archive or consume an unbound supersession', async (t) => {
+  const home = tmp('retire-direct-');
+  handedOff(home);
+  const app = await startFakeApp(home);
+  t.after(() => app.close());
+  const d = { ...testDeps(home), exchange: deps({ copilotHome: home }).exchange };
+  const legacy = supersedeAutomation(d, { predecessor: P, successor: S, why: 'moved' });
+  const listed = [row(P, { ...quiet, automation: true }), row(S, working)];
+  for (const superseded of [null, [legacy]]) {
+    const result = await retireSessions(listed, d, { apply: true, superseded });
+    assert.deepEqual(app.received, []);
+    assert.equal(result[0].what, 'hold');
+    assert.match(result[0].why, /retire supersede/);
+    assert.deepEqual(readAutomationSupersessions(d)[P], legacy);
+  }
+});
+
+test('a timer changed as the archive socket opens blocks the write', async (t) => {
+  const { d, db, home, add } = inventory(t);
+  add(S, null, `Succeeds: ${P}`);
+  db.prepare("INSERT INTO session_automations (id, session_id) VALUES ('timer', ?)").run(P);
+  await supersedeCurrentAutomation(d, { predecessor: P, successor: S, why: 'moved' });
+  const socket = await startFakeApp(home);
+  t.after(() => socket.close());
+  const transport = deps({ copilotHome: home }).exchange;
+  const probe = d.exchange;
+  d.exchange = async (messages, options) => {
+    if (messages[0]?.type !== 'archive_workspace') return probe(messages, options);
+    db.exec("UPDATE session_automations SET id='replacement'");
+    return transport(messages, options);
+  };
+  d.exchange.supportsBeforeSend = true;
+  const r = await watchRetire(d, { retire: true, apply: true });
+  assert.equal(socket.connections, 1);
+  assert.deepEqual(socket.received, []);
+  assert.ok(r.retire.some((e) => e.what === 'hold'));
+  assert.ok(readAutomationSupersessions(d)[P]);
+});
+
+test('the size watch does not retry a retirement whose acknowledgement was lost in the same pass', async (t) => {
+  const { d, home, add, frames } = inventory(t, { reply: (m) => m.type === 'archive_workspace' ? [] : null });
+  add(S, null, `Succeeds: ${P}`);
+  sparseHistory(home, P, 501 * 1024 * 1024, `\n${fs.readFileSync(d.historyPath(P), 'utf8')}`);
+  writeJson(statePath(d, 'oversize'), { sessions: { [P]: { successorId: S, handedOffAt: quiet.updatedAt, to: 'handoff' } } });
+  const result = await watchRetire(d, { retire: true, autoHandoff: true, apply: true });
+  assert.deepEqual(result.errors, []);
+  assert.equal(frames.filter((m) => m.type === 'archive_workspace').length, 1);
+  assert.equal(result.retire[0].done, false);
+});
+
+test('retirement queries origin without fetching and rejects a detached checkout of a recorded branch', async (t) => {
+  const { d } = inventory(t);
+  const r = await watchRetire(d, { retire: true });
+  assert.deepEqual(r.retire.filter((e) => e.what === 'archive').map((e) => e.id), [P]);
+  assert.deepEqual(d.calls.filter((cmd) => cmd.startsWith('git fetch')), []);
+  const { d: detached } = inventory(t, { git: { 'git symbolic-ref --short -q HEAD': '', 'git branch -r --contains': '  origin/main' } });
+  assert.equal((await watchRetire(detached, { retire: true })).retire[0].what, 'hold');
+});
+
+test('retirement keeps unfinished, stale, stopped and unverified work even after a full day', async (t) => {
+  for (const [name, change, opts] of [
+    ['active schedule', ({ db }) => db.prepare("INSERT INTO session_automations (id, session_id) VALUES ('a', ?)").run(P)],
+    ['agent merge', ({ db }) => db.exec('UPDATE workspaces SET agent_merge_enabled=1')],
+    ['open PR', ({ db }) => db.exec(`UPDATE workspace_repo_contexts SET created_pull_request='{"state":"open"}'`)],
+    ['unknown PR', ({ db }) => db.exec("UPDATE workspace_repo_contexts SET created_pull_request='{}'")],
+    ['drain alias', ({ d }) => { d.drainTargets = () => new Set(['alias']); }],
+    ['missing coordinator', ({ db }) => db.exec("UPDATE workspaces SET coordinating_creator_session_id='unknown'")],
+    ['archived workspace without a coordinator session', ({ db }) => {
+      db.exec("INSERT INTO workspaces(id, archived_at) VALUES ('missing','2026-10-01'); UPDATE workspaces SET coordinating_creator_session_id='missing' WHERE id='workspace'");
+    }],
+    ['missing PR context', ({ db }) => db.exec('DELETE FROM workspace_repo_contexts')],
+    ['missing child session', ({ db }) => db.prepare("INSERT INTO workspaces (id, session_id, coordinating_creator_session_id) VALUES ('child','missing',?)").run(P)],
+    ['no project session type', ({ db }) => db.exec('UPDATE sessions SET session_type=NULL')],
+    ['missing workspace type', ({ db }) => db.exec('UPDATE workspaces SET workspace_type=NULL')],
+    ['partial hand-off', ({ add }) => add(S, null, `Succeeds: ${P}`), { reply: (m) => m.session_id === S ? activityReply(m, { partial: true }) : null }],
+    ['stale successor claim', ({ add, d }) => {
+      add(S);
+      writeJson(statePath(d, 'successions'), { sessions: { [S]: { predecessor: P, marker: 'structured', turned: true } } });
+    }],
+    ['busy child', ({ add }) => add(CHILD, 'workspace'), { reply: (m) => m.session_id === CHILD ? activityReply(m, { is_running: true }) : null }],
+    ['unresponsive successor', ({ add }) => add(S, null, `Succeeds: ${P}`), { reply: (m) => m.session_id === S ? [] : null }],
+    ['interrupted', ({ db }) => db.exec('UPDATE sessions SET was_interrupted=1')],
+    ['missing activity', ({ db }) => db.exec('UPDATE sessions SET is_running=NULL')],
+    ['no history', ({ d }) => fs.unlinkSync(d.historyPath(P))],
+    ['partial history', ({ d }) => fs.appendFileSync(d.historyPath(P), '{"type":"user.message"')],
+    ['person stop', ({ home }) => writeHistory(home, P, [{ type: 'abort', data: { reason: 'user_initiated' }, at: NOW - 2 * 86400_000 }])],
+    ['waiting', ({ home }) => writeHistory(home, P, [{ type: 'tool.execution_start', data: { toolCallId: 'q', toolName: 'ask_user' }, at: NOW - 2 * 86400_000 }])],
+    ['pending plan', ({ d }) => { fs.mkdirSync(d.state); fs.writeFileSync(statePath(d, 'pending'), JSON.stringify({ [P]: { kind: 'plan' } })); }],
+    ['wrong reply', null, { reply: (m) => activityReply(m, { session_id: S }) }],
+    ['failed probe', null, { reply: (m) => activityReply(m, { status: 'unavailable' }) }],
+    ['waiting at the app', null, { reply: (m) => activityReply(m, { awaiting_user_input: true }) }],
+    ['queued message', null, { reply: (m) => m.type === 'get_session_queue' ? [{ ...m, type: 'session_queue', data: { items: [{ kind: 'message' }] } }] : null }],
+    ['stale inventory', null, { reply: (m, db) => { if (m.type === 'probe_session_liveness') db.exec('UPDATE sessions SET is_running=1'); } }],
+    ['reassigned workspace', null, { reply: (m, db) => { if (m.type === 'probe_session_liveness') db.exec("UPDATE workspaces SET session_id='new'"); } }],
+    ['dirty tree', null, { git: { 'git status --porcelain': ' M file' } }],
+    ['unpushed', null, { git: { [UNPUSHED]: '1' } }],
+    ['stash', null, { git: { 'git stash list': 'On work: saved changes' } }],
+    ['changed branch', null, { git: { 'git symbolic-ref --short -q HEAD': 'other' } }],
+    ['unknown push count', null, { git: { [UNPUSHED]: '' } }],
+    ['missing current base object', null, { git: { [AHEAD]: { code: 128 } } }],
+    ['GitHub open PR', null, { git: { 'gh pr list': '[{"state":"OPEN","number":1}]' } }],
+    ['unreadable GitHub', null, { git: { 'gh pr list': { code: 1 } } }],
+  ]) {
+    const fixture = inventory(t, opts);
+    change?.(fixture);
+    for (const apply of [false, true]) {
+      const r = await watchRetire(fixture.d, { retire: true, apply });
+      assert.deepEqual(r.errors, [], name);
+      assert.deepEqual(r.retire.filter((e) => e.what === 'archive'), [], name);
+      assert.deepEqual(fixture.app.archived, [], name);
+    }
+  }
+});
+
 test('landed check: clean and merged goes; each kind of unlanded work is named; anything unknown is held', async () => {
-  const merged = JSON.stringify([{ number: 7, state: 'MERGED', url: 'u', headRefOid: 'abc' }]);
+  const merged = JSON.stringify([{ number: 7, state: 'MERGED', url: 'u', headRefOid: LOCAL, baseRefName: 'main' }]);
   const cases = [
     ['merged branch', { 'gh pr list': merged }, 'clean'],
-    ['nothing beyond main', { 'git rev-list --count origin/main..HEAD': '0' }, 'clean'],
+    ['nothing beyond main', { [AHEAD]: '0' }, 'clean'],
     ['uncommitted changes', { 'git status --porcelain': ' M a.js' }, 'hold'],
-    ['unpushed commits', { 'git rev-list --count origin/work..HEAD': '2' }, 'hold'],
-    ['never pushed', { 'git rev-parse --verify -q origin/work': { code: 1 } }, 'hold'],
+    ['unpushed commits', { [UNPUSHED]: '2' }, 'hold'],
+    ['never pushed', { 'git ls-remote': MAIN }, 'hold'],
     ['pushed, no pull request', {}, 'hold'],
     ['pull request open and pushed', { 'gh pr list': JSON.stringify([{ number: 8, state: 'OPEN', url: 'pr8', headRefOid: 'abc' }]) }, 'hold'],
     ['pull request closed unmerged', { 'gh pr list': JSON.stringify([{ number: 9, state: 'CLOSED', url: 'pr9', headRefOid: 'abc' }]) }, 'hold'],
     ['merged but head moved on', { 'gh pr list': JSON.stringify([{ number: 7, state: 'MERGED', url: 'u', headRefOid: 'old' }]) }, 'hold'],
-    ['squash-merged: merged at this head though main has other commits', { 'gh pr list': merged, 'git rev-list --count origin/main..HEAD': '5' }, 'clean'],
-    ['merged, then a local commit never pushed', { 'gh pr list': merged, 'git rev-list --count origin/work..HEAD': '1' }, 'hold'],
+    ['squash-merged: merged at this head though main has other commits', { 'gh pr list': merged, [AHEAD]: '5' }, 'clean'],
+    ['squash-merged with a deleted remote branch', { 'gh pr list': merged, 'git ls-remote': MAIN }, 'clean'],
+    ['deleted after a squash merge but dirty', { 'gh pr list': merged, 'git ls-remote': MAIN, 'git status --porcelain': ' M file' }, 'hold'],
+    ['deleted remote, local commit after the squash', { 'gh pr list': merged.replace(LOCAL, PUSHED), 'git ls-remote': MAIN }, 'hold'],
+    ['deleted remote, merged to another base', { 'gh pr list': merged.replace('main', 'other'), 'git ls-remote': MAIN }, 'hold'],
+    ['merged, then a local commit never pushed', { 'gh pr list': merged, [UNPUSHED]: '1' }, 'hold'],
     ['merged, but a stash on its branch', { 'gh pr list': merged, 'git stash list': 'WIP on work: abc wip' }, 'hold'],
     ['merged, a stash on a detached head', { 'gh pr list': merged, 'git stash list': 'On (no branch): x' }, 'hold'],
     ['merged, a stash that names no branch', { 'gh pr list': merged, 'git stash list': 'autostash' }, 'hold'],
@@ -180,16 +766,17 @@ test('landed check: clean and merged goes; each kind of unlanded work is named; 
     ['stash unreadable', { 'gh pr list': merged, 'git stash list': { code: 1 } }, 'hold'],
     ['gh answers garbage', { 'gh pr list': 'not json' }, 'hold'],
     ['detached head not on origin', { 'git symbolic-ref --short -q HEAD': '' }, 'hold'],
-    ['detached head already on origin', { 'git symbolic-ref --short -q HEAD': '', 'git branch -r --contains': '  origin/main' }, 'clean'],
+    ['detached head already on origin', { 'git symbolic-ref --short -q HEAD': '', 'git branch -r --contains': '  origin/main' }, 'hold'],
     ['detached head on origin but dirty', { 'git symbolic-ref --short -q HEAD': '', 'git branch -r --contains': '  origin/main', 'git status --porcelain': ' M a' }, 'hold'],
-    ['fetch fails', { 'git fetch': { code: 1 } }, 'hold'],
+    ['origin unavailable', { 'git ls-remote': { code: 1 } }, 'hold'],
     ['gh unavailable', { 'gh pr list': { code: 1 } }, 'hold'],
-    ['dirty on main', { 'git symbolic-ref --short -q HEAD': 'main', 'git status --porcelain': '?? x' }, 'hold'],
-    ['clean on main', { 'git symbolic-ref --short -q HEAD': 'main', 'git rev-list --count origin/main..HEAD': '0' }, 'clean'],
+    ['dirty on main', { 'git symbolic-ref --short -q HEAD': 'main', 'git status --porcelain': '?? x' }, 'hold', 'main'],
+    ['clean on main', { 'git symbolic-ref --short -q HEAD': 'main', [AHEAD]: '0' }, 'clean', 'main'],
+    ['open PR from main', { 'git symbolic-ref --short -q HEAD': 'main', [AHEAD]: '0', 'gh pr list': '[{"state":"OPEN","number":1}]' }, 'hold', 'main'],
   ];
-  for (const [name, over, want] of cases) {
+  for (const [name, over, want, branch = 'work'] of cases) {
     const s = scripted({ ...REPO, ...over });
-    assert.equal((await checkLanded(wsRow(), { landDeps: s.landDeps })).outcome, want, name);
+    assert.equal((await checkLanded(wsRow({ branch }), { landDeps: s.landDeps })).outcome, want, name);
   }
   assert.equal((await checkLanded(row(P, { path: null }), { landDeps: scripted(REPO).landDeps })).outcome, 'hold');
   assert.equal((await checkLanded(row(P, { path: '/x' }), { landDeps: { ...scripted(REPO).landDeps, exists: () => false } })).outcome, 'hold');
@@ -258,16 +845,16 @@ test('a cloud session whose GitHub task is already archived (the app answers 409
   fs.rmSync(home, { recursive: true, force: true });
 });
 
-test('landed check: a work organization or work user repository is fetched and listed as the work account, a personal one is not, and a failed fetch is never landed', async () => {
+test('landed check: origin and PR queries use the repository account, and an unreachable origin holds the session', async () => {
   assert.deepEqual(['https://github.com/gim-home/CIT.git', 'https://arimendelow_microsoft@github.com/arimendelow_microsoft/desk.git', 'https://github.com/teams-microsoft/x', 'git@github.com:shared-internal-tools/y.git', 'https://github.com/ourostack/shepherd.git', 'git@github.com:arimendelow/desk.git', ''].map(accountFor), ['work', 'work', 'work', 'work', 'personal', 'personal', 'personal']);
   const accounts = [];
   const s = scripted({ ...REPO, 'git remote get-url origin': 'https://github.com/gim-home/CIT.git' });
   const as = (tool) => async (cwd, args, account) => { accounts.push(`${tool} ${args[0]} ${account}`); return s.landDeps[tool](cwd, args); };
   const found = await checkLanded(wsRow(), { landDeps: { ...s.landDeps, git: as('git'), gh: as('gh') } });
   assert.equal(found.account, 'work');
-  assert.ok(accounts.some((a) => a === 'git fetch work') && accounts.some((a) => a === 'gh pr work'), accounts.join(', '));
+  assert.ok(accounts.some((a) => a === 'git ls-remote work') && accounts.some((a) => a === 'gh pr work'), accounts.join(', '));
   assert.ok(!accounts.some((a) => a.endsWith('personal')));
-  const failed = scripted({ ...REPO, 'git fetch': { code: 1 }, 'git remote get-url origin': 'https://github.com/gim-home/CIT.git' });
+  const failed = scripted({ ...REPO, 'git ls-remote': { code: 1 } });
   assert.equal((await checkLanded(wsRow(), { landDeps: failed.landDeps })).outcome, 'hold');
 });
 
@@ -345,35 +932,29 @@ test('handed-off predecessor carrying an ongoing automation is held even after s
 });
 
 test('explicit automation supersession bound to (predecessor, successor, why) plans cleanly, archives on apply, consumes state, and notes active child automations', async (t) => {
-  const home = tmp('retire-auto-sup-');
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  handedOff(home);
-  const app = fakeApp();
-  const d = testDeps(home, { app });
-
-  const recorded = supersedeAutomation(d, { predecessor: P, successor: S, why: 'moved hourly schedule to successor' });
+  const { d, db, app, add } = inventory(t);
+  add(S, null, `Succeeds: ${P}`);
+  add(CHILD, P);
+  db.prepare("UPDATE sessions SET title='Scheduled lane' WHERE id=?").run(CHILD);
+  db.prepare("INSERT INTO session_automations (id, session_id) VALUES ('parent', ?), ('child', ?)").run(P, CHILD);
+  d.send = async (id, text) => { app.sent.push({ id, text }); return { ok: true }; };
+  const recorded = await supersedeCurrentAutomation(d, { predecessor: P, successor: S, why: 'moved hourly schedule to successor' });
   assert.deepEqual(recorded, { predecessor: P, successor: S, why: 'moved hourly schedule to successor', at: new Date(NOW).toISOString() });
-  assert.deepEqual(readAutomationSupersessions(d), { [P]: recorded });
+  const before = readAutomationSupersessions(d);
   assert.equal(fs.existsSync(retireSupersessionsFile(d)), true);
 
-  const listed = [
-    row(P, { name: 'Automated parent', ...quiet, automation: true }),
-    row(S, { ...working, name: 'New owner' }),
-    row(CHILD, { ...quiet, name: 'Scheduled lane', coordinatingCreatorSessionId: P, automation: true }),
-  ];
-
   // Plan shows the supersession rationale and leaves state untouched.
-  const planned = await retireSessions(listed, d, { apply: false });
+  const { retire: planned } = await watchRetire(d, { retire: true, apply: false });
   assert.deepEqual(planned.map((e) => [e.what, e.id, e.reason, e.done]), [['archive', P, 'handed-off', false]]);
   assert.match(planned[0].why, /automation superseded \(moved hourly schedule to successor\)/);
   assert.doesNotMatch(planned[0].why, /its automation was removed with it/);
   assert.deepEqual(app.archived, []);
-  assert.deepEqual(readAutomationSupersessions(d), { [P]: recorded }, 'plan never consumes supersession');
+  assert.deepEqual(readAutomationSupersessions(d), before, 'plan never consumes supersession');
 
   // Apply archives the predecessor, consumes the supersession, logs why, and notes the child's active automation.
-  const applied = await retireSessions(listed, d, { apply: true });
+  const { retire: applied } = await watchRetire(d, { retire: true, apply: true });
   assert.deepEqual(applied.map((e) => [e.what, e.id, e.reason, e.done]), [['archive', P, 'handed-off', true]]);
-  assert.deepEqual(app.archived, ['w-aaaa']);
+  assert.deepEqual(app.archived, ['workspace']);
   assert.deepEqual(readAutomationSupersessions(d), {}, 'supersession consumed on successful archive');
   const log = fs.readFileSync(path.join(d.state, 'retire-log.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
   assert.match(log[0].note, /automation superseded \(moved hourly schedule to successor\)/);

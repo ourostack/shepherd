@@ -165,8 +165,8 @@ export function stateDir(home?: string): string;
 export function historyFile(copilotHome: string, id: string): string;
 export function snapshot(deps: Deps, now?: number, skip?: string[]): Promise<Snapshot[]>;
 
-/** beforeSend runs synchronously once the socket opens; false closes without writing. */
-export function exchange(copilotHome: string, messages: object[], opts?: { done?: (j: any, got: any[]) => boolean; keep?: (j: any) => boolean; waitMs?: number; beforeSend?: () => boolean }): Promise<any[]>;
+/** beforeSend runs once the socket opens; false or a timeout closes without writing. */
+export function exchange(copilotHome: string, messages: object[], opts?: { done?: (j: any, got: any[]) => boolean; keep?: (j: any) => boolean; waitMs?: number; beforeSend?: () => boolean | Promise<boolean> }): Promise<any[]>;
 export function appReady(deps: Deps): Promise<boolean>;
 export function sendTo(deps: Deps, id: string, prompt: string, waitMs?: number, delivery?: 'immediate' | 'enqueue'): Promise<{ ok: boolean; reply: string; error: string | null; held?: boolean }>;
 /** Once the app confirms, compresses the session's history (unless compress is false); compressed is null otherwise. */
@@ -309,6 +309,7 @@ export interface AutomationSupersession {
   successor: string;
   why: string;
   at?: string;
+  timerFingerprint?: string;
 }
 
 /** One decision of the retire duties or the size watch. done is false in a plan. */
@@ -316,7 +317,7 @@ export interface RetireAction {
   what: 'archive' | 'hold' | 'flag' | 'ask' | 'soft-ask' | 'handoff' | 'owner';
   id: string;
   name?: string;
-  reason?: 'handed-off' | 'finished' | 'oversize-handoff' | 'drain-target' | 'unlanded' | 'automation' | 'stopped' | 'successor-stopped';
+  reason?: 'handed-off' | 'finished' | 'oversize-handoff' | 'drain-target' | 'unlanded' | 'automation' | 'stopped' | 'successor-stopped' | 'unverified';
   done: boolean;
   why: string;
   to?: string[];
@@ -338,10 +339,11 @@ export function rowsWithArchivedMeta(deps: Deps, now?: number): Promise<{ live: 
 export function lookupSessionIds(deps: Deps, value: string, opts?: { prefixMin?: number; exactOnly?: boolean }): Promise<Array<{ sessionId: string; projectSessionId: string | null; aliasId?: string | null; name: string | null; archived: boolean; matchedBy: 'project-session' | 'alias' | 'session'; exact: boolean }>>;
 export function retireSupersessionsFile(deps: Pick<Deps, 'state'>): string;
 export function readAutomationSupersessions(deps: Pick<Deps, 'state'>): Record<string, AutomationSupersession>;
+/** State-only compatibility record. It cannot authorize an archive; confirm the current timer with `shepherd retire supersede`. */
 export function supersedeAutomation(deps: Pick<Deps, 'state'> & Partial<Pick<Deps, 'now'>>, opts: { predecessor: string; successor: string; why: string }): AutomationSupersession & { at: string };
 export function clearAutomationSupersession(deps: Pick<Deps, 'state'>, predecessor: string): { predecessor: string; cleared: boolean };
 export function retireDeps(opts?: { copilotHome?: string; base?: Deps }): Deps & { tell(text: string): Promise<{ ok: boolean; error: string | null }> };
-/** Hand-off and orphan retirement over the sidebar's sessions. apply false decides and changes nothing. */
+/** Caller-supplied superseded pairs are for read-only previews. Automated sessions require a timer-bound confirmation and watchRetire to archive. */
 export function retireSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean; superseded?: AutomationSupersession[] | Record<string, AutomationSupersession> | null }): Promise<RetireAction[]>;
 /** One pass of the size watch and, with retire, hand-off and orphan retirement. apply false is a plan. */
 export function watchRetire(deps: Deps, opts?: { apply?: boolean; retire?: boolean; autoHandoff?: boolean }): Promise<RetireResult>;

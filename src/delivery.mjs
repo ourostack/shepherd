@@ -50,7 +50,7 @@ export async function checkDelivery(d, id, ref) {
 
 // Ask on one connection. Only each request's own answer counts; an absent
 // queue is different from a queue the app explicitly reported empty.
-async function snapshot(d, id, waitMs, checkRuntime = false) {
+export async function sessionActivity(d, id, waitMs, checkRuntime = false) {
   const requests = ['get_session_queue'];
   if (checkRuntime) requests.push('probe_session_liveness');
   const frames = requests.map((type) => ({ type, session_id: id, request_id: randomUUID() }));
@@ -71,7 +71,7 @@ async function snapshot(d, id, waitMs, checkRuntime = false) {
   const items = queue?.type === 'session_queue'
     && Array.isArray(queue.data?.items) && queue.data.items.every((item) => typeof item?.kind === 'string') ? queue.data.items : undefined;
   const idle = live?.type === 'session_liveness_result' && live.status === 'responsive' && live.is_running === false;
-  return { items, idle };
+  return { items, idle, live };
 }
 
 // A completed async tool call can leave a shell running after the last
@@ -117,7 +117,7 @@ export function checkpoint(d, id) {
 export async function canSendNow(d, row, remaining, size) {
   if (row.remote || row.awaiting || remaining <= 1) return false;
   if (!recentFacts(d.historyPath(row.id), row.id, size)?.turnEnded) return false;
-  const { idle, items } = await snapshot(d, row.id, Math.min(PROBE_MS, Math.floor(remaining / 2)), true);
+  const { idle, items } = await sessionActivity(d, row.id, Math.min(PROBE_MS, Math.floor(remaining / 2)), true);
   return idle && items?.length === 0;
 }
 
@@ -180,7 +180,7 @@ function historyMatches(d, check) {
 
 export async function observeDelivery(d, check, remaining = PROBE_MS) {
   const { activity, hits, ambiguous } = historyMatches(d, check);
-  const { items } = !hits && remaining > 0 ? await snapshot(d, check.session_id, Math.min(PROBE_MS, remaining)) : {};
+  const { items } = !hits && remaining > 0 ? await sessionActivity(d, check.session_id, Math.min(PROBE_MS, remaining)) : {};
   const matches = items?.map((item) => item.kind === 'message' ? match(check, item, item.text ?? item.display_text) : 'different');
   const queued = matches?.flatMap((found, index) => found === 'matched' ? [index] : []);
   const checked = { checked_at: new Date(d.now()).toISOString(), history_activity: activity ?? 'unknown' };

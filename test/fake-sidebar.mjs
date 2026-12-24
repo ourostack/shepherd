@@ -48,8 +48,13 @@ export function writeHistory(home, id, events, now = NOW) {
 // A session's history the way the app writes one: start-up events, then its first message (when given), then its turn.
 export function sessionHistory(home, id, first, { turned = false, at = NOW - 3600_000 } = {}) {
   const events = [{ type: 'session.start', data: { sessionId: id }, at }];
-  if (first !== null) events.push({ type: 'user.message', data: { content: first }, at: at + 1000 });
-  if (turned) events.push({ type: 'assistant.message', data: { content: 'On it.' }, at: at + 2000 }, { type: 'assistant.turn_end', data: {}, at: at + 3000 });
+  const interactionId = `turn-${id}`;
+  if (first !== null) events.push({ type: 'user.message', data: { interactionId, content: first }, at: at + 1000 });
+  if (turned) events.push(
+    { type: 'assistant.turn_start', data: { interactionId }, at: at + 1500 },
+    { type: 'assistant.message', data: { interactionId, content: 'On it.' }, at: at + 2000 },
+    { type: 'assistant.turn_end', data: { interactionId }, at: at + 3000 },
+  );
   return writeHistory(home, id, events, at);
 }
 
