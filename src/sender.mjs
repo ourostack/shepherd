@@ -16,7 +16,7 @@ const valid = (sender) => typeof sender?.session_id === 'string' && ID.test(send
   && typeof sender.name === 'string' && sender.name.trim() && typeof sender.machine === 'string' && HOST.test(sender.machine);
 
 export function agentLabel(sender) {
-  const reply = 'Answer here, in this session; do not message another session with the answer.';
+  const reply = 'Answer here, in this session: that is where the sender reads it. If your answer gives another session something to do, tell that session too.';
   if (!sender) return `[From an unknown agent (no unique calling session found), not the owner. ${reply}]`;
   const name = JSON.stringify(sender.name.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\[\]<>`]/gu, ' '));
   const origin = sender.unverified ? 'Forwarded, unverified' : 'From';
