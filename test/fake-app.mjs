@@ -32,7 +32,7 @@ function* frames(buf) {
 // writes the session's history (a user message, then a new turn 30 ms later), except for ids in drop, which never take a turn.
 // reply(request, say) may return frames, use say(frame) to reply later on the same connection, or return null for the defaults.
 // push(frame) sends a frame to every connected client, as the app announces a question or plan.
-export async function startFakeApp(home, { token = 'tok', refuse = [], silent = [], turns = false, drop = [], reply = null } = {}) {
+export async function startFakeApp(home, { token = 'tok', refuse = [], silent = [], turns = false, drop = [], reply = null, ignoreClose = false, ignoreUpgrade = false } = {}) {
   fs.mkdirSync(path.join(home, 'run'), { recursive: true });
   const received = [];
   const server = http.createServer();
@@ -44,12 +44,14 @@ export async function startFakeApp(home, { token = 'tok', refuse = [], silent = 
     open.add(socket);
     connections += 1;
     socket.on('close', () => open.delete(socket));
+    socket.on('end', () => socket.destroy());
     socket.on('error', () => {});
+    if (ignoreUpgrade) return;
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${key}\r\n\r\n`);
     socket.write(frame(JSON.stringify({ type: 'server_hello' })));
     const say = (o) => socket.write(frame(JSON.stringify(o)));
     socket.on('data', (buf) => {
-      if ((buf[0] & 15) === 8) { socket.destroy(); return; }
+      if ((buf[0] & 15) === 8) { if (!ignoreClose) socket.destroy(); return; }
       for (const text of frames(buf)) {
         const m = JSON.parse(text);
         received.push(m);
@@ -71,7 +73,7 @@ export async function startFakeApp(home, { token = 'tok', refuse = [], silent = 
   fs.writeFileSync(path.join(home, 'run', 'ws.port'), String(server.address().port));
   fs.writeFileSync(path.join(home, 'run', 'ws.token'), token);
   const push = (o) => { for (const s of open) s.write(frame(JSON.stringify(o))); };
-  return { received, push, get connections() { return connections; }, close: () => new Promise((r) => { for (const s of open) s.destroy(); server.close(r); }) };
+  return { received, push, get connections() { return connections; }, get active() { return open.size; }, close: () => new Promise((r) => { for (const s of open) s.destroy(); server.close(r); }) };
 }
 
 function takeTurn(home, id, prompt, turnFollows) {

@@ -16,7 +16,7 @@ import { cliShim } from '../src/install.mjs';
 import { agentLabel } from '../src/sender.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { CHAT_SESSION, WORKSPACE_SESSION, copilotReplies } from './fake-copilot.mjs';
-import { writeHistory } from './fake-sidebar.mjs';
+import { sparseHistory, writeHistory } from './fake-sidebar.mjs';
 
 const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'shepherd.mjs');
 const IDLE = 'a3000000-0000-4000-8000-000000000003';
@@ -32,10 +32,10 @@ const lane = (id, sessionId, over = {}) => ({
 
 // The CLI as a child process (async, so the in-process app can answer it), with HOME in the test's folder for its state.
 const ACTIONS = ['send', 'create', 'answer', 'plan', 'archive', 'automation', 'run-workflow'];
-function cli(args, { home, stdin = null, why = true, env = {}, started }) {
+function cli(args, { home, stdin = null, why = true, env = {}, started, timeout }) {
   const argv = why && ACTIONS.includes(args[0]) ? [...args, '--why', 'a test asked for it'] : args;
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [bin, ...argv], { env: { ...process.env, HOME: home, ...env } });
+    const child = spawn(process.execPath, [bin, ...argv], { env: { ...process.env, HOME: home, ...env }, timeout });
     started?.(child);
     let stdout = '', stderr = '';
     child.stdout.on('data', (c) => { stdout += c; });
@@ -46,13 +46,13 @@ function cli(args, { home, stdin = null, why = true, env = {}, started }) {
 }
 
 // An app with a sidebar of four sessions and their histories, a project, and a question and a plan the tracker heard.
-async function withApp(fn, { refuse = [], reply = null } = {}) {
+async function withApp(fn, { refuse = [], reply = null, ignoreClose = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-agent-cli-'));
   const home = path.join(root, 'home');
   const appHome = path.join(root, 'app');
   const workspaces = [lane('w-idle', IDLE, { coordinatingCreatorSessionId: WORKING }), lane('w-work', WORKING, { session: { sessionId: WORKING, isRunning: true, updatedAt: new Date(at(1000)).toISOString(), executionLocation: 'local' } }), lane('w-wait', WAITING), lane('w-plan', PLANNING)];
   const base = copilotReplies({ workspaces, projects: [{ id: 'proj-1', name: 'Shepherd' }], refuse });
-  const app = await startFakeApp(appHome, { reply: (m) => reply?.(m, appHome) ?? base(m) });
+  const app = await startFakeApp(appHome, { reply: (m) => reply?.(m, appHome) ?? base(m), ignoreClose });
   writeHistory(appHome, IDLE, [{ type: 'user.message', data: { content: 'Carry on.' }, at: at(120_000) }, { type: 'assistant.message', data: { content: 'Done.' }, at: at(110_000) }, { type: 'assistant.turn_end', data: {}, at: at(100_000) }]);
   writeHistory(appHome, WORKING, [{ type: 'user.message', data: { content: 'Work.' }, at: at(30_000) }, { type: 'assistant.turn_start', data: {}, at: at(20_000) }]);
   writeHistory(appHome, WAITING, [{ type: 'assistant.message', data: { toolRequests: [{ name: 'ask_user' }] }, at: at(80_000) }, { type: 'tool.execution_start', data: { toolCallId: 'c1', toolName: 'ask_user' }, at: at(70_000) }]);
@@ -855,6 +855,44 @@ test('shepherd messages <id> --json returns the last messages, oldest first', as
     assert.deepEqual(r.messages.map((m) => [m.role, m.text]), [['assistant', 'Done.']]);
     assert.equal(r.coverage, 'local');
   });
+});
+
+test('messages prints local history and exits within five seconds when the app ignores both listing and close', async () => {
+  await withApp(async ({ appHome, home, app }) => {
+    const replies = Array.from({ length: 180 }, (_, i) => `${i}: ${'x'.repeat(2048)}`);
+    const tail = replies.map((content) => JSON.stringify({ type: 'assistant.message', data: { content } })).join('\n');
+    sparseHistory(appHome, IDLE, 96 * 1024 * 1024, `\n${tail}\n`);
+    const read = await cli(['messages', IDLE, '--count', '180', '--json', '--copilot-home', appHome], { home, timeout: 5000 });
+    assert.equal(read.signal, null, 'the CLI was still running at the deadline');
+    assert.equal(read.status, 0, read.stderr);
+    const r = json(read);
+    assert.equal(r.session_id, IDLE);
+    assert.equal(r.unlisted, true);
+    assert.match(r.note, /session list.*unavailable/i);
+    assert.match(r.note, /check.*successor/i);
+    for (const key of ['state', 'name', 'last_activity', 'is_running', 'followed_from']) assert.ok(!(key in r), key);
+    assert.equal(r.source, 'local_event_log');
+    assert.equal(r.requestedCount, 180);
+    assert.deepEqual(r.messages.map((m) => m.text), replies);
+    assert.equal(r.beginningReached, false);
+    assert.deepEqual(app.received.map((m) => m.type), ['list_workspaces', 'list_general_chat_sessions']);
+  }, { reply: () => [], ignoreClose: true });
+});
+
+test('messages warns about unchecked successors in text, without substituting history for a receipt', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const args = ['messages', IDLE, '--copilot-home', appHome];
+    const read = await cli([...args, '--count', '1'], { home });
+    assert.equal(read.status, 0, read.stderr);
+    assert.match(read.stdout, /session list.*unavailable.*check.*successor/i);
+    assert.match(read.stdout, /assistant: Done\./);
+    assert.doesNotMatch(read.stdout, /Carry on/);
+    for (const flag of ['--request-id', '--sent']) {
+      const check = await cli([...args, flag, 'unknown', '--json'], { home });
+      assert.equal(check.status, 1);
+      assert.equal(json(check).messages, undefined);
+    }
+  }, { reply: () => [{ type: 'socket_error' }] });
 });
 
 test('shepherd send <id> --message --json delivers, and a refused send exits 1 with ok false', async () => {
