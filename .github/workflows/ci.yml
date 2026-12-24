@@ -11,7 +11,65 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
     steps:
+      # A failed prerequisite can skip a required check. Fail the required test job itself.
+      - name: Check the release version
+        id: release
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted)
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { data } = await github.rest.repos.getContent({ ...context.repo, path: 'package.json', ref: context.sha });
+            const { version } = JSON.parse(Buffer.from(data.content, 'base64'));
+            if (typeof version !== 'string' || !/^(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}$/.test(version) ||
+                !version.split('.').every(n => Number.isSafeInteger(Number(n)))) {
+              throw new Error('Set package.json version to three numbers, for example 1.2.3.');
+            }
+            const tag = `v${version}`;
+            let existing;
+            try {
+              existing = (await github.rest.git.getRef({ ...context.repo, ref: `tags/${tag}` })).data;
+            } catch (error) {
+              if (error.status !== 404) throw error;
+              if (context.eventName === 'push') core.setOutput('tag', tag);
+              else core.info(`${tag} is available.`);
+              return;
+            }
+            const validSha = sha => typeof sha === 'string' && /^(?!0{40}$)[0-9a-f]{40}$/.test(sha);
+            let target = existing.object;
+            if (target.type === 'tag') {
+              const { data } = await github.rest.git.getTag({ ...context.repo, tag_sha: target.sha });
+              target = data.object;
+            }
+            if (existing.ref !== `refs/tags/${tag}` || target.type !== 'commit' || !validSha(target.sha)) {
+              throw new Error(`Could not verify the commit tagged ${tag}.`);
+            }
+            if (context.eventName === 'push' && target.sha === context.sha) {
+              core.info(`${tag} already points to this commit.`);
+              return;
+            }
+
+            // Compare the tested merge to its PR base, or the whole push to the previous main tip.
+            // Root tree entries cover every nested change without a checkout or a capped file list.
+            const base = context.eventName === 'pull_request' ? context.payload.pull_request?.base?.sha : context.payload.before;
+            if (!validSha(base)) throw new Error('Cannot check shipped code without the base commit.');
+            async function root(commit_sha) {
+              const { data: commit } = await github.rest.git.getCommit({ ...context.repo, commit_sha });
+              const { data } = await github.rest.git.getTree({ ...context.repo, tree_sha: commit.tree.sha });
+              if (commit.sha !== commit_sha || !validSha(commit.tree.sha) || data.sha !== commit.tree.sha ||
+                  data.truncated !== false || !Array.isArray(data.tree) || !data.tree.every(entry => entry.path && validSha(entry.sha))) {
+                throw new Error(`Could not verify the complete tree for ${commit_sha}.`);
+              }
+              return new Map(data.tree.map(entry => [entry.path, entry.sha]));
+            }
+            const [before, after] = await Promise.all([root(base), root(context.sha)]);
+            const changed = ['bin', 'src', 'lib'].find(path => before.get(path) !== after.get(path));
+            if (changed) {
+              throw new Error(`${changed}/ changed, but ${tag} is already tagged. Bump the version in package.json to release this change.`);
+            }
+            core.info(`Keeping ${tag} at ${target.sha}. No shipped code changed.`);
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -26,36 +84,9 @@ jobs:
       - name: Syntax check every module
         run: git ls-files -z '*.mjs' | xargs -0 -n1 node --check
 
-  version:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    outputs:
-      tag: ${{ steps.release.outputs.tag }}
-    steps:
-      - name: Check whether this version needs a tag
-        id: release
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        with:
-          script: |
-            const { data } = await github.rest.repos.getContent({ ...context.repo, path: 'package.json', ref: context.sha });
-            const { version } = JSON.parse(Buffer.from(data.content, 'base64'));
-            if (typeof version !== 'string' || !/^(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}$/.test(version) ||
-                !version.split('.').every(n => Number.isSafeInteger(Number(n)))) {
-              throw new Error('Set package.json version to three numbers, for example 1.2.3.');
-            }
-            const tag = `v${version}`;
-            try {
-              const { data } = await github.rest.git.getRef({ ...context.repo, ref: `tags/${tag}` });
-              core.info(`Keeping ${tag} at ${data.object.sha}.`);
-            } catch (error) {
-              if (error.status !== 404) throw error;
-              core.setOutput('tag', tag);
-            }
-
   tag:
-    needs: [test, version]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted && needs.test.result == 'success' && needs.version.outputs.tag
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted && needs.test.result == 'success' && needs.test.outputs.tag
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -64,7 +95,7 @@ jobs:
       - name: Tag the tested commit and verify the remote ref
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          TAG: ${{ needs.version.outputs.tag }}
+          TAG: ${{ needs.test.outputs.tag }}
         with:
           script: |
             const ref = `tags/${process.env.TAG}`;
@@ -78,7 +109,15 @@ jobs:
             const { data } = await github.rest.git.getRef({ ...context.repo, ref }).catch(error => {
               throw new Error(`${conflict}Could not verify ${ref} at ${context.sha}: ${error.message}`, { cause: error });
             });
-            if (data.ref !== `refs/${ref}` || data.object.sha !== context.sha) {
-              throw new Error(`${conflict}${ref} points to ${data.object.sha}, not the tested commit ${context.sha}. Left it unchanged.`);
+            let target = data.object;
+            if (target.type === 'tag') {
+              const { data } = await github.rest.git.getTag({ ...context.repo, tag_sha: target.sha });
+              target = data.object;
+            }
+            if (data.ref !== `refs/${ref}` || target.type !== 'commit' || !target.sha) {
+              throw new Error(`${conflict}Could not verify the commit tagged ${ref}.`);
+            }
+            if (target.sha !== context.sha) {
+              throw new Error(`${conflict}${ref} points to ${target.sha}, not the tested commit ${context.sha}. Left it unchanged. Bump the version in package.json to release this change.`);
             }
             core.info(`${conflict}Verified ${ref} at ${context.sha}.`);
