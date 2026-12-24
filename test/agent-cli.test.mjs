@@ -318,6 +318,10 @@ test('send --via prefers Shepherd on the SSH PATH, and its enqueue receipt comma
     const onPath = h.install(path.join(h.far, 'bin', 'shepherd'));
     h.install(path.join(h.far, '.local', 'bin', 'shepherd'));
     h.answer({ ok: true, status: 'queued', delivery_state: 'accepted', session_id: IDLE, request_id: 'request', receipt_state: 'queued', next: 'read it later' });
+    const plan = await cli([...viaSend(appHome, ['--delivery', 'enqueue']), '--dry-run'], { home, env: h.env });
+    assert.equal(plan.status, 0, plan.stderr);
+    assert.match(plan.stdout, /far\.invalid/, 'a dry run names the host');
+    assert.deepEqual([h.ssh(), h.runs()], [[], []], 'a dry run never runs ssh or the far Shepherd');
     const sent = await cli(viaSend(appHome, ['--delivery', 'enqueue']), { home, env: h.env });
     assert.equal(sent.status, 0, sent.stdout + sent.stderr);
     assert.deepEqual(h.runs().map((r) => [r.stub, r.args]), [[onPath, FORWARD]]);
@@ -524,12 +528,29 @@ test('a --wait answer counts only with a whole reply, and a reply where none bel
       [['--wait'], { ok: true, ...ack, reply_state: 'replied', reply: { ...reply, text: '' } }, 0, 'unknown'],
       [['--wait'], { ok: true, ...ack, reply_state: 'replied', reply: { ...reply, at: 'soon' } }, 0, 'unknown'],
       [['--wait'], { ok: true, ...ack, reply_state: 'replied', reply: { ...reply, at: '' } }, 0, 'unknown'],
+      // Kept: an enqueue whose deadline passed before dispatch (mode and time noted, nothing sent), and an accepted enqueue
+      // with its receipt fields and a separate receipt_error.
+      [['--wait', '--delivery', 'enqueue'], { ok: false, status: 'failed', session_id: IDLE, name: 'Lane', delivery_state: 'not_sent', effective_delivery_mode: 'enqueue', sent_at: reply.at, busy_at_send: false, reply_state: 'timed_out', error: 'reply-timeout; no automatic resend was made' }, 1, 'not_sent'],
+      [['--delivery', 'enqueue'], { ok: true, ...ack, status: 'queued', effective_delivery_mode: 'enqueue', receipt_state: 'queued', ahead: 0, checked_at: reply.at, history_activity: 'work_in_progress', receipt_error: 'Could not save the delivery check. Do not resend.' }, 0, 'accepted'],
+      // Unknown: a not_sent with any sign the message went out, and a success that carries an error.
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', receipt_state: 'received', checked_at: reply.at, error: 'not sent' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', receipt_state: 'queued', ahead: 0, error: 'not sent' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', awaiting_permission: true, error: 'not sent' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', receipt_note: 'Do not resend.', error: 'not sent' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', reused: true, error: 'not sent' }, 1, 'unknown'],
+      [[], { ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', message_id: 'm1', error: 'not sent' }, 1, 'unknown'],
+      [[], { ok: true, ...ack, error: 'something went wrong' }, 0, 'unknown'],
+      [['--wait'], { ok: true, ...ack, reply_state: 'replied', reply, error: 'something went wrong' }, 0, 'unknown'],
+      [[], { ok: true, ...ack, error: '' }, 0, 'unknown'],
     ];
     for (const [n, [flags, stdout, exit, state]] of cases.entries()) {
       h.answer(stdout, exit);
       const r = json(await cli(viaSend(appHome, flags), { home, env: h.env }));
       assert.equal(r.delivery_state, state, `${flags} ${JSON.stringify(stdout)}`);
-      if (state === 'unknown') assert.match(r.error, /^Shepherd on far\.invalid answered in a shape send does not give .*Do not resend.*Nothing was resent$/);
+      if (state === 'unknown') {
+        assert.match(r.error, /^Shepherd on far\.invalid answered in a shape send does not give .*Do not resend.*Nothing was resent$/);
+        assert.doesNotMatch(r.error, /send again|update Shepherd/, 'no advice to send again');
+      }
       if (stdout.reply && state === 'accepted') assert.deepEqual(r.reply, stdout.reply, 'the reply is passed on as it came');
       assert.equal(h.ssh().length, n + 1, 'one ssh call per send, never repeated');
       assert.equal(h.runs().length, n + 1);
@@ -556,6 +577,11 @@ test('only an older Shepherd\'s standalone handoff refusal is not sent; the same
       [{ error: old }, 1, 'unknown'],
       [{ error: { ...old, exit: 1 } }, 2, 'unknown'],
       [{ error: { ...old, thing: 'messages' } }, 2, 'unknown'],
+      [{ error: { ...old, problem: 'unknown input key "handoff" for sender; it takes session_id' } }, 2, 'unknown'],
+      [{ error: { ...old, problem: 'unknown input key "handoff" for send-wake' } }, 2, 'unknown'],
+      [{ error: { ...old, problem: 'unknown input key "handoff" for send; it takes ' } }, 2, 'unknown'],
+      [{ error: { ...old, problem: 'unknown input key "handoff" for send; it takes session_id. Sent anyway' } }, 2, 'unknown'],
+      [{ error: { ...old, problem: 'unknown input key "handoff" for send (and request abc)' } }, 2, 'unknown'],
       [{ ok: false, status: 'failed', delivery_state: 'not_sent', session_id: IDLE, error: 'not sent' }, 2, 'unknown'],
       [{ ok: false, status: 'failed', delivery_state: 'not_sent', session_id: IDLE, error: { code: 'x' } }, 1, 'unknown'],
     ];

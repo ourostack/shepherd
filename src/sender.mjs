@@ -98,6 +98,9 @@ export function forwardedSession(claim) {
   return { session_id: claim.session_id, name: claim.name, machine: claim.machine, send_id: claim.send_id, unverified: true };
 }
 
+// Fields send gives only once the message went to the app (operate.mjs send and finish, delivery.mjs observeDelivery).
+const DISPATCHED = ['request_id', 'message_id', 'reply', 'receipt_state', 'receipt_note', 'receipt_error', 'checked_at', 'ahead', 'history_activity', 'awaiting_permission', 'reused'];
+
 const FORWARD = 'send --json --input - --why "Forward a Shepherd send from the calling session"';
 
 // SSH runs only a fixed command. Message text and keys never enter a shell or
@@ -177,7 +180,7 @@ export async function sendVia(d, args, timeoutMs) {
     if (exit === 2 && isRecord(result) && Object.keys(result).length === 1 && isRecord(refusal)
       && Object.keys(refusal).every((k) => ['code', 'exit', 'thing', 'problem', 'fix', 'message'].includes(k))
       && refusal.exit === 2 && refusal.code === 'bad-input' && refusal.thing === 'send'
-      && typeof refusal.problem === 'string' && refusal.problem.startsWith('unknown input key "handoff" for send')
+      && typeof refusal.problem === 'string' && /^unknown input key "handoff" for send(?:; it takes [a-z_]+(?:, [a-z_]+)*)?$/.test(refusal.problem)
       && ['fix', 'message'].every((k) => refusal[k] === undefined || typeof refusal[k] === 'string')) {
       return { ok: false, status: 'failed', via, session_id: args.session_id, delivery_state: 'not_sent', error: `Not sent: update Shepherd on ${via} to a version with send --via` };
     }
@@ -201,13 +204,15 @@ export async function sendVia(d, args, timeoutMs) {
     // As send builds one: the assistant's nonblank text and a time that parses. The text is passed on as it came.
     const whole = isRecord(reply) && reply.role === 'assistant' && typeof reply.text === 'string' && reply.text.trim() !== ''
       && typeof reply.at === 'string' && Number.isFinite(Date.parse(reply.at));
-    // send's own results exit 0 or 1 with a string error; exit 2 and an error object are the CLI's usage refusal.
+    // send's own results exit 0 or 1 with a string error; exit 2 and an error object are the CLI's usage refusal. A success
+    // has no error. A not_sent comes before dispatch, so it has none of the fields only a dispatched message gets.
     if (typeof result.ok !== 'boolean' || result.ok !== (exit === 0) || exit === 2 || (result.error !== undefined && typeof result.error !== 'string') || (result.ok && !accepted)
       || (accepted && (!['accepted', 'queued'].includes(result.status) || typeof result.request_id !== 'string' || !ID.test(result.request_id) || !result.session_id))
       || (reply !== undefined && !(replied && whole)) || (replied && !(result.ok && wait && whole))
       || (result.reply_state !== undefined && !(wait && ['replied', 'timed_out', 'unavailable'].includes(result.reply_state)))
       || (wait && result.ok && !replied)
-      || (result.delivery_state === 'not_sent' && (result.status !== 'failed' || result.request_id !== undefined || result.message_id !== undefined))
+      || (result.ok && result.error !== undefined)
+      || (result.delivery_state === 'not_sent' && (result.status !== 'failed' || DISPATCHED.some((k) => result[k] !== undefined)))
       || (result.session_id !== undefined && (typeof result.session_id !== 'string' || !ID.test(result.session_id)))) {
       return lost(`Shepherd on ${via} answered in a shape send does not give (ok ${typeof result.ok === 'boolean' ? result.ok : 'missing'}, status ${/^[a-z_]{1,20}$/.test(result.status ?? '') ? result.status : 'missing'}, delivery_state ${result.delivery_state}, exit ${exit})`);
     }
