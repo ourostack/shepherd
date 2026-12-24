@@ -10,7 +10,7 @@ import { rowIds, rows } from './rows.mjs';
 import { MAX_HISTORY_BYTES } from './sessions.mjs';
 import { ALREADY_ARCHIVED, archive, deleteWorkspace } from './socket.mjs';
 
-export const FILES = { successions: 'successions.json', oversize: 'oversize.json', retireLog: 'retire-log.jsonl', retireSupersessions: 'retire-supersessions.json', probes: 'probes.json', pending: 'pending.json', lineage: 'lineage.json', abruptRecovery: 'abrupt-recovery.json' };
+export const FILES = { successions: 'successions.json', oversize: 'oversize.json', retireLog: 'retire-log.jsonl', retireSupersessions: 'retire-supersessions.json', probes: 'probes.json', pending: 'pending.json', lineage: 'lineage.json', abruptRecovery: 'abrupt-recovery.json', sidebarUnsupported: 'sidebar-unsupported.json' };
 export const DELIVER_MS = 60000;
 
 export const statePath = (d, name) => path.join(d.state, FILES[name]);

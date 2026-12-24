@@ -25,6 +25,7 @@ import { findOuro } from './store.mjs';
 import { ouroSender, signinConfig, signinFile, undeliveredMorning } from './signin.mjs';
 import { readReadings } from './responsiveness.mjs';
 import { latestAppMemory, renderAppMemory } from './app-memory.mjs';
+import { sidebarUnsupported, unsupportedLine } from './sidebar.mjs';
 
 export { findOuro };
 
@@ -283,8 +284,9 @@ export function readWatch(state = stateDir(), { now = Date.now(), signinCfg } = 
   const w = readJson(path.join(state, 'health-watch.json'), {});
   const signin = undeliveredMorning({ state, now: () => now }, signinCfg ?? signinConfig());
   const models = readJson(path.join(state, 'model-fallback.json'));
+  const sidebar = sidebarUnsupported({ state });
   return { watch: w.roster || null, last_pass: w.last_pass || null, ...latestAppMemory(readReadings({ state }, now)), ...(signin ? { signin } : {}),
-    ...(models?.failures?.length || models?.deferred?.length || models?.error ? { models } : {}) };
+    ...(models?.failures?.length || models?.deferred?.length || models?.error ? { models } : {}), ...(sidebar ? { sidebar: { unsupported: sidebar } } : {}) };
 }
 
 export function watchStatus(state = stateDir(), opts = {}) {
@@ -308,6 +310,7 @@ export function renderWatch(r, now = Date.now()) {
     const s = r.signin;
     L.push(`broken morning sign-ins: ${s.count} item(s) undelivered for ${formatDuration(s.undeliveredMs)} (since ${s.dueAt}); last error: ${s.lastError} (check: shepherd signin preview)`);
   }
+  if (r.sidebar?.unsupported) L.push(unsupportedLine(r.sidebar.unsupported, now));
   if (r.models?.error) L.push(`model fallback skipped: ${r.models.error}`);
   if (r.models?.deferred?.length) L.push(`model fallback: ${r.models.deferred.length} deferred (runtime unloaded or unavailable)`);
   if (r.models?.failures.length) {

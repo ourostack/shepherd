@@ -272,9 +272,11 @@ export function sidebarConfig(file?: string): SidebarConfig;
 export function sidebarFile(env?: Record<string, string | undefined>, home?: string): string;
 /** Pure: whether each project should show, and why. A project shows when it is a home or holds an unarchived session, local or cloud. */
 export function sidebarPlan(projects: { id: string; name?: string | null; main_repo_path?: string | null; show_in_sidebar?: unknown }[], sessions: { id: string; project_id?: string | null }[], opts?: { homes?: string[] }): SidebarEntry[];
+/** Remembered when the app answers `unknown variant` for the sidebar request: apply sends nothing until recheckAt (24 hours on). `fresh` marks the pass that learned it. */
+export interface SidebarUnsupported { since: string; checkedAt: string; recheckAt: string; error: string; fresh?: true }
 /** Plans the sidebar from the app's database; apply sends the app a show or hide request for each change only. Never writes the database. */
-export function sidebarTidy(deps: Deps, opts?: { homes?: string[]; apply?: boolean; waitMs?: number }): Promise<{ ok: boolean; applied: boolean; plan: SidebarEntry[]; done: { id: string; name: string | null; show: boolean; ok: boolean; error: string | null }[] }>;
-export function renderSidebar(out: { plan: SidebarEntry[]; done: { id: string; name: string | null; ok: boolean; error: string | null }[] }, opts?: { enabled?: boolean; file?: string }): string;
+export function sidebarTidy(deps: Deps, opts?: { homes?: string[]; apply?: boolean; waitMs?: number }): Promise<{ ok: boolean; applied: boolean; plan: SidebarEntry[]; done: { id: string; name: string | null; show: boolean; ok: boolean; error: string | null }[]; unsupported?: SidebarUnsupported }>;
+export function renderSidebar(out: { plan: SidebarEntry[]; done: { id: string; name: string | null; ok: boolean; error: string | null }[]; unsupported?: SidebarUnsupported }, opts?: { enabled?: boolean; file?: string; now?: number }): string;
 /** One app session as the sidebar lists it, with what its own history says it is doing (src/rows.mjs). */
 export interface AppSessionRow {
   id: string;

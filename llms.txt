@@ -76,7 +76,7 @@ Shepherd keeps the GitHub Copilot app's sessions as work. Plain ESM, no build st
 ## Sidebar tidy
 
 - `sidebarConfig()` reads `~/.config/shepherd/sidebar.json` (`enabled`, `homes`, `everyMinutes`); off unless `"enabled": true`. `SHEPHERD_SIDEBAR_CONFIG` overrides the file.
-- A project shows when it is a home (its `main_repo_path` is in `homes`) or holds an unarchived session, local or cloud; otherwise it is hidden. `sidebarPlan(projects, sessions, { homes })` is pure; `sidebarTidy(deps, { homes, apply })` reads the app's database and, with apply, sends `set_project_sidebar_visibility` only for projects that change.
+- A project shows when it is a home (its `main_repo_path` is in `homes`) or holds an unarchived session, local or cloud; otherwise it is hidden. `sidebarPlan(projects, sessions, { homes })` is pure; `sidebarTidy(deps, { homes, apply })` reads the app's database and, with apply, sends `set_project_sidebar_visibility` only for projects that change. When the app answers `unknown variant` for it, the pass stops sending and the result has `unsupported: { since, checkedAt, recheckAt, error }`, remembered in `<state>/sidebar-unsupported.json`; apply sends nothing until `recheckAt` (24 hours on), and `watch --status` carries it as `sidebar.unsupported`.
 
 ## Rules
 

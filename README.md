@@ -189,6 +189,8 @@ It is off until you configure it. Write `~/.config/shepherd/sidebar.json`:
 
 `SHEPHERD_SIDEBAR_CONFIG` overrides the file. `shepherd sidebar` (or `plan`) shows what would change and changes nothing; `shepherd sidebar apply` makes the changes now and needs `"enabled": true`.
 
+An app whose protocol has no request for a project's sidebar visibility answers it with `unknown variant`. The tidy then stops sending for that pass and remembers it in `<state>/sidebar-unsupported.json`, and `shepherd sidebar` and `shepherd watch --status` show one line, `sidebar tidy: this app version has no project sidebar visibility control; skipped (rechecks …)`, instead of one error per project. Shepherd cannot read the app's version, so it asks again after 24 hours, and an app that takes the request again is tidied from then on.
+
 ## Retirement
 
 The sidebar should show live jobs only. When `shepherd retire apply` runs, two kinds of session leave it, through the app's archive (reversible, worktree kept), and each is logged in `<state>/retire-log.jsonl`:

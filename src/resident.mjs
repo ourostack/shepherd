@@ -5,7 +5,7 @@
 import { deps } from './sessions.mjs';
 import { healthDeps, pass } from './health-watch.mjs';
 import { config as quotaConfig, listen as listenQuota, tick as quotaTick } from './quota.mjs';
-import { sidebarConfig, tidy as sidebarTidy } from './sidebar.mjs';
+import { sidebarConfig, tidy as sidebarTidy, unsupportedLine } from './sidebar.mjs';
 import { actionLine, retireDeps, watchRetire } from './retire.mjs';
 import { rows as sessionRows } from './rows.mjs';
 import { runDueWakes, wakesConfig } from './wakes.mjs';
@@ -119,13 +119,14 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
       run: async () => {
         const cfg = sidebarConfig();
         if (!cfg.enabled) return;
-        const now = Date.now();
-        if (now - lastTidy < cfg.everyMinutes * 60000) return;
-        lastTidy = now;
-        const r = await sidebarTidy(deps({ copilotHome }), { homes: cfg.homes, apply: true });
+        const t = now();
+        if (t - lastTidy < cfg.everyMinutes * 60000) return;
+        lastTidy = t;
+        const r = await sidebarTidy(makeDeps({ copilotHome }), { homes: cfg.homes, apply: true });
         const changed = r.done.filter((d) => d.ok).length;
         if (!quiet && changed) say(`sidebar tidy: ${changed} project(s) changed`);
         for (const d of r.done.filter((x) => !x.ok)) log(`shepherd: sidebar tidy: ${d.name || d.id} was not changed: ${d.error}`);
+        if (r.unsupported?.fresh) log(`shepherd: ${unsupportedLine(r.unsupported, t)}`);
       },
     },
     {
