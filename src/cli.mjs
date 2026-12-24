@@ -609,14 +609,15 @@ export const COMMANDS = [
   command({
     name: 'deliver-wake', summary: 'deliver one wake to a session on this Mac at most once, and read whether it is in the session\'s log; another Mac\'s wake runner calls it over ssh', effect: 'others',
     flags: {
-      input: { type: 'string', stdin: true, required: true, placeholder: '<json>', description: 'One JSON object: session_id (full), message, delivery_mode, occurrence, wake_id, payload_digest.' },
+      input: { type: 'string', stdin: true, placeholder: '<json>', description: 'One JSON object: session_id (full), message, delivery_mode, occurrence, wake_id, payload_digest.' },
       check: { type: 'boolean', description: 'Only read the session\'s log and the delivery journal; never send.' },
     },
     output: '{ contract, state: present|absent|uncertain|mismatch|refused, session_id, occurrence, wake_id, payload_digest, dispatched?, error? }',
     exit: (r) => (r.state === 'present' || r.state === 'absent' ? 'ok' : 'error'),
     text: (r) => `${r.state}: wake ${String(r.wake_id ?? '').slice(0, 8)} for ${String(r.session_id ?? '').slice(0, 8)}${r.error ? ` (${r.error})` : ''}`,
-    plan: () => outcome({ action: 'deliver-wake', state: 'planned', effect: 'others', audience: { only: false, who: 'the session it names' }, summary: 'Would deliver the wake unless the session\'s log or the delivery journal already has it. Nothing was sent.' }),
+    plan: () => outcome({ action: 'deliver-wake', state: 'planned', effect: 'others', audience: { only: false, who: 'the session it names' }, summary: 'Would deliver the wake unless the session\'s log or the delivery journal already has it. Nothing was sent. The session it names will see it.' }),
     async run(input) {
+      if (input.input === undefined) throw usage('deliver-wake', 'needs --input with the wake as one JSON object', 'shepherd deliver-wake --input - --why "<why>" with the JSON on stdin');
       let parsed;
       try { parsed = JSON.parse(input.input); } catch { throw usage('deliver-wake', '--input needs one JSON object', 'shepherd deliver-wake --input - --why "<why>" with the JSON on stdin'); }
       return deliverWake(deps({ copilotHome: copilotHome(input) }), parsed, { check: input.check === true });
