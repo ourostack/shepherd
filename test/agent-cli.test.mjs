@@ -85,9 +85,54 @@ test('toolArgs reads one JSON object from --input, and a flag wins over the inpu
 test('toolArgs refuses what it cannot read, with the verb\'s help as the fix', () => {
   const bad = (verb, input, problem) => assert.throws(() => toolArgs(verb, input), (e) => e.exit === 2 && e.shape.problem === problem && e.shape.fix === `shepherd ${verb} --help`);
   bad('send', { id: IDLE, delivery: 'sometimes' }, '--delivery takes immediate|enqueue');
-  bad('send', { input: JSON.stringify({ bogus: 1 }) }, 'unknown input key "bogus" for send; it takes session_id, message, delivery_mode, timeout_ms, idempotency_key, as_user, wait');
+  bad('send', { input: JSON.stringify({ bogus: 1 }) }, 'unknown input key "bogus" for send; it takes session_id, message, delivery_mode, timeout_ms, idempotency_key, via, as_user, wait');
   bad('send', { input: JSON.stringify({ delivery: 'enqueue', delivery_mode: 'immediate' }) }, '"delivery" and "delivery_mode" are the same input; give one');
   bad('send', { input: '[1]' }, '--input needs one JSON object on stdin');
+});
+
+test('a remote-only call has no local caller, and sender text cannot become an app identity', async () => {
+  await withApp(async ({ appHome, home, app }) => {
+    const flags = ['--json', '--copilot-home', appHome];
+    const claimed = { session_id: WORKING, name: 'Ouroboros', machine: 'source.invalid' };
+    const sent = await cli(['send', IDLE, '--message', 'From Ouroboros', ...flags], { home, env: { COPILOT_SESSION_ID: WORKING, SHEPHERD_AGENT: 'ouroboros' } });
+    assert.equal(sent.status, 0, sent.stderr);
+    assert.match(app.received.at(-1).prompt.split('\n')[0], /unknown/i);
+    const typed = await cli(['send', '--input', '-', ...flags], { home, stdin: JSON.stringify({ session_id: IDLE, message: 'Claim', sender: claimed }) });
+    assert.equal(typed.status, 2);
+    const check = await cli(['messages', WORKING, '--sent', json(sent).request_id, ...flags], { home });
+    assert.equal(check.status, 1, check.stderr);
+    assert.equal(json(check).evidence, 'unverifiable');
+    assert.equal(json(check).messages, undefined);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('send --via sends only JSON on stdin to a fixed remote command; a dry run names the host and never runs it', async () => {
+  await withApp(async ({ appHome, home, app }) => {
+    const host = 'destination.invalid';
+    const args = ['send', IDLE, '--via', host, '--message', 'A "private" brief\nSecond line', '--json', '--copilot-home', appHome];
+    const env = { PATH: home };
+    const wire = path.join(home, 'wire.json');
+    fs.writeFileSync(path.join(home, 'ssh'), `#!${process.execPath}
+      const fs = require('node:fs');
+      fs.writeFileSync(${JSON.stringify(wire)}, JSON.stringify({ args: process.argv.slice(2), input: JSON.parse(fs.readFileSync(0, 'utf8')) }));
+      console.log(JSON.stringify({ ok: true, status: 'accepted', delivery_state: 'accepted', session_id: '${IDLE}', request_id: 'request', next: 'remote read' }));
+    `, { mode: 0o700 });
+    const plan = await cli([...args, '--dry-run'], { home, env });
+    assert.equal(plan.status, 0, plan.stderr);
+    assert.match(plan.stdout, /destination\.invalid/);
+    assert.equal(fs.existsSync(wire), false);
+    const sent = await cli(args, { home, env });
+    assert.equal(sent.status, 0, sent.stderr);
+    const { args: argv, input } = JSON.parse(fs.readFileSync(wire));
+    assert.equal(argv.at(-2), host);
+    assert.match(argv.at(-1), /^shepherd send .*--input -/);
+    assert.doesNotMatch(argv.join(' '), /private|Second line/);
+    assert.equal(input.handoff.request.message, args[5]);
+    assert.equal(input.handoff.source, null);
+    assert.equal(json(sent).next, `ssh ${host} shepherd messages ${IDLE}`);
+    assert.equal(app.received.some((m) => m.type === 'send_message'), false);
+  });
 });
 
 test('a fresh CLI retries a queued send by key without suppressing intentional repeats', async () => {

@@ -463,6 +463,15 @@ export interface AgentOperation {
   delivery_state?: 'accepted' | 'not_sent' | 'unknown';
   /** The socket request ID. A repeated idempotency key checks the original request without dispatching again. */
   request_id?: string;
+  message_id?: string;
+  /** Attribution only. A forwarded session is an unverified claim. */
+  sender?: { session_id: string; name: string; machine: string; send_id: string; unverified?: true };
+  /** When a short ID or alias resolves, these identify the original address before any handoff. */
+  requested_session_id?: string;
+  resolved_session_id?: string;
+  followed_from?: string;
+  via?: string;
+  prompt_sha256?: string;
   reused?: boolean;
   /** Permission wait observed after dispatch timed out, not proof of non-delivery or a live status on reuse. */
   awaiting_permission?: true;
@@ -483,7 +492,7 @@ export function sessions(deps: Deps, opts?: { state?: 'busy' | 'idle' | 'waiting
 export function session(deps: Deps, id: string): Promise<Record<string, unknown>>;
 export function messages(deps: Deps, id: string, count?: number): Promise<Record<string, unknown>>;
 /** With wait, timeout_ms defaults to 120000 and includes dispatch time. A timeout preserves delivery_state and never resends. */
-export function send(deps: Deps, args: { session_id: string; message: string; delivery_mode?: 'immediate' | 'enqueue'; idempotency_key?: string; as_user?: boolean; wait?: boolean; timeout_ms?: number }): Promise<AgentOperation>;
+export function send(deps: Deps, args: { session_id: string; message: string; via?: string; delivery_mode?: 'immediate' | 'enqueue'; idempotency_key?: string; as_user?: boolean; wait?: boolean; timeout_ms?: number }): Promise<AgentOperation>;
 export function createFile(env?: Record<string, string | undefined>, home?: string): string;
 export function createConfig(deps?: Partial<Deps> & { home?: string; createConfigFile?: string }, opts?: { env?: Record<string, string | undefined>; home?: string }): { require_model?: boolean; model: string | null; reasoning_effort: string | null; context_tier: string | null; blocked_models: string[] };
 /** project_id is an id, name, local path or GitHub owner/repo. Only add: true authorizes registration or cloning when missing. */
@@ -661,7 +670,7 @@ export function parseProcessStart(value: string): { ms: number | null; iso: stri
 export function ensureRecoveryIdentity(stateDir: string): { dir: string; privateKeyPath: string; publicKeyPath: string; privateKeyPem: string; publicKeyPem: string; keyId: string; created: boolean };
 export function loadRecoveryPublicKey(stateDir: string): { publicKeyPath: string; publicKeyPem: string; keyId: string } | null;
 export function parseProcessTable(stdout: string): ProcessEntry[];
-export function listHostProcesses(opts?: { psPath?: string; timeoutMs?: number }): Promise<ProcessEntry[]>;
+export function listHostProcesses(opts?: { psPath?: string; timeoutMs?: number; commands?: boolean }): Promise<ProcessEntry[]>;
 export function inspectProcess(pid: number, opts?: { listProcesses?: () => Promise<ProcessEntry[]> }): Promise<(Omit<ProcessEntry, 'zombie'> & { processGroup: number | null }) | null>;
 export function captureWriterIdentity(pid: number, opts?: { host?: string | null; sessionId?: string | null; marker?: string | null; listProcesses?: () => Promise<ProcessEntry[]>; hostname?: () => string }): Promise<{ pid: number; processGroup: number | null; processStartedAt: string | null; processStartRaw?: string; host: string; sessionId?: string; marker?: string } | null>;
 export function inspectHostRelease(deps: Partial<Deps> | null, opts?: Record<string, any>): Promise<HostReleaseReceipt & { ok: true; receipt: HostReleaseReceipt; receiptPath: string | null; diagnostics: Record<string, any> }>;

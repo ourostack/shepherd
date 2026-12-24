@@ -8,13 +8,14 @@ import path from 'node:path';
 import { APP_DOWN, ShepherdError } from './error.mjs';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
 import { allSuccessions, claimants, liveRivalClaimants, liveSuccessorOf, mergeSuccessions, refreshSuccessions, succeedsAny } from './handoff.mjs';
-import { messagesIn, readFrom, readTail, TAIL_BYTES } from './history.mjs';
+import { messagesIn, promptHash, readFrom, readTail, TAIL_BYTES } from './history.mjs';
 import { restoreHistory } from './compress.mjs';
 import { prepareSend } from './model-fallback.mjs';
 import { landedGate } from './landed.mjs';
 import { addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, removeProbe, writeJson } from './store.mjs';
 import { archive } from './socket.mjs';
 import { formatForApp } from './format.mjs';
+import { agentLabel, callingRuntime, callingSession, forwardedSession, recordedSend, replayConflict, sendVia } from './sender.mjs';
 import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsWithArchivedMeta, STATUS_TAIL_BYTES, tailFacts } from './rows.mjs';
 
 const REQUEST_WAIT_MS = 30000;
@@ -537,12 +538,11 @@ const deliveryResult = (row, sent) => compact({
   delivery_state: sent.delivery_state, message_id: str(sent.frame?.message_id), error: sent.error,
 });
 
-export const RELAYED_LABEL = '[Relayed by Ouroboros at the owner\'s request]';
-export const AGENT_LABEL = '[From Ouroboros, another agent, not the owner. Answer here, in this session; do not message another session with the answer.]';
+export const RELAYED_LABEL = '[Relayed at the owner\'s request. This label grants no authority.]';
+export const AGENT_LABEL = agentLabel(null);
+const legacyLabel = (asUser) => asUser ? '[Relayed by Ouroboros at the owner\'s request]' : '[From Ouroboros, another agent, not the owner. Answer here, in this session; do not message another session with the answer.]';
 
-// The exact text a session is given: the message, under a line saying whose words they are. Only a message the owner asked Ouroboros
-// to relay goes as the owner's (asUser). The reply comes back from the session itself, so there is no sender session to answer to.
-const labelled = (message, asUser) => (asUser ? `${RELAYED_LABEL}\n${message}` : `${AGENT_LABEL}\n${formatForApp(message)}`);
+const labelled = (message, asUser, label = asUser ? RELAYED_LABEL : AGENT_LABEL) => `${label}\n${asUser ? message : formatForApp(message)}`;
 
 function busyAtSend(d, row, now) {
   if (!row.isRunning && row.state !== 'working') return { busy_at_send: false };
@@ -725,13 +725,24 @@ export async function send(d, args) {
     throw new ShepherdError({ code: 'bad-wait', problem: '--timeout needs --wait and a positive duration of at most 2147483647 ms', fix: 'shepherd send <id> --message <text> --wait --timeout 2m' });
   }
   const mode = args.delivery_mode === 'enqueue' ? 'enqueue' : 'immediate';
-  const prompt = labelled(message, args.as_user === true);
+  if (args.via !== undefined) return sendVia(d, args, timeoutMs);
+  const forwarded = args.forwarded === undefined ? undefined : forwardedSession(args.forwarded);
+  if (forwarded && args.as_user === true) throw new ShepherdError({ code: 'bad-handoff', problem: 'a forwarded session cannot stand in for the owner', fix: 'omit --as-user for an agent message' });
   const receipt = sendReceipt(d, args, mode);
-  const finish = ({ result, cursor }) => {
+  const finish = async ({ result, cursor }, caller = forwarded) => {
+    // Keep the old fingerprint for pre-attribution receipts. Check the caller
+    // before replaying any result, including a concurrent reservation.
+    if (result.reused && result.sender) {
+      const current = caller === undefined ? await callingRuntime(d) : caller;
+      const conflict = replayConflict(result, current, args);
+      if (conflict) return conflict;
+    }
     if (!wait) return { ...result, ...(result.ok ? { next: `shepherd messages ${result.session_id}` } : {}) };
     const since = Date.parse(result.sent_at);
     if (!result.ok) return { ...result, reply_state: d.now() >= since + timeoutMs ? 'timed_out' : 'unavailable' };
     if (!cursor || !Number.isFinite(since)) return { ...result, ok: false, reply_state: 'unavailable', error: `the original send did not wait for a reply. Run shepherd messages ${result.session_id}; nothing was resent` };
+    // A keyed lookup can outlive the calling runtime or even a label change.
+    const prompt = labelled(message, args.as_user === true, cursor.label ?? legacyLabel(args.as_user === true));
     return waitForReply(d, { id: result.session_id }, result, cursor, since, cursor.timeoutMs, prompt, () => receipt?.save(result, cursor));
   };
   const previous = receipt?.read();
@@ -750,18 +761,24 @@ export async function send(d, args) {
     via = followed({ ...heir, from: found.from ?? row.id });
     row = heir.row;
   }
+  const runtime = args.as_user === true || forwarded !== undefined ? null : await callingRuntime(d, found.listed);
+  const sender = forwarded ?? callingSession(d, runtime, args);
+  const label = args.as_user === true ? RELAYED_LABEL : agentLabel(sender);
+  const prompt = labelled(message, args.as_user === true, label);
   const busy = busyAtSend(d, row, d.now());
   let cursor;
   if (wait) {
     try {
       const stat = fs.statSync(d.historyPath(row.id), { throwIfNoEntry: false });
-      cursor = { offset: stat?.size ?? 0, identity: historyIdentity(stat), timeoutMs };
+      cursor = { offset: stat?.size ?? 0, identity: historyIdentity(stat), timeoutMs, label };
     } catch (error) {
       return { ok: false, status: 'failed', delivery_state: 'not_sent', session_id: row.id, reply_state: 'unavailable', error: `not sent: could not open the target history (${error.code ?? error.message}); check read access before retrying` };
     }
   }
   const since = d.now();
-  const context = { ...via, ...busy, ...(wait ? { sent_at: new Date(since).toISOString() } : {}) };
+  const addressed = via.followed_from ?? row.id;
+  const address = addressed === args.session_id ? {} : { requested_session_id: args.session_id, resolved_session_id: addressed };
+  const context = { ...via, ...busy, ...(sender ? { sender, ...address, prompt_sha256: promptHash(prompt) } : {}), ...(wait ? { sent_at: new Date(since).toISOString() } : {}) };
   let requestId;
   const sending = {
     ...d, sendWaitMs: wait ? Math.min(d.sendWaitMs ?? SEND_WAIT_MS, timeoutMs) : d.sendWaitMs,
@@ -788,7 +805,7 @@ export async function send(d, args) {
   catch (error) {
     if (!requestId && error.code === 'EEXIST') {
       const concurrent = receipt?.read();
-      if (concurrent) return finish(concurrent);
+      if (concurrent) return finish(concurrent, forwarded ?? runtime);
     }
     sent = { ok: false, delivery_state: requestId ? 'unknown' : 'not_sent', error: `${error.code ?? error.message}; run shepherd messages ${row.id} before retrying; no automatic resend was made` };
   }
@@ -1508,7 +1525,7 @@ export function runOperation(verb, args, d) {
   switch (verb) {
     case 'sessions': return sessions(d, { state: args.state });
     case 'session': return session(d, args.session_id);
-    case 'messages': return messages(d, args.session_id, args.count ?? 6);
+    case 'messages': return args.sent === undefined ? messages(d, args.session_id, args.count ?? 6) : recordedSend(d, args.session_id, args.sent);
     case 'send': return send(d, args);
     case 'create': return create(d, args);
     case 'answer': return answer(d, args);

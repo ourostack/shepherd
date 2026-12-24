@@ -380,10 +380,11 @@ export function parseProcessTable(stdout) {
 }
 
 // Queries the local OS process table under deterministic UTC/C locale.
-export function listHostProcesses({ psPath = psBinary(), timeoutMs = PS_TIMEOUT_MS } = {}) {
+export function listHostProcesses({ psPath = psBinary(), timeoutMs = PS_TIMEOUT_MS, commands = true } = {}) {
   return new Promise((resolve, reject) => {
     const env = { ...process.env, LC_ALL: 'C', TZ: 'UTC' };
-    execFile(psPath, ['-A', '-ww', '-o', 'pid=,ppid=,pgid=,stat=,lstart=,command='], { encoding: 'utf8', timeout: timeoutMs, maxBuffer: MAX_PS_BUFFER, env }, (err, stdout, stderr) => {
+    const fields = `pid=,ppid=,pgid=,stat=,lstart=,${commands ? 'command' : 'comm'}=`;
+    execFile(psPath, ['-A', '-ww', '-o', fields], { encoding: 'utf8', timeout: timeoutMs, maxBuffer: MAX_PS_BUFFER, env }, (err, stdout, stderr) => {
       if (err) {
         const detail = String(stderr || '').trim().split('\n')[0] || err.message;
         return reject(new Error(`ps failed: ${detail}`));
@@ -472,7 +473,7 @@ function isDescendantInMap(pid, ancestorPid, byPid) {
   return false;
 }
 
-function ancestorsOfPid(pid, byPid) {
+export function ancestorsOfPid(pid, byPid) {
   const out = new Set();
   let cur = byPid.get(pid);
   while (cur && !out.has(cur.pid)) {
@@ -494,7 +495,7 @@ function collectSubtree(startPids, childrenByPpid, skipPids, into) {
   }
 }
 
-function readInuseLockPids(copilotHome, sessionId) {
+export function readInuseLockPids(copilotHome, sessionId) {
   if (!copilotHome || !SAFE_ID.test(String(sessionId || ''))) return [];
   const dir = path.join(copilotHome, 'session-state', sessionId);
   let names;
