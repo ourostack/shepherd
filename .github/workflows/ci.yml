@@ -4,12 +4,17 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -17,3 +22,60 @@ jobs:
         run: npm test
       - name: Syntax check every module
         run: git ls-files -z '*.mjs' | xargs -0 -n1 node --check
+
+  version:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - name: Check whether this version needs a tag
+        id: release
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { data } = await github.rest.repos.getContent({ ...context.repo, path: 'package.json', ref: context.sha });
+            const { version } = JSON.parse(Buffer.from(data.content, 'base64'));
+            if (typeof version !== 'string' || !/^(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}$/.test(version) ||
+                !version.split('.').every(n => Number.isSafeInteger(Number(n)))) {
+              throw new Error('Set package.json version to three numbers, for example 1.2.3.');
+            }
+            const tag = `v${version}`;
+            try {
+              const { data } = await github.rest.git.getRef({ ...context.repo, ref: `tags/${tag}` });
+              core.info(`Keeping ${tag} at ${data.object.sha}.`);
+            } catch (error) {
+              if (error.status !== 404) throw error;
+              core.setOutput('tag', tag);
+            }
+
+  tag:
+    needs: [test, version]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted && needs.test.result == 'success' && needs.version.outputs.tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: write
+    steps:
+      - name: Tag the tested commit and verify the remote ref
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        with:
+          script: |
+            const ref = `tags/${process.env.TAG}`;
+            let conflict = '';
+            try {
+              await github.rest.git.createRef({ ...context.repo, ref: `refs/${ref}`, sha: context.sha });
+            } catch (error) {
+              if (error.status !== 409 && error.status !== 422) throw error;
+              conflict = `GitHub returned ${error.status} on create: ${error.message}. `;
+            }
+            const { data } = await github.rest.git.getRef({ ...context.repo, ref }).catch(error => {
+              throw new Error(`${conflict}Could not verify ${ref} at ${context.sha}: ${error.message}`, { cause: error });
+            });
+            if (data.ref !== `refs/${ref}` || data.object.sha !== context.sha) {
+              throw new Error(`${conflict}${ref} points to ${data.object.sha}, not the tested commit ${context.sha}. Left it unchanged.`);
+            }
+            core.info(`${conflict}Verified ${ref} at ${context.sha}.`);
