@@ -3303,21 +3303,184 @@ test('create never sends a kickoff to a session confirmed for a different worksp
   });
 });
 
+test('create reuses a unique checkout even when hydration is incomplete or unrelated entries are unusable', async () => {
+  let list;
+  await withCopilot({ reply(m) {
+    if (m.type === 'list_repositories') return [{ type: 'repository_list', request_id: m.request_id, ...list }];
+  } }, async ({ d, app, root }) => {
+    const repo = { id: 'orchard', githubOwner: 'Example', githubRepo: 'Orchard', mainRepoPath: root };
+    const loop = path.join(root, 'loop');
+    fs.symlinkSync(loop, loop);
+    for (list of [
+      { repositories: [repo], hydration_complete: false },
+      { repositories: [repo], truncated: true },
+      { repositories: [null, { id: 'other', githubHost: 42 }, repo], hydration_complete: true },
+      { repositories: [{ id: 'other' }, repo, { id: 'other' }] },
+      { repositories: [{ id: 'other', mainRepoPath: loop }, repo] },
+      { repositories: [{ id: 'other', mainRepoPath: 'pear' }, repo] },
+      { repositories: [{ id: 'other', mainRepoPath: '/work/pear', workingDirectory: '/invalid-scope' }, repo] },
+    ]) {
+      for (const project_id of ['example/orchard', root]) {
+        const before = app.received.length;
+        const made = await create(d, { project_id, add: true });
+        assert.equal(made.session_id, WORKSPACE_SESSION);
+        assert.equal(made.registration, 'reused');
+        assert.equal(made.repository_id, repo.id);
+        const sent = app.received.slice(before);
+        assert.equal(sent[0].prefer_hydrated, true);
+        assert.deepEqual(sent.map((m) => m.type), ['list_repositories', 'create_worktree_workspace', 'create_session']);
+        assert.equal(sent[1].repository_id, repo.id);
+      }
+    }
+  });
+});
+
+test('create reuses a dot-scoped root by path or owner/repo, including during the reservation recheck', async () => {
+  let repo, missing;
+  await withCopilot({ reply(m) {
+    if (m.type.startsWith('create_repository')) return [{ type: 'repository_create_failed', request_id: m.request_id }];
+    if (m.type !== 'list_repositories') return;
+    const repositories = missing ? [] : [repo];
+    missing = false;
+    return [{ type: 'repository_list', request_id: m.request_id, repositories }];
+  } }, async ({ d, app, root }) => {
+    for (const workingDirectory of ['.', './', '././']) {
+      repo = { id: 'orchard', githubOwner: 'example', githubRepo: 'orchard', mainRepoPath: root, workingDirectory };
+      for (const project_id of [root, 'example/orchard']) {
+        for (const recheck of [false, true]) {
+          missing = recheck;
+          const before = app.received.length;
+          const made = await create(d, { project_id, add: true });
+          assert.equal(made.registration, 'reused');
+          assert.equal(made.repository_id, repo.id);
+          assert.deepEqual(app.received.slice(before).map((m) => m.type), [
+            'list_repositories', ...(recheck ? ['list_repositories'] : []), 'create_worktree_workspace', 'create_session',
+          ]);
+        }
+      }
+    }
+  });
+});
+
+test('an incomplete lookup never authorizes registration, including after reserving a missing repository', async () => {
+  for (const [list, reason] of [
+    [{ repositories: [], hydration_complete: false }, /hydrat/i],
+    [{ repositories: [], truncated: true }, /part of/],
+    [{ repositories: [], has_more: true }, /part of/],
+    [{ repositories: [{ name: 'Pear', id: 'other' }] }, /Pear.*mainRepoPath/],
+    [{ repositories: [{ id: 'other', mainRepoPath: 'orchard' }] }, /other.*mainRepoPath/],
+    [{ repositories: [{ id: 'other', mainRepoPath: '/work/pear', workingDirectory: '/invalid-scope' }] }, /other.*workingDirectory/],
+    [{ repositories: [{ id: 'other', mainRepoPath: '/work/pear', workingDirectory: '../escape' }] }, /other.*workingDirectory/],
+  ]) {
+    for (const firstMissing of [false, true]) {
+      let first;
+      await withCopilot({ reply(m) {
+        if (m.type.startsWith('create_repository')) return [{ type: 'repository_create_failed', request_id: m.request_id }];
+        if (m.type !== 'list_repositories') return;
+        const response = first ? { repositories: [] } : list;
+        first = false;
+        return [{ type: 'repository_list', request_id: m.request_id, ...response }];
+      } }, async ({ d, app, root }) => {
+        for (const project_id of [root, 'example/orchard']) {
+          first = firstMissing;
+          const before = app.received.length;
+          await assert.rejects(create(d, { project_id, add: true }), (e) => {
+            assert.equal(e.code, 'projects-unlisted');
+            assert.match(e.problem, reason);
+            assert.match(e.fix, /exact repository id/i);
+            assert.match(e.fix, /project_id.*shepherd sessions --json.*if present/);
+            assert.doesNotMatch(e.fix, /\bother\b/);
+            return true;
+          });
+          assert.deepEqual(app.received.slice(before).map((m) => m.type), firstMissing ? ['list_repositories', 'list_repositories'] : ['list_repositories']);
+        }
+      });
+    }
+  }
+});
+
+test('create does not recommend an id parsed as another repository or checkout', async () => {
+  const orchard = { name: 'Orchard', githubOwner: 'example', githubRepo: 'orchard' };
+  const other = { id: 'pear', githubOwner: 'example', githubRepo: 'other', mainRepoPath: '/work/pear' };
+  for (const id of ['example/other', '/work/pear', './pear', '../pear', '.']) {
+    await withCopilot({ projects: [{ ...orchard, id }, other] }, async ({ d, app }) => {
+      await assert.rejects(create(d, { project_id: 'example/orchard' }), (e) => {
+        assert.equal(e.code, 'projects-unlisted');
+        assert.match(e.problem, /Orchard/);
+        assert.doesNotMatch(e.fix, /matching:|--project/);
+        return true;
+      });
+      assert.deepEqual(app.received.map((m) => m.type), ['list_repositories']);
+    });
+  }
+});
+
+test('create asks for list repair first when even a matching exact id would fail', async () => {
+  const repo = { id: 'orchard-root', name: 'Orchard', githubOwner: 'example', githubRepo: 'orchard' };
+  for (const broken of [[null], [{ id: 'other' }, { id: 'other' }]]) {
+    await withCopilot({ projects: [repo, ...broken] }, async ({ d, app }) => {
+      await assert.rejects(create(d, { project_id: 'example/orchard', add: true }), (e) => {
+        assert.equal(e.code, 'projects-unlisted');
+        assert.match(e.problem, /Orchard/);
+        assert.match(e.fix, /repair.*before retrying/);
+        assert.doesNotMatch(e.fix, /orchard-root|--project/);
+        return true;
+      });
+      await assert.rejects(create(d, { project_id: repo.id }), { code: 'projects-unlisted' });
+      assert.deepEqual(app.received.map((m) => m.type), ['list_repositories', 'list_repositories']);
+    });
+  }
+});
+
+test('a recorded create never suggests changing the project or adding a checkout on retry', async () => {
+  const repo = { id: 'orchard-root', githubOwner: 'example', githubRepo: 'orchard', mainRepoPath: '/work/orchard' };
+  let port;
+  await withCopilot({ projects: [repo], reply(m) {
+    if (m.type === 'list_repositories' && port) {
+      fs.renameSync(port, `${port}.offline`);
+      port = null;
+    }
+  } }, async ({ d, app, home }) => {
+    const file = path.join(home, 'run', 'ws.port');
+    port = file;
+    const args = { project_id: 'example/orchard', idempotency_key: 'reuse' };
+    assert.equal((await create(d, args)).created, false);
+    fs.renameSync(`${file}.offline`, file);
+    repo.mainRepoPath = null;
+    await assert.rejects(create(d, args), (e) => {
+      assert.equal(e.code, 'projects-unlisted');
+      assert.match(e.fix, /same inputs and --idempotency-key/);
+      assert.doesNotMatch(e.fix, /--project|--add/);
+      return true;
+    });
+    assert.deepEqual(app.received.map((m) => m.type), ['list_repositories', 'list_repositories']);
+  });
+});
+
 test('create never guesses which repository to use or treats a failed listing as permission to add', async () => {
   const repo = { id: 'one', name: 'orchard', githubOwner: 'example', githubRepo: 'orchard', mainRepoPath: '/work/one' };
-  for (const [list, code] of [
-    [{ repositories: [repo, { ...repo, id: 'two', mainRepoPath: '/work/two' }] }, 'ambiguous-project'],
+  for (const [list, code, reason, fix] of [
+    [{ repositories: [null] }, 'projects-unlisted', /entry 1/, /repair/],
+    [{ repositories: [repo, { ...repo, id: 'two' }, null] }, 'ambiguous-project', /matches 2/, /repair/],
+    [{ repositories: [repo, { ...repo, id: 'two', mainRepoPath: '/work/two' }], hydration_complete: false }, 'ambiguous-project', /matches 2/, /one.*two/],
     [{ repositories: [{ ...repo, isPending: true }] }, 'repository-unavailable'],
     [{ repositories: [{ ...repo, originHealth: { status: 'mismatched' } }] }, 'repository-unavailable'],
-    [{ repositories: [{ ...repo, githubHost: 42 }] }, 'projects-unlisted'],
-    [{ repositories: [repo, { ...repo, githubOwner: 'other' }] }, 'projects-unlisted'],
+    [{ repositories: [{ ...repo, githubHost: 42 }] }, 'projects-unlisted', /orchard.*githubHost/],
+    [{ repositories: [repo, { ...repo, id: 'two', workingDirectory: 42 }] }, 'projects-unlisted', /orchard.*workingDirectory/, /matching: one\)/],
+    [{ repositories: [repo, { ...repo, id: 'two', mainRepoPath: null }] }, 'projects-unlisted', /orchard.*mainRepoPath/, /one.*two/],
+    [{ repositories: [repo, { ...repo, githubOwner: 'other' }] }, 'projects-unlisted', /duplicate.*one/i, /resolve the duplicate/],
     [{ repositories: [{ ...repo, mainRepoPath: 'remote://host/work' }] }, 'repository-unavailable'],
-    [{ repositories: [repo], hydration_complete: false }, 'projects-unlisted'],
-    [{ projects: [repo] }, 'projects-unlisted'],
-    [{ type: 'error', message: 'access denied' }, 'projects-unlisted'],
+    [{ projects: [repo] }, 'projects-unlisted', /repositories/],
+    [{ type: 'error', message: 'access denied' }, 'projects-unlisted', /access denied/],
   ]) {
     await withCopilot({ reply: (m) => m.type === 'list_repositories' ? [{ type: 'repository_list', request_id: m.request_id, ...list }] : null }, async ({ d, app }) => {
-      await assert.rejects(create(d, { project_id: 'example/orchard', add: true }), { code });
+      await assert.rejects(create(d, { project_id: 'example/orchard', add: true }), (e) => {
+        assert.equal(e.code, code);
+        if (reason) assert.match(e.problem, reason);
+        if (fix) assert.match(e.fix, fix);
+        if (/duplicate/i.test(e.problem)) assert.doesNotMatch(e.fix, /\bone\b/);
+        return true;
+      });
       assert.deepEqual(app.received.map((m) => m.type), ['list_repositories']);
     });
   }

@@ -1030,6 +1030,34 @@ test('shepherd create --json makes a project session on the project and prints i
   });
 });
 
+test('create explains a malformed match in text and JSON and accepts the exact repository id without --add', async () => {
+  const repository = { id: 'orchard-root', name: 'Orchard', githubOwner: 'example', githubRepo: 'orchard' };
+  await withApp(async ({ appHome, home, app }) => {
+    const args = ['create', '--copilot-home', appHome, '--prompt', 'Inspect the fruit', '--as-user', '--branch', 'harvest'];
+    for (const flags of [[], ['--json']]) {
+      const failed = await cli([...args, '--project', 'example/orchard', '--add', ...flags], { home });
+      assert.equal(failed.status, 1);
+      assert.match(failed.stderr, /projects-unlisted: .*Orchard.*mainRepoPath/);
+      assert.match(failed.stderr, /Fix: .*--project.*orchard-root.*--add/);
+      assert.doesNotMatch(failed.stderr, /Inspect the fruit|unrelated/);
+      if (flags.length) {
+        assert.equal(json(failed).code, 'projects-unlisted');
+        assert.ok(failed.stderr.includes(json(failed).error));
+      }
+    }
+    assert.deepEqual(app.received.map((m) => m.type), ['list_repositories', 'list_repositories']);
+    const made = await cli([...args, '--project', repository.id, '--json'], { home });
+    assert.equal(made.status, 0, made.stderr);
+    assert.equal(json(made).session_id, WORKSPACE_SESSION);
+    assert.equal(app.received[2].prefer_hydrated, undefined);
+    assert.equal(app.received[3].repository_id, repository.id);
+    assert.equal(app.received[3].branch_name, 'harvest');
+    assert.match(app.received.find((m) => m.type === 'send_message').prompt, /Inspect the fruit$/);
+  }, { reply(m) {
+    if (m.type === 'list_repositories') return [{ type: 'repository_list', request_id: m.request_id, repositories: [{ id: 'unrelated' }, repository] }];
+  } });
+});
+
 test('shepherd create --project owner/repo asks before cloning, then starts work in the confirmed repository and reuses it', async () => {
   const repository = { id: 'orchard-root', name: 'orchard', githubOwner: 'Example', githubRepo: 'Orchard', mainRepoPath: '/work/orchard', containerKind: 'repository' };
   const repositories = [
@@ -1071,7 +1099,7 @@ test('shepherd create --project owner/repo asks before cloning, then starts work
   }, { reply(m) {
     if (m.type === 'list_repositories') return [{ type: 'repository_list', repositories: m.prefer_hydrated ? repositories : [], hydration_complete: !!m.prefer_hydrated, request_id: m.request_id }];
     if (m.type !== 'create_repository_from_clone') return null;
-    repositories.push(repository);
+    repositories.push({ id: 'unrelated' }, repository);
     return [
       { type: 'repository_created', request_id: 'another-request', repository: repositories[0] },
       { type: 'repository_create_progress', request_id: m.request_id, percent: 50 },
