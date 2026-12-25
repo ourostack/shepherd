@@ -54,7 +54,7 @@ import { followSession, resolveRoleSession, resolveSession } from './operate.mjs
 import { lookupSessionIds, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
 import { isOversizeSession, readJson, writeJson } from './store.mjs';
 import { bindScheduleOccurrence, callRemote, judgeRemote, payloadDigest, readRecord, readRecords, remoteConfig, scheduleBound, updateRecord, wakeId, wireOccurrence } from './remote-wakes.mjs';
-import { OLD_SCHEDULE, conflictingSchedules, oldSchedule, sameScheduleSend, scheduleHold, scheduleReceipt } from './schedule-receipt.mjs';
+import { OLD_SCHEDULE, conflictingSchedules, missingScheduleProof, oldSchedule, sameScheduleSend, scheduleHold, scheduleReceipt } from './schedule-receipt.mjs';
 
 export const WAKE_DEFAULT_SECONDS = 300;
 export const WAKE_TIMEOUT_MS = 2 * 60000;
@@ -836,11 +836,18 @@ export const wakeSender = (d) => async (session, message, delivery, replaces, op
     return { ok: false, error: lookupError.problem, refused: true };
   }
   const target = found?.row?.id ?? session;
+  // Looking up a queue and opening the socket both wait. Recheck at each write, even after a session redirect.
+  const beforeSend = opts?.beforeSend;
+  const guarded = !beforeSend ? d : { ...d, exchange: (messages, options) => {
+    if (!messages.some((m) => m.type === 'send_message' || m.type === 'remove_session_queue_item')) return d.exchange(messages, options);
+    if (d.exchange.supportsBeforeSend) return d.exchange(messages, { ...options, beforeSend });
+    return beforeSend() ? d.exchange(messages, options) : [];
+  } };
   if (replaces) {
     const withdrawIds = new Set([target, ...(Array.isArray(opts?.withdrawFrom) ? opts.withdrawFrom : [])]);
-    for (const wid of withdrawIds) await withdrawQueued(d, wid, replaces).catch(() => 0);
+    for (const wid of withdrawIds) await withdrawQueued(guarded, wid, replaces).catch(() => 0);
   }
-  const sent = await sendTo(d, target, message, WAKE_SEND_MS, delivery);
+  const sent = await sendTo(guarded, target, message, WAKE_SEND_MS, delivery);
   if (sent.ok) return { ok: true, error: null, ...(found?.from ? { note: found.note } : {}) };
   return {
     ok: false,
@@ -1100,6 +1107,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
   };
 
   const finishWake = async (wake, reason) => {
+    if (!remote.authorized(wake)) return;
     if (reason === UNANSWERED) (state.unanswered ??= []).push(nowIso);
     if (reason) problems.push(`could not deliver a wake: ${reason}`);
     await reportWake(deps, problems, wake.done, reason);
@@ -1138,10 +1146,8 @@ export async function runWakeRunner(runner, deps, previous = {}) {
       const sendOpts = primary.cutover
         ? { resolved: true, ...(primary.withdrawFrom?.length ? { withdrawFrom: primary.withdrawFrom } : {}) }
         : null;
-      const sent = await (sendOpts
-        ? deps.send(primary.session, wake.message, runner.delivery ?? 'immediate', wake.replaces, sendOpts)
-        : deps.send(primary.session, wake.message, runner.delivery ?? 'immediate', wake.replaces)
-      ).catch((error) => ({ ok: false, error: error.message }));
+      const sent = await remote.sendLocal(wake, primary.session, wake.message, sendOpts);
+      if (!sent) continue;
       if (sent.ok) {
         if (primary.withdrawFrom?.length && state.open) {
           for (const oldId of primary.withdrawFrom) {
@@ -1236,7 +1242,8 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     }
 
     const fallbackMessage = formatFallbackMessage(fallbackReason, wake.message);
-    const sentFb = await deps.send(fb.session, fallbackMessage, runner.delivery ?? 'immediate', wake.replaces).catch((error) => ({ ok: false, error: error.message }));
+    const sentFb = await remote.sendLocal(wake, fb.session, fallbackMessage);
+    if (!sentFb) continue;
     if (sentFb.ok) {
       (state.open ??= {})[fb.session] = { at: nowIso, message: fallbackMessage };
       state.lastDelivered += 1;
@@ -1640,9 +1647,11 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
     const records = stateDir ? readRecords(stateDir) : [];
     for (const offer of conflictingSchedules(wakes, records, (id) => scheduleBound(stateDir, id))) {
       const { occurrence } = offer;
-      if (!remote?.state || !occurrence) {
+      const missing = missingScheduleProof(offer);
+      if (!remote?.state || !occurrence || (missing && !readRecord(stateDir, occurrence))) {
         unroutable.add(offer);
-        hold('a schedule', CONFLICTING_SCHEDULE, offer);
+        if (occurrence) jobs.set(occurrence, null);
+        hold('a schedule', missing ? 'the Desk schedule callback uses a UUID without its required receipt protocol' : CONFLICTING_SCHEDULE, offer);
       } else if (!jobs.has(occurrence)) {
         reserve(occurrence, batches.get(occurrence), !batches.has(occurrence), true);
         jobs.set(occurrence, null);
@@ -1680,13 +1689,24 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
     }
   };
 
-  const deliver = async (wake, resolveTarget) => {
-    if (unroutable.has(wake) || jobs.get(wake.occurrence) === null) return true;
+  const authorized = (wake) => {
     const matches = bindings.get(wake.occurrence);
-    if (matches && !matches()) {
-      hold('a schedule', 'the schedule receipt lost its occurrence binding; nothing was sent', wake);
-      return true;
-    }
+    if (!matches || matches()) return true;
+    hold('a schedule', 'the schedule receipt lost its occurrence binding; delivery cannot be confirmed', wake);
+    return false;
+  };
+
+  const sendLocal = async (wake, session, message, options) => {
+    if (!authorized(wake)) return null;
+    const beforeSend = bindings.get(wake.occurrence);
+    if (beforeSend) options = { ...options, beforeSend };
+    const sent = await deps.send(session, message, runner.delivery ?? 'immediate', wake.replaces, ...(options ? [options] : []))
+      .catch((error) => ({ ok: false, error: error.message }));
+    return authorized(wake) ? sent : null;
+  };
+
+  const deliver = async (wake, resolveTarget) => {
+    if (unroutable.has(wake) || jobs.get(wake.occurrence) === null || !authorized(wake)) return true;
     if (!remote?.state) return false;
     if (!wake.occurrence) {
       const session = sessionOf(wake);
@@ -1706,7 +1726,7 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
     return true;
   };
   const settle = async () => { for (const job of checks) await settleOne(job); };
-  return { prepare, deliver, settle };
+  return { prepare, deliver, settle, authorized, sendLocal };
 }
 
 // Runs the runners named in `only` (all by default) at the same time, so a slow one never holds up the rest, and writes their states.

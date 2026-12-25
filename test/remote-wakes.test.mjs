@@ -103,6 +103,7 @@ function runnerWorld(state = fs.mkdtempSync(path.join(os.tmpdir(), 'offers-'))) 
     go: (wakes, runner = RUNNER) => runWakeRunner(runner, {
       now: Date.now(),
       listSessions: w.listSessions,
+      resolveTarget: w.resolveTarget,
       onDecisions: (items) => decisions.push(...items),
       run: async (argv) => {
         if (argv[1] === 'poll') return { ok: true, stdout: JSON.stringify({ wakes }) };
@@ -268,6 +269,89 @@ test('removing the protocol marker cannot reuse a local receipt UUID for another
   assert.deepEqual(sent, [LOCAL]);
   assert.deepEqual(w.calls, []);
   assert.deepEqual(w.reports, [a.done]);
+});
+
+test('an unmarked Desk UUID cannot send locally or claim the later verified occurrence', async () => {
+  const w = runnerWorld();
+  const sent = [];
+  w.send = async (session) => { sent.push(session); return { ok: true }; };
+  w.receipt = () => accepted;
+  const unmarked = { ...schedule('a'), receipt: undefined, session: LOCAL };
+  for (const offer of [unmarked, { ...unmarked, occurrence: undefined, id: undefined }]) {
+    const held = await w.go([offer]);
+    assert.equal(held.lastDelivered, 0);
+    assert.match(held.lastError, /receipt/);
+  }
+  assert.deepEqual(sent, []);
+  assert.deepEqual(w.reports, []);
+  const verified = { ...schedule('b'), occurrence: 'other' };
+  assert.equal((await w.go([verified])).lastDelivered, 1);
+  assert.deepEqual(w.reports, [verified.done]);
+});
+
+test('a legacy Desk key and a generic callback with a UUID keep their local delivery path', async () => {
+  const w = runnerWorld();
+  w.send = async () => ({ ok: true });
+  const legacy = { ...schedule('a', '1234567890abcdef'), receipt: undefined, session: LOCAL };
+  const generic = { ...legacy, id: token, occurrence: 'generic', done: ['ack', '--wake', token] };
+  assert.equal((await w.go([legacy, generic])).lastDelivered, 2);
+  assert.deepEqual(w.reports, [legacy.done, generic.done]);
+});
+
+test('local and fallback sends recheck a schedule binding after asynchronous target resolution', async () => {
+  for (const route of ['primary', 'fallback', 'no target']) {
+    const w = runnerWorld();
+    const sent = [];
+    w.listSessions = async () => [];
+    w.send = async (session) => { sent.push(session); return { ok: true }; };
+    w.resolveTarget = async (_listed, spec) => {
+      if (route === 'fallback' && spec.session === LOCAL) return { ok: false, reason: 'not live', session: LOCAL };
+      await Promise.resolve();
+      const file = path.join(w.state, 'schedule-occurrences', `${token}.json`);
+      if (route === 'primary') fs.rmSync(file);
+      else fs.writeFileSync(file, '{');
+      return route === 'no target' ? { ok: false, reason: 'not live' } : { ok: true, session: spec.session };
+    };
+    const offer = { ...schedule('a'), session: LOCAL, ...(route === 'fallback' ? { fallback: { session: GONE } } : {}) };
+    const result = await w.go([offer]);
+    assert.equal(result.lastDelivered, 0, route);
+    assert.match(result.lastError, /binding/);
+    assert.deepEqual(sent, []);
+    assert.deepEqual(w.reports, []);
+  }
+});
+
+test('a lost binding during a local send stops the callback', async () => {
+  const w = runnerWorld();
+  w.send = async () => {
+    fs.rmSync(path.join(w.state, 'schedule-occurrences', `${token}.json`));
+    return { ok: true };
+  };
+  const result = await w.go([{ ...schedule('a'), session: LOCAL }]);
+  assert.match(result.lastError, /binding/);
+  assert.equal(result.lastDelivered, 0);
+  assert.deepEqual(w.reports, []);
+});
+
+test('the local sender rechecks at queue removal and dispatch after resolving the session', async () => {
+  const w = runnerWorld();
+  const effects = [];
+  const offer = { ...schedule('a'), session: LOCAL };
+  const replies = copilotReplies({ workspaces: [lane('w-local', LOCAL)] });
+  w.send = wakeSender({
+    state: w.state, now: Date.now, history: () => ({ lines: [] }),
+    exchange: async (messages) => messages.flatMap((m) => {
+      if (m.type === 'get_session_queue') {
+        fs.rmSync(path.join(w.state, 'schedule-occurrences', `${token}.json`));
+        return [{ request_id: m.request_id, data: { items: [{ id: 'queued', source: 'user', kind: 'message', display_text: offer.message }] } }];
+      }
+      if (['remove_session_queue_item', 'send_message'].includes(m.type)) effects.push(m.type);
+      return replies(m) ?? [];
+    }),
+  });
+  await w.go([offer]);
+  assert.deepEqual(effects, []);
+  assert.deepEqual(w.reports, []);
 });
 
 test('a runner without remote routing cannot send a previously pinned schedule locally', async () => {
