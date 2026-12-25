@@ -394,6 +394,47 @@ export function listHostProcesses({ psPath = psBinary(), timeoutMs = PS_TIMEOUT_
   });
 }
 
+// When one process started, as ps prints it alone (`ps -o lstart= -p <pid>`), returned untouched. macOS pads it with
+// trailing spaces; collapse whitespace before comparing it with a table's processStartRaw.
+export function readProcessField(pid, field, { psPath = psBinary(), timeoutMs = PS_TIMEOUT_MS } = {}) {
+  return new Promise((resolve, reject) => {
+    if (!isPositiveInt(pid) || field !== 'lstart') return reject(new Error('bad process field read'));
+    const env = { ...process.env, LC_ALL: 'C', TZ: 'UTC' };
+    execFile(psPath, ['-o', `${field}=`, '-p', String(pid)], { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 1 << 16, env }, (err, stdout) => {
+      if (err) return reject(new Error(`ps failed: ${err.message}`));
+      resolve(String(stdout));
+    });
+  });
+}
+
+// macOS's own answer for a process's executable: libproc's proc_pidpath, reached through osascript's JavaScript bridge,
+// printed as one JSON string. It is the file the kernel runs, never argv[0], with symlinks resolved.
+const PIDPATH_JXA = `function run(argv) {
+  ObjC.bindFunction('proc_pidpath', ['int', ['int', 'void *', 'unsigned int']]);
+  const data = $.NSMutableData.dataWithLength(4096);
+  const n = $.proc_pidpath(Number(argv[0]), data.mutableBytes, 4096);
+  if (!(n > 0)) throw new Error('proc_pidpath failed');
+  return JSON.stringify(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data.subdataWithRange($.NSMakeRange(0, n)), $.NSUTF8StringEncoding)));
+}`;
+
+// The executable one process runs, by its path on disk, never its argv[0]: /proc/<pid>/exe where there is /proc (Linux),
+// else proc_pidpath (macOS). Rejects when it cannot be read.
+export async function readProcessExe(pid, { proc = '/proc', osascript = '/usr/bin/osascript', timeoutMs = PS_TIMEOUT_MS } = {}) {
+  if (!isPositiveInt(pid)) throw new Error('bad process exe read');
+  if (fs.existsSync(`${proc}/self/exe`)) return fs.promises.readlink(`${proc}/${pid}/exe`);
+  if (!fs.existsSync(osascript)) throw Object.assign(new Error('no /proc and no osascript'), { code: 'ENOENT' });
+  const out = await new Promise((resolve, reject) => {
+    execFile(osascript, ['-l', 'JavaScript', '-e', PIDPATH_JXA, String(pid)], { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 1 << 16 }, (err, stdout) => {
+      if (err) return reject(new Error(`proc_pidpath failed: ${err.message.split('\n')[0]}`));
+      resolve(String(stdout));
+    });
+  });
+  let exe;
+  try { exe = JSON.parse(out); } catch { throw new Error('proc_pidpath gave no path'); }
+  if (typeof exe !== 'string' || !exe) throw new Error('proc_pidpath gave no path');
+  return exe;
+}
+
 // Inspects one live non-zombie process by PID on the local host; returns null if not running.
 export async function inspectProcess(pid, { listProcesses = listHostProcesses } = {}) {
   if (!isPositiveInt(pid)) return null;
@@ -495,11 +536,21 @@ function collectSubtree(startPids, childrenByPpid, skipPids, into) {
   }
 }
 
-export function readInuseLockPids(copilotHome, sessionId) {
-  if (!copilotHome || !SAFE_ID.test(String(sessionId || ''))) return [];
+// The PIDs with an inuse.<pid>.lock in a session's folder. By default, a folder that cannot be read lists none. With
+// strict, only a folder that does not exist lists none; anything else that stops the listing throws, so a caller that
+// needs the whole set can tell no lock from an unread one.
+export function readInuseLockPids(copilotHome, sessionId, { strict = false } = {}) {
+  if (!copilotHome || !SAFE_ID.test(String(sessionId || ''))) {
+    if (strict) throw Object.assign(new Error('no session folder to list'), { code: 'EINVAL' });
+    return [];
+  }
   const dir = path.join(copilotHome, 'session-state', sessionId);
   let names;
-  try { names = fs.readdirSync(dir); } catch { return []; }
+  try { names = fs.readdirSync(dir); }
+  catch (error) {
+    if (strict && error.code !== 'ENOENT') throw error;
+    return [];
+  }
   const out = [];
   for (const name of names) {
     const m = /^inuse\.(\d+)\.lock$/.exec(name);

@@ -3,11 +3,12 @@
 import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { deps } from '../src/index.mjs';
+import { deps, parseProcessTable } from '../src/index.mjs';
 import { approveStalePlans } from '../src/plan-backstop.mjs';
 import { AGENT_LABEL, answer, archiveSession, automation, automationOf, create, deliver, findSession, messages, plan, readMessages, RELAYED_LABEL, runOperation, runWorkflow, send, session, sessions, show, workflows } from '../src/operate.mjs';
 import { toolArgs } from '../src/agent-cli.mjs';
@@ -27,6 +28,9 @@ const OLD = 'b0000000-0000-4000-8000-000000000001';
 const NEWER = 'b0000000-0000-4000-8000-000000000002';
 
 const at = (msAgo) => Date.now() - msAgo;
+// A process start fixed once, as the process table reports it on every read.
+const BORN = Date.now();
+const born = (msAgo) => BORN - msAgo;
 const lane = (id, sessionId, over = {}) => ({
   id, name: `Lane ${id}`, branch: 'lane-branch', workspaceType: 'worktree', checkoutBindings: [{ repoFullName: 'example/project' }],
   session: { sessionId, isRunning: false, updatedAt: new Date(at(60_000)).toISOString(), executionLocation: 'local' }, ...over,
@@ -350,6 +354,948 @@ test('send identifies the calling runtime, not a session named in the message or
     assert.equal(app.received.at(-1).prompt, `${RELAYED_LABEL}\n${args.message}`);
     assert.doesNotMatch(RELAYED_LABEL, /Ouroboros/);
   });
+});
+
+test('send names a caller whose runtime executable is exactly copilot-runtime, and still needs one live ancestor, a fresh lock and one literal top-level call', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, home, app }) => {
+    histories(d, home);
+    d.hostname = () => 'source.invalid';
+    const runtime = process.ppid + 1;
+    const outer = process.ppid + 2;
+    const lock = (id, pid) => path.join(path.dirname(d.historyPath(id)), `inuse.${pid}.lock`);
+    const call = (message, ref, extra = {}) => fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start',
+      { toolCallId: ref, toolName: 'bash', arguments: { command: `shepherd send ${IDLE} --message '${message}' --why handoff` } }, Date.now(), extra));
+    // The calling shell's parent is the runtime, which holds WORKING's lock and is not a zombie. The process list gives
+    // argv[0]; the executable and start time are read alone.
+    const started = 'Mon Dec 21 10:00:00 2026';
+    const chain = (over = {}) => [
+      { pid: process.ppid, ppid: over.parent ?? runtime, startMs: born(1000) },
+      { pid: runtime, ppid: over.grandparent ?? 1, startMs: born(2000), processStartRaw: started, command: 'copilot-runtime' },
+      { pid: outer, ppid: 1, startMs: born(3000), processStartRaw: started, command: 'copilot-runtime' },
+    ];
+    let exe = '/opt/app/bin/copilot-runtime';
+    d.processExe = async () => exe;
+    d.processField = async () => `${started}\n`;
+    const label = async (message) => {
+      await send(d, { session_id: IDLE, message });
+      return app.received.at(-1).prompt.split('\n')[0];
+    };
+    const named = (line) => line.includes(WORKING) && line.includes('Lane w-work') && line.includes('source.invalid') && !/unknown/i.test(line);
+    fs.writeFileSync(lock(WORKING, runtime), '');
+    call('Brief', 'call-brief');
+    d.listProcesses = async () => chain();
+
+    assert.ok(named(await label('Brief')), app.received.at(-1).prompt.split('\n')[0]);
+    // Near misses of the executable's name are not the runtime. The match is exact and case-sensitive.
+    for (const path_ of ['/opt/app/copilot-runtimex', '/opt/app/xcopilot-runtime', '/opt/app/Copilot-Runtime', '/opt/app/COPILOT-RUNTIME',
+      '/opt/app/copilot_runtime', '/opt/app/copilot-runtime.sh', '/opt/copilot-runtime/bin/helper', '/opt/copilot-runtime/', '/opt/app/copilot-runtime ']) {
+      exe = path_;
+      assert.match(await label('Brief'), /unknown/i, JSON.stringify(path_));
+    }
+    exe = '/opt/app/bin/copilot-runtime';
+
+    // With the real executable, every other check still holds.
+    d.listProcesses = async () => chain({ parent: outer });
+    assert.match(await label('Brief'), /unknown/i, 'a runtime that is not an ancestor of the caller');
+    d.listProcesses = async () => chain().map((p) => (p.pid === runtime ? { ...p, zombie: true } : p));
+    assert.match(await label('Brief'), /unknown/i, 'a runtime that is no longer live');
+    d.listProcesses = async () => chain();
+    fs.utimesSync(lock(WORKING, runtime), new Date(0), new Date(0));
+    assert.match(await label('Brief'), /unknown/i, 'a lock older than the runtime, as after PID reuse');
+    fs.utimesSync(lock(WORKING, runtime), new Date(), new Date());
+    assert.ok(named(await label('Brief')), 'a fresh lock again names the caller');
+    d.listProcesses = async () => chain({ grandparent: outer });
+    fs.writeFileSync(lock(WAITING, outer), '');
+    assert.match(await label('Brief'), /unknown/i, 'two matching runtimes on the chain');
+    fs.unlinkSync(lock(WAITING, outer));
+    d.listProcesses = async () => chain();
+    assert.match(await label('Not recorded'), /unknown/i, 'no recorded call for this send');
+    fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start',
+      { toolCallId: 'call-script', toolName: 'bash', arguments: { command: `sh -c "shepherd send ${IDLE} --message Scripted --why handoff"` } }));
+    assert.match(await label('Scripted'), /unknown/i, 'a call that is not a literal shepherd send');
+    call('Nested', 'call-nested', { agentId: 'child' });
+    assert.match(await label('Nested'), /unknown/i, 'a call made only by a subagent');
+    call('Twice', 'call-twice-1');
+    call('Twice', 'call-twice-2');
+    assert.match(await label('Twice'), /unknown/i, 'two matching calls');
+    assert.ok(named(await label('Brief')), 'the original call still names the caller');
+  });
+});
+
+test('a fresh lock on an ancestor that cannot be ruled out leaves the caller unknown, and each process is read once per send', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, home, app }) => {
+    histories(d, home);
+    d.hostname = () => 'source.invalid';
+    const runtime = process.ppid + 1;
+    const rival = process.ppid + 2;
+    const lock = (id, pid) => path.join(path.dirname(d.historyPath(id)), `inuse.${pid}.lock`);
+    fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start',
+      { toolCallId: 'call-brief', toolName: 'bash', arguments: { command: `shepherd send ${IDLE} --message 'Brief' --why handoff` } }));
+    const started = 'Mon Dec 21 10:00:00 2026';
+    // The caller's parent is the runtime; its parent, the rival, is an ancestor too.
+    d.listProcesses = async () => [
+      { pid: process.ppid, ppid: runtime, startMs: born(1000) },
+      { pid: runtime, ppid: rival, startMs: born(2000), processStartRaw: started, command: 'copilot-runtime' },
+      { pid: rival, ppid: 1, startMs: born(3000), processStartRaw: started, command: '/bin/zsh' },
+    ];
+    let rivalRead;
+    const reads = [];
+    d.processExe = async (pid) => {
+      reads.push(pid);
+      if (pid === runtime) return '/opt/app/copilot-runtime';
+      return rivalRead();
+    };
+    d.processField = async (pid) => (pid === rival && rivalRead.drift ? 'Tue Dec 22 10:00:00 2026\n' : `${started}\n`);
+    const label = async () => {
+      reads.length = 0;
+      await send(d, { session_id: IDLE, message: 'Brief' });
+      return app.received.at(-1).prompt.split('\n')[0];
+    };
+    const named = (line) => line.includes(WORKING) && !/unknown/i.test(line);
+    fs.writeFileSync(lock(WORKING, runtime), '');
+    fs.writeFileSync(lock(WAITING, rival), '');
+
+    rivalRead = async () => '/bin/zsh';
+    assert.ok(named(await label()), 'a rival whose executable is something else is ruled out');
+    assert.deepEqual(reads.sort(), [runtime, rival].sort());
+    rivalRead = async () => { throw Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }); };
+    assert.match(await label(), /unknown/i, 'a rival that cannot be read');
+    rivalRead = async () => 'zsh';
+    assert.match(await label(), /unknown/i, 'a rival whose executable is not an absolute path');
+    rivalRead = async () => '/opt/app/copilot-runtime (deleted)';
+    assert.match(await label(), /unknown/i, 'a rival whose binary was deleted since it started');
+    rivalRead = Object.assign(async () => '/bin/zsh', { drift: true });
+    assert.match(await label(), /unknown/i, 'a rival whose start differs from the table');
+    rivalRead = async () => '/bin/zsh';
+    fs.utimesSync(lock(WAITING, rival), new Date(0), new Date(0));
+    rivalRead = async () => { throw new Error('never read'); };
+    assert.ok(named(await label()), 'a stale lock is not a rival, and is not read');
+    assert.deepEqual(reads, [runtime]);
+    fs.unlinkSync(lock(WAITING, rival));
+
+    // The same runtime locks two sessions: it is read once for this send, and both rows share that one answer, so a
+    // second answer can never leave one row standing.
+    fs.writeFileSync(lock(WAITING, runtime), '');
+    let answers = ['/opt/app/copilot-runtime'];
+    d.processExe = async (pid) => {
+      reads.push(pid);
+      const next = answers.shift();
+      if (!next) throw Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' });
+      return next;
+    };
+    assert.match(await label(), /unknown/i, 'one runtime holding two sessions cannot say which is calling');
+    assert.deepEqual(reads, [runtime], 'read once, not once per session row');
+    // A later send reads again: nothing is kept between sends.
+    fs.unlinkSync(lock(WAITING, runtime));
+    answers = ['/opt/app/copilot-runtime'];
+    assert.ok(named(await label()));
+    assert.deepEqual(reads, [runtime]);
+    assert.match(await label(), /unknown/i, 'the next send reads afresh, and this time the read fails');
+    assert.deepEqual(reads, [runtime]);
+  });
+});
+
+test('a lock that is lost, replaced or joined by another while the runtime is read leaves the caller unknown, and so does a locked ancestor with no start time', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, home, app }) => {
+    histories(d, home);
+    d.hostname = () => 'source.invalid';
+    const runtime = process.ppid + 1;
+    const rival = process.ppid + 2;
+    const lock = (id, pid) => path.join(path.dirname(d.historyPath(id)), `inuse.${pid}.lock`);
+    fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start',
+      { toolCallId: 'call-brief', toolName: 'bash', arguments: { command: `shepherd send ${IDLE} --message 'Brief' --why handoff` } }));
+    const started = 'Mon Dec 21 10:00:00 2026';
+    let rivalStart = born(3000);
+    d.listProcesses = async () => [
+      { pid: process.ppid, ppid: runtime, startMs: born(1000) },
+      { pid: runtime, ppid: rival, startMs: born(2000), processStartRaw: started, command: 'copilot-runtime' },
+      { pid: rival, ppid: 1, startMs: rivalStart, processStartRaw: started, command: '/bin/zsh' },
+    ];
+    // The runtime's read is where the locks change: what happens to them while the process is being read.
+    let during = () => {};
+    const reads = [];
+    d.processExe = async (pid) => {
+      reads.push(pid);
+      await new Promise((r) => setImmediate(r));
+      if (pid === runtime) during();
+      return pid === runtime ? '/opt/app/copilot-runtime' : '/bin/zsh';
+    };
+    d.processField = async () => `${started}\n`;
+    const label = async () => {
+      reads.length = 0;
+      await send(d, { session_id: IDLE, message: 'Brief' });
+      return app.received.at(-1).prompt.split('\n')[0];
+    };
+    const named = (line) => line.includes(WORKING) && !/unknown/i.test(line);
+    const reset = () => {
+      for (const id of [WORKING, WAITING, PLANNING]) for (const pid of [runtime, rival]) fs.rmSync(lock(id, pid), { force: true });
+      fs.writeFileSync(lock(WORKING, runtime), '');
+      during = () => {};
+    };
+
+    reset();
+    assert.ok(named(await label()), 'nothing changes while it is read');
+    reset();
+    during = () => fs.unlinkSync(lock(WORKING, runtime));
+    assert.match(await label(), /unknown/i, 'the lock is gone once the read returns');
+    reset();
+    during = () => fs.renameSync(lock(WORKING, runtime), lock(WAITING, runtime));
+    assert.match(await label(), /unknown/i, 'the lock moved to another listed session');
+    reset();
+    // A new file written beside the old one and renamed over it, so it cannot reuse the old file's inode.
+    during = () => { fs.writeFileSync(`${lock(WORKING, runtime)}.new`, ''); fs.renameSync(`${lock(WORKING, runtime)}.new`, lock(WORKING, runtime)); };
+    assert.match(await label(), /unknown/i, 'the lock was replaced by a new file of the same name');
+    reset();
+    during = () => fs.writeFileSync(lock(WAITING, runtime), '');
+    assert.match(await label(), /unknown/i, 'the same runtime took a second session');
+    reset();
+    during = () => fs.writeFileSync(lock(PLANNING, rival), '');
+    assert.match(await label(), /unknown/i, 'another ancestor took a fresh lock');
+    reset();
+    during = () => fs.utimesSync(lock(WORKING, runtime), new Date(), new Date());
+    assert.ok(named(await label()), 'the same lock file, touched again, is still the same lock');
+    assert.deepEqual(reads, [runtime], 'one read per process, also when the locks are checked again');
+
+    // A locked ancestor whose start cannot be known: its lock may be fresh, so it is not dropped.
+    reset();
+    fs.writeFileSync(lock(WAITING, rival), '');
+    rivalStart = NaN;
+    assert.match(await label(), /unknown/i, 'a locked rival with no start time');
+    assert.deepEqual(reads, [], 'nothing is read once the caller cannot be unique');
+    fs.unlinkSync(lock(WAITING, rival));
+    assert.ok(named(await label()), 'with no lock it is not a rival, start time or not');
+    rivalStart = born(3000);
+    fs.writeFileSync(lock(WAITING, rival), '');
+    fs.utimesSync(lock(WAITING, rival), new Date(0), new Date(0));
+    assert.ok(named(await label()), 'a stale lock is no lock');
+    assert.deepEqual(reads, [runtime]);
+    fs.unlinkSync(lock(WAITING, rival));
+    fs.mkdirSync(lock(WAITING, rival));
+    assert.ok(named(await label()), 'a folder with a lock\'s name is no lock');
+    fs.rmdirSync(lock(WAITING, rival));
+  });
+});
+
+test('caller attribution needs every local session\'s locks, listed again after the runtime is read', async () => {
+  const workspaces = sidebar();
+  let unlisted = false;
+  await withCopilot({ workspaces, reply: (m) => (unlisted && m.type === 'list_workspaces' ? [{ type: 'socket_error', message: 'not listed in time' }] : null) }, async ({ d, home, app }) => {
+    histories(d, home);
+    d.hostname = () => 'source.invalid';
+    const runtime = process.ppid + 1;
+    const rival = process.ppid + 2;
+    const folder = (id) => path.dirname(d.historyPath(id));
+    const lock = (id, pid) => path.join(folder(id), `inuse.${pid}.lock`);
+    fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start',
+      { toolCallId: 'call-brief', toolName: 'bash', arguments: { command: `shepherd send ${IDLE} --message 'Brief' --why handoff` } }));
+    const started = 'Mon Dec 21 10:00:00 2026';
+    d.listProcesses = async () => [
+      { pid: process.ppid, ppid: runtime, startMs: born(1000) },
+      { pid: runtime, ppid: rival, startMs: born(2000), processStartRaw: started, command: 'copilot-runtime' },
+      { pid: rival, ppid: 1, startMs: born(3000), processStartRaw: started, command: 'node' },
+    ];
+    let during = () => {};
+    d.processExe = async () => {
+      await new Promise((r) => setImmediate(r));
+      during();
+      return '/opt/app/copilot-runtime';
+    };
+    d.processField = async () => `${started}\n`;
+    const label = async () => {
+      await send(d, { session_id: IDLE, message: 'Brief' });
+      return app.received.at(-1).prompt.split('\n')[0];
+    };
+    const named = (line) => line.includes(WORKING) && !/unknown/i.test(line);
+    // A session folder that cannot be listed: a file where the folder was (any user), or one with no read permission.
+    const unreadable = (id) => {
+      fs.renameSync(folder(id), `${folder(id)}.kept`);
+      fs.writeFileSync(folder(id), '');
+      return () => { fs.unlinkSync(folder(id)); fs.renameSync(`${folder(id)}.kept`, folder(id)); };
+    };
+    fs.writeFileSync(lock(WORKING, runtime), '');
+
+    // A real absence: a listed local session with no folder at all has no locks, and the caller is still named.
+    const NEW = 'a7000000-0000-4000-8000-000000000007';
+    workspaces.push(lane('w-new', NEW));
+    assert.equal(fs.existsSync(folder(NEW)), false);
+    assert.ok(named(await label()), 'a session with no folder has no lock');
+
+    // B gains a lock on an ancestor while the runtime is read, and B's folder can no longer be listed.
+    during = () => { fs.writeFileSync(lock(WAITING, rival), ''); restore = unreadable(WAITING); };
+    let restore = () => {};
+    assert.match(await label(), /unknown/i, 'a lock gained in a folder that cannot be listed again');
+    restore();
+    fs.unlinkSync(lock(WAITING, rival));
+    during = () => {};
+
+    // A rival session folder that cannot be listed on either pass.
+    restore = unreadable(WAITING);
+    assert.match(await label(), /unknown/i, 'a session folder that cannot be listed');
+    restore();
+    if (process.getuid?.() !== 0) {
+      fs.chmodSync(folder(WAITING), 0o000);
+      try { assert.match(await label(), /unknown/i, 'a session folder without read permission'); }
+      finally { fs.chmodSync(folder(WAITING), 0o755); }
+    }
+    assert.ok(named(await label()), 'readable again');
+
+    // A session listed only while the runtime is read, already holding a lock on an ancestor.
+    const LATE = 'a8000000-0000-4000-8000-000000000008';
+    during = () => {
+      workspaces.push(lane('w-late', LATE));
+      fs.mkdirSync(folder(LATE), { recursive: true });
+      fs.writeFileSync(lock(LATE, rival), '');
+    };
+    assert.match(await label(), /unknown/i, 'a newly listed session with a lock on an ancestor');
+    during = () => {};
+    fs.unlinkSync(lock(LATE, rival));
+    assert.ok(named(await label()), 'the same session without a lock is no rival');
+
+    // The sessions cannot be listed again after the read.
+    during = () => { unlisted = true; };
+    assert.match(await label(), /unknown/i, 'the sessions could not be listed again');
+    unlisted = false;
+    during = () => {};
+    assert.ok(named(await label()));
+  });
+});
+
+test('a runtime that exits, restarts, changes or leaves the caller\'s ancestry while the sessions are listed again leaves the caller unknown', async () => {
+  // What happens to the processes while the sessions are listed the second time, after the runtime was read.
+  let onList = () => {};
+  await withCopilot({ workspaces: sidebar(), reply: (m) => { if (m.type === 'list_workspaces') onList(); return null; } }, async ({ d, home, app }) => {
+    histories(d, home);
+    d.hostname = () => 'source.invalid';
+    const runtime = process.ppid + 1;
+    const outer = process.ppid + 2;
+    const lock = (id, pid) => path.join(path.dirname(d.historyPath(id)), `inuse.${pid}.lock`);
+    fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start',
+      { toolCallId: 'call-brief', toolName: 'bash', arguments: { command: `shepherd send ${IDLE} --message 'Brief' --why handoff` } }));
+    const started = 'Mon Dec 21 10:00:00 2026';
+    const table = () => [
+      { pid: process.ppid, ppid: runtime, startMs: born(1000) },
+      { pid: runtime, ppid: outer, startMs: born(2000), processStartRaw: started, command: 'copilot-runtime' },
+      { pid: outer, ppid: 1, startMs: born(3000), processStartRaw: started, command: '/bin/zsh' },
+    ];
+    let change = (rows_) => rows_;
+    let changed = false;
+    let listings = 0;
+    d.listProcesses = async () => { listings += 1; return changed ? change(table()) : table(); };
+    let reads = 0;
+    d.processExe = async () => {
+      reads += 1;
+      onList = () => { changed = true; };
+      return '/opt/app/copilot-runtime';
+    };
+    d.processField = async () => `${started}\n`;
+    const label = async () => {
+      changed = false;
+      listings = 0;
+      reads = 0;
+      onList = () => {};
+      await send(d, { session_id: IDLE, message: 'Brief' });
+      return app.received.at(-1).prompt.split('\n')[0];
+    };
+    const named = (line) => line.includes(WORKING) && !/unknown/i.test(line);
+    fs.writeFileSync(lock(WORKING, runtime), '');
+
+    assert.ok(named(await label()), 'nothing changes while the sessions are listed again');
+    assert.deepEqual([listings, reads], [2, 1], 'the processes are listed again after the sessions; the runtime is read once');
+    const swap = (over) => (rows_) => rows_.map((p) => (p.pid === runtime ? { ...p, ...over } : p));
+    const cases = {
+      'the runtime exited and its lock file stayed': (rows_) => rows_.filter((p) => p.pid !== runtime),
+      'the runtime is a zombie': swap({ zombie: true }),
+      'a new process took the runtime\'s PID': swap({ startMs: born(10), processStartRaw: 'Thu Dec 24 10:00:00 2026' }),
+      'the runtime\'s start reads differently': swap({ processStartRaw: 'Thu Dec 24 10:00:00 2026' }),
+      'the runtime\'s start time differs': swap({ startMs: born(2500) }),
+      'the runtime runs something else under the same PID': swap({ command: '/bin/zsh' }),
+      'the caller\'s shell is no longer the runtime\'s child': (rows_) => rows_.map((p) => (p.pid === process.ppid ? { ...p, ppid: outer } : p)),
+    };
+    for (const [name, fn] of Object.entries(cases)) {
+      change = fn;
+      assert.match(await label(), /unknown/i, name);
+      assert.equal(reads, 1, `${name}: read once`);
+    }
+    // An ancestor with a fresh lock in another session joins the chain while the sessions are listed again.
+    fs.writeFileSync(lock(WAITING, outer + 1), '');
+    change = (rows_) => [...rows_.map((p) => (p.pid === outer ? { ...p, ppid: outer + 1 } : p)),
+      { pid: outer + 1, ppid: 1, startMs: born(4000), processStartRaw: started, command: '/bin/zsh' }];
+    assert.match(await label(), /unknown/i, 'a locked process became an ancestor');
+    fs.unlinkSync(lock(WAITING, outer + 1));
+    change = () => { throw Object.assign(new Error('ps timed out'), { code: 'ETIMEDOUT' }); };
+    d.listProcesses = async () => { listings += 1; if (changed) change(); return table(); };
+    assert.match(await label(), /unknown/i, 'the processes could not be listed again');
+    change = (rows_) => rows_;
+    assert.ok(named(await label()), 'named again once nothing changes');
+  });
+});
+
+test('caller attribution needs both session collections whole on each listing; a whole empty list is fine', async () => {
+  const CHAT = 'ac000000-0000-4000-8000-00000000000c';
+  const chats = [];
+  // How the chats and workspaces frames are shaped on the first and second listing of each send: undefined for as is.
+  let shapes = { chats: [undefined, undefined], workspaces: [undefined, undefined] };
+  const counts = { list_general_chat_sessions: 0, list_workspaces: 0 };
+  const workspaces = sidebar();
+  const frame = (m) => {
+    if (!(m.type in counts)) return null;
+    const n = counts[m.type]++;
+    const shape = (m.type === 'list_workspaces' ? shapes.workspaces : shapes.chats)[Math.min(n, 1)];
+    if (shape === undefined) return null;
+    return [m.type === 'list_workspaces' ? { type: 'workspace_list', ...shape(workspaces) } : { type: 'general_chat_sessions_list', ...shape(chats) }];
+  };
+  await withCopilot({ workspaces, chats, reply: frame }, async ({ d, home, app }) => {
+    histories(d, home);
+    d.hostname = () => 'source.invalid';
+    const runtime = process.ppid + 1;
+    const rival = process.ppid + 2;
+    const folder = (id) => path.dirname(d.historyPath(id));
+    const lock = (id, pid) => path.join(folder(id), `inuse.${pid}.lock`);
+    fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start',
+      { toolCallId: 'call-brief', toolName: 'bash', arguments: { command: `shepherd send ${IDLE} --message 'Brief' --why handoff` } }));
+    const started = 'Mon Dec 21 10:00:00 2026';
+    // The older runtime names, checked by the table alone, list the sessions once: only that listing can show the chat.
+    let legacy = false;
+    d.listProcesses = async () => [
+      { pid: process.ppid, ppid: runtime, startMs: born(1000) },
+      { pid: runtime, ppid: rival, startMs: born(2000), processStartRaw: started, command: legacy ? '/bin/copilot' : 'copilot-runtime' },
+      { pid: rival, ppid: 1, startMs: born(3000), processStartRaw: started, command: legacy ? '/bin/copilot' : 'copilot-runtime' },
+    ];
+    let during = () => {};
+    d.processExe = async (pid) => {
+      if (pid === runtime) during();
+      return pid === runtime ? '/opt/app/copilot-runtime' : '/opt/other/copilot-runtime';
+    };
+    d.processField = async () => `${started}\n`;
+    const label = async (s = {}) => {
+      shapes = { chats: [undefined, undefined], workspaces: [undefined, undefined], ...s };
+      for (const k of Object.keys(counts)) counts[k] = 0;
+      await send(d, { session_id: IDLE, message: 'Brief' });
+      return app.received.at(-1).prompt.split('\n')[0];
+    };
+    const named = (line) => line.includes(WORKING) && !/unknown/i.test(line);
+    fs.writeFileSync(lock(WORKING, runtime), '');
+
+    assert.ok(named(await label()), 'a whole listing with no chats');
+    assert.ok(named(await label({ chats: [() => ({ sessions: [] }), () => ({ sessions: [] })] })), 'an explicitly empty chat list is whole');
+
+    // A chat whose lock is on another runtime ancestor: listed, it makes two candidates, so the caller is unknown.
+    chats.push({ id: CHAT, title: 'Chat' });
+    fs.mkdirSync(folder(CHAT), { recursive: true });
+    fs.writeFileSync(lock(CHAT, rival), '');
+    assert.match(await label(), /unknown/i, 'a listed chat locked by a second runtime');
+    const malformed = {
+      'no sessions field': () => ({}),
+      'sessions is null': () => ({ sessions: null }),
+      'sessions is an object': (list) => ({ sessions: Object.fromEntries(list.map((c, i) => [i, c])) }),
+      'sessions is a string': () => ({ sessions: 'none' }),
+      'sessions holds something other than a session': (list) => ({ sessions: [...list, null] }),
+    };
+    for (const [name, shape] of Object.entries(malformed)) {
+      // With the chat hidden, only the workspace match would be left.
+      const hide = (list) => shape(list.filter((c) => c.id !== CHAT));
+      assert.match(await label({ chats: [hide, hide] }), /unknown/i, `first listing: ${name}`);
+      assert.match(await label({ chats: [hide, hide] }), /unknown/i, `again: ${name}`);
+    }
+    legacy = true;
+    assert.match(await label(), /unknown/i, 'older runtime names: a listed chat locked by a second runtime');
+    for (const [name, shape] of Object.entries(malformed)) {
+      const hide = (list) => shape(list.filter((c) => c.id !== CHAT));
+      assert.match(await label({ chats: [hide, hide] }), /unknown/i, `older runtime names, one listing: ${name}`);
+    }
+    legacy = false;
+    // A first workspace list with no array at all cannot name the target either, so only a mixed one reaches attribution.
+    assert.match(await label({ workspaces: [(list) => ({ workspaces: [...list, 'x'] }), undefined] }), /unknown/i, 'first listing: workspaces holds a string');
+    chats.length = 0;
+    fs.unlinkSync(lock(CHAT, rival));
+    assert.ok(named(await label()), 'no chat, no rival');
+
+    // The chat is listed, with a lock on an ancestor, only while the runtime is read, and the second chat list is malformed.
+    during = () => { chats.push({ id: CHAT, title: 'Chat' }); fs.writeFileSync(lock(CHAT, rival), ''); };
+    const missing = () => ({});
+    assert.match(await label({ chats: [undefined, missing] }), /unknown/i, 'a chat gained while its list came back malformed');
+    during = () => {};
+    chats.length = 0;
+    fs.unlinkSync(lock(CHAT, rival));
+    for (const [name, shape] of Object.entries({ 'no workspaces field': () => ({}), 'workspaces is an object': () => ({ workspaces: {} }) })) {
+      assert.match(await label({ workspaces: [undefined, shape] }), /unknown/i, `second listing: ${name}`);
+    }
+    assert.ok(named(await label({ chats: [undefined, () => ({ sessions: [] })] })), 'a whole empty second list');
+
+    // Each entry must be read whole too: an entry the rows leave out, or a list that says it is not all there, may hide
+    // the session holding a lock. Each case is checked on the first listing, on the second alone, and with the older
+    // runtime names, which list once.
+    const twice = (key, fn) => ({ [key]: [fn, fn] });
+    // On the second listing alone, the first is whole but leaves the rival out, as when it was listed late.
+    let hidden;
+    const unknownEverywhere = async (name, key, fn) => {
+      if (hidden) assert.ok(named(await label(twice(key, hidden))), `${name}: whole listings without the rival`);
+      for (const [how, s] of [['both listings', twice(key, fn)], ['second listing', { [key]: [hidden, fn] }]]) {
+        assert.match(await label(s), /unknown/i, `${how}: ${name}`);
+      }
+      legacy = true;
+      try { assert.match(await label(twice(key, fn)), /unknown/i, `older runtime names: ${name}`); }
+      finally { legacy = false; }
+    };
+    const chatFrames = {
+      'partial': (list) => ({ sessions: list, partial: true }),
+      'truncated': (list) => ({ sessions: list, truncated: true }),
+      'has_more': (list) => ({ sessions: list, has_more: true }),
+      'hasMore': (list) => ({ sessions: list, hasMore: true }),
+      'next_cursor': (list) => ({ sessions: list, next_cursor: 'page-2' }),
+      'nextCursor': (list) => ({ sessions: list, nextCursor: 'page-2' }),
+      'error': (list) => ({ sessions: list, error: 'failed' }),
+      'error_code': (list) => ({ sessions: list, error_code: 'E_FAIL' }),
+      'ok false': (list) => ({ sessions: list, ok: false }),
+      'success false': (list) => ({ sessions: list, success: false }),
+    };
+    const BETA = { id: CHAT, title: 'Beta', isRunning: true };
+    const chatEntries = {
+      'the running chat has no id': () => ({ title: 'Beta', isRunning: true }),
+      'the chat id is not a session id': () => ({ ...BETA, id: 'not a/session' }),
+      'the chat id is not a string': () => ({ ...BETA, id: 42 }),
+    };
+    // Beta, a running chat locked by the second runtime: listed whole it makes two candidates.
+    chats.push(BETA);
+    fs.writeFileSync(lock(CHAT, rival), '');
+    assert.match(await label(), /unknown/i, 'Beta listed whole');
+    hidden = (list) => ({ sessions: list.filter((c) => c.id !== CHAT) });
+    for (const [name, broken] of Object.entries(chatEntries)) {
+      await unknownEverywhere(name, 'chats', (list) => ({ sessions: list.map((c) => (c.id === CHAT ? broken(c) : c)) }));
+    }
+    for (const [name, fn] of Object.entries(chatFrames)) {
+      // The list says it is not all there, and Beta is not in it.
+      await unknownEverywhere(`chat list ${name}`, 'chats', (list) => fn(list.filter((c) => c.id !== CHAT)));
+    }
+    const workspaceFrames = Object.fromEntries(Object.entries(chatFrames).map(([name, fn]) => [name, (list) => {
+      const { sessions, ...flags } = fn(list);
+      return { workspaces: sessions, ...flags };
+    }]));
+    chats.length = 0;
+    fs.unlinkSync(lock(CHAT, rival));
+    hidden = undefined;
+    assert.ok(named(await label()), 'without Beta');
+    for (const [name, fn] of Object.entries(workspaceFrames)) await unknownEverywhere(`workspace list ${name}`, 'workspaces', fn);
+    // A listed workspace, w-wait, locked by the second runtime, hidden by an entry the rows cannot read.
+    fs.writeFileSync(lock(WAITING, rival), '');
+    assert.match(await label(), /unknown/i, 'w-wait listed whole');
+    hidden = (list) => ({ workspaces: list.filter((w) => w.id !== 'w-wait') });
+    const wait = (list, fn) => list.map((w) => (w.id === 'w-wait' ? fn(w) : w));
+    const workspaceEntries = {
+      'its session id is not a session id': (w) => ({ ...w, session: { ...w.session, sessionId: 'not a/session' } }),
+      'its session is missing, so maybe not loaded yet': ({ session: _s, ...w }) => w,
+    };
+    for (const [name, fn] of Object.entries(workspaceEntries)) {
+      await unknownEverywhere(name, 'workspaces', (list) => ({ workspaces: wait(list, fn) }));
+    }
+    // A session the listing calls remote still holds a local lock on the caller's ancestor: not ruled out.
+    await unknownEverywhere('a remote session holds a lock on an ancestor', 'workspaces', (list) => ({ workspaces: wait(list, (w) => ({ ...w, hostId: 'far-host' })) }));
+    fs.unlinkSync(lock(WAITING, rival));
+    // Another field still names w-wait, but a session that is not a record cannot say what other ids it has.
+    await unknownEverywhere('its session is not a record', 'workspaces', (list) => ({ workspaces: wait(list, (w) => ({ ...w, activeSessionId: w.session.sessionId, session: 'loading' })) }));
+    // A session id a listed entry carries besides its own is a session folder too.
+    fs.writeFileSync(lock(CHAT, rival), '');
+    await unknownEverywhere('a lock in the folder of a second id of w-wait', 'workspaces', (list) => ({ workspaces: wait(list, (w) => ({ ...w, sessionAliases: [CHAT] })) }));
+    // The rows keep the first of two entries with one id, so the second id, on the second entry, would go unread.
+    await unknownEverywhere('w-wait listed twice, the second time with a second id', 'workspaces', (list) => ({
+      workspaces: [...list, { ...list.find((w) => w.id === 'w-wait'), id: 'w-twice', sessionAliases: [CHAT] }] }));
+
+    // Positive controls: a whole listing names the caller.
+    const aliasOwn = (list) => ({ workspaces: list.map((w) => (w.id === 'w-work' ? { ...w, sessionAliases: [CHAT] } : w)) });
+    fs.unlinkSync(lock(CHAT, rival));
+    fs.writeFileSync(lock(CHAT, runtime), '');
+    assert.ok(named(await label(twice('workspaces', aliasOwn))), 'the caller\'s runtime locks two folders of its own session');
+    fs.unlinkSync(lock(CHAT, runtime));
+    const controls = {
+      'a workspace that has no session yet': (list) => ({ workspaces: [...list, { id: 'w-empty', name: 'Empty', session: null, sessionIds: [] }] }),
+      'a remote session with no lock': (list) => ({ workspaces: wait(list, (w) => ({ ...w, hostId: 'far-host' })) }),
+      'flags that say the list is whole': (list) => ({ workspaces: list, partial: false, truncated: false, has_more: false, next_cursor: null, ok: true, success: true }),
+      'an archived workspace sharing a live id': (list) => ({ workspaces: [...list, { ...list.find((w) => w.id === 'w-wait'), id: 'w-old', archivedAt: '2026-01-01T00:00:00Z' }] }),
+    };
+    for (const [name, fn] of Object.entries(controls)) {
+      assert.ok(named(await label(twice('workspaces', fn))), name);
+      legacy = true;
+      try { assert.ok(named(await label(twice('workspaces', fn))), `older runtime names: ${name}`); }
+      finally { legacy = false; }
+    }
+    assert.ok(named(await label(twice('chats', (list) => ({ sessions: list, has_more: false, next_cursor: '' })))), 'a chat list with no page left');
+  });
+});
+
+test('caller attribution reads every id an entry supplies, needs exactly one answer of each list, and lets an archived or empty entry veto but never name', async () => {
+  const B = 'ab000000-0000-4000-8000-00000000000b';
+  const workspaces = sidebar();
+  const chats = [];
+  // The frames each list request gets on the first and the second listing of a send: a function of the plain list,
+  // returning an array of frames, or undefined for the plain answer.
+  let plan = { workspaces: [undefined, undefined], chats: [undefined, undefined] };
+  const counts = { list_workspaces: 0, list_general_chat_sessions: 0 };
+  const frame = (m) => {
+    if (!(m.type in counts)) return null;
+    const n = counts[m.type]++;
+    const ws = m.type === 'list_workspaces';
+    const fn = (ws ? plan.workspaces : plan.chats)[Math.min(n, 1)];
+    if (fn === undefined) return null;
+    const type = ws ? 'workspace_list' : 'general_chat_sessions_list';
+    return fn(ws ? workspaces : chats).map((f) => ({ type, ...f }));
+  };
+  await withCopilot({ workspaces, chats, reply: frame }, async ({ d, home, app }) => {
+    histories(d, home);
+    d.hostname = () => 'source.invalid';
+    const runtime = process.ppid + 1;
+    const rival = process.ppid + 2;
+    const folder = (id) => path.dirname(d.historyPath(id));
+    const lock = (id, pid) => path.join(folder(id), `inuse.${pid}.lock`);
+    fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start',
+      { toolCallId: 'call-brief', toolName: 'bash', arguments: { command: `shepherd send ${IDLE} --message 'Brief' --why handoff` } }));
+    const started = 'Mon Dec 21 10:00:00 2026';
+    let legacy = false;
+    d.listProcesses = async () => [
+      { pid: process.ppid, ppid: runtime, startMs: born(1000) },
+      { pid: runtime, ppid: rival, startMs: born(2000), processStartRaw: started, command: legacy ? '/bin/copilot' : 'copilot-runtime' },
+      { pid: rival, ppid: 1, startMs: born(3000), processStartRaw: started, command: legacy ? '/bin/copilot' : 'copilot-runtime' },
+    ];
+    d.processExe = async (pid) => (pid === runtime ? '/opt/app/copilot-runtime' : '/opt/other/copilot-runtime');
+    d.processField = async () => `${started}\n`;
+    const label = async (p = {}) => {
+      plan = { workspaces: [undefined, undefined], chats: [undefined, undefined], ...p };
+      for (const k of Object.keys(counts)) counts[k] = 0;
+      await send(d, { session_id: IDLE, message: 'Brief' });
+      return app.received.at(-1).prompt.split('\n')[0];
+    };
+    const named = (line) => line.includes(WORKING) && !/unknown/i.test(line);
+    const list = (fn) => (all) => [{ workspaces: fn(all) }];
+    const chatList = (fn) => (all) => [{ sessions: fn(all) }];
+    const wait = (fn) => list((all) => all.map((w) => (w.id === 'w-wait' ? fn(w) : w)));
+    // Each case on both listings, on the second alone (after a plain first), and with the older runtime names, which list once.
+    const everywhere = async (expect, name, key, fn) => {
+      const runs = [['both listings', { [key]: [fn, fn] }], ['second listing', { [key]: [undefined, fn] }]];
+      for (const [how, p] of runs) expect(await label(p), `${how}: ${name}`);
+      legacy = true;
+      try { expect(await label({ [key]: [fn, fn] }), `older runtime names: ${name}`); }
+      finally { legacy = false; }
+    };
+    const unknown = (line, name) => assert.match(line, /unknown/i, name);
+    const isNamed = (line, name) => assert.ok(named(line), `${name}: ${line}`);
+    fs.writeFileSync(lock(WORKING, runtime), '');
+    fs.mkdirSync(folder(B), { recursive: true });
+    assert.ok(named(await label()), 'plain listing');
+
+    // 1. Every id a rival entry supplies is a place its lock may be, even one the rows drop as equal to another id.
+    fs.writeFileSync(lock(B, rival), '');
+    isNamed(await label(), 'B is no listed session\'s id');
+    const rivalIds = {
+      'sessionAliases': (w) => ({ ...w, sessionAliases: [B] }),
+      'sessionAliases and projectSessionId': (w) => ({ ...w, sessionAliases: [B], projectSessionId: B }),
+      'projectSessionId': (w) => ({ ...w, projectSessionId: B }),
+      'workspace id': (w) => ({ ...w, id: B }),
+      'sessionAliases and workspace id': (w) => ({ ...w, id: B, sessionAliases: [B] }),
+      'sessionIds and workspace id': (w) => ({ ...w, id: B, sessionIds: [B] }),
+      'session id': (w) => ({ ...w, session: { ...w.session, id: B } }),
+      'session projectSessionId': (w) => ({ ...w, session: { ...w.session, projectSessionId: B } }),
+      'session aliases': (w) => ({ ...w, session: { ...w.session, aliases: [B] } }),
+    };
+    for (const [name, fn] of Object.entries(rivalIds)) await everywhere(unknown, `a rival's lock under its ${name}`, 'workspaces', wait(fn));
+    chats.push({ id: 'ac000000-0000-4000-8000-00000000000c', title: 'Beta', projectSessionId: B });
+    await everywhere(unknown, 'a rival chat\'s lock under its projectSessionId', 'chats', chatList((all) => all));
+    chats.length = 0;
+    fs.unlinkSync(lock(B, rival));
+    // The caller's runtime holds a lock only under an id other than its session's own: that cannot name it.
+    fs.renameSync(lock(WORKING, runtime), lock(B, runtime));
+    const mine = (fn) => list((all) => all.map((w) => (w.id === 'w-work' ? fn(w) : w)));
+    await everywhere(unknown, 'the caller\'s lock only under its projectSessionId', 'workspaces', mine((w) => ({ ...w, projectSessionId: B })));
+    await everywhere(unknown, 'the caller\'s lock only under its alias', 'workspaces', mine((w) => ({ ...w, sessionAliases: [B] })));
+    fs.renameSync(lock(B, runtime), lock(WORKING, runtime));
+    for (const [name, fn] of Object.entries({ 'a projectSessionId with no lock': (w) => ({ ...w, projectSessionId: B }), 'an alias with no lock': (w) => ({ ...w, sessionAliases: [B], sessionIds: [] }) })) {
+      await everywhere(isNamed, `the caller's ${name}`, 'workspaces', mine(fn));
+    }
+    // Runtime ids that are supplied but malformed are not read past.
+    const malformed = {
+      'sessionAliases is a string': (w) => ({ ...w, sessionAliases: B }),
+      'sessionAliases holds a number': (w) => ({ ...w, sessionAliases: [B, 7] }),
+      'sessionIds holds null': (w) => ({ ...w, sessionIds: [null] }),
+      'copilotSessionId is a number beside a good sessionId': (w) => ({ ...w, session: { ...w.session, copilotSessionId: 42 } }),
+      'session aliases is an object': (w) => ({ ...w, session: { ...w.session, aliases: { 0: B } } }),
+      'projectSessionId is empty': (w) => ({ ...w, projectSessionId: '' }),
+      'workspace id is not a session id': (w) => ({ ...w, id: 'w wait' }),
+    };
+    for (const [name, fn] of Object.entries(malformed)) await everywhere(unknown, name, 'workspaces', wait(fn));
+    chats.push({ id: 'ac000000-0000-4000-8000-00000000000c', title: 'Beta' });
+    isNamed(await label(), 'a chat with good ids');
+    for (const [name, fn] of Object.entries({ 'chat sessionAliases is a string': (c) => ({ ...c, sessionAliases: B }), 'chat copilotSessionId is a number beside a good id': (c) => ({ ...c, copilotSessionId: 42 }) })) {
+      await everywhere(unknown, name, 'chats', chatList((all) => all.map(fn)));
+    }
+    chats.length = 0;
+
+    // 2. Exactly one answer of each list. The rows still read as before; only attribution needs one.
+    fs.writeFileSync(lock(WAITING, rival), '');
+    unknown(await label(), 'w-wait, locked by the rival, listed once');
+    const without = (all) => all.filter((w) => w.id !== 'w-wait');
+    const twoAnswers = {
+      'without the rival, then with it': (all) => [{ workspaces: without(all) }, { workspaces: all }],
+      'with the rival, then without it': (all) => [{ workspaces: all }, { workspaces: without(all) }],
+      'without the rival, then a failed one with it': (all) => [{ workspaces: without(all) }, { workspaces: all, ok: false }],
+      'a failed one with the rival, then without it': (all) => [{ workspaces: all, ok: false }, { workspaces: without(all) }],
+      'the same answer twice': (all) => [{ workspaces: without(all) }, { workspaces: without(all) }],
+    };
+    for (const [name, fn] of Object.entries(twoAnswers)) await everywhere(unknown, `two workspace answers, ${name}`, 'workspaces', fn);
+    await everywhere(unknown, 'a workspace answer for another request', 'workspaces', (all) => [{ workspaces: without(all), request_id: 'another' }]);
+    fs.unlinkSync(lock(WAITING, rival));
+    // The rival locks a chat that only one of two chat answers lists: whichever comes first, the caller is unknown.
+    const C = 'ad000000-0000-4000-8000-00000000000d';
+    fs.mkdirSync(folder(C), { recursive: true });
+    fs.writeFileSync(lock(C, rival), '');
+    const rivalChat = { id: C, title: 'Rival' };
+    unknown(await label({ chats: [() => [{ sessions: [rivalChat] }], () => [{ sessions: [rivalChat] }]] }), 'the rival chat listed once');
+    isNamed(await label({ chats: [() => [{ sessions: [] }], () => [{ sessions: [] }]] }), 'the rival chat not listed');
+    const twoChats = {
+      'without the rival chat, then with it': () => [{ sessions: [] }, { sessions: [rivalChat] }],
+      'without the rival chat, then a failed one with it': () => [{ sessions: [] }, { sessions: [rivalChat], ok: false }],
+      'the same empty answer twice': () => [{ sessions: [] }, { sessions: [] }],
+    };
+    // Both chat answers come ahead of the workspace answer, so both are in when the exchange ends. One that comes after
+    // both lists are in is not waited for.
+    const chatsFirst = (fn) => (all) => [...fn().map((f) => ({ type: 'general_chat_sessions_list', ...f })), { workspaces: all }];
+    const none = () => [];
+    for (const [name, fn] of Object.entries(twoChats)) {
+      for (const [how, p] of [['both listings', { workspaces: [chatsFirst(fn), chatsFirst(fn)], chats: [none, none] }], ['second listing', { workspaces: [undefined, chatsFirst(fn)], chats: [undefined, none] }]]) {
+        unknown(await label(p), `${how}: two chat answers, ${name}`);
+      }
+      legacy = true;
+      try { unknown(await label({ workspaces: [chatsFirst(fn), chatsFirst(fn)], chats: [none, none] }), `older runtime names: two chat answers, ${name}`); }
+      finally { legacy = false; }
+    }
+    isNamed(await label({ workspaces: [chatsFirst(() => [{ sessions: [] }]), chatsFirst(() => [{ sessions: [] }])], chats: [none, none] }), 'one chat answer ahead of the workspaces');
+    fs.unlinkSync(lock(C, rival));
+
+    // 3. An entry that holds no live session never names a caller, and vetoes when it shows activity of its own.
+    const archived = { id: 'w-old', name: 'Old', archivedAt: '2026-01-01T00:00:00Z', session: { sessionId: B, isRunning: false } };
+    const plus = (extra) => list((all) => [...all, extra]);
+    await everywhere(isNamed, 'an archived workspace, not running and unlocked', 'workspaces', plus(archived));
+    await everywhere(unknown, 'an archived workspace marked running', 'workspaces', plus({ ...archived, session: { ...archived.session, isRunning: true } }));
+    await everywhere(unknown, 'an archived workspace marked running on the workspace', 'workspaces', plus({ ...archived, isRunning: true }));
+    await everywhere(unknown, 'an archived chat marked running', 'chats', () => [{ sessions: [{ id: B, title: 'Old chat', archivedAt: '2026-01-01T00:00:00Z', isRunning: true }] }]);
+    await everywhere(unknown, 'a workspace with no session marked running', 'workspaces', plus({ id: 'w-empty', session: null, isRunning: true }));
+    fs.writeFileSync(lock(B, rival), '');
+    await everywhere(unknown, 'an archived workspace whose id the rival locks', 'workspaces', plus(archived));
+    await everywhere(unknown, 'an archived chat whose id the rival locks', 'chats', () => [{ sessions: [{ id: B, title: 'Old chat', archivedAt: '2026-01-01T00:00:00Z' }] }]);
+    await everywhere(unknown, 'a workspace with no session whose id the rival locks', 'workspaces', plus({ id: B, session: null }));
+    fs.unlinkSync(lock(B, rival));
+    // An archived entry under the caller's own live id: the lock there is the live session's.
+    await everywhere(isNamed, 'an archived entry sharing the caller\'s live id', 'workspaces', plus({ ...archived, session: { sessionId: WORKING, isRunning: false } }));
+    // An archived entry is never named, even when the caller's runtime locks it alone.
+    fs.renameSync(lock(WORKING, runtime), lock(B, runtime));
+    await everywhere(unknown, 'the caller\'s runtime locks only an archived session', 'workspaces', plus(archived));
+    fs.renameSync(lock(B, runtime), lock(WORKING, runtime));
+
+    // The same ids and marks are read on the entry and on its immediate session, for workspaces and chats alike.
+    const BETA = 'ae000000-0000-4000-8000-00000000000e';
+    fs.writeFileSync(lock(B, rival), '');
+    const rivalChats = {
+      'its plain id': { id: B, title: 'Beta' },
+      'its session\'s sessionId': { id: BETA, title: 'Beta', session: { sessionId: B } },
+      'its session\'s copilotSessionId': { id: BETA, title: 'Beta', session: { copilotSessionId: B } },
+      'its session\'s aliases': { id: BETA, title: 'Beta', session: { aliases: [B] } },
+    };
+    for (const [name, chat] of Object.entries(rivalChats)) await everywhere(unknown, `a rival chat locked under ${name}`, 'chats', () => [{ sessions: [chat] }]);
+    const rivalWorkspaces = {
+      'copilotSessionId on the workspace': (w) => ({ ...w, copilotSessionId: B }),
+      'aliases on the workspace': (w) => ({ ...w, aliases: [B] }),
+      'activeSessionId on its session': (w) => ({ ...w, session: { ...w.session, activeSessionId: B } }),
+    };
+    for (const [name, fn] of Object.entries(rivalWorkspaces)) await everywhere(unknown, `a rival workspace locked under its ${name}`, 'workspaces', wait(fn));
+    await everywhere(unknown, 'a workspace with session null and a copilotSessionId', 'workspaces', plus({ id: 'w-x', session: null, copilotSessionId: B }));
+    fs.unlinkSync(lock(B, rival));
+    // Contradictory or malformed, with no lock anywhere: still unknown, not read as empty or as remote.
+    await everywhere(unknown, 'an unlocked workspace with session null and a copilotSessionId', 'workspaces', plus({ id: 'w-x', session: null, copilotSessionId: B }));
+    await everywhere(unknown, 'an unlocked workspace whose hostId is not text', 'workspaces', wait((w) => ({ ...w, hostId: 7 })));
+    await everywhere(unknown, 'an unlocked chat whose session\'s executionLocation is empty', 'chats', () => [{ sessions: [{ id: BETA, title: 'Beta', session: { executionLocation: '' } }] }]);
+    await everywhere(unknown, 'an archived chat whose session is running', 'chats', () => [{ sessions: [{ id: B, title: 'Old chat', archivedAt: '2026-01-01T00:00:00Z', session: { isRunning: true } }] }]);
+    // The caller's own entry, with its own lock, marked archived or remote on either level: it cannot be named.
+    const callerMarks = {
+      'archivedAt on its session': (w) => ({ ...w, session: { ...w.session, archivedAt: '2026-01-01T00:00:00Z' } }),
+      'isArchived on the workspace': (w) => ({ ...w, isArchived: true }),
+      'archived on the workspace': (w) => ({ ...w, archived: true }),
+      'isArchived on its session': (w) => ({ ...w, session: { ...w.session, isArchived: true } }),
+      'hostId on its session': (w) => ({ ...w, session: { ...w.session, hostId: 'far-host' } }),
+      'executionLocation on the workspace': (w) => ({ ...w, executionLocation: 'cloud' }),
+      'a hostId that is not text': (w) => ({ ...w, hostId: 7 }),
+      'an empty executionLocation': (w) => ({ ...w, session: { ...w.session, executionLocation: '' } }),
+    };
+    for (const [name, fn] of Object.entries(callerMarks)) await everywhere(unknown, `the caller with ${name}`, 'workspaces', mine(fn));
+    // Controls: marks that say local, a remote session with no lock, a chat whose session holds only its automation, and
+    // a chat with session null, all leave the caller named.
+    await everywhere(isNamed, 'the caller marked local on both levels', 'workspaces', mine((w) => ({ ...w, hostId: 'local', executionLocation: 'local', session: { ...w.session, hostId: 'local', executionLocation: 'local' } })));
+    await everywhere(isNamed, 'an unlocked workspace remote on its session', 'workspaces', wait((w) => ({ ...w, session: { ...w.session, hostId: 'far-host' } })));
+    await everywhere(isNamed, 'an automation-only chat', 'chats', () => [{ sessions: [{ id: BETA, title: 'Beta', session: { sessionAutomation: { prompt: 'p' } } }] }]);
+    await everywhere(isNamed, 'a chat with session null', 'chats', () => [{ sessions: [{ id: BETA, title: 'Beta', session: null }] }]);
+    await everywhere(isNamed, 'an archived chat, not running, unlocked', 'chats', () => [{ sessions: [{ id: B, title: 'Old chat', archivedAt: '2026-01-01T00:00:00Z', session: { isRunning: false } }] }]);
+
+    // A workspace with session null supplies no session id but its own id: not one the rows would fall back to, and not
+    // even one equal to its id.
+    const sessionless = {
+      'a sessionId naming the caller\'s session': (w) => ({ ...w, session: null, sessionId: WORKING }),
+      'an activeSessionId naming the caller\'s session': (w) => ({ ...w, session: null, activeSessionId: WORKING }),
+    };
+    for (const [name, fn] of Object.entries(sessionless)) await everywhere(unknown, `the caller's workspace with session null and ${name}`, 'workspaces', mine(fn));
+    const equalIds = {
+      'a projectSessionId equal to its id': { id: 'w-x', session: null, projectSessionId: 'w-x' },
+      'sessionAliases holding its id': { id: 'w-x', session: null, sessionAliases: ['w-x'] },
+      'sessionIds holding its id': { id: 'w-x', session: null, sessionIds: ['w-x'] },
+      'a copilotSessionId equal to its id': { id: 'w-x', session: null, copilotSessionId: 'w-x' },
+    };
+    for (const [name, w] of Object.entries(equalIds)) await everywhere(unknown, `a workspace with session null and ${name}`, 'workspaces', plus(w));
+    for (const [name, w] of Object.entries({ 'no id lists': { id: 'w-x', session: null }, 'empty and null id lists': { id: 'w-x', session: null, sessionAliases: [], sessionIds: null, aliases: [] } })) {
+      await everywhere(isNamed, `a truly empty workspace with ${name}`, 'workspaces', plus(w));
+    }
+    // An entry with no live session says it is not running only with isRunning absent or false, on either level.
+    const notBoolean = { 'the number 1': 1, 'the text true': 'true', 'an object': {}, 'null': null };
+    for (const [name, value] of Object.entries(notBoolean)) {
+      await everywhere(unknown, `an archived workspace whose isRunning is ${name}`, 'workspaces', plus({ ...archived, isRunning: value }));
+      await everywhere(unknown, `an archived workspace whose session's isRunning is ${name}`, 'workspaces', plus({ ...archived, session: { ...archived.session, isRunning: value } }));
+      await everywhere(unknown, `an archived chat whose isRunning is ${name}`, 'chats', () => [{ sessions: [{ id: B, title: 'Old chat', archivedAt: '2026-01-01T00:00:00Z', isRunning: value }] }]);
+      await everywhere(unknown, `an archived chat whose session's isRunning is ${name}`, 'chats', () => [{ sessions: [{ id: B, title: 'Old chat', archivedAt: '2026-01-01T00:00:00Z', session: { isRunning: value } }] }]);
+      await everywhere(unknown, `a workspace with no session whose isRunning is ${name}`, 'workspaces', plus({ id: 'w-x', session: null, isRunning: value }));
+    }
+    await everywhere(isNamed, 'a workspace with no session and isRunning false', 'workspaces', plus({ id: 'w-x', session: null, isRunning: false }));
+    assert.ok(named(await label()), 'plain listing again');
+  });
+});
+
+test('readInuseLockPids lists none for a missing folder; strict throws for one it cannot read, and the default still lists none', async (t) => {
+  const { readInuseLockPids } = await import('../src/abrupt-recovery.mjs');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'locks-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const id = 'a9000000-0000-4000-8000-000000000009';
+  const dir = path.join(home, 'session-state', id);
+  for (const strict of [false, true]) assert.deepEqual(readInuseLockPids(home, id, { strict }), [], 'no folder: no locks');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'inuse.4242.lock'), '');
+  fs.writeFileSync(path.join(dir, 'inuse.x.lock'), '');
+  for (const strict of [false, true]) assert.deepEqual(readInuseLockPids(home, id, { strict }), [4242]);
+  fs.rmSync(dir, { recursive: true });
+  fs.writeFileSync(dir, '');
+  assert.deepEqual(readInuseLockPids(home, id), [], 'the default reader, used by recovery, is unchanged');
+  assert.throws(() => readInuseLockPids(home, id, { strict: true }), { code: 'ENOTDIR' });
+  assert.deepEqual(readInuseLockPids(home, '../x'), []);
+  assert.throws(() => readInuseLockPids(home, '../x', { strict: true }), { code: 'EINVAL' });
+  assert.throws(() => readInuseLockPids(null, id, { strict: true }), { code: 'EINVAL' });
+});
+
+test('a runtime read from the raw ps table is judged by its own executable, never by the name column', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, home, app }) => {
+    histories(d, home);
+    d.hostname = () => 'source.invalid';
+    const runtime = process.ppid + 1;
+    fs.writeFileSync(path.join(path.dirname(d.historyPath(WORKING)), `inuse.${runtime}.lock`), '');
+    fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start',
+      { toolCallId: 'call-raw', toolName: 'bash', arguments: { command: `shepherd send ${IDLE} --message 'Brief' --why handoff` } }));
+    // `ps -A -ww -o pid=,ppid=,pgid=,stat=,lstart=,comm=` lines in UTC, five spaces before the name column: the calling
+    // shell, then its parent runtime. Then that runtime's executable on disk and `ps -o lstart= -p <pid>`, as given.
+    const started = new Date(Date.now() - 60_000);
+    const lstart = started.toUTCString().replace(/^(\w{3}), (\d{2}) (\w{3}) (\d{4}) (\S+) GMT$/, (_, day, date, month, year, time) => `${day} ${month} ${String(Number(date)).padStart(2)} ${time} ${year}`);
+    const table = (comm) => [
+      `${String(process.ppid).padStart(5)} ${String(runtime).padStart(5)} ${String(process.ppid).padStart(5)} S    ${lstart}     /bin/zsh`,
+      `${String(runtime).padStart(5)}     1 ${String(runtime).padStart(5)} S    ${lstart}     ${comm}`,
+    ].join('\n');
+    const reads = [];
+    const label = async (comm, own = {}) => {
+      reads.length = 0;
+      d.listProcesses = async () => parseProcessTable(table(comm));
+      d.processExe = async (pid) => {
+        reads.push([pid, 'exe']);
+        if (own.exe === null) throw Object.assign(new Error('unreadable'), { code: 'ENOENT' });
+        return own.exe ?? '/opt/app/copilot-runtime';
+      };
+      d.processField = async (pid, field) => {
+        reads.push([pid, field]);
+        if (own.fail) throw Object.assign(new Error('ps failed'), { code: 'EPERM' });
+        return own.lstart ?? `${lstart}    \n`;
+      };
+      await send(d, { session_id: IDLE, message: 'Brief' });
+      return app.received.at(-1).prompt.split('\n')[0];
+    };
+    const named = (line) => line.includes(WORKING) && !/unknown/i.test(line);
+    assert.equal(parseProcessTable(table('copilot-runtime')).length, 2, 'the synthetic table parses');
+
+    // Whatever argv[0] the name column shows, the executable on disk and the start time settle it.
+    for (const comm of ['/opt/app/copilot-runtime', 'copilot-runtime', './copilot-runtime', ' copilot-runtime', '\u00a0copilot-runtime',
+      '/opt/app/copilot-runtime ', 'renamed-by-argv0']) {
+      assert.ok(named(await label(comm)), JSON.stringify(comm));
+      assert.deepEqual(reads, [[runtime, 'exe'], [runtime, 'lstart']], JSON.stringify(comm));
+    }
+    // A name column of copilot-runtime from something else: an argv[0] set to that path, a leading space or a no-break
+    // space the table absorbed, or a longer name Linux cut to 15 characters. The executable shows it.
+    for (const [comm, exe] of [['/opt/app/copilot-runtime', '/bin/sleep'], ['/opt/app/copilot-runtime', '/opt/app/copilot-runtime-helper'],
+      [' copilot-runtime', '/opt/app/ copilot-runtime'], ['  copilot-runtime', '/opt/app/  copilot-runtime'],
+      ['\u00a0copilot-runtime', '/opt/app/\u00a0copilot-runtime'], ['\tcopilot-runtime', '/opt/app/\tcopilot-runtime'],
+      ['copilot-runtime', '/opt/app/copilot-runtime-helper'], ['copilot-runtime', '/opt/app/copilot-runtimes'], ['copilot-runtime', '/opt/app/Copilot-Runtime']]) {
+      if (comm !== '/opt/app/copilot-runtime') assert.equal(parseProcessTable(table(comm))[1].command, 'copilot-runtime', `${JSON.stringify(comm)} reads as the bare name in the table`);
+      assert.match(await label(comm, { exe }), /unknown/i, `${JSON.stringify(comm)} running ${JSON.stringify(exe)}`);
+    }
+    // An executable that cannot be read as an absolute path to exactly that file, from the process that started when the
+    // table says, is unknown.
+    for (const own of [{ exe: null }, { exe: 'copilot-runtime' }, { exe: '/opt/app/copilot-runtime (deleted)' }, { exe: '/opt/copilot-runtime/' },
+      { exe: '/opt/app/copilot-runtime ' }, { lstart: 'Thu Jan  1 00:00:00 1970\n' }, { lstart: '' }, { fail: true }]) {
+      assert.match(await label('copilot-runtime', own), /unknown/i, JSON.stringify(own));
+    }
+    // The existing names keep reading the trimmed column, as before, with no further read.
+    for (const comm of ['/usr/local/bin/node ', 'copilot\t', 'Copilot-CLI', ' node']) {
+      assert.ok(named(await label(comm)), JSON.stringify(comm));
+      assert.deepEqual(reads, []);
+    }
+  });
+});
+
+test('readProcessExe takes only a path proc_pidpath printed as one JSON string, and anything else is unread', async (t) => {
+  const { readProcessExe } = await import('../src/abrupt-recovery.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pidpath-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // A pretend osascript that records its arguments and prints what it is told: no /proc, so this is the macOS route.
+  const fake = path.join(dir, 'osascript');
+  const out = path.join(dir, 'out');
+  fs.writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$@" > '${dir}/args'\ncat '${out}'\n[ -f '${dir}/fail' ] && exit 1\nexit 0\n`, { mode: 0o755 });
+  const read = (printed, { fail = false } = {}) => {
+    fs.writeFileSync(out, printed);
+    if (fail) fs.writeFileSync(path.join(dir, 'fail'), ''); else fs.rmSync(path.join(dir, 'fail'), { force: true });
+    return readProcessExe(4242, { proc: path.join(dir, 'no-proc'), osascript: fake });
+  };
+  assert.equal(await read('"/opt/app/copilot-runtime"\n'), '/opt/app/copilot-runtime');
+  const args = fs.readFileSync(path.join(dir, 'args'), 'utf8').split('\n');
+  assert.deepEqual([args[0], args[1], args[2]], ['-l', 'JavaScript', '-e']);
+  assert.ok(args.join('\n').includes('proc_pidpath'));
+  assert.equal(args.at(-2), '4242', 'the pid is its own argument, never part of the script');
+  for (const printed of ['/opt/app/copilot-runtime\n', '"/opt/app/copilot-runtime"\n"/bin/sleep"\n', '42\n', 'null\n', '""\n', '\n', '[object Ref]\n']) {
+    await assert.rejects(read(printed), JSON.stringify(printed));
+  }
+  await assert.rejects(read('"/opt/app/copilot-runtime"\n', { fail: true }), 'a failed call is unread, whatever it printed');
+  await assert.rejects(readProcessExe(4242, { proc: path.join(dir, 'no-proc'), osascript: path.join(dir, 'missing') }), { code: 'ENOENT' });
+  await assert.rejects(readProcessExe(0), 'a pid that is not positive');
+});
+
+test('the single reads match this process: its start time from ps, and its executable on disk', async () => {
+  const { readProcessExe, readProcessField } = await import('../src/abrupt-recovery.mjs');
+  const [self] = parseProcessTable((await new Promise((resolve) => execFile('ps', ['-A', '-ww', '-o', 'pid=,ppid=,pgid=,stat=,lstart=,comm='],
+    { env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } }, (_, out) => resolve(out)))).split('\n').filter((l) => Number(l.trim().split(/\s+/)[0]) === process.pid).join('\n'));
+  const lstart = await readProcessField(process.pid, 'lstart');
+  assert.equal(lstart.replace(/\s+/g, ' ').trim(), self.processStartRaw);
+  await assert.rejects(readProcessField(process.pid, 'comm'), 'only the start time is read alone');
+  assert.equal(await readProcessExe(process.pid), fs.realpathSync(process.execPath));
+  // A child started with argv[0] set to a copilot-runtime path: ps shows that path, the executable read does not.
+  const sleep = ['/bin/sleep', '/usr/bin/sleep'].find((p) => fs.existsSync(p));
+  const child = spawn(sleep, ['30'], { argv0: '/fake/dir/copilot-runtime', stdio: 'ignore' });
+  try {
+    await new Promise((resolve) => child.once('spawn', resolve));
+    let shown = '';
+    for (let i = 0; i < 50 && !shown.includes('copilot-runtime'); i++) {
+      shown = await new Promise((resolve) => execFile('ps', ['-o', 'args=', '-p', String(child.pid)], (_, out) => resolve(String(out))));
+      if (!shown.includes('copilot-runtime')) await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.match(shown, /^\/fake\/dir\/copilot-runtime/, 'ps shows the argv[0] it was given');
+    assert.equal(await readProcessExe(child.pid), fs.realpathSync(sleep));
+  } finally { child.kill(); }
+  await new Promise((resolve) => (child.exitCode !== null || child.signalCode !== null ? resolve() : child.once('exit', resolve)));
+  await assert.rejects(readProcessExe(child.pid), 'a process that has gone cannot be read');
 });
 
 test('a keyed wait keeps the original attribution after its caller exits', async () => {

@@ -6,7 +6,7 @@ import { ShepherdError } from './error.mjs';
 import { formatForApp } from './format.mjs';
 import { promptHash, readTail } from './history.mjs';
 import { READY, SSH_OPTIONS, farCommand, refusal, remoteShepherd } from './far.mjs';
-import { parseLines, rows } from './rows.mjs';
+import { listedForAttribution, parseLines, rows } from './rows.mjs';
 
 const HOST = /^[a-z0-9][a-z0-9._-]*$/i;
 const ID = /^[a-z0-9][a-z0-9-]*$/i;
@@ -36,35 +36,151 @@ export async function callingRuntime(d, listed) {
       return null;
     }
   }
-  const { ancestorsOfPid, listHostProcesses, readInuseLockPids } = await import('./abrupt-recovery.mjs');
-  const locks = listed.filter((row) => !row.remote).flatMap((row) =>
-    readInuseLockPids(d.copilotHome, row.id).map((pid) => ({ row, pid })));
-  if (!locks.length) return null;
-  let processes;
-  try { processes = await (d.listProcesses ?? listHostProcesses)({ commands: false }); }
-  catch (error) {
-    d.log?.(`could not identify the calling session (${error.code ?? 'process list unavailable'})`);
+  // Only a listing that left nothing out (listedForAttribution in rows.mjs) can rule a session out. An empty one is fine.
+  const facts = listedForAttribution(listed);
+  if (!facts) {
+    d.log?.('the source app listed its sessions incompletely; caller unknown');
     return null;
   }
-  const live = new Map(processes.filter((p) => !p.zombie && p.pid > 1).map((p) => [p.pid, p]));
-  const parents = ancestorsOfPid(process.ppid, live);
-  const matches = new Map();
-  for (const { row, pid } of locks) {
-    if (!parents.has(pid)) continue;
-    const file = path.join(path.dirname(d.historyPath(row.id)), `inuse.${pid}.lock`);
-    const { startMs: start, command } = live.get(pid);
-    if (!/^(node|copilot|copilot-cli)$/i.test(path.basename(command ?? ''))) continue;
-    let lock;
-    try { lock = fs.lstatSync(file, { throwIfNoEntry: false }); }
+  const { ancestorsOfPid, listHostProcesses, readInuseLockPids } = await import('./abrupt-recovery.mjs');
+  // The locks under every session id a listed entry supplied, live or not, each folder read whole: one that cannot be
+  // listed leaves the caller unknown. Sessions marked remote are read too, since a lock held by the caller's ancestor is
+  // local whatever the listing says.
+  const lockPids = (id) => readInuseLockPids(d.copilotHome, id, { strict: true });
+  const everyFolder = (f) => [...[...f.folders.values()].flat(), ...f.elsewhere];
+  try { if (!everyFolder(facts).some((id) => lockPids(id).length)) return null; }
+  catch (error) {
+    d.log?.(`could not list the session locks (${error.code ?? 'unreadable'}); caller unknown`);
+    return null;
+  }
+  // The live processes and the caller's ancestors among them, or null when the table cannot be read.
+  const ancestry = async () => {
+    let processes;
+    try { processes = await (d.listProcesses ?? listHostProcesses)({ commands: false }); }
     catch (error) {
-      d.log?.(`could not check the calling session lock (${error.code})`);
+      d.log?.(`could not identify the calling session (${error.code ?? 'process list unavailable'})`);
       return null;
     }
-    if (lock?.isFile() && Number.isFinite(start) && lock.mtimeMs >= start) matches.set(row, start);
+    const live = new Map(processes.filter((p) => !p.zombie && p.pid > 1).map((p) => [p.pid, p]));
+    return { live, parents: ancestorsOfPid(process.ppid, live) };
+  };
+  const first = await ancestry();
+  if (!first) return null;
+  // The fresh locks the caller's ancestors hold across the given sessions, each with the file it is and the process
+  // that holds it. A missing or stale lock is no lock; a lock whose freshness cannot be judged (no start time for its
+  // process), a session folder that cannot be listed or a lock that cannot be checked leaves the caller unknown (null).
+  // So does a fresh one that cannot name its session: held by a session listed as remote, under an id of an entry with no
+  // live session (archived, or a workspace with none), or only under ids other than the session's own.
+  const freshLocks = (sessions, listing, { live, parents }) => {
+    const held = new Map();
+    const places = [...sessions.map((row) => [row, listing.folders.get(row.id)]), ...listing.elsewhere.map((id) => [null, [id]])];
+    for (const [row, ids] of places) for (const id of ids ?? [null]) {
+      if (id === null) {
+        d.log?.('a listed session has no saved ids; caller unknown');
+        return null;
+      }
+      let pids;
+      try { pids = lockPids(id); }
+      catch (error) {
+        d.log?.(`could not list the session locks (${error.code ?? 'unreadable'}); caller unknown`);
+        return null;
+      }
+      for (const pid of pids) {
+        if (!parents.has(pid)) continue;
+        let lock;
+        try { lock = fs.lstatSync(path.join(path.dirname(d.historyPath(id)), `inuse.${pid}.lock`), { throwIfNoEntry: false }); }
+        catch (error) {
+          d.log?.(`could not check the calling session lock (${error.code})`);
+          return null;
+        }
+        if (!lock?.isFile()) continue;
+        const proc = live.get(pid);
+        const { startMs: start } = proc;
+        if (!Number.isFinite(start)) {
+          d.log?.('a locked ancestor has no start time; caller unknown');
+          return null;
+        }
+        if (lock.mtimeMs < start) continue;
+        if (!row || row.remote || listing.remote.has(row.id)) {
+          d.log?.(`${row ? 'a session listed as remote' : 'a session with no live listing'} holds a lock on the caller's ancestor; caller unknown`);
+          return null;
+        }
+        // One entry per session and process, naming every lock file it holds for that session.
+        const key = `${row.id}\n${pid}`;
+        const file = `${id}:${lock.dev}:${lock.ino}`;
+        const prior = held.get(key);
+        held.set(key, { row, pid, start, proc, own: prior?.own || id === row.id, file: prior ? `${prior.file},${file}` : file });
+      }
+    }
+    if ([...held.values()].some((lock) => !lock.own)) {
+      d.log?.('a lock under another id of a session cannot name it; caller unknown');
+      return null;
+    }
+    return held;
+  };
+  const { live } = first;
+  const held = freshLocks(listed, facts, first);
+  if (!held) return null;
+  // One identity read per process for this decision, shared by every session row it locks.
+  const identities = new Map();
+  for (const { pid } of held.values()) {
+    const proc = live.get(pid);
+    if (!/^(node|copilot|copilot-cli)$/i.test(path.basename(proc.command ?? '')) && !identities.has(pid)) identities.set(pid, runtimeIdentity(d, proc));
   }
-  if (matches.size !== 1) return null;
-  const [[row, start]] = matches;
+  const answers = new Map();
+  for (const [pid, read] of identities) answers.set(pid, await read);
+  // A fresh lock on an ancestor that cannot be ruled out leaves the caller unknown, whoever else matches.
+  if ([...answers.values()].includes('unknown')) return null;
+  // While those reads ran, a lock may have gone, been replaced or appeared, a session may have been listed and a process
+  // may have exited. So the sessions are listed again, then the processes, and only then are the locks checked, with no
+  // wait after: the same locks, as the same files, held by the same live ancestors, each still the process it was.
+  if (identities.size) {
+    let relisted;
+    try { relisted = await rows(d); }
+    catch (error) {
+      d.log?.(`the source app did not list its sessions again (${error.code ?? 'unanswered'}); caller unknown`);
+      return null;
+    }
+    const refacts = listedForAttribution(relisted);
+    if (!refacts) {
+      d.log?.('the source app listed its sessions incompletely the second time; caller unknown');
+      return null;
+    }
+    const again = await ancestry();
+    if (!again) return null;
+    const same = (a, b) => a.startMs === b.startMs && a.processStartRaw === b.processStartRaw && a.command === b.command;
+    const now = freshLocks(relisted, refacts, again);
+    if (!now || now.size !== held.size
+      || [...held].some(([key, lock]) => now.get(key)?.file !== lock.file || !same(now.get(key).proc, lock.proc))) {
+      d.log?.('the calling session locks changed while they were checked; caller unknown');
+      return null;
+    }
+  }
+  const matches = [...held.values()].filter(({ pid }) => !answers.has(pid) || answers.get(pid) === 'yes');
+  if (matches.length !== 1) return null;
+  const [{ row, start }] = matches;
   return { session_id: row.id, name: row.name, machine: machine(d), start };
+}
+
+// Whether a process is the app's own runtime, copilot-runtime, by its executable: 'yes', 'no' or 'unknown'. The process
+// table cannot say: its name column is argv[0] on macOS, cut to 15 characters on Linux, and has any space before it
+// absorbed. So the executable is read by its path on disk (readProcessExe), and ps is asked when the process started:
+// a start that differs from the table's, a read that fails, a path that is not absolute or a binary deleted since it
+// started is 'unknown'. Only an absolute path whose last part is exactly copilot-runtime is 'yes'.
+async function runtimeIdentity(d, proc) {
+  if (typeof proc.processStartRaw !== 'string') return 'unknown';
+  const { readProcessExe, readProcessField } = await import('./abrupt-recovery.mjs');
+  let exe, lstart;
+  try {
+    exe = await (d.processExe ?? readProcessExe)(proc.pid);
+    lstart = await (d.processField ?? readProcessField)(proc.pid, 'lstart');
+  } catch (error) {
+    d.log?.(`could not read a locked process's executable (${error.code ?? 'unavailable'})`);
+    return 'unknown';
+  }
+  if (typeof lstart !== 'string' || lstart.replace(/\s+/g, ' ').trim() !== proc.processStartRaw) return 'unknown';
+  if (typeof exe !== 'string' || !exe.startsWith('/') || / \(deleted\)$/.test(exe)) return 'unknown';
+  return exe.split('/').pop() === 'copilot-runtime' ? 'yes' : 'no';
 }
 
 export function callingSession(d, runtime, args) {

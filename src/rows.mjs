@@ -19,6 +19,97 @@ const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const str = (v) => (typeof v === 'string' && v.length > 0 ? v : null);
 const arr = (v) => (Array.isArray(v) ? v.filter(isRecord) : []);
 const strArr = (v) => (Array.isArray(v) ? v.map(str).filter(Boolean) : []);
+// A whole list the app sent without error: an array of records (empty is fine), not one page of more.
+export const usableList = (f, key) => Array.isArray(f[key]) && f[key].every(isRecord)
+  && !f.error && !f.error_code && f.ok !== false && f.success !== false && !f.partial && !f.truncated && !f.has_more && !f.next_cursor;
+
+// The one frame that answers a list request. Every frame of its type here is already this exchange's (its own id, the
+// other request's id, or none); exactly one must come, under its own id or none, and be a usable list. null when none
+// came; false when the answer is broken: under the other request's id, more than one, or not a usable list.
+export function answerTo(frames, id) {
+  if (!frames.length) return null;
+  const [only] = frames;
+  if (frames.length > 1 || (only.request_id && only.request_id !== id)) return false;
+  return usableList(only, only.type === 'workspace_list' ? 'workspaces' : 'sessions') ? only : false;
+}
+
+// What caller attribution needs from a listing, kept beside the rows it returned and only when the listing left nothing
+// out. Most readers can live with a listing that drops an entry it cannot read; attribution cannot, since the entry left
+// out may be the one holding a lock. So both lists must have come once each, whole (usableList, and no hasMore or
+// nextCursor either), and every entry must be read in full, on the entry itself and on its immediate session object
+// (nothing deeper, and no parent or creator ids):
+// - every id field in ID_KEYS that it supplies is one session id, and every id list a list of them;
+// - where it runs (hostId, executionLocation) is a non-empty string or absent;
+// - a live entry names its session; a workspace may instead say it has none: session null, and no id field but its own
+//   id present (no other id, not even an equal one, and no list with anything in it); one whose session is just missing
+//   may not be loaded yet;
+// - an entry the rows show as live (no archivedAt on the entry) carries no archive mark on either level, and no two
+//   live entries share an id, since the rows keep only the first;
+// - an entry that holds no live session (archived, or a workspace with none) says it is not running on either level:
+//   isRunning absent or false, never true or anything else.
+// For each live row it keeps every id its entry supplies, whatever the rows show (they drop an alias equal to the
+// workspace or project-session id). Those are only places a lock may be: a lock under any of them counts against
+// naming anyone else, and only one under the row's own session id can name it. It keeps which live rows say, on either
+// level, that they run elsewhere, and for entries that hold no live session the ids no live row has: a lock under any
+// of those means the activity is not where the listing says.
+const LISTED = new WeakMap();
+export const listedForAttribution = (listed) => LISTED.get(listed) ?? null;
+const ID_KEYS = [['id', 'copilotSessionId', 'sessionId', 'activeSessionId', 'projectSessionId'], ['sessionAliases', 'sessionIds', 'aliases']];
+const isId = (v) => typeof v === 'string' && SESSION_ID.test(v);
+function suppliedIds(item) {
+  const [scalars, lists] = ID_KEYS;
+  const ids = [];
+  for (const k of scalars) {
+    if (item[k] == null) continue;
+    if (!isId(item[k])) return null;
+    ids.push(item[k]);
+  }
+  for (const k of lists) {
+    if (item[k] == null) continue;
+    if (!Array.isArray(item[k]) || !item[k].every(isId)) return null;
+    ids.push(...item[k]);
+  }
+  return ids;
+}
+const archiveMark = (x) => !!(x.archivedAt || x.archived || x.isArchived);
+function attributionFacts(workspaces, chats) {
+  if (![[workspaces, 'workspaces'], [chats, 'sessions']].every(([f, key]) => f && usableList(f, key) && !f.hasMore && !f.nextCursor)) return null;
+  const folders = new Map();
+  const remote = new Set();
+  const elsewhere = new Set();
+  for (const [kind, list, meta] of [['workspace', workspaces.workspaces, workspaceMeta], ['chat', chats.sessions, chatMeta]]) {
+    for (const item of list) {
+      const { session } = item;
+      if (session != null && !isRecord(session)) return null;
+      const levels = isRecord(session) ? [item, session] : [item];
+      const supplied = levels.map(suppliedIds);
+      if (supplied.includes(null)) return null;
+      const ids = [...new Set(supplied.flat())];
+      const places = levels.flatMap((x) => [x.hostId, x.executionLocation]).filter((v) => v != null);
+      if (!places.every((v) => typeof v === 'string' && v)) return null;
+      const m = meta(item);
+      // Read from the fields as supplied, before any fallback or merging of equal ids.
+      const [scalars, lists] = ID_KEYS;
+      const empty = kind === 'workspace' && session === null && scalars.every((k) => k === 'id' || item[k] == null)
+        && lists.every((k) => item[k] == null || (Array.isArray(item[k]) && !item[k].length));
+      if (session === null && kind === 'workspace' && !empty) return null;
+      if (!m && !empty) return null;
+      if (!item.archivedAt) {
+        if (levels.some(archiveMark)) return null;
+        if (m) {
+          if (folders.has(m.id)) return null;
+          folders.set(m.id, ids);
+          if (places.some((v) => v !== 'local')) remote.add(m.id);
+          continue;
+        }
+      }
+      if (!levels.every((x) => x.isRunning === undefined || x.isRunning === false)) return null;
+      for (const id of ids) elsewhere.add(id);
+    }
+  }
+  for (const ids of folders.values()) for (const id of ids) elsewhere.delete(id);
+  return { folders, remote, elsewhere: [...elsewhere] };
+}
 
 // Every id that names a sidebar row: its Copilot session id first, then any project-session id, workspace id and aliases.
 export function rowIds(row) {
@@ -230,7 +321,11 @@ async function sidebarItems(d) {
         : connected ? 'lost the connection to the GitHub Copilot app before it listed its sessions' : 'could not reach the GitHub Copilot app');
     throw new ShepherdError({ code: 'sidebar-unlisted', problem, fix: APP_DOWN });
   }
-  return { workspaces: arr(workspaces.workspaces), chats: arr(chats.sessions) };
+  // Only for caller attribution: exactly one usable answer of each kind, as #1275's listing check requires. The rows
+  // themselves still come from the first of each, as before.
+  const one = (type) => answerTo(got.filter((f) => f.type === type));
+  const facts = attributionFacts(one('workspace_list'), one('general_chat_sessions_list'));
+  return { workspaces: arr(workspaces.workspaces), chats: arr(chats.sessions), facts };
 }
 
 export function workspaceMeta(workspace) {
@@ -330,7 +425,7 @@ function chatRow(d, now, chat, meta) {
 
 // Live sidebar rows (with history state) plus lightweight archived metadata from one sidebar exchange, never reading archived histories.
 export async function rowsWithArchivedMeta(d, now = d.now()) {
-  const { workspaces, chats } = await sidebarItems(d);
+  const { workspaces, chats, facts } = await sidebarItems(d);
   const live = [];
   const archived = [];
   const liveIds = new Set();
@@ -358,13 +453,14 @@ export async function rowsWithArchivedMeta(d, now = d.now()) {
     liveIds.add(meta.id);
     live.push(chatRow(d, now, chat, meta));
   }
+  if (facts) LISTED.set(live, facts);
   return { live, archived };
 }
 
 // Every session in the app's sidebar (not archived, unless `archived` asks for those too, each marked archived: true), with its state, what the state rests on, and what its history says it
 // waits on. Throws ShepherdError when the app is not serving.
 export async function rows(d, now = d.now(), { archived = false } = {}) {
-  const { workspaces, chats } = await sidebarItems(d);
+  const { workspaces, chats, facts } = await sidebarItems(d);
   const out = [];
   const seen = new Set();
   for (const workspace of workspaces) {
@@ -381,6 +477,7 @@ export async function rows(d, now = d.now(), { archived = false } = {}) {
     seen.add(meta.id);
     out.push(chatRow(d, now, chat, meta));
   }
+  if (facts) LISTED.set(out, facts);
   return out;
 }
 
