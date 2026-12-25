@@ -434,6 +434,8 @@ export interface WakeState {
   status?: string[];
   /** By session: the last wake sent that has not reached the session yet. */
   open?: Record<string, { at: string; message: string }>;
+  /** By repository: an issue batch whose delivery to an interrupted drain is unknown. */
+  unconfirmedIssues?: Record<string, { id: string; session: string }>;
 }
 
 export type RoleResolution =

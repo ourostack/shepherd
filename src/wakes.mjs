@@ -763,7 +763,8 @@ function resolveListedWake(d, listed, spec, { write = false, now = d?.now?.() ??
       const prefix = targetKind === 'role' ? `role "${target}" -> ` : '';
       return { ok: false, code: 'stopped', row, session: row.id, name: row.name, target, targetKind, reason: `${prefix}session "${row.name}" (${shortId(row.id)}) ${why}` };
     }
-    return { ok: true, row, session: row.id, name: row.name, target, targetKind, ...extra, ...(interruptedDrain ? { issue } : {}) };
+    const stillCurrent = (current) => current.workspaceId === row.workspaceId && current.projectSessionId === row.projectSessionId && issue(current);
+    return { ok: true, row, session: row.id, name: row.name, target, targetKind, ...extra, ...(interruptedDrain ? { issue: stillCurrent } : {}) };
   };
 
   if (spec.role) {
@@ -840,27 +841,31 @@ export const wakeSender = (d) => async (session, message, delivery, replaces, op
     if (error instanceof ShepherdError && error.code === 'no-session') lookupError = error;
   }
   const issue = opts?.issue;
-  if (issue && (found?.row.id !== session || found.from || !issue(found.row))) {
-    return { ok: false, held: true, error: 'held: the issue drain target changed or could not be verified' };
-  }
+  const checkDrain = (hit) => {
+    if (hit?.row.id !== session || hit.from || !issue(hit.row)) return 'the issue drain target changed or could not be verified';
+    return stoppedReason(d, { ...hit.row, wasInterrupted: false });
+  };
+  let blocked = issue && checkDrain(found);
+  if (blocked) return { ok: false, held: true, error: `held: ${blocked}` };
   if (!found && lookupError && /project-session id of|is archived/.test(lookupError.problem)) {
     return { ok: false, error: lookupError.problem, refused: true };
   }
   const target = found?.row?.id ?? session;
   // Looking up a queue and opening the socket both wait. Recheck at each write, even after a session redirect.
-  let blocked;
-  const beforeSend = issue ? () => {
-    blocked ??= !issue(found.row) ? 'the issue drain target changed' : stoppedReason(d, { ...found.row, wasInterrupted: false });
+  const beforeSend = issue ? async () => {
+    blocked ??= checkDrain(await resolveSession(d, session).catch(() => null));
     return !blocked;
   } : opts?.beforeSend;
-  const guarded = !beforeSend ? d : { ...d, exchange: (messages, options) => {
+  const guarded = !beforeSend ? d : { ...d, exchange: async (messages, options) => {
     if (!messages.some((m) => m.type === 'send_message' || m.type === 'remove_session_queue_item')) return d.exchange(messages, options);
     if (d.exchange.supportsBeforeSend) return d.exchange(messages, { ...options, beforeSend });
-    return beforeSend() ? d.exchange(messages, options) : [];
+    const allowed = beforeSend();
+    return (allowed?.then ? await allowed : allowed) ? d.exchange(messages, options) : [];
   } };
   if (replaces) {
     const withdrawIds = new Set([target, ...(Array.isArray(opts?.withdrawFrom) ? opts.withdrawFrom : [])]);
     for (const wid of withdrawIds) await withdrawQueued(guarded, wid, replaces).catch(() => 0);
+    if (blocked) return { ok: false, held: true, error: `held: ${blocked}` };
   }
   // A verified drain already names one Copilot session. A not-found reply cannot authorize an alias retry.
   const sent = await (issue ? sendOnce : sendTo)(guarded, target, message, WAKE_SEND_MS, delivery);
@@ -1054,6 +1059,7 @@ async function reportWake(deps, problems, done, reason = null) {
 export async function runWakeRunner(runner, deps, previous = {}) {
   const nowIso = new Date(deps.now).toISOString();
   const state = { lastRunAt: nowIso };
+  if (previous.unconfirmedIssues) state.unconfirmedIssues = { ...previous.unconfirmedIssues };
   const unanswered = (Array.isArray(previous.unanswered) ? previous.unanswered : []).filter((at) => deps.now - Date.parse(at) < UNANSWERED_KEEP_MS);
   if (unanswered.length) state.unanswered = unanswered;
   const open = openWakes(previous, deps);
@@ -1143,7 +1149,11 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     }
 
     const issue = hasCutoverSpec(primarySpec) ? null : issueWakeCheck(runner, wake, deps.remote);
-    const primary = await resolveTarget(primarySpec, issue);
+    // Desk keeps a batch pending after an error. Its replaces prefix cannot prove an uncertain send was withdrawn.
+    const unconfirmed = issue && state.unconfirmedIssues?.[wake.repo];
+    const primary = unconfirmed && unconfirmed.id === wake.id
+      ? { ok: false, hold: true, target: wake.session, targetKind: 'session', reason: `delivery of this issue wake is unknown; check shepherd messages ${unconfirmed.session} before sending it again` }
+      : await resolveTarget(primarySpec, issue);
     let fallbackReason = null;
     let primaryFailedId = null;
     let supersededIds = null;
@@ -1188,7 +1198,11 @@ export async function runWakeRunner(runner, deps, previous = {}) {
       }
 
       const sendErr = sent.error ?? 'the app refused the message';
-      if (fallbackSpec && isDefiniteSendRefusal(sent)) {
+      const refused = isDefiniteSendRefusal(sent);
+      if (primary.issue && !refused && !sent.held && sent.reply !== 'model_fallback_failed') {
+        (state.unconfirmedIssues ??= {})[wake.repo] = { id: wake.id, session: primary.session };
+      }
+      if (fallbackSpec && refused) {
         const label = primary.name ? `session "${primary.name}" (${shortId(primary.session)})` : `session ${shortId(primary.session)}`;
         fallbackReason = `${primary.targetKind === 'role' ? `role "${primary.target}" -> ` : ''}${label} refused the wake: ${sendErr}`;
         primaryFailedId = primary.session;
