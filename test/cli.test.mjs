@@ -485,8 +485,11 @@ test('retire plan --coordinator previews only explicitly owned idle work and can
   add(other, 'Other owner');
   add('child', 'Review\nnotes', owner, owner);
   add('protected', 'Scheduled job', owner);
-  add('unreadable', 'No history', owner);
+  add('unreadable', 'Private missing history', owner);
   fs.unlinkSync(path.join(home, 'session-state', 'unreadable', 'events.jsonl'));
+  add('large', 'Private large history', owner);
+  fs.writeFileSync(path.join(home, 'session-state', 'large', 'events.jsonl'), 'Private invalid first event\n'.padEnd(65537, 'x'));
+  add('dependent', 'Private descendant', 'large');
   add('nested', 'Other private title', null, owner);
   add('other-child', 'Other private title', other);
   add('conflict', 'Other private title', owner, other);
@@ -498,22 +501,31 @@ test('retire plan --coordinator previews only explicitly owned idle work and can
   for (const flags of [[], ['--json'], ['--json']]) {
     const result = await runPreview([...args, ...flags]);
     assert.equal(result.status, 0, result.stderr);
-    assert.doesNotMatch(result.stdout, /Other private|Private job|Do not include|other-child|nested/);
+    assert.doesNotMatch(result.stdout + result.stderr, /private|Do not include|other-child|nested|events\.jsonl/i);
     if (flags.length) {
       const { preview } = JSON.parse(result.stdout);
       assert.equal(preview.coordinatorId, owner);
       assert.deepEqual(preview.digest.map((item) => [item.sessionId, item.status, item.reason]).sort(),
         [['child', 'review', 'idle'], ['protected', 'protected', 'automation']]);
       assert.equal(preview.digest.find((item) => item.sessionId === 'child').idleSince, new Date(stamp + 3000).toISOString());
-      assert.deepEqual(preview.unknownActivity.map((item) => item.sessionId), ['unreadable']);
-      assert.equal(preview.counts.unverifiedOwnership, 1);
-      assert.equal(preview.counts.idle, 2);
-      assert.equal(preview.counts.review, 1);
-      assert.equal(preview.counts.protected, 1);
+      assert.deepEqual(preview.unknownActivity, []);
+      assert.deepEqual(preview.handoffUnverified, [
+        { sessionId: 'large', reason: 'handoff-unverified' },
+        { sessionId: 'unreadable', reason: 'handoff-unverified' },
+      ]);
+      assert.deepEqual(preview.handoffDependents, [{ sessionId: 'dependent', reason: 'handoff-unverified' }]);
+      assert.deepEqual(preview.counts, {
+        direct: 4, directHeld: 2, idle: 2, review: 1, protected: 1, unknownActivity: 0, recentOrRunning: 0,
+        notLocal: 0, unverifiedOwnership: 1, noCoordinator: 0, remote: 0, unverifiedLocation: 0,
+        handoffUnverified: 2, handoffDependents: 1,
+      });
     } else {
       assert.match(result.stdout, /Review notes.*child.*idle/i);
       assert.match(result.stdout, /Scheduled job.*automation/i);
       assert.match(result.stdout, /preview.*nothing sent or archived/i);
+      assert.match(result.stdout, /2 unverified first messages:\nlarge — handoff-unverified\nunreadable — handoff-unverified/);
+      assert.match(result.stdout, /1 dependent session held:\ndependent — handoff-unverified/);
+      assert.equal(result.stdout.match(/handoff-unverified/g)?.length, 3);
     }
     assert.equal(fs.existsSync(stateDir(home)), false);
   }

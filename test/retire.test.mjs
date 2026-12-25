@@ -343,7 +343,8 @@ test('coordinator preview distinguishes recent, protected, missing activity and 
     ['open', 'protected', 'open-pr'], ['timer', 'protected', 'automation'],
   ]);
   assert.ok(preview.digest.every((r) => r.idleSince === iso(old + 3000)));
-  assert.deepEqual(preview.unknownActivity.map((r) => r.sessionId).sort(), ['gone', 'partial', 'queue', 'silent', 'waiting']);
+  assert.deepEqual(preview.unknownActivity.map((r) => r.sessionId).sort(), ['partial', 'queue', 'silent', 'waiting']);
+  assert.deepEqual(preview.handoffUnverified, [{ sessionId: 'gone', reason: 'handoff-unverified' }]);
   assert.equal(preview.counts.recentOrRunning, 3);
   assert.deepEqual(preview.noCoordinator.map((r) => r.sessionId).sort(), ['creator', 'unassigned']);
   for (const row of preview.noCoordinator) {
@@ -461,10 +462,9 @@ test('coordinator preview never credits incomplete turns, stops, failed probes o
   const result = await coordinatorPreview(d, P);
   assert.deepEqual(result.digest.map((r) => [r.sessionId, r.reason]), [['delegate', 'has-children']]);
   assert.deepEqual(Object.fromEntries(result.unknownActivity.map((r) => [r.sessionId, r.reason])), {
-    stop: 'stopped', incomplete: 'unfinished-turn', 'no-time': 'unverified-activity', 'unknown-state': 'unverified-state',
-    unstable: 'unverified-activity', scheduled: 'missing-history',
+    stop: 'stopped', 'no-time': 'unverified-activity', 'unknown-state': 'unverified-state', unstable: 'unverified-activity',
   });
-  assert.equal(result.unknownActivity.find((r) => r.sessionId === 'scheduled').protection, 'automation');
+  assert.deepEqual(result.handoffUnverified.map((r) => r.sessionId), ['incomplete', 'scheduled']);
   assert.equal(result.counts.review, 0);
   assert.ok(frames.every((m) => ['delegate', 'unstable'].includes(m.session_id)));
 });
@@ -499,12 +499,117 @@ test('preview follows fresh local claims through aliases and archived intermedia
       const result = await coordinatorPreview(d, P);
       assert.equal(result.digest[0].reason, 'handoff-linked');
       assert.equal(result.counts.review, 0);
+    } else if (mode === 'unreadable intermediary') {
+      const result = await coordinatorPreview(d, P);
+      assert.deepEqual(result.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified' }]);
+      assert.deepEqual(result.handoffDependents, [{ sessionId: S, reason: 'handoff-unverified' }]);
+      assert.deepEqual(result.digest.map((r) => [r.sessionId, r.status]), [[CHILD, 'review']]);
     } else {
       await assert.rejects(coordinatorPreview(d, P), /coordinator/);
       assert.deepEqual(frames, []);
     }
     assert.equal(remoteReads, 0);
   });
+});
+
+test('preview holds an unreadable predecessor through alias claims and descendants, never up through a sibling', async (t) => {
+  const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, d, child, frames } = previewFixture(t);
+  child(CHILD);
+  child(S);
+  child('worker', ORPHAN.toUpperCase());
+  child('nested', 'worker');
+  child('healthy');
+  child('independent', null);
+  db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
+  db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(ORPHAN.toUpperCase(), `w-${S}`);
+  db.prepare("UPDATE sessions SET title='Private details' WHERE id IN (?,?)").run(CHILD, S);
+  writeJson(statePath(d, 'lineage'), { sessions: { [ORPHAN]: { predecessor: GONE }, [CHILD]: { predecessor: S } } });
+  const preview = await coordinatorPreview(d, P);
+  assert.deepEqual(preview.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified' }]);
+  assert.deepEqual(preview.handoffDependents, [S, CHILD, 'nested', 'worker'].sort().map((sessionId) => ({ sessionId, reason: 'handoff-unverified' })));
+  assert.deepEqual(preview.digest.map((r) => [r.sessionId, r.status]), [['healthy', 'review']]);
+  assert.deepEqual(preview.noCoordinator.map((r) => r.sessionId), ['independent']);
+  assert.deepEqual([preview.counts.direct, preview.counts.directHeld, preview.counts.unverifiedOwnership], [3, 2, 0]);
+  assert.ok(frames.every((m) => m.session_id === 'healthy'));
+  assert.doesNotMatch(JSON.stringify(preview) + renderCoordinatorPreview(preview), /Private details/);
+});
+
+test('preview holds the scoped owner and descendants on a missing kickoff but still rejects a known replacement', async (t) => {
+  const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, d, child, frames } = previewFixture(t);
+  child(CHILD);
+  child('nested', CHILD);
+  child('independent', null);
+  db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
+  writeJson(statePath(d, 'successions'), { sessions: { [P]: { predecessor: GONE } } });
+  const preview = await coordinatorPreview(d, P);
+  assert.deepEqual(preview.handoffUnverified.map((r) => r.sessionId), [GONE]);
+  assert.deepEqual(preview.handoffDependents.map((r) => r.sessionId), [P, CHILD, 'nested']);
+  assert.deepEqual(preview.noCoordinator.map((r) => r.sessionId), ['independent']);
+  assert.deepEqual(preview.digest, []);
+  assert.deepEqual(preview.unknownActivity, []);
+  fs.unlinkSync(d.historyPath(P));
+  const missing = await coordinatorPreview(d, P);
+  assert.deepEqual(missing.handoffUnverified.map((r) => r.sessionId), [P, GONE]);
+  assert.deepEqual(missing.handoffDependents.map((r) => r.sessionId), [CHILD, 'nested']);
+  assert.equal(renderCoordinatorPreview(missing).split(P).length, 2);
+  child(S, null);
+  fs.unlinkSync(d.historyPath(S));
+  writeJson(statePath(d, 'lineage'), { sessions: { [S]: { predecessor: P } } });
+  await assert.rejects(coordinatorPreview(d, P), /unique current local coordinator/);
+  assert.deepEqual(frames, []);
+});
+
+test('preview keeps either snapshot’s kickoff failure private, including size and extended-read errors', async (t) => {
+  const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
+  for (const mode of ['size', 'extended', 'final']) await t.test(mode, async (t) => {
+    const { db, d, child, frames } = previewFixture(t);
+    child('broken');
+    child('healthy');
+    db.exec("UPDATE sessions SET title='Private title' WHERE id='broken'");
+    const file = d.historyPath('broken');
+    const restore = fs.readFileSync(file);
+    if (mode === 'final') fs.appendFileSync(file, '{"type":');
+    else fs.writeFileSync(file, 'Private malformed JSON\n'.padEnd(65537, 'x'));
+    const size = d.historySize, pathOf = d.historyPath;
+    let calls = 0;
+    d.historySize = (id) => {
+      if (id === 'broken' && mode === 'size') throw new Error('Private size and callback');
+      return size(id);
+    };
+    d.historyPath = (id) => {
+      if (id === 'broken' && mode === 'extended' && ++calls === 2) throw new Error('Private path and callback');
+      return pathOf(id);
+    };
+    d.checkLanded = async () => {
+      fs.writeFileSync(file, mode === 'final' ? 'Private invalid kickoff\n' : restore);
+      return { outcome: 'clean' };
+    };
+    const preview = await coordinatorPreview(d, P);
+    assert.deepEqual(preview.handoffUnverified, [{ sessionId: 'broken', reason: 'handoff-unverified' }]);
+    assert.deepEqual(preview.handoffDependents, []);
+    assert.deepEqual(preview.digest.map((r) => r.sessionId), ['healthy']);
+    assert.deepEqual(preview.unknownActivity, []);
+    assert.doesNotMatch(JSON.stringify(preview) + renderCoordinatorPreview(preview), /Private|events\.jsonl|callback/);
+    assert.ok(frames.every((m) => m.session_id === 'healthy'));
+  });
+});
+
+test('preview never converts a failed database query into a per-session hold', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { home, d, child } = previewFixture(t);
+  child(CHILD);
+  sessionHistory(home, CHILD, `Succeeds: ${GONE}`, { turned: true });
+  const sql = d.sql;
+  for (const query of ['SELECT s.id, s.execution_location, w.host_id', 'AND NOT EXISTS (SELECT 1 FROM workspace_session_aliases']) {
+    d.sql = async (q) => {
+      if (q.includes(query)) throw new Error('verification query failed');
+      return sql(q);
+    };
+    await assert.rejects(coordinatorPreview(d, P), /verification query failed/);
+    sessionHistory(home, CHILD, 'A direct child.', { turned: true, at: NOW - 5 * 86400_000 });
+  }
 });
 
 test('preview rejects disconnected case-folded bindings and dangling aliases before disclosing titles', async (t) => {
@@ -585,7 +690,8 @@ test('preview requires a valid user payload and complete permission evidence', a
   }
   const result = await coordinatorPreview(d, P);
   assert.equal(result.counts.idle, 0);
-  assert.equal(result.counts.unknownActivity, 2);
+  assert.deepEqual(result.handoffUnverified, [{ sessionId: 'null-message', reason: 'handoff-unverified' }]);
+  assert.deepEqual(result.unknownActivity.map((r) => r.sessionId), ['no-request-id']);
   assert.deepEqual(frames, []);
 });
 
