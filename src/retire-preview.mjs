@@ -35,11 +35,24 @@ function handoffGraph(d) {
     const quoted = (ids) => ids.map((id) => `'${id}'`).join(',');
     if (exact.length) where.push(`s.id COLLATE NOCASE IN (${quoted(exact)})`);
     if (short.length) where.push(`substr(s.id,1,8) COLLATE NOCASE IN (${quoted(short)})`);
-    const records = await d.sql(`SELECT s.id, s.execution_location, w.host_id, w.id AS workspaceId, w.session_id AS binding,
-      CASE WHEN typeof(s.archived_at) = 'text' THEN s.archived_at END AS sessionArchivedAt,
-      CASE WHEN typeof(w.archived_at) = 'text' THEN w.archived_at END AS workspaceArchivedAt,
-      (SELECT json_group_array(a.session_id) FROM workspace_session_aliases a WHERE a.workspace_id COLLATE NOCASE = w.id) AS aliases
-      FROM sessions s LEFT JOIN workspaces w ON w.session_id COLLATE NOCASE = s.id WHERE ${where.join(' OR ')} LIMIT 1025`);
+    // An archive outside the hand-off chain can own one of the same names.
+    // Check those bindings here without opening any additional histories.
+    const records = await d.sql(`WITH requested AS (
+      SELECT s.id, s.execution_location, w.host_id, w.id AS workspaceId, w.session_id AS binding,
+        CASE WHEN typeof(s.archived_at) = 'text' THEN s.archived_at END AS sessionArchivedAt,
+        CASE WHEN typeof(w.archived_at) = 'text' THEN w.archived_at END AS workspaceArchivedAt,
+        (SELECT json_group_array(a.session_id) FROM workspace_session_aliases a WHERE a.workspace_id COLLATE NOCASE = w.id) AS aliases
+        FROM sessions s LEFT JOIN workspaces w ON w.session_id COLLATE NOCASE = s.id WHERE ${where.join(' OR ')} LIMIT 1025
+    ), names(root, workspace, name) AS (
+      SELECT id, workspaceId, id FROM requested
+      UNION SELECT id, workspaceId, workspaceId FROM requested WHERE workspaceId IS NOT NULL
+      UNION SELECT r.id, r.workspaceId, a.value FROM requested r, json_each(r.aliases) a
+    ), contested(root) AS (
+      SELECT n.root FROM names n JOIN sessions s ON s.id COLLATE NOCASE = n.name WHERE s.id IS NOT n.root
+      UNION SELECT n.root FROM names n JOIN workspaces w ON w.id COLLATE NOCASE = n.name WHERE w.id IS NOT n.workspace
+      UNION SELECT n.root FROM names n JOIN workspaces w ON w.session_id COLLATE NOCASE = n.name WHERE w.id IS NOT n.workspace
+      UNION SELECT n.root FROM names n JOIN workspace_session_aliases a ON a.session_id COLLATE NOCASE = n.name WHERE a.workspace_id IS NOT n.workspace
+    ) SELECT requested.*, id IN (SELECT root FROM contested) AS disputed FROM requested`);
     const seen = new Set();
     for (const row of records) {
       const key = row.id.toLowerCase();
@@ -93,17 +106,19 @@ async function freshClaims(rows, [lineage, cached], evidence, previous, d) {
   const claims = Object.create(null);
   // Never replace a positive edge with a cached negative, or let one
   // claimant's contradictory history erase another possible predecessor.
-  const remember = (id, predecessor, verified = true) => {
+  const remember = (id, predecessor, source = 'kickoff') => {
     if (!predecessor) return;
     const key = id.toLowerCase(), old = predecessor.toLowerCase();
     if (!edges.has(key)) edges.set(key, new Set());
     edges.get(key).add(old);
     claims[key] = { predecessor: old };
-    if (verified) confirmed.set(key, old);
+    if (source) confirmed.set(key, { old, source });
     known.add(key);
     known.add(old);
   };
-  for (const table of [lineage, cached]) for (const [id, entry] of Object.entries(table)) remember(id, entry.predecessor, !entry.pending);
+  for (const [source, table] of Object.entries({ lineage, cached })) {
+    for (const [id, entry] of Object.entries(table)) remember(id, entry.predecessor, entry.pending ? null : source);
+  }
   for (const [id, entry] of Object.entries(cached)) {
     if (live.has(id.toLowerCase()) || (entry.predecessor && live.has(entry.predecessor.toLowerCase()))) current[id] = entry;
   }
@@ -140,7 +155,7 @@ async function freshClaims(rows, [lineage, cached], evidence, previous, d) {
     // Quoted examples without an ID are not claims. Multiple actual IDs
     // are all evidence against disclosing the jobs they name.
     for (const marker of head.matchAll(/^[ \t>*_`]*Succeeds:[ \t*_`]*([a-f0-9-]{36})\b/gim)) {
-      if (validCoordinatorId(marker[1]) && !same(id, marker[1])) remember(id, marker[1], false);
+      if (validCoordinatorId(marker[1]) && !same(id, marker[1])) remember(id, marker[1], null);
     }
   };
   for (const row of rows) {
@@ -249,7 +264,7 @@ function dependentHolds(evidence, plan, verified, previous) {
   const walk = (roots, skip) => {
     const reached = new Set(roots);
     for (const id of reached) {
-      for (const next of neighbours.get(id) ?? []) if (skip?.get(id) !== next) reached.add(next);
+      for (const next of neighbours.get(id) ?? []) if (skip?.get(id)?.key !== next) reached.add(next);
       for (const next of dependencies.get(id) ?? []) reached.add(next);
     }
     return reached;
@@ -264,11 +279,6 @@ function dependentHolds(evidence, plan, verified, previous) {
     if (record.archived && archives.has(record.id?.toLowerCase())) continue;
     for (const name of recordNames(record)) occupied.add(name);
   }
-  const archiveNames = new Set();
-  for (const row of archives.values()) for (const name of new Set(keys(row))) {
-    if (archiveNames.has(name)) occupied.add(name);
-    archiveNames.add(name);
-  }
   const children = new Map();
   for (const [key, record] of verified) {
     const parent = direct(record)?.toLowerCase();
@@ -276,22 +286,28 @@ function dependentHolds(evidence, plan, verified, previous) {
       if (!children.has(parent)) children.set(parent, []);
       children.get(parent).push(key);
     }
-    const old = evidence.confirmed.get(key);
-    if (!archived.has(old) || neighbours.get(old)?.size !== 1 || (previous && previous.boundaries.get(old) !== key)) continue;
+    const { old, source } = evidence.confirmed.get(key) ?? {};
+    if (!archived.has(old) || archives.get(old)?.disputed !== 0 || neighbours.get(old)?.size !== 1) continue;
+    const prior = previous?.boundaries.get(old);
+    if (previous && (prior?.key !== key || prior.source !== source)) continue;
     if (recordNames(record).some((name) => name !== key && neighbours.has(name))) continue;
     if (keys(archives.get(old)).some((name) => occupied.has(name) || (name !== old && neighbours.has(name)))) continue;
-    boundaries.set(old, key);
+    boundaries.set(old, { key, source });
   }
   if (!boundaries.size) return { baseline, held, boundaries };
-  // Only the archived root loses its own hand-off path. Independent failures
-  // still traverse every edge, including the very same hand-off and aliases.
-  const independent = walk([...failed.keys()].filter((key) => !boundaries.has(key)));
+  const successors = new Set([...boundaries.values()].map(({ key }) => key));
+  for (const key of successors) for (const child of children.get(key) ?? []) successors.add(child);
+  // A separate succession cannot free a child of an otherwise held parent.
+  // Propagate every retained hold through the full graph, including hand-offs.
+  const retained = new Set([...failed.keys()].filter((key) => !boundaries.has(key)));
+  for (const key of evidence.sessions.keys()) {
+    if (baseline.has(key) && !successors.has(key) && !boundaries.has(key)) retained.add(key);
+  }
+  const independent = walk(retained);
   const otherPaths = walk(boundaries.keys(), boundaries);
-  const successors = new Set(boundaries.values());
   for (const key of successors) {
     if (independent.has(key) || otherPaths.has(key)) continue;
     held.delete(key);
-    for (const child of children.get(key) ?? []) successors.add(child);
   }
   return { baseline, held, boundaries };
 }

@@ -801,9 +801,54 @@ test('an archived predecessor never erases another failure reaching the same suc
   });
 });
 
+test('a separately verified succession never bypasses a held parent', async (t) => {
+  const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, d, home, child, frames, old } = previewFixture(t);
+  child(S, null);
+  child(CHILD);
+  child('grandchild', CHILD);
+  db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
+  db.prepare("INSERT INTO sessions(id,execution_location,archived_at) VALUES (?,'local',?)").run(ORPHAN, iso(old));
+  db.prepare('UPDATE workspaces SET creator_session_id=? WHERE session_id=?').run(S, P);
+  db.prepare("UPDATE sessions SET title='Private dependent' WHERE id=?").run(CHILD);
+  sessionHistory(home, S, `Succeeds: ${GONE}`, { turned: true, at: old });
+  sessionHistory(home, CHILD, `Succeeds: ${ORPHAN}`, { turned: true, at: old });
+  const result = await coordinatorPreview(d, P);
+  assert.deepEqual(result.handoffDependents.map((r) => r.sessionId), [P, CHILD, 'grandchild']);
+  assert.equal(result.counts.handoffDependentsReleased, 1);
+  assert.equal(result.counts.directHeld, 1);
+  assert.deepEqual(result.digest, []);
+  assert.deepEqual(result.unknownActivity, []);
+  assert.deepEqual(frames, []);
+  assert.doesNotMatch(JSON.stringify(result) + renderCoordinatorPreview(result), /Private dependent/);
+});
+
+test('an unreachable archived workspace can still dispute the verified predecessor’s identities', async (t) => {
+  const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
+  for (const mode of ['alias', 'workspace', 'session']) await t.test(mode, async (t) => {
+    const { db, home, d, child, frames, old } = previewFixture(t);
+    child('first');
+    child('second');
+    db.exec("UPDATE sessions SET title='Private dependent' WHERE id IN ('first','second')");
+    db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
+    db.prepare("INSERT INTO sessions(id,execution_location,archived_at) VALUES (?,'local',?)").run(S, iso(old));
+    db.prepare("INSERT INTO workspaces(id,session_id,archived_at) VALUES ('old',?,?), ('other',?,?)").run(GONE, iso(old), S, iso(old));
+    const name = mode === 'alias' ? ORPHAN : mode === 'session' ? S : 'other';
+    db.prepare("INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES ('old',?)").run(name.toUpperCase());
+    if (mode === 'alias') db.prepare("INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES ('other',?)").run(name);
+    sessionHistory(home, P, `Succeeds: ${GONE}`, { turned: true });
+    const result = await coordinatorPreview(d, P);
+    assert.equal(result.counts.handoffDependentsReleased, 0);
+    assert.equal(result.counts.directHeld, 2);
+    assert.deepEqual(result.handoffDependents.map((r) => r.sessionId), [P, 'first', 'second']);
+    assert.deepEqual(frames, []);
+    assert.doesNotMatch(JSON.stringify(result) + renderCoordinatorPreview(result), /Private dependent/);
+  });
+});
+
 test('provisional archive relief is checked again after a change in ownership, host or archive evidence', async (t) => {
   const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
-  for (const mode of ['restored', 'rebound', 'timestamp', 'claim lost', 'alias', 'owner', 'host']) await t.test(mode, async (t) => {
+  for (const mode of ['restored', 'rebound', 'timestamp', 'claim lost', 'cached claim lost', 'alias', 'owner', 'host']) await t.test(mode, async (t) => {
     const { db, home, d, child, frames, old } = previewFixture(t);
     child('first');
     child('second');
@@ -811,6 +856,7 @@ test('provisional archive relief is checked again after a change in ownership, h
     db.prepare("UPDATE sessions SET execution_location='local',archived_at=NULL WHERE id=?").run(GONE);
     db.prepare("INSERT INTO workspaces(id,session_id,archived_at) VALUES ('past',?,?)").run(GONE, iso(old));
     sessionHistory(home, P, `Succeeds: ${GONE}`, { turned: true });
+    if (mode === 'cached claim lost') writeJson(statePath(d, 'successions'), { sessions: { [P]: { predecessor: GONE } } });
     let changed = false;
     d.checkLanded = async (row) => {
       if (row.id === 'first') {
@@ -818,7 +864,7 @@ test('provisional archive relief is checked again after a change in ownership, h
         if (mode === 'restored') db.exec("UPDATE workspaces SET archived_at=NULL WHERE id='past'");
         if (mode === 'rebound') db.exec("UPDATE workspaces SET session_id='other' WHERE id='past'");
         if (mode === 'timestamp') db.prepare("UPDATE workspaces SET archived_at=? WHERE id='past'").run(iso(NOW));
-        if (mode === 'claim lost') sessionHistory(home, P, 'Different job.', { turned: true });
+        if (mode.endsWith('claim lost')) sessionHistory(home, P, 'Different job.', { turned: true });
         if (mode === 'alias') db.exec("INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES ('past','SECOND')");
         if (mode === 'owner') db.prepare("UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id='second'").run(S);
         if (mode === 'host') db.exec("UPDATE sessions SET execution_location='cloud' WHERE id='second'");
