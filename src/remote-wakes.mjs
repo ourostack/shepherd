@@ -305,12 +305,13 @@ export function judgeRemote(ran, record, { check = false } = {}) {
     }
     if (ran.code !== 0 && ran.code !== 1) return transportError();
   }
-  if (r.state === 'present' && ran.code !== 0) return transportError();
+  // A failed command cannot prove arrival, but its matching reply can still contradict it.
   if (r.state === 'present' && (scheduleReceipt(record) || oldSchedule(record)) &&
       (r.error || r.ok === false || Object.hasOwn(r, 'journal') ||
        (r.dispatched !== undefined && r.dispatched !== false && (check || r.dispatched !== true)))) {
     return { state: 'uncertain', dispatched, conflicting: true, reason: `${record.host} gave conflicting evidence for the original schedule` };
   }
+  if (r.state === 'present' && ran.code !== 0) return transportError();
   return { state: r.state, reason: r.error ? firstLine(r.error) : null, dispatched };
 }
 

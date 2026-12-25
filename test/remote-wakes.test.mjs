@@ -118,7 +118,7 @@ function runnerWorld(state = fs.mkdtempSync(path.join(os.tmpdir(), 'offers-'))) 
         call: async (_ssh, record, _hosts, { check }) => {
           calls.push({ check, record });
           const result = await w.answer(record, check);
-          return { code: 0, stdout: JSON.stringify({
+          return { code: w.remoteCode ?? 0, stdout: JSON.stringify({
             contract: 1, state: result, session_id: record.session, occurrence: wireOccurrence(record),
             wake_id: record.wakeId, payload_digest: record.digest, ...(result === 'refused' ? { error: 'not live' } : {}), ...w.evidence,
           }) };
@@ -604,7 +604,7 @@ test('an old schedule key cannot prove a late landing, even on its original rele
   assert.equal(w.calls.filter((c) => !c.check).length, 1);
 });
 
-async function legacyWorld(t, pending = false, evidence = {}) {
+async function legacyWorld(t, pending = false, evidence = {}, code = 0) {
   const home = process.env.HOME;
   process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-'));
   t.after(() => { process.env.HOME = home; });
@@ -625,7 +625,10 @@ async function legacyWorld(t, pending = false, evidence = {}) {
   else await sending;
   w.answer = () => 'present';
   w.evidence = evidence;
+  w.remoteCode = code;
   await w.go([copy('b')]);
+  w.evidence = {};
+  w.remoteCode = 0;
   await w.go([copy('c')]);
   const slot = () => readRecord(w.state, occurrence);
   const offer = slot().pin.offerId;
@@ -663,6 +666,26 @@ test('a contradictory check after landing keeps the landing and prevents retirem
   assert.equal(slot().pin.landedAt, landed);
   assert.equal(slot().pin.conflictingLanding, true);
   assert.throws(() => retire(), /cannot verify/);
+});
+
+test('a matching contradictory check at exit 1 blocks legacy retirement even after a clean poll', async (t) => {
+  const evidence = { ok: false, error: 'private diagnostic', journal: null };
+  const { slot, retire, w } = await legacyWorld(t, false, evidence, 1);
+  assert.throws(() => retire(), /cannot verify/);
+  assert.equal(slot().pin.phase, 'pending');
+  assert.equal(slot().pin.conflictingLanding, true);
+  assert.doesNotMatch(JSON.stringify(slot()), /private diagnostic/);
+  assert.deepEqual(w.reports, []);
+});
+
+test('a nonzero check alone or a contradiction for another wake cannot poison a legacy landing', async (t) => {
+  for (const evidence of [{}, { ok: false, wake_id: randomUUID() }]) {
+    await t.test(JSON.stringify(evidence), async (t) => {
+      const { slot, retire } = await legacyWorld(t, false, evidence, 1);
+      assert.equal(slot().pin.phase, 'landed');
+      assert.equal(retire().changed, true);
+    });
+  }
 });
 
 // Point LEGACY_SHEPHERD_ROOT at an offline copy of 0.22.50 to exercise its actual inventory and writer as well.
