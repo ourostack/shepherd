@@ -330,6 +330,12 @@ Write `~/.config/shepherd/wakes.json`:
 
 `SHEPHERD_WAKES_CONFIG` overrides the file. `shepherd wakes` shows each runner's last run, wakes delivered, open wakes, and recent wake decisions. `shepherd wakes poll` runs each command now: it sends the wakes only when the config enables them, and otherwise shows what it would send.
 
+**Desk shared pickups are not wakes.** Shepherd cannot deliver `pickups` or a recovered `resumed` offer. It reports the error alongside ordinary wakes. With wakes enabled, `shepherd wakes status` keeps the error and recovery instructions among recent decisions after a quiet poll. This history is bounded, not proof of delivery or a claim.
+
+**Even with wakes disabled, `shepherd wakes poll` runs Desk's poll.** The preview can consume a one-time offer. It shows the error but records no Shepherd history. Use `shepherd wakes status` to inspect past runs without polling.
+
+Run `drains status` on the original machine with the same `--config` and `--state`. Check `pickupState`, the issue and existing workers. Ordinary polls do not repeat the offer. Only after confirming nobody is working on it, use Desk's listed `resume` arguments directly with a pickup-capable operator, not this runner. Only Desk can confirm a claim or answer from the marked issue comment.
+
 ### Wakes for sessions on another Mac
 
 Some wakes are for a session that lives on another Mac, reached over non-interactive SSH, where Shepherd is also installed. `~/.config/shepherd/remote.json` (`SHEPHERD_REMOTE_CONFIG` overrides it) says which sessions those are. Generate it from source, like the rest of this config, rather than writing it by hand on one Mac:

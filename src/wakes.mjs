@@ -212,6 +212,25 @@ function runnersOf(list, file) {
   });
 }
 
+// Desk offers shared work once, separately from wakes. A manual recovery returns one offer in
+// `resumed` alongside any new pickups. `pickupState` alone says nothing about delivery here.
+function sharedPickupProblem(record) {
+  const { pickups = [], resumed } = record;
+  const recovered = resumed !== undefined && (record.pickups !== undefined || resumed?.code === 'drains_pickup_unconfirmed');
+  let reason = 'invalid Desk pickups: expected an array';
+  if (Array.isArray(pickups)) {
+    const count = pickups.length + (recovered ? 1 : 0);
+    if (!count) return;
+    const { repo, number } = (pickups.length ? pickups[0] : resumed) ?? {};
+    const identifiable = typeof repo === 'string' && repo.length <= 140 && /^[\w-]+\/[\w-][\w.-]*$/.test(repo)
+      && Number.isSafeInteger(number) && number > 0;
+    const detail = identifiable ? `: ${repo}#${number}${count > 1 ? ` and ${count - 1} more` : ''}` : '';
+    reason = `Shepherd cannot deliver ${count} shared pickup${count === 1 ? '' : 's'}${detail}`;
+  }
+  reason += '. Run drains status on this machine with the same --config and --state';
+  return { reason, error: `${reason}. Check the issue and confirm nobody is working on it before recovery` };
+}
+
 // The command's output as wakes, status lines, and optional runner decisions, or the reason it is not one.
 export function parseWakeOutput(stdout) {
   let parsed;
@@ -289,7 +308,8 @@ export function parseWakeOutput(stdout) {
   const status = Array.isArray(record.status)
     ? record.status.filter((line) => typeof line === 'string').map(cleanLine).filter(Boolean).slice(0, MAX_STATUS_LINES)
     : [];
-  return { wakes, status, decisions };
+  const pickupProblem = sharedPickupProblem(record);
+  return { wakes, status, decisions, ...(pickupProblem && { pickupProblem }) };
 }
 
 // Runs an argv with no shell, returning what it printed. A non-zero exit, a timeout or a missing program is a failure with its reason.
@@ -1091,6 +1111,10 @@ export async function runWakeRunner(runner, deps, previous = {}) {
   state.status = output.status;
   state.lastWakes = output.wakes.length;
   state.lastDelivered = 0;
+  if (output.pickupProblem) {
+    // Keep the observation across quiet polls, even if an unrelated wake stalls. This is not a delivery receipt.
+    recordWakeDecisions(deps.state, [{ at: nowIso, runner: runner.name, decision: 'undeliverable', seenAt: nowIso, reason: output.pickupProblem.reason }]);
+  }
 
   decisions.push(...output.decisions.map((item) => makeDecision({
     at: item.at ?? nowIso,
@@ -1309,7 +1333,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
 
   await remote.settle();
   if (decisions.length && typeof deps.onDecisions === 'function') deps.onDecisions(decisions);
-  if (problems.length) state.lastError = problems[0];
+  if (output.pickupProblem || problems.length) state.lastError = [output.pickupProblem?.error, problems[0]].filter(Boolean).join('; ');
   return state;
 }
 
@@ -1867,7 +1891,7 @@ export async function planWakes(runners, run = runCommand) {
       const out = parseWakeOutput(ran.stdout);
       plans.push({
         name: runner.name,
-        error: null,
+        error: out.pickupProblem?.error ?? null,
         status: out.status,
         ...(out.decisions.length ? { decisions: out.decisions } : {}),
         wakes: out.wakes.map((wake) => {

@@ -680,6 +680,25 @@ test('shepherd wakes shows recent decisions from wake-decisions.jsonl in text an
     assert.equal(poll.status, 0, poll.stderr);
     assert.match(poll.stdout, /role:widget issue drain: Red main/);
 
+    const mixed = { wakes: [{ message: 'ordinary' }], pickups: [null], status: ['Desk status'] };
+    fs.writeFileSync(configFile, JSON.stringify({
+      enabled: false, runners: [{ name: 'issues', command: [process.execPath, '-e', 'console.log(process.argv[1])', JSON.stringify(mixed)] }],
+    }));
+    const preview = run(['wakes', 'poll', '--copilot-home', home], env);
+    assert.equal(preview.status, 0, preview.stderr);
+    assert.match(preview.stdout, /wake runner issues: .*pickup/);
+    assert.match(preview.stdout, /Desk status/);
+    assert.match(preview.stdout, /no session: ordinary/);
+    const previewJson = run(['wakes', 'poll', '--json', '--copilot-home', home], env);
+    assert.equal(previewJson.status, 0, previewJson.stderr);
+    const [plan] = JSON.parse(previewJson.stdout).plans;
+    assert.match(plan.error, /shared pickup.*drains status/);
+    assert.deepEqual(plan.status, mixed.status);
+    assert.deepEqual(plan.wakes.map((wake) => wake.message), ['ordinary']);
+    const after = JSON.parse(run(['wakes', 'status', '--json', '--copilot-home', home], env).stdout);
+    assert.equal(after.runners[0].state, null);
+    assert.deepEqual(after.decisions, parsed.decisions);
+
     // Confirmed cutover shows in `shepherd wakes poll` plan output when wakes are off.
     fs.writeFileSync(configFile, JSON.stringify({
       enabled: false,
