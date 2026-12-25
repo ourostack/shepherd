@@ -14,6 +14,7 @@ import { outcome } from '../lib/ouro-ui/registry/ouro/ax/outcome.ts';
 import { ShepherdError, deliverWake, readRemoteWakes, remoteWakeLines, abruptRecoveryConfig, abruptRecoveryFile, applyAbruptRecovery, deps, inboxConfig, inboxFile, inboxStatus, inspectHostRelease, pollInboxes, renderAbruptRecovery, renderInbox, planAbruptRecovery, planWakes, quotaConfig, quotaRead, quotaStatus, quotaTick, readWakeDecisions, readWakeStates, rows, restoreHistory, runWakeRunners, runnerDeps, sidebarConfig, sidebarFile, sidebarTidy, renderSidebar, snapshot, stateDir, stuckPlan, stuckResumeConfig, stuckResumeFile, trustAll, trustConfig, trustFile, untrusted, verifyHostReleaseReceipt, wakeStatusLines, wakesConfig, wakesFile } from './index.mjs';
 import { render as renderResponsiveness, status as responsivenessStatus } from './responsiveness.mjs';
 import { clearAutomationSupersession, renderRetire, retireDeps, supersedeCurrentAutomation, watchRetire } from './retire.mjs';
+import { coordinatorPreview, renderCoordinatorPreview, validCoordinatorId } from './retire-preview.mjs';
 import { healthDeps, pass, renderWatch, watchStatus } from './health-watch.mjs';
 import * as signin from './signin.mjs';
 import { install, installCli, renderCliInstall } from './install.mjs';
@@ -186,15 +187,23 @@ export const COMMANDS = [
       { name: 'id', description: 'supersede and clear-supersede: predecessor session id', required: false },
     ],
     flags: {
+      coordinator: { type: 'string', placeholder: '<session-uuid>', description: 'plan only: preview one coordinator’s direct children idle over 72 hours; never sends or archives' },
       to: { type: 'string', placeholder: '<id>', description: 'supersede: live successor session id that took over or retired the automation' },
       why: { type: 'string', placeholder: '<reason>', description: 'supersede: how the ongoing automation moved or retired' },
     },
-    output: 'plan/apply: retirement and size actions, errors. Plan also reports one decision per unarchived workspace, counts by reason for all and those older than three days, chats separately, and alias evidence in report. supersede: { predecessor, successor, why, at }; clear-supersede: { predecessor, cleared }',
+    output: 'plan/apply: retirement and size actions, errors. Plan also reports one decision per unarchived workspace, counts by reason for all and those older than three days, chats separately, and alias evidence in report. plan --coordinator: { preview } with digest, counts, unknown activity and separate diagnostics. supersede: { predecessor, successor, why, at }; clear-supersede: { predecessor, cleared }',
     exit: (r) => (r.errors?.length ? 'error' : 'ok'),
     text: (r) => shown.get(r) ?? renderRetire(r),
     async run(input) {
       takes('retire', ['plan', 'apply', 'supersede', 'clear-supersede'], input.action, 'shepherd retire plan');
       const action = input.action ?? 'plan';
+      if (input.coordinator !== undefined) {
+        if (input.action !== 'plan' || input.id !== undefined || input.to !== undefined || input.why !== undefined || !validCoordinatorId(input.coordinator)) {
+          throw usage('retire', '--coordinator needs an explicit plan and one full coordinator session UUID', 'shepherd retire plan --coordinator <session-uuid>');
+        }
+        const preview = await coordinatorPreview(deps({ copilotHome: copilotHome(input) }), input.coordinator);
+        return withText({ preview }, renderCoordinatorPreview(preview));
+      }
       if (action === 'supersede') {
         if (!input.id) throw usage('retire', 'supersede needs a predecessor session id', 'shepherd retire supersede <predecessor-id> --to <successor-id> --why "<how the automation moved or retired>"');
         if (!input.to) throw usage('retire', 'supersede needs --to <successor-id>', `shepherd retire supersede ${input.id} --to <successor-id> --why "<how the automation moved or retired>"`);

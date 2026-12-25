@@ -78,6 +78,7 @@ shepherd status                                  # one line per local session
 shepherd status --json                           # the same as data
 shepherd restore-history <id>                    # put back an archived session's compressed history
 shepherd retire plan                             # what retirement and the size watch would archive, flag or ask
+shepherd retire plan --coordinator <session-uuid> # preview one coordinator's idle children; nothing is sent or archived
 shepherd watch --status                          # what the health watch is following
 shepherd quota                                   # each Copilot account's quota, and the balancer's last tick
 shepherd spend                                   # which model each coordinator's lanes ran on, this week and today
@@ -229,6 +230,12 @@ An app whose protocol has no request for a project's sidebar visibility answers 
 ## Retirement
 
 `shepherd retire plan`, `shepherd retire apply` and the size watch read candidates from `data.db` in read-only mode. They can run even when the app takes too long to list sessions. Before an archive, Shepherd checks the history and asks the app about the individual session and its queue. It checks again after GitHub answers and verifies that the checkout, session and any automation still match. A missing answer, a changed record or an unverified dependency keeps the session. If the size watch cannot verify an oversized session’s activity, it alerts the owner instead of starting a hand-off.
+
+`shepherd retire plan --coordinator <session-uuid> [--json]` previews one current local coordinator’s direct children. Use the full session UUID, not a prefix, alias or workspace ID. The flag requires an explicit `plan`. It never sends, archives, starts a hand-off or changes state. Omit the flag for the ordinary retirement report and its unchanged 24-hour orphan rule.
+
+In JSON, `preview.digest` contains the verified local children idle for **more than 72 hours**. Each entry gives `title`, `sessionId`, `workspaceId`, `idleSince`, `status` and `reason`. `review` means the coordinator can assess whether the work is finished. It does not mean the child is eligible for archive. `protected` names a reason to keep it. The latest session, workspace and history activity must all predate `preview.olderThan`; the history must show a completed turn, and the app must confirm idle activity and an empty queue. `preview.unknownActivity` keeps missing evidence separate. `preview.counts.direct` sums `idle`, `unknownActivity`, `recentOrRunning` and `notLocal`; `idle` sums `review` and `protected`. Unverified relationships are counted separately without disclosing their titles. A creator or parent alone never establishes ownership.
+
+Keep the following diagnostics separate from the digest. `preview.noCoordinator` lists older local workspaces with a current session and a missing `workspaces.coordinating_creator_session_id`, including both IDs and the checks already made. `unchecked` means the check did not run. `preview.remote` and `preview.unverifiedLocation` classify older workspaces from database evidence alone. Their age is based on `workspaces.updated_at`, not confirmed inactivity. The preview does not connect to those hosts.
 
 When identifiers match multiple inventory rows, `shepherd retire plan` reports one `hold (ambiguous-identity)` per affected session and still checks unrelated work. In `--json`, `identity.keys` lists the conflicting IDs in lowercase and `identity.rowCount` counts each query row once. Each distinct session and workspace pair in `identity.sources` lists the original IDs and matching fields under `matches`. If a later check finds a conflict, `alsoHeldFor` preserves earlier reasons for keeping the session. Check those links in the app and rerun the plan. A repeated ID within one row is not a collision.
 

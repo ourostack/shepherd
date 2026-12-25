@@ -290,6 +290,185 @@ function linkedInventory(t, duringProbe = () => {}) {
   return { home, db, d, app, add };
 }
 
+function previewFixture(t, change) {
+  const { home, db, app, d, add } = linkedInventory(t);
+  const old = NOW - 5 * 86400_000;
+  db.prepare('UPDATE workspaces SET coordinating_creator_session_id=NULL WHERE session_id=?').run(P);
+  const child = (id, owner = P, age = old, chat = false) => {
+    add(id, chat);
+    db.prepare('UPDATE sessions SET updated_at=? WHERE id=?').run(iso(old), id);
+    if (chat) db.prepare('INSERT INTO chat_parent_links(session_id,coordinating_creator_session_id,coordination_generation) VALUES (?,?,1)').run(id, owner);
+    else db.prepare('UPDATE workspaces SET coordinating_creator_session_id=?,updated_at=? WHERE session_id=?').run(owner, iso(old), id);
+    sessionHistory(home, id, 'Review the work.', { turned: true, at: age });
+  };
+  const frames = [];
+  d.exchange = async (messages) => messages.flatMap((m) => {
+    frames.push(m);
+    return change?.(m, db) ?? activityReply(m);
+  });
+  return { home, db, app, d, child, frames, old };
+}
+
+test('coordinator preview distinguishes recent, protected, missing activity and unowned work without reaching a host', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, home, d, child, frames, old } = previewFixture(t, (m) => {
+    if (m.session_id === 'silent') return [];
+    if (m.session_id === 'waiting') return activityReply(m, { awaiting_input: true });
+    if (m.session_id === 'queue' && m.type === 'get_session_queue') return [{ ...activityReply(m)[0], data: { items: [{ kind: 'prompt' }] } }];
+  });
+  for (const id of ['clean', 'open', 'dirty', 'drain', 'timer', 'silent', 'waiting', 'queue', 'gone', 'remote', 'busy', 'partial']) child(id);
+  child('recent', P, NOW - 3600000);
+  child('boundary', P, NOW - 72 * 3600000 - 3000);
+  child('unassigned', null);
+  child('creator', null);
+  child('other', S);
+  child('unrelated-recent', null);
+  db.exec(`UPDATE workspaces SET created_pr_number=7,created_pr_state='open' WHERE session_id='open';
+    INSERT INTO session_automations(id,session_id) VALUES ('a','timer');
+    UPDATE sessions SET is_running=1 WHERE id='busy';
+    UPDATE sessions SET execution_location='{"kind":"remote","host_id":"host"}' WHERE id='remote'`);
+  db.prepare("UPDATE workspaces SET creator_session_id=? WHERE session_id='creator'").run(P);
+  db.prepare("UPDATE workspaces SET updated_at=? WHERE session_id='unrelated-recent'").run(iso(NOW));
+  fs.unlinkSync(d.historyPath('gone'));
+  fs.appendFileSync(d.historyPath('partial'), '{"type":"user.message"');
+  d.drainTargets = () => new Set(['w-drain']);
+  const checked = [];
+  d.checkLanded = async (row) => {
+    checked.push(row.id);
+    return row.id === 'dirty' ? { outcome: 'hold', why: 'uncommitted changes' } : { outcome: 'clean' };
+  };
+  const preview = await coordinatorPreview(d, P);
+  assert.deepEqual(preview.digest.map((r) => [r.sessionId, r.status, r.reason]).sort(), [
+    ['clean', 'review', 'idle'], ['dirty', 'protected', 'unlanded'], ['drain', 'protected', 'drain-target'],
+    ['open', 'protected', 'open-pr'], ['timer', 'protected', 'automation'],
+  ]);
+  assert.ok(preview.digest.every((r) => r.idleSince === iso(old + 3000)));
+  assert.deepEqual(preview.unknownActivity.map((r) => r.sessionId).sort(), ['gone', 'partial', 'queue', 'silent', 'waiting']);
+  assert.equal(preview.counts.recentOrRunning, 3);
+  assert.deepEqual(preview.noCoordinator.map((r) => r.sessionId).sort(), ['creator', 'unassigned']);
+  for (const row of preview.noCoordinator) {
+    assert.equal(row.workspaceId, `w-${row.sessionId}`);
+    assert.deepEqual(row.link, { field: 'workspaces.coordinating_creator_session_id', value: null });
+    assert.equal(row.checks.coordinator, 'missing');
+    assert.equal(row.checks.activity, 'unchecked');
+    assert.equal(row.checks.checkout, 'unchecked');
+  }
+  assert.deepEqual(preview.remote.map((r) => r.sessionId), ['remote']);
+  assert.equal(preview.remote[0].checks.activity, 'unchecked');
+  assert.deepEqual(checked.sort(), ['clean', 'dirty']);
+  assert.ok(frames.every((m) => ['get_session_queue', 'probe_session_liveness'].includes(m.type)
+    && !['remote', 'creator', 'unassigned', 'other', 'recent', 'busy', 'boundary'].includes(m.session_id)));
+  assert.equal(fs.existsSync(d.state), false);
+  assert.ok(fs.existsSync(home));
+});
+
+test('coordinator preview rejects unknown, alias or disputed owners and permits an empty owner', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, d, child, frames } = previewFixture(t);
+  assert.deepEqual((await coordinatorPreview(d, P)).digest, []);
+  child('other', null);
+  db.prepare("INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?, 'w-other')").run(S);
+  for (const id of [S, P.slice(0, 8), GONE, 'bad-id']) await assert.rejects(coordinatorPreview(d, id), /coordinator/i);
+  db.prepare("INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?, 'w-other')").run(P);
+  await assert.rejects(coordinatorPreview(d, P), /coordinator/i);
+  assert.deepEqual(frames, []);
+});
+
+test('coordinator preview refuses stale successors and aliases on workspaces missing a session', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  for (const mode of ['successor', 'missing workspace session']) await t.test(mode, async (t) => {
+    const { home, db, d, child, frames } = previewFixture(t);
+    child('work');
+    if (mode === 'successor') {
+      child(S, null);
+      sessionHistory(home, S, `Succeeds: ${P}`, { turned: true });
+    } else {
+      db.exec("INSERT INTO workspaces(id) VALUES ('disconnected')");
+      db.prepare("INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,'disconnected')").run(P);
+    }
+    await assert.rejects(coordinatorPreview(d, P), /coordinator/i);
+    assert.deepEqual(frames, []);
+  });
+});
+
+test('coordinator preview separates remote from unknown locations and checks every direct session timestamp', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, d, child, frames } = previewFixture(t);
+  for (const id of ['older-remote', 'unknown-place', 'recent-remote', 'newer-db', 'later-event', 'protected-child']) child(id);
+  db.exec(`UPDATE sessions SET execution_location='cloud' WHERE id IN ('older-remote','recent-remote');
+    UPDATE sessions SET execution_location=NULL WHERE id='unknown-place';
+    UPDATE sessions SET title='Owner notes' WHERE id='protected-child';
+    INSERT INTO session_automations(id,session_id) VALUES ('schedule','protected-child')`);
+  db.prepare("UPDATE sessions SET updated_at=? WHERE id='newer-db'").run(iso(NOW - 1000));
+  db.prepare("UPDATE workspaces SET updated_at=? WHERE session_id='recent-remote'").run(iso(NOW - 1000));
+  fs.appendFileSync(d.historyPath('later-event'), JSON.stringify({ type: 'system.notification', timestamp: iso(NOW - 1000) }) + '\n');
+  const preview = await coordinatorPreview(d, P);
+  assert.equal(preview.counts.direct, 6);
+  assert.equal(preview.counts.recentOrRunning, 3);
+  assert.equal(preview.counts.remote, 1);
+  assert.equal(preview.counts.unverifiedLocation, 1);
+  assert.deepEqual(preview.digest.map((item) => item.title), ['Owner notes']);
+  assert.ok(frames.every((frame) => frame.session_id === 'protected-child'));
+});
+
+test('coordinator preview withholds changed, disputed or incomplete work on the final read', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  for (const mode of ['same child', 'earlier child', 'owner', 'conflict', 'activity', 'new child', 'disputed']) await t.test(mode, async (t) => {
+    const { db, d, child, frames } = previewFixture(t);
+    child('first');
+    child('second');
+    let changed = false;
+    d.checkLanded = async (row) => {
+      if (row.id === 'second' && !changed) {
+        changed = true;
+        if (mode === 'same child' || mode === 'earlier child') db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?')
+          .run(S, mode === 'same child' ? 'second' : 'first');
+        if (mode === 'owner') db.prepare('UPDATE sessions SET archived_at=? WHERE id=?').run(iso(NOW), P);
+        if (mode === 'conflict') db.prepare("UPDATE workspaces SET creator_session_id=? WHERE session_id='first'").run(S);
+        if (mode === 'activity') fs.appendFileSync(d.historyPath('first'), JSON.stringify({ type: 'user.message', timestamp: iso(NOW), data: { content: 'Continue.' } }) + '\n');
+        if (mode === 'new child') child('grandchild', 'first');
+        if (mode === 'disputed') db.prepare("INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES ('first','w-second')").run();
+      }
+      return { outcome: 'clean' };
+    };
+    if (mode === 'owner') await assert.rejects(coordinatorPreview(d, P), /coordinator/i);
+    else {
+      const result = await coordinatorPreview(d, P);
+      const disputed = mode === 'same child' ? 'second' : 'first';
+      assert.ok(result.digest.every((r) => r.sessionId !== disputed || r.status === 'protected'));
+      if (['same child', 'earlier child', 'conflict', 'disputed'].includes(mode)) assert.ok(!result.digest.some((r) => r.sessionId === disputed));
+    }
+    assert.ok(changed);
+    assert.ok(frames.every((m) => ['get_session_queue', 'probe_session_liveness'].includes(m.type)));
+  });
+});
+
+test('coordinator preview never credits incomplete turns, stops, failed probes or unresolved work as finished', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  let checks = 0;
+  const { home, db, d, child, old, frames } = previewFixture(t, (m) => {
+    if (m.session_id === 'unstable' && m.type === 'probe_session_liveness' && ++checks === 2) return [];
+  });
+  for (const id of ['stop', 'incomplete', 'no-time', 'unknown-state', 'unstable', 'scheduled', 'delegate', 'worker']) child(id);
+  db.exec(`UPDATE sessions SET was_interrupted=NULL WHERE id='unknown-state';
+    UPDATE workspaces SET coordinating_creator_session_id='delegate' WHERE session_id='worker';
+    INSERT INTO session_automations(id,session_id) VALUES ('job','scheduled')`);
+  fs.unlinkSync(d.historyPath('scheduled'));
+  writeHistory(home, 'incomplete', [{ type: 'session.start', data: { sessionId: 'incomplete' }, at: old },
+    { type: 'assistant.turn_end', data: {}, at: old + 2000 }]);
+  fs.appendFileSync(d.historyPath('stop'), JSON.stringify({ type: 'abort', timestamp: iso(old + 5000), data: { reason: 'user_initiated' } }) + '\n');
+  fs.appendFileSync(d.historyPath('no-time'), '{"type":"system.notification"}\n');
+  const result = await coordinatorPreview(d, P);
+  assert.deepEqual(result.digest.map((r) => [r.sessionId, r.reason]), [['delegate', 'has-children']]);
+  assert.deepEqual(Object.fromEntries(result.unknownActivity.map((r) => [r.sessionId, r.reason])), {
+    stop: 'stopped', incomplete: 'unfinished-turn', 'no-time': 'unverified-activity', 'unknown-state': 'unverified-state',
+    unstable: 'unverified-activity', scheduled: 'missing-history',
+  });
+  assert.equal(result.unknownActivity.find((r) => r.sessionId === 'scheduled').protection, 'automation');
+  assert.equal(result.counts.review, 0);
+  assert.ok(frames.every((m) => ['delegate', 'unstable'].includes(m.session_id)));
+});
+
 test('flat PR links on the workspace and every repository can veto retirement', async (t) => {
   for (const table of ['workspaces', 'workspace_repo_contexts']) {
     for (const role of ['created', 'source']) {

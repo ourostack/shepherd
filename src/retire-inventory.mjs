@@ -321,7 +321,7 @@ function fromDb(r) {
 
 // A previous interaction can finish after a new prompt has been queued. A
 // completed turn must have started after that prompt, for the same interaction.
-function finished(lines, id, size, quietBefore) {
+export function finished(lines, id, size, quietBefore) {
   const facts = recentHistoryFacts(lines, id, size);
   if (!facts?.turnEnded || facts.turnActive || facts.loopCut || !(Date.parse(facts.lastActivity) <= quietBefore)
     || loopState(lines).working) return false;
@@ -359,9 +359,9 @@ function completedHandoff(d, id, predecessor) {
   return end >= 0 && finished([...lines.slice(0, end + 1), ''], id, offset, d.now());
 }
 
-async function runtimeReady(d, row) {
+export async function runtimeReady(d, row, observed) {
   if (row.remote || row.state === 'stopped' || readPending(d)[row.id]) return false;
-  const { live, items } = await sessionActivity(d, row.id, 1000, true);
+  const { live, items } = observed ?? await sessionActivity(d, row.id, 1000, true);
   if (items?.length !== 0 || live?.type !== 'session_liveness_result' || live.was_interrupted || live.awaiting_input || live.awaiting_user_input
     || live.awaiting_plan_approval || live.awaiting_permission || live.stopped || live.archived) return false;
   if (row.isRunning) return live.status === 'responsive' && live.is_running === true;
@@ -463,7 +463,8 @@ export async function retirementInventory(d, plan = null) {
     row.parents = links.map((field) => row.inventory[field]);
   }
   let fresh;
-  const claims = () => fresh ??= refreshSuccessions(d, rows.map((row) => row.id), { write: false });
+  const claims = () => fresh ??= refreshSuccessions(d, rows.filter((row) => !plan?.preview || !row.remote).map((row) => row.id), { write: false });
+  if (plan?.preview) plan.claims = mergeSuccessions(saved, claims());
   const timers = rows.flatMap((row) => row.timers.map((timer) => [timer.session_id, timer.owner_session_id]));
   const conflicts = identityConflicts(rows, () => mergeSuccessions(saved, claims()), timers);
   const owners = new Map();
@@ -539,7 +540,7 @@ export async function retirementInventory(d, plan = null) {
     const names = ids(rowIds(row));
     const parent = orphan ? ids([row.inventory.coordinator]) : null;
     // A workspace whose session record is missing still counts as a possible child.
-    const checkChildren = orphan || successor;
+    const checkChildren = orphan || successor || plan?.preview;
     const childLinks = links.map((key) => `${key} COLLATE NOCASE IN (${names})`).join(' OR ');
     // A dangling link cannot prove its child idle. Use the same snapshot as
     // the final identity check, including links that appeared during Git I/O.

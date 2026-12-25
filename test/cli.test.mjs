@@ -469,6 +469,73 @@ test('plan describes an unbound project as a session and tolerates a non-text al
   });
 });
 
+test('retire plan --coordinator previews only explicitly owned idle work and cannot be used to act', { skip: !haveSqlite }, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'retire-preview-'));
+  const db = nativeRetirementDb(t, path.join(home, 'data.db'));
+  const owner = 'aaaaaaaa-0000-4000-8000-000000000001', other = 'bbbbbbbb-0000-4000-8000-000000000002';
+  const stamp = Date.now() - 5 * 86400_000;
+  const add = (id, title, coordinator = null, parent = null) => {
+    db.prepare(`INSERT INTO sessions(id,title,session_type,is_running,was_interrupted,execution_location,updated_at,lifecycle_generation)
+      VALUES (?,?,'general_chat',0,0,'local',?,1)`).run(id, title, new Date(stamp).toISOString());
+    if (parent || coordinator) db.prepare(`INSERT INTO chat_parent_links(session_id,parent_session_id,coordinating_creator_session_id,coordination_generation)
+      VALUES (?,?,?,1)`).run(id, parent, coordinator);
+    sessionHistory(home, id, 'Do not include prompt text.', { turned: true, at: stamp });
+  };
+  add(owner, 'Owner');
+  add(other, 'Other owner');
+  add('child', 'Review\nnotes', owner, owner);
+  add('protected', 'Scheduled job', owner);
+  add('unreadable', 'No history', owner);
+  fs.unlinkSync(path.join(home, 'session-state', 'unreadable', 'events.jsonl'));
+  add('nested', 'Other private title', null, owner);
+  add('other-child', 'Other private title', other);
+  add('conflict', 'Other private title', owner, other);
+  db.exec("INSERT INTO session_automations(id,session_id,prompt) VALUES ('timer','protected','Private job')");
+  const app = await startFakeApp(home, { reply: (m) => activityReply(m) });
+  t.after(() => app.close());
+  const runPreview = (args) => runAsync(['retire', ...args, '--copilot-home', home], { HOME: home });
+  const args = ['plan', '--coordinator', owner];
+  for (const flags of [[], ['--json'], ['--json']]) {
+    const result = await runPreview([...args, ...flags]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stdout, /Other private|Private job|Do not include|other-child|nested/);
+    if (flags.length) {
+      const { preview } = JSON.parse(result.stdout);
+      assert.equal(preview.coordinatorId, owner);
+      assert.deepEqual(preview.digest.map((item) => [item.sessionId, item.status, item.reason]).sort(),
+        [['child', 'review', 'idle'], ['protected', 'protected', 'automation']]);
+      assert.equal(preview.digest.find((item) => item.sessionId === 'child').idleSince, new Date(stamp + 3000).toISOString());
+      assert.deepEqual(preview.unknownActivity.map((item) => item.sessionId), ['unreadable']);
+      assert.equal(preview.counts.unverifiedOwnership, 1);
+      assert.equal(preview.counts.idle, 2);
+      assert.equal(preview.counts.review, 1);
+      assert.equal(preview.counts.protected, 1);
+    } else {
+      assert.match(result.stdout, /Review notes.*child.*idle/i);
+      assert.match(result.stdout, /Scheduled job.*automation/i);
+      assert.match(result.stdout, /preview.*nothing sent or archived/i);
+    }
+    assert.equal(fs.existsSync(stateDir(home)), false);
+  }
+  const invalid = [
+    ['apply', '--coordinator', owner], ['supersede', 'child', '--to', other, '--why', 'moved', '--coordinator', owner],
+    ['clear-supersede', 'child', '--coordinator', owner], ['plan', '--coordinator', owner.slice(0, 8)],
+    ['plan', '--coordinator', 'not-an-id'], ['plan', '--coordinator', 'cccccccc-0000-4000-8000-000000000003'],
+  ];
+  const before = app.received.length;
+  for (const argv of invalid) {
+    const result = await runPreview(argv);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /coordinator/i);
+  }
+  db.prepare('UPDATE sessions SET archived_at=? WHERE id=?').run(new Date().toISOString(), owner);
+  assert.notEqual((await runPreview(args)).status, 0);
+  assert.equal(app.received.length, before);
+  assert.ok(before > 0);
+  assert.ok(app.received.every((m) => ['probe_session_liveness', 'get_session_queue'].includes(m.type) && ['child', 'protected'].includes(m.session_id)));
+  assert.equal(fs.existsSync(stateDir(home)), false);
+});
+
 test('shepherd retire supersede, plan --json, and clear-supersede gate automated hand-offs end to end', { skip: !haveSqlite }, async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-retire-sup-cli-'));
   const appHome = path.join(home, '.copilot');
