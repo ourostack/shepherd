@@ -34,14 +34,14 @@ function issueMessage(prefix, events) {
   return `${prefix} ${shown.join(', ')}${more}. Drain them.`;
 }
 
-// Only the issue poll's explicit primary may use the interruption exception. A scheduled hand-off, role
-// resolution or a redirect to a different session needs the ordinary stop checks.
+// The batch survives a hand-off even when Desk appends its unconfirmed-delivery warning.
+// Only the original, unchanged prompt to the configured primary may lift an interruption.
 export function issueWakeCheck(runner, wake, remote) {
   const { id, repo, session, events, done, replaces, message } = wake;
   if (wake.role || wake.name || wake.manifest || !done || !/^[\w.-]+\/[\w.-]+$/.test(repo) ||
       !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(session) || typeof id !== 'string' || !id ||
       !Array.isArray(events) || !events.length || !events.every((e) => Number.isSafeInteger(e?.number) && e.number > 0 && typeof e.title === 'string') ||
-      replaces !== `New or changed issues in ${repo}:` || message !== issueMessage(replaces, events) ||
+      replaces !== `New or changed issues in ${repo}:` ||
       id !== createHash('sha1').update(JSON.stringify([repo, events])).digest('hex').slice(0, 16)) return null;
   const [node, script, ...args] = done;
   const files = pollFiles(runner.command, script);
@@ -49,8 +49,9 @@ export function issueWakeCheck(runner, wake, remote) {
     'ack', '--repo', repo, '--wake', id, `--session=${session}`, '--config', files.config, '--state', files.state,
   ])) return null;
 
+  const original = message === issueMessage(replaces, events);
   return (row) => {
-    if (!row || row.remote !== false || row.state !== 'idle' || row.isRunning || !rowMatchesId(row, session, { exactOnly: true })) return false;
+    if (!original || !row || row.remote !== false || row.state !== 'idle' || row.isRunning || !rowMatchesId(row, session, { exactOnly: true })) return false;
     const routing = remote?.refresh?.() ?? remote;
     if (routing?.configError || [session, row.id].some((id) => routing?.config?.sessions.has(id.toLowerCase()))) return false;
     const drains = readJson(files.config, null)?.drains;

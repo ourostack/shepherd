@@ -757,14 +757,14 @@ function resolveListedWake(d, listed, spec, { write = false, now = d?.now?.() ??
   }
 
   const checkLiveRow = (row, target, targetKind, extra = {}) => {
-    const interruptedDrain = issue && targetKind === 'session' && !extra.from && row.wasInterrupted === true && issue(row);
-    const why = stoppedReason(d, interruptedDrain ? { ...row, wasInterrupted: false } : row);
+    const directDrain = issue && targetKind === 'session' && !extra.from && issue(row);
+    const why = stoppedReason(d, directDrain ? { ...row, wasInterrupted: false } : row);
     if (why) {
       const prefix = targetKind === 'role' ? `role "${target}" -> ` : '';
       return { ok: false, code: 'stopped', row, session: row.id, name: row.name, target, targetKind, reason: `${prefix}session "${row.name}" (${shortId(row.id)}) ${why}` };
     }
     const stillCurrent = (current) => current.workspaceId === row.workspaceId && current.projectSessionId === row.projectSessionId && issue(current);
-    return { ok: true, row, session: row.id, name: row.name, target, targetKind, ...extra, ...(interruptedDrain ? { issue: stillCurrent } : {}) };
+    return { ok: true, row, session: row.id, name: row.name, target, targetKind, ...extra, ...(directDrain ? { issue: stillCurrent } : {}) };
   };
 
   if (spec.role) {
@@ -850,7 +850,8 @@ export const wakeSender = (d) => async (session, message, delivery, replaces, op
     return stoppedReason(d, { ...hit.row, wasInterrupted: false });
   };
   let blocked = issue && checkDrain(found);
-  if (blocked) return { ok: false, held: true, error: `held: ${blocked}` };
+  const held = () => ({ ok: false, held: true, notSent: true, error: `held: ${blocked}` });
+  if (blocked) return held();
   if (!found && lookupError && /project-session id of|is archived/.test(lookupError.problem)) {
     return { ok: false, error: lookupError.problem, refused: true };
   }
@@ -861,7 +862,7 @@ export const wakeSender = (d) => async (session, message, delivery, replaces, op
     return !blocked;
   } : opts?.beforeSend;
   const guarded = !beforeSend ? d : { ...d, exchange: async (messages, options) => {
-    if (!messages.some((m) => m.type === 'send_message' || m.type === 'remove_session_queue_item')) return d.exchange(messages, options);
+    if (!messages.some((m) => m.type === 'send_message' || m.type === 'remove_session_queue_item' || (issue && m.type === 'set_session_model'))) return d.exchange(messages, options);
     if (d.exchange.supportsBeforeSend) return d.exchange(messages, { ...options, beforeSend });
     const allowed = beforeSend();
     return (allowed?.then ? await allowed : allowed) ? d.exchange(messages, options) : [];
@@ -869,15 +870,18 @@ export const wakeSender = (d) => async (session, message, delivery, replaces, op
   if (replaces) {
     const withdrawIds = new Set([target, ...(Array.isArray(opts?.withdrawFrom) ? opts.withdrawFrom : [])]);
     for (const wid of withdrawIds) await withdrawQueued(guarded, wid, replaces).catch(() => 0);
-    if (blocked) return { ok: false, held: true, error: `held: ${blocked}` };
+    if (blocked) return held();
   }
   // A verified drain already names one Copilot session. A not-found reply cannot authorize an alias retry.
-  const sent = await (issue ? sendOnce : sendTo)(guarded, target, message, WAKE_SEND_MS, delivery);
-  if (blocked) return { ok: false, held: true, error: `held: ${blocked}` };
+  const sent = opts?.issueBatch
+    ? await sendOnce(guarded, target, message, WAKE_SEND_MS, delivery, { deliveryEvidence: true })
+    : await sendTo(guarded, target, message, WAKE_SEND_MS, delivery);
+  if (blocked) return held();
   if (sent.ok) return { ok: true, error: null, ...(found?.from ? { note: found.note } : {}) };
   return {
     ok: false,
     reply: sent.reply,
+    ...(sent.notSent ? { notSent: true } : {}),
     error: sent.error ?? (sent.reply === 'no reply' ? UNANSWERED : `the app answered ${sent.reply}, not that it took the message`),
     ...(sent.reply === 'error' ? { refused: true } : {}),
   };
@@ -1157,8 +1161,8 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     const sendLocal = async (session, message, options) => {
       const claim = issue && reserveIssueBatch(deps.state ?? deps.remote?.state, wake.id, session);
       if (claim?.held) return claim;
-      const sent = await remote.sendLocal(wake, session, message, options);
-      if (claim && (sent?.held || sent?.reply === 'model_fallback_failed' || refused(sent))) claim.release();
+      const sent = await remote.sendLocal(wake, session, message, claim ? { ...options, issueBatch: true } : options);
+      if (claim && (sent?.notSent === true || refused(sent))) claim.release();
       return sent;
     };
     const primary = await resolveTarget(primarySpec, issue);

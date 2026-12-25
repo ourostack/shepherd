@@ -48,17 +48,26 @@ export class ListingSocket extends EventTarget {
   }
 }
 
+// Only an error created here, before the first write, proves that the socket did not dispatch anything.
+const beforeWrite = new WeakSet();
+
 // Send `messages`, then collect what the app says until done(message) or waitMs passes. keep filters what is collected.
 export function exchange(copilotHome, messages, { done = () => false, waitMs = 10000, keep = () => true, beforeSend, deadline } = {}) {
+  let attempted = false;
+  const socketFailure = (message) => {
+    const frame = { type: 'socket_error', ...(message ? { message } : {}) };
+    if (!attempted) beforeWrite.add(frame);
+    return frame;
+  };
   let url;
   try { url = socketUrl(copilotHome); } catch {
-    return Promise.resolve([{ type: 'socket_error', message: `no ws.port or ws.token in ${path.join(copilotHome, 'run')}: the app is not serving. Fix: ${APP_DOWN}.` }]);
+    return Promise.resolve([socketFailure(`no ws.port or ws.token in ${path.join(copilotHome, 'run')}: the app is not serving. Fix: ${APP_DOWN}.`)]);
   }
   if (typeof WebSocket !== 'function') throw new ShepherdError({ code: 'node-too-old', problem: 'this Node has no global WebSocket', fix: 'run it on Node 22.18 or newer' });
   return new Promise((resolve, reject) => {
     const got = [];
     let ws;
-    try { ws = deadline ? new ListingSocket(url) : new WebSocket(url); } catch { resolve([{ type: 'socket_error' }]); return; }
+    try { ws = deadline ? new ListingSocket(url) : new WebSocket(url); } catch { resolve([socketFailure()]); return; }
     let over = false;
     const finish = (error) => {
       if (over) return;
@@ -76,6 +85,7 @@ export function exchange(copilotHome, messages, { done = () => false, waitMs = 1
           const allowed = beforeSend();
           if (!(allowed?.then ? await allowed : allowed) || over) return finish();
         }
+        attempted = true;
         for (const m of messages) ws.send(JSON.stringify(m));
       } catch (error) { finish(error); }
     });
@@ -85,11 +95,11 @@ export function exchange(copilotHome, messages, { done = () => false, waitMs = 1
       got.push(j);
       if (done(j, got)) finish();
     });
-    ws.addEventListener('error', () => { got.push({ type: 'socket_error' }); finish(); });
+    ws.addEventListener('error', () => { got.push(socketFailure()); finish(); });
     ws.addEventListener('close', () => {
       if (over) return;
       const warning = messages.some((m) => m.type === 'send_message') ? '; delivery may have started' : '';
-      got.push({ type: 'socket_error', message: `the app closed the socket before confirming the request${warning}` });
+      got.push(socketFailure(`the app closed the socket before confirming the request${warning}`));
       finish();
     });
   });
@@ -108,12 +118,12 @@ export function sendError(last) {
 
 const NOT_FOUND = /not found/i;
 
-export async function sendOnce(deps, id, prompt, waitMs, delivery) {
+export async function sendOnce(deps, id, prompt, waitMs, delivery, { deliveryEvidence = false } = {}) {
   // Best effort: a session restored after its history was compressed gets it back before it resumes. A restore that
   // can't run (deps without historyPath, an id that isn't a session id, a failed gunzip) never stops the send.
   if (typeof deps.historyPath === 'function') await restoreHistory(deps, id);
   const error = await prepareSend(deps, id);
-  if (error) return { ok: false, reply: 'model_fallback_failed', error };
+  if (error) return { ok: false, reply: 'model_fallback_failed', error, ...(deliveryEvidence ? { notSent: true } : {}) };
   const request_id = randomUUID();
   const got = await deps.exchange([{ type: 'send_message', session_id: id, prompt, delivery_mode: delivery, request_id }], {
     keep: (j) => j.request_id === request_id || (j.session_id === id && /message_(sent|queued|delivery)/.test(j.type)) || j.type === 'socket_error',
@@ -122,6 +132,11 @@ export async function sendOnce(deps, id, prompt, waitMs, delivery) {
     waitMs,
   });
   const last = got.at(-1);
+  if (deliveryEvidence && beforeWrite.has(last)) return { ok: false, reply: 'socket_error', notSent: true, error: sendError(last) };
+  if (deliveryEvidence && last?.type === 'error' &&
+      [last.code, last.error_code, last.reason, last.error, last.error?.code, last.data?.code, last.data?.error?.code].includes('history_preserved')) {
+    return { ok: false, reply: 'session_message_delivery_unknown', error: 'history_preserved: delivery is unknown' };
+  }
   return {
     ok: Boolean(last && /session_message_(sent|queued)/.test(last.type)),
     reply: last?.type || 'no reply',

@@ -526,6 +526,23 @@ test('an interrupted successor stays stopped even when Desk names it directly in
   assert.deepEqual(app.sent, []);
 });
 
+test('a Desk successor warning cannot bypass the previous issue batch reservation', async (t) => {
+  const { go, wake, state, workspaces, app } = issuePoll(t, () => ({ ok: false, error: 'ack unavailable' }));
+  assert.equal((await go()).lastDelivered, 1);
+  workspaces.push(lane(DRAIN_2, 'Next worker'));
+  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: {
+    pending: wake.events, successor: { from: DRAIN_1, to: DRAIN_2, predecessor: DRAIN_1, unconfirmed: DRAIN_1 },
+  } }));
+  wake.session = DRAIN_2;
+  wake.done[7] = `--session=${DRAIN_2}`;
+  wake.message += ` Session ${DRAIN_1} may already have seen some of these: the app would not resume it to confirm delivery (history_preserved), so check each issue's latest comments and labels before acting on it.`;
+  assert.match((await go()).lastError, /held:/);
+  assert.match((await go()).lastError, /held:/);
+  workspaces.at(-1).session.wasInterrupted = true;
+  assert.match((await go()).lastError, /interrupted/);
+  assert.deepEqual(app.sent.map((send) => send.id), [DRAIN_1]);
+});
+
 test('a changed issue drain cannot redirect the send or withdraw another target’s queue', async (t) => {
   const { go, app, workspaces, d, config, wake } = issuePoll(t);
   const remote = remoteFile();
@@ -652,6 +669,71 @@ test('an issue send that throws after dispatch cannot release its batch or trigg
   assert.match((await go()).lastError, /held:/);
   assert.deepEqual(app.sent.map((send) => send.id), [DRAIN_1]);
 });
+
+for (const interrupted of [true, false]) {
+  test(`an issue drain that moves during model lookup cannot change settings (interrupted: ${interrupted})`, async (t) => {
+    const { go, d, workspaces, app, home } = issuePoll(t);
+    workspaces[0].session.wasInterrupted = interrupted;
+    d.sql = async () => [{ id: DRAIN_1, model: 'retired' }];
+    d.createConfigFile = path.join(home, 'create.json');
+    fs.writeFileSync(d.createConfigFile, JSON.stringify({ model_fallback: 'available' }));
+    const writes = [];
+    d.exchange = async (messages, opts) => {
+      const [m] = messages;
+      if (m.type === 'list_models') {
+        workspaces[0].session.hostId = 'elsewhere';
+        return [{ type: 'models', request_id: m.request_id, models: ['available'] }];
+      }
+      if (!m.type.startsWith('list_') && m.type !== 'get_session_queue') writes.push(m.type);
+      return app.exchange(messages, opts);
+    };
+    const result = await go();
+    assert.deepEqual(writes, []);
+    assert.match(result.lastError, /held:/);
+  });
+
+  test(`structured history_preserved keeps the issue batch and blocks fallback (interrupted: ${interrupted})`, async (t) => {
+    const { go, d, runner, reports, workspaces, app } = issuePoll(t);
+    workspaces[0].session.wasInterrupted = interrupted;
+    runner.fallback = OWNER;
+    d.exchange = async (messages, opts) => {
+      const [m] = messages;
+      const reply = await app.exchange(messages, opts);
+      if (m.type !== 'send_message' || m.session_id !== DRAIN_1) return reply;
+      const code = interrupted ? { code: 'history_preserved' } : { error: { code: 'history_preserved' } };
+      return [{ type: 'error', request_id: m.request_id, message: 'could not resume', ...code }];
+    };
+    assert.equal((await go()).lastDelivered, 0);
+    assert.match(reports[0].at(-1), /history_preserved/);
+    assert.match((await go()).lastError, /held:/);
+    assert.deepEqual(app.sent.map((send) => send.id), [DRAIN_1]);
+  });
+
+  test(`a missing socket before issue dispatch lets the next poll send (interrupted: ${interrupted})`, async (t) => {
+    const { go, d, workspaces, app, home, reports, wake } = issuePoll(t);
+    workspaces[0].session.wasInterrupted = interrupted;
+    const offline = realDeps({ copilotHome: home, state: d.state });
+    d.exchange = (messages, opts) => messages[0].type === 'send_message'
+      ? offline.exchange(messages, opts) : app.exchange(messages, opts);
+    d.exchange.supportsBeforeSend = true;
+    assert.match((await go()).lastError, /no ws.port/);
+    assert.equal(reports[0].at(-2), '--error');
+    d.exchange = app.exchange;
+    assert.equal((await go()).lastDelivered, 1);
+    assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+  });
+
+  test(`a ${interrupted ? 'timeout' : 'socket error without dispatch evidence'} keeps the issue batch reserved`, async (t) => {
+    const { go, d, workspaces, app } = issuePoll(t);
+    workspaces[0].session.wasInterrupted = interrupted;
+    d.exchange = async (messages, opts) => messages[0].type === 'send_message'
+      ? (interrupted ? [] : [{ type: 'socket_error' }]) : app.exchange(messages, opts);
+    assert.equal((await go()).lastDelivered, 0);
+    d.exchange = app.exchange;
+    assert.match((await go()).lastError, /held:/);
+    assert.deepEqual(app.sent, []);
+  });
+}
 
 test('resolveRoleSession matches exact, case-insensitive, numbered generations, delimited suffixes, and Succeeds chains while rejecting missing and ambiguous roles', () => {
   const home = tmp('wake-role-resolve-');
