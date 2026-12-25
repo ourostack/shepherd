@@ -14,12 +14,24 @@ function timestamp(value) {
   return Date.parse(`${date}T${time}${zone}`);
 }
 
+function remoteLocation(value) {
+  if (value === 'cloud' || value === 'remote') return true;
+  if (typeof value !== 'string') return false;
+  try {
+    const location = JSON.parse(value);
+    if (location?.kind !== 'remote') return false;
+    if (!Object.hasOwn(location, 'host_id')) return true;
+    const host = location.host_id;
+    return typeof host === 'string' && host.trim() !== '' && host.trim() !== 'local';
+  } catch { return false; }
+}
+
 export function excludedReason(row) {
   // Gate flags deliberately include unknowns; only positive evidence can
   // justify a factual label in the report.
   if (row.wasInterrupted) return row.inventory.was_interrupted === 1 ? 'interrupted' : 'unverified-state';
   if (row.isRunning) return 'running';
-  if (row.remote) return ['cloud', 'remote'].includes(row.inventory.execution_location) ? 'remote' : 'unverified-location';
+  if (row.remote) return remoteLocation(row.inventory.execution_location) ? 'remote' : 'unverified-location';
   if (row.state !== 'idle') return 'unverified-state';
   if (row.openPullRequest) {
     // The gate also protects incomplete PR records. Do not call them open.

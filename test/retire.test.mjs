@@ -421,6 +421,36 @@ test('missing state or location does not prove interruption or remote execution'
   assert.deepEqual(app.archived, []);
 });
 
+test('plan recognizes structured remote locations without releasing or guessing unknown sessions', async (t) => {
+  const { db, d, add, app } = linkedInventory(t);
+  const cases = [
+    [P, '{"kind":"remote","host_id":"remote-1"}', 'remote', true],
+    ['hostless', '{"kind":"remote"}', 'remote', false],
+    ['plain', 'remote', 'remote', false],
+    ['malformed', '{"kind":"remote"', 'unverified-location', true],
+    ['unknown', '{"kind":"other","host_id":"remote-1"}', 'unverified-location', true],
+    ['bad-host', '{"kind":"remote","host_id":3}', 'unverified-location', false],
+    ['empty-host', '{"kind":"remote","host_id":" "}', 'unverified-location', false],
+    ['local-host', '{"kind":"remote","host_id":"local"}', 'unverified-location', false],
+    ['list', '[{"kind":"remote"}]', 'unverified-location', false],
+  ];
+  for (const [id, location, , old] of cases) {
+    if (id !== P) add(id);
+    db.prepare('UPDATE sessions SET execution_location=? WHERE id=?').run(location, id);
+    if (old) db.prepare('UPDATE workspaces SET updated_at=? WHERE session_id=?').run(iso(NOW - 4 * 86400_000), id);
+  }
+  const result = await watchRetire(d, { retire: true });
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(result.report.counts.all.byReason, { remote: 3, 'unverified-location': 6 });
+  assert.deepEqual(result.report.counts.olderThanThreeDays.byReason, { remote: 1, 'unverified-location': 2 });
+  assert.deepEqual(Object.fromEntries(result.report.workspaces.map((w) => [w.sessionId, w.reason])),
+    Object.fromEntries(cases.map(([id, , reason]) => [id, reason])));
+  assert.ok(result.report.workspaces.every((w) => w.decision === 'held'));
+  assert.deepEqual(result.retire, []);
+  assert.deepEqual((await watchRetire(d, { retire: true, apply: true })).retire, []);
+  assert.deepEqual(app.archived, []);
+});
+
 test('only a running child is described as active in an orphan or hand-off hold', async (t) => {
   for (const handoff of [false, true]) for (const state of ['running', 'stopped', 'idle cloud']) {
     await t.test(`${handoff ? 'handoff' : 'orphan'}: ${state}`, async (t) => {
