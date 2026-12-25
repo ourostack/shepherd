@@ -329,10 +329,42 @@ export interface RetireAction {
   error?: string;
 }
 
+export interface RetireCounts {
+  total: number;
+  eligible: number;
+  held: number;
+  byReason: Record<string, number>;
+}
+
+export interface RetireDecision {
+  sessionId: string | null;
+  decision: 'eligible' | 'held';
+  reason: string;
+}
+
+export interface RetirementReport {
+  asOf: string;
+  olderThan: string;
+  workspaces: Array<RetireDecision & { workspaceId: string; olderThanThreeDays: boolean | null }>;
+  chats: RetireDecision[] | null;
+  unboundSessionCount: number | null;
+  counts: { all: RetireCounts; olderThanThreeDays: RetireCounts; unknownUpdatedAt: number; chats: RetireCounts | null };
+  collisions: Array<{
+    keys: string[];
+    rowCount: number;
+    workspaceIds: string[];
+    aliasLinks: 'confirmed' | 'unknown' | 'contradictory';
+    succession: 'unknown' | 'contradictory';
+    reason: string;
+  }>;
+}
+
 export interface RetireResult {
   retire: RetireAction[];
   size: RetireAction[];
   errors: string[];
+  /** Read-only retirement plans only, when workspace IDs were available. */
+  report?: RetirementReport;
 }
 
 /** The app's sidebar sessions with their state (throws ShepherdError when the app is not serving). */

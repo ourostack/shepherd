@@ -9,7 +9,7 @@ const wanted = {
   session_side_chats: 'session_id parent_session_id',
   workspaces: `id project_id worktree_id workspace_type branch name host_id updated_at creator_session_id coordinating_creator_session_id agent_merge_enabled session_id archived_at lifecycle_generation coordination_generation ${pr.join(' ')} ${prHints} created_pr_repo_full_name created_pr_head_sha source_pr_repo_full_name provider_pr_badge_title`,
   workspace_parent_links: 'child_workspace_id parent_workspace_id creator_session_id',
-  workspace_session_aliases: 'session_id workspace_id',
+  workspace_session_aliases: 'session_id workspace_id created_at',
   workspace_repo_contexts: `workspace_id repo_full_name ${pr.join(' ')} ${prHints}`,
   worktrees: 'id path',
   session_automations: 'id session_id prompt interval every_minutes schedule_hour schedule_day last_run_at next_run_at updated_at name owner_session_id paused_at execution schedule_minute cron_expression',

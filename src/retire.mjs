@@ -19,6 +19,7 @@ import { liveRivalClaimants, liveSuccessorOf, mergeSuccessions, readLineage, ref
 import { plain } from './notice.mjs';
 import { rowIds } from './rows.mjs';
 import { identityHold, retirementInventory, timerFingerprint } from './retire-inventory.mjs';
+import { excludedReason, failedPlan, planReport, reportLines } from './retire-report.mjs';
 import { DELIVER_MS, archiveRow, drainTargets, drainsDir, isDrainProtected, isOversizeSession, readJson, statePath, writeJson } from './store.mjs';
 import { deps } from './sessions.mjs';
 import { sendOnce } from './socket.mjs';
@@ -210,8 +211,9 @@ const stillAuthorized = (d, authorization) => !authorization ||
 
 // Archives the handed-off and the finished sessions among `listed`. Returns one entry per decision: { what: 'archive' |
 // 'hold', id, name, reason, why, done }. apply: false decides the same and changes nothing.
-export async function retireSessions(listed, d, { apply = false, superseded = null, verify = null, orphanBlocker, oversize = null, attempted = new Set() } = {}) {
+export async function retireSessions(listed, d, { apply = false, superseded = null, verify = null, orphanBlocker, oversize = null, attempted = new Set(), plan = null } = {}) {
   const now = d.now();
+  if (plan) plan.now = now;
   const successions = refreshSuccessions(d, listed.map((row) => row.id), { write: apply });
   const supersessions = normalizeSuperseded(d, superseded);
   const byId = new Map(listed.map((row) => [row.id, row]));
@@ -352,13 +354,24 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
 
   if (oversize) return entries;
   for (const row of listed) {
-    if (gone.has(row.id) || gated.has(row.id) || !(settled(row) || (!verify && settledRemote(row))) || row.wasInterrupted || row.openPullRequest || row.automation) continue;
-    if (verify && (fullSuccessions[row.id]?.predecessor || Object.values(fullSuccessions).some((entry) => entry.predecessor === row.id))) continue;
+    if (gone.has(row.id) || gated.has(row.id)) continue;
+    if (!(settled(row) || (!verify && settledRemote(row))) || row.wasInterrupted || row.openPullRequest || row.automation) {
+      if (plan && !plan.excluded.has(row.id)) plan.excluded.set(row.id, excludedReason(row));
+      continue;
+    }
+    if (verify && (fullSuccessions[row.id]?.predecessor || Object.values(fullSuccessions).some((entry) => entry.predecessor === row.id))) {
+      plan?.excluded.set(row.id, 'handoff-linked');
+      continue;
+    }
     const coordinator = recordedCoordinator(row);
     // A coordinator archived in this pass may have a live successor. Resolve
     // newly orphaned children against the next inventory, never a half-updated one.
-    if (!coordinator || byId.has(coordinator) || now - quietSince(row) < FINISHED_IDLE_MS) continue;
+    if (!coordinator || byId.has(coordinator) || now - quietSince(row) < FINISHED_IDLE_MS) {
+      plan?.excluded.set(row.id, !coordinator ? 'no-coordinator' : byId.has(coordinator) ? 'live-coordinator' : 'recent-activity');
+      continue;
+    }
     if (liveRivalClaimants(coordinator, '', liveIds, fullSuccessions).length) {
+      plan?.excluded.set(row.id, 'live-coordinator');
       if (verify) hold(row, 'a live replacement coordinator still owns this session');
       continue;
     }
@@ -368,12 +381,13 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
     // coordinates is not finished.
     const live = coordinatorOf(row, listed, { d, successorOf: (id) => successorOf(id, fullSuccessions) });
     if (live && 'id' in live) {
+      plan?.excluded.set(row.id, 'live-coordinator');
       if (byId.get(live.id)?.identityHold) row.identityHold = byId.get(live.id).identityHold;
       else if (verify) hold(row, `this session still reports to ${short(live.id)}`);
       continue;
     }
-    if (busyChildren(row.id, null).length) continue;
-    if (explicitStopReason(row, d)) continue;
+    if (busyChildren(row.id, null).length) { plan?.excluded.set(row.id, 'active-child'); continue; }
+    if (explicitStopReason(row, d)) { plan?.excluded.set(row.id, 'stopped'); continue; }
     const why = `${row.detail || 'idle'}; ${whereItLeftOff(row, d)}`;
     if (!await archiveIfSafe(row, 'finished', why)) continue;
     gone.add(row.id);
@@ -385,17 +399,21 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
 // Both duties use the same read-only inventory. Neither needs a sidebar exchange.
 export async function watchRetire(d, { apply = false, retire = false, autoHandoff = false } = {}) {
   const out = { retire: [], size: [], errors: [] };
+  const plan = retire && !apply ? { excluded: new Map() } : null;
   let inventory;
   try {
-    inventory = await retirementInventory(d);
+    inventory = await retirementInventory(d, plan);
   } catch (e) {
     out.errors.push(`could not read the retirement inventory: ${e.message}. Check data.db and retry shepherd retire plan`);
+    if (plan) {
+      try { out.report = await failedPlan(d, plan); } catch { /* No trustworthy workspace inventory to count. */ }
+    }
     return out;
   }
   const { listed, verify, orphanBlocker } = inventory;
   const attempted = new Set();
   if (retire) {
-    try { out.retire = await retireSessions(listed, d, { apply, verify, orphanBlocker, attempted }); } catch (e) { out.errors.push(`retire: ${e.message}`); }
+    try { out.retire = await retireSessions(listed, d, { apply, verify, orphanBlocker, attempted, plan }); } catch (e) { out.errors.push(`retire: ${e.message}`); }
   }
   const removed = new Set(out.retire.filter((e) => e.what === 'archive').map((e) => e.id));
   try { out.size = (await noticeOversizedSessions(listed.filter((r) => !removed.has(r.id)), d, { apply, autoHandoff, verify, attempted })).actions; } catch (e) { out.errors.push(`size watch: ${e.message}`); }
@@ -421,6 +439,7 @@ export async function watchRetire(d, { apply = false, retire = false, autoHandof
       (retire ? out.retire : out.size).push(entry);
     }
   }
+  if (plan) out.report = planReport(plan, out.retire);
   return out;
 }
 
@@ -433,7 +452,7 @@ export function actionLine(e) {
 }
 
 export function renderRetire(r) {
-  const lines = [...r.retire, ...r.size].map(actionLine);
+  const lines = r.report ? reportLines(r.report, r.retire, r.size, actionLine) : [...r.retire, ...r.size].map(actionLine);
   for (const err of r.errors) lines.push(`error: ${err}`);
   return lines.length ? lines.join('\n') : 'nothing to archive, flag or ask';
 }

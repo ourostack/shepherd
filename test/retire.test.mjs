@@ -310,6 +310,141 @@ test('flat PR links on the workspace and every repository can veto retirement', 
   }
 });
 
+test('plan accounts for every unarchived workspace once using its own update time, not its session or size actions', async (t) => {
+  const { db, d, add, app } = linkedInventory(t);
+  const cutoff = NOW - 3 * 86400_000;
+  const older = iso(cutoff - 1);
+  db.prepare('UPDATE workspaces SET updated_at=?').run(older);
+  add('busy', false, true);
+  add('chat', true, true);
+  add('unowned');
+  add('retired');
+  add('pr');
+  add('bad-date');
+  add('duplicate');
+  db.prepare("UPDATE workspaces SET updated_at=? WHERE session_id='busy'").run(iso(cutoff));
+  db.prepare("UPDATE sessions SET updated_at=? WHERE id='busy'").run(older);
+  db.prepare("UPDATE workspaces SET created_pr_number=4, created_pr_state='open', updated_at=? WHERE session_id='pr'").run(older);
+  db.prepare("UPDATE sessions SET archived_at=? WHERE id='retired'").run(older);
+  db.exec(`UPDATE workspaces SET updated_at='invalid' WHERE session_id='bad-date';
+    INSERT INTO workspaces(id,session_id,updated_at) VALUES
+      ('blank',NULL,'2026-10-01T00:00:00Z'), ('missing','lost','2026-10-02T00:00:00Z'),
+      ('second','duplicate','2026-11-16T00:00:00Z');
+    INSERT INTO workspaces(id,archived_at) VALUES ('archived','2026-10-01T00:00:00Z')`);
+  d.historySize = (id) => id === 'busy' ? 501 * 1024 * 1024 : 1;
+  const result = await watchRetire(d, { retire: true });
+  const { report } = result;
+  assert.deepEqual(result.errors, []);
+  const expectedIds = db.prepare('SELECT id FROM workspaces WHERE archived_at IS NULL ORDER BY id').all().map((r) => r.id);
+  assert.deepEqual(report.workspaces.map((r) => r.workspaceId).sort(), expectedIds);
+  assert.deepEqual(report.chats.map((r) => r.sessionId), ['chat']);
+  assert.deepEqual(Object.fromEntries(report.workspaces.map((r) => [r.workspaceId, r.reason])), {
+    [`w-${P}`]: 'finished', 'w-busy': 'running', 'w-unowned': 'no-coordinator', 'w-pr': 'open-pr',
+    'w-bad-date': 'unverified-state', 'w-retired': 'archived-session', blank: 'no-session',
+    missing: 'missing-session', 'w-duplicate': 'ambiguous-identity', second: 'ambiguous-identity',
+  });
+  assert.equal(report.asOf, iso(NOW));
+  assert.equal(report.olderThan, iso(cutoff));
+  assert.equal(report.counts.all.total, 10);
+  assert.equal(report.counts.all.eligible, 1);
+  assert.equal(report.counts.all.held, 9);
+  assert.equal(report.counts.unknownUpdatedAt, 1);
+  assert.deepEqual(report.counts.olderThanThreeDays, {
+    total: 4, eligible: 1, held: 3, byReason: { finished: 1, 'open-pr': 1, 'no-session': 1, 'missing-session': 1 },
+  });
+  assert.equal(report.counts.chats.byReason.running, 1);
+  assert.ok(result.size.some((a) => a.id === 'busy'));
+  assert.deepEqual(result.retire.filter((a) => a.what === 'archive').map((a) => a.id), [P]);
+  assert.deepEqual(app.archived, []);
+  assert.equal((await watchRetire(d, { retire: true, apply: true })).report, undefined);
+  assert.deepEqual(app.archived, [`w-${P}`]);
+});
+
+test('plan counts workspace holds even when the relationship schema is unsupported', async (t) => {
+  const { db, d, app, add } = linkedInventory(t);
+  add('chat', true);
+  db.exec(`INSERT INTO workspaces(id) VALUES ('empty');
+    ALTER TABLE session_side_chats RENAME COLUMN parent_session_id TO missing`);
+  const result = await watchRetire(d, { retire: true });
+  assert.match(result.errors[0], /incomplete session_side_chats/);
+  assert.deepEqual(result.report.workspaces.map((r) => r.workspaceId).sort(), ['empty', `w-${P}`]);
+  assert.deepEqual(result.report.counts.all.byReason, { 'unverified-inventory': 2 });
+  assert.deepEqual(result.report.counts.chats.byReason, { 'unverified-inventory': 1 });
+  db.exec('DROP TABLE sessions');
+  const unavailable = await watchRetire(d, { retire: true });
+  assert.deepEqual(unavailable.report.counts.all.byReason, { 'unverified-inventory': 2 });
+  assert.equal(unavailable.report.counts.chats, null);
+  assert.deepEqual(app.archived, []);
+});
+
+test('plan age uses UTC for SQLite times and never treats malformed values as old', async (t) => {
+  const { db, d } = linkedInventory(t);
+  db.exec(`INSERT INTO workspaces(id,updated_at) VALUES
+    ('old','2026-11-13 15:59:59'), ('boundary','2026-11-13T08:00:00-08:00'),
+    ('invalid','2026-02-30T00:00:00Z'), ('zero','0')`);
+  const { report } = await watchRetire(d, { retire: true });
+  assert.deepEqual(report.workspaces.filter((w) => w.olderThanThreeDays).map((w) => w.workspaceId), ['old']);
+  assert.equal(report.counts.unknownUpdatedAt, 2);
+});
+
+test('the plan names early exclusions without creating extra retirement actions', async (t) => {
+  const { db, d, app, add } = linkedInventory(t);
+  for (const id of ['timer', 'recent', 'remote', 'child', 'interrupted', 'broken', 'partial']) add(id);
+  db.exec(`INSERT INTO session_automations(id,session_id) VALUES ('job','timer');
+    UPDATE sessions SET execution_location='cloud' WHERE id='remote';
+    UPDATE sessions SET was_interrupted=1 WHERE id='interrupted';
+    UPDATE workspaces SET source_pr_title='Unverified' WHERE session_id='partial';
+    INSERT INTO workspace_parent_links(child_workspace_id,parent_workspace_id) VALUES ('w-broken','missing')`);
+  db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(P, 'child');
+  db.prepare("UPDATE workspaces SET coordinating_creator_session_id=?, updated_at=? WHERE session_id='recent'").run(GONE, quiet.updatedAt);
+  db.prepare('UPDATE workspaces SET coordinating_creator_session_id=NULL WHERE session_id=?').run(P);
+  const result = await watchRetire(d, { retire: true });
+  assert.deepEqual(result.retire, []);
+  assert.deepEqual(result.report.counts.all.byReason, {
+    automation: 1, 'recent-activity': 1, remote: 1, 'live-coordinator': 1, interrupted: 1,
+    'unverified-links': 1, 'unverified-pr': 1, 'no-coordinator': 1,
+  });
+  db.exec('DROP TABLE workspace_session_aliases');
+  const partial = await watchRetire(d, { retire: true });
+  assert.deepEqual(partial.report.counts.all.byReason, { 'unverified-links': 8 });
+  assert.deepEqual(app.archived, []);
+});
+
+test('five two-row collisions and one fifteen-row collision keep six workspaces, not twenty-five', async (t) => {
+  const { db, d, app, add } = linkedInventory(t);
+  const aliasTime = iso(NOW - 3 * 86400_000);
+  for (let i = 0; i < 6; i++) {
+    const current = i ? `current-${i}` : P;
+    if (i) add(current);
+    for (let j = 0; j < (i === 5 ? 14 : 1); j++) {
+      const previous = `previous-${i}-${j}`;
+      db.prepare(`INSERT INTO sessions(id,session_type,is_running,was_interrupted,execution_location,updated_at)
+        VALUES (?, 'project',0,0,'local',?)`).run(previous, iso(NOW - 4 * 86400_000));
+      db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id,created_at) VALUES (?,?,?)')
+        .run(previous, `w-${current}`, aliasTime);
+    }
+  }
+  const result = await watchRetire(d, { retire: true });
+  assert.deepEqual(result.errors, []);
+  const { report } = result;
+  assert.equal(result.retire.length, 25);
+  assert.ok(result.retire.every((e) => e.what === 'hold' && e.reason === 'ambiguous-identity'));
+  assert.equal(new Set(report.workspaces.map((r) => r.workspaceId)).size, 6);
+  assert.deepEqual(report.counts.all, { total: 6, eligible: 0, held: 6, byReason: { 'ambiguous-identity': 6 } });
+  assert.equal(report.chats.length, 0);
+  assert.equal(report.unboundSessionCount, 19);
+  assert.deepEqual(report.collisions.map((c) => c.rowCount).sort((a, b) => a - b), [2, 2, 2, 2, 2, 15]);
+  assert.ok(report.collisions.every((c) => c.aliasLinks === 'confirmed' && c.succession === 'unknown' && c.reason === 'alias-link-only'));
+  db.exec(`UPDATE workspace_session_aliases SET created_at=NULL WHERE session_id='previous-1-0';
+    UPDATE sessions SET session_type='general_chat' WHERE id='previous-2-0'`);
+  const changed = (await watchRetire(d, { retire: true })).report;
+  assert.equal(changed.collisions.find((c) => c.keys.includes('previous-1-0')).reason, 'missing-alias-time');
+  assert.equal(changed.collisions.find((c) => c.keys.includes('previous-2-0')).succession, 'contradictory');
+  assert.equal(changed.chats.length, 1);
+  assert.equal(changed.counts.all.eligible, 0);
+  assert.deepEqual(app.archived, []);
+});
+
 test('structural links protect busy children without making the child an orphan candidate', async (t) => {
   for (const kind of ['chat', 'side chat', 'workspace']) {
     const { db, d, app, add } = linkedInventory(t);

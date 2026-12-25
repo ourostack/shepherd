@@ -405,10 +405,20 @@ test('retire isolates duplicate session rows and colliding aliases without losin
       assert.match(result.stdout, /hold twice .*ambiguous-identity.*2 distinct.*first.*second/);
       assert.match(result.stdout, /hold chat .*sessions\.id.*workspace_session_aliases\.session_id/);
       assert.match(result.stdout, /archive ready/);
+      assert.match(result.stdout, /3 workspaces: 0 eligible, 3 held/);
+      assert.match(result.stdout, /older than 3 days/i);
       continue;
     }
-    const { retire, errors } = JSON.parse(result.stdout);
+    const { retire, errors, report } = JSON.parse(result.stdout);
     assert.deepEqual(errors, []);
+    if (args[0] === 'plan') {
+      assert.deepEqual(report.workspaces.map((r) => r.workspaceId).sort(), ['first', 'second', 'third']);
+      assert.deepEqual(report.counts.all.byReason, { 'ambiguous-identity': 3 });
+      assert.equal(report.counts.chats.eligible, 1);
+      assert.equal(report.counts.chats.held, 2);
+      assert.equal(report.collisions.length, 2);
+      assert.doesNotMatch(JSON.stringify(report), /Private/);
+    } else assert.equal(report, undefined);
     const held = retire.filter((entry) => entry.what === 'hold');
     assert.deepEqual(held.map((entry) => entry.id).sort(), ['chat', 'dependent', 'project', 'twice']);
     assert.ok(held.every((entry) => !entry.done && entry.reason === 'ambiguous-identity'));
