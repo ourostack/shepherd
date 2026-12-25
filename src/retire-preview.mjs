@@ -24,6 +24,7 @@ const keys = (row) => rowIds(row).map((id) => id.toLowerCase());
 function handoffGraph(d) {
   const requested = new Set();
   const archives = new Map();
+  const missingArchives = new Map();
   let sealed = false;
   const load = async (tokens) => {
     if (!tokens.length) return;
@@ -33,7 +34,9 @@ function handoffGraph(d) {
     const quoted = (ids) => ids.map((id) => `'${id}'`).join(',');
     if (exact.length) where.push(`s.id COLLATE NOCASE IN (${quoted(exact)})`);
     if (short.length) where.push(`substr(s.id,1,8) COLLATE NOCASE IN (${quoted(short)})`);
-    const records = await d.sql(`SELECT s.id, s.execution_location, w.host_id, w.id AS workspaceId,
+    const records = await d.sql(`SELECT s.id, s.execution_location, w.host_id, w.id AS workspaceId, w.session_id AS binding,
+      CASE WHEN typeof(s.archived_at) = 'text' THEN s.archived_at END AS sessionArchivedAt,
+      CASE WHEN typeof(w.archived_at) = 'text' THEN w.archived_at END AS workspaceArchivedAt,
       (SELECT json_group_array(a.session_id) FROM workspace_session_aliases a WHERE a.workspace_id COLLATE NOCASE = w.id) AS aliases
       FROM sessions s LEFT JOIN workspaces w ON w.session_id COLLATE NOCASE = s.id WHERE ${where.join(' OR ')} LIMIT 1025`);
     const seen = new Set();
@@ -52,6 +55,14 @@ function handoffGraph(d) {
   return {
     kickoff: kickoffReader(d, { preview: true }), seen: new Set(), edges: new Map(),
     archives, failed: new Map(), sessions: new Map(), dependencies: new Map(),
+    // An alias connects dependencies but cannot prove an archived binding.
+    archivedWithoutLog({ id, workspaceId, binding, sessionArchivedAt, workspaceArchivedAt }) {
+      const archivedWorkspace = workspaceId && binding === id && Number.isFinite(timestamp(workspaceArchivedAt));
+      if (!archivedWorkspace && !Number.isFinite(timestamp(sessionArchivedAt))) return false;
+      const evidence = JSON.stringify([workspaceId, binding, sessionArchivedAt, workspaceArchivedAt]);
+      if (!sealed) missingArchives.set(id, evidence);
+      return sealed && missingArchives.get(id) === evidence;
+    },
     async lookup(missing, prefixes) {
       const uncovered = [...prefixes.keys(), ...missing].filter((id) => !requested.has(id) && !requested.has(id.slice(0, 8)));
       for (const id of uncovered) requested.add(id);
@@ -92,11 +103,16 @@ async function freshClaims(rows, [lineage, cached], evidence, previous, d) {
   for (const [id, entry] of Object.entries(cached)) {
     if (live.has(id.toLowerCase()) || (entry.predecessor && live.has(entry.predecessor.toLowerCase()))) current[id] = entry;
   }
-  const read = (id) => {
+  const read = (id, predecessor = null) => {
     let head;
     try { head = kickoff(id); } catch (error) {
       const key = id.toLowerCase();
-      if (!evidence.failed.has(key)) evidence.failed.set(key, { sessionId: id, reason: 'handoff-unverified', cause: kickoffCause(error) });
+      const cause = kickoffCause(error);
+      if (!evidence.failed.has(key)) evidence.failed.set(key, { sessionId: id, reason: 'handoff-unverified', cause });
+      const failure = evidence.failed.get(key);
+      if (predecessor && cause === 'no-log' && failure.cause === 'no-log' && evidence.archivedWithoutLog(predecessor)) {
+        failure.cause = 'archived';
+      }
       return;
     }
     const claim = namedPredecessor(head, id.toLowerCase(), (prefix) => {
@@ -153,7 +169,7 @@ async function freshClaims(rows, [lineage, cached], evidence, previous, d) {
       if (!missing.delete(r.id.toLowerCase()) || r.execution_location !== 'local' || (r.host_id ?? 'local') !== 'local') {
         fail('could not verify a unique local coordinator predecessor');
       }
-      read(r.id);
+      read(r.id, r);
       visited.add(r.id.toLowerCase());
       frontier.push(r.id.toLowerCase());
     }

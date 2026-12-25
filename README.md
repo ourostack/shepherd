@@ -237,11 +237,14 @@ In JSON, `preview.digest` contains the verified local children idle for **more t
 
 For hand-off checks, the preview reads each local log in 16 KiB chunks until the session’s first complete `user.message`, ignoring nested agents. Startup events do not count against the first message’s 1 MiB limit, and one session cannot use up another’s allowance. Each JSON line must fit within 8 MiB. A damaged, incomplete or oversized first message stays unverified; a later message cannot replace it. These preview reads do not expand the evidence accepted for archival.
 
-If Shepherd cannot verify a first message, the preview continues for independent sessions. `preview.handoffUnverified` lists each failed session once, including required local predecessors, with `sessionId`, `reason: "handoff-unverified"` and the first `cause` observed across both checks. `preview.counts.handoffUnverifiedByCause` counts these sessions by cause, omitting zero counts. Its values sum to `preview.counts.handoffUnverified`. The text preview shows the same counts and causes.
+If Shepherd cannot verify a first message, the preview continues for independent sessions. `preview.handoffUnverified` lists each failed session once, including required local predecessors, with `sessionId`, `reason: "handoff-unverified"` and one `cause`. `preview.counts.handoffUnverifiedByCause` counts these sessions by cause, omitting zero counts. Its values sum to `preview.counts.handoffUnverified`. The text preview shows the same counts and causes.
+
+The preview reads the log for `sessions.id`, which a workspace binds through `workspaces.session_id`. It does not try the workspace ID or an old alias as a substitute. The first failure determines the cause, except when both checks confirm an archived predecessor with no log. That session counts under `archived` instead of `no-log` and stays on hold.
 
 | Cause | What Shepherd observed |
 | --- | --- |
-| `no-log` | No local log existed at the first check. |
+| `archived` | Both checks found the same archived session or directly bound archived workspace and no local log. |
+| `no-log` | No local log existed at the first check and the archive condition above was not confirmed. |
 | `no-user-message` | The log ended cleanly without a user message from this session. |
 | `first-event-oversize` | The first user event exceeded 1 MiB, or a line exceeded the 8 MiB safety limit while finding it. |
 | `parse-error` | Invalid UTF-8, malformed JSON, an incomplete line or an invalid message prevented verification. |
