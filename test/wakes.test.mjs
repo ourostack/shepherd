@@ -10,7 +10,7 @@ import path from 'node:path';
 import { UNANSWERED, UNANSWERED_KEEP_MS, WAKE_HOLD_MS, explicitStopReason, formatWakeDecision, parseWakeOutput, planWakes, readWakeDecisions, readWakeStates, recordWakeDecisions, resolveWakeTarget, runCommand, runDueWakes, runWakeRunner, runWakeRunners, runnerDeps, stoppedReason, unansweredWakes, wakeDelivered, wakeSender, wakeStatusLines, wakesConfig, withdrawQueued } from '../src/wakes.mjs';
 import { resolveRoleSession, send as operateSend } from '../src/operate.mjs';
 import { deps as realDeps } from '../src/sessions.mjs';
-import { drainTargets } from '../src/store.mjs';
+import { drainsDir, drainTargets } from '../src/store.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { fakeApp, NOW, row, sessionHistory, sparseHistory, testDeps, writeHistory } from './fake-sidebar.mjs';
 
@@ -424,6 +424,52 @@ const lane = (sessionId, name, { isRunning = false, wasInterrupted = false, arch
   id: `w-${sessionId.slice(0, 4)}`, name, branch: 'work', workspaceType: 'worktree', checkoutBindings: [{ repoFullName: 'example/widget' }],
   ...(archivedAt ? { archivedAt } : {}),
   session: { sessionId, isRunning, wasInterrupted, updatedAt: new Date(NOW - 60_000).toISOString(), executionLocation: 'local' },
+});
+
+function issuePoll(t) {
+  const home = tmp('wake-issues-');
+  const dir = drainsDir();
+  fs.mkdirSync(dir, { recursive: true });
+  t.after(() => {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const repo = 'example/widget';
+  const config = path.join(dir, 'config.json');
+  const state = path.join(dir, 'state.json');
+  const events = [{ number: 42, title: 'Repair build', updatedAt: '2026-11-16T15:58:00Z', seenAt: '2026-11-16T16:00:00.000Z', why: 'new issue' }];
+  fs.writeFileSync(config, JSON.stringify({ drains: [{ repo, session: DRAIN_1 }] }));
+  fs.writeFileSync(state, JSON.stringify({ [repo]: { pending: events } }));
+  const id = 'ed9064a9b15a41b9';
+  const script = path.join(dir, 'releases', 'a'.repeat(40), 'plugins/desk/mcp/scripts/drains.js');
+  const replaces = `New or changed issues in ${repo}:`;
+  const wake = {
+    id, repo, session: DRAIN_1, message: `${replaces} #42 Repair build (new issue). Drain them.`, replaces, events,
+    done: [process.execPath, script, 'ack', '--repo', repo, '--wake', id, `--session=${DRAIN_1}`, '--config', config, '--state', state],
+  };
+  const runner = { name: 'issues', command: ['node', path.join(dir, 'run.mjs'), 'poll'], everySeconds: 60, delivery: 'immediate' };
+  const workspaces = [lane(DRAIN_1, 'Worker', { wasInterrupted: true }), lane(OWNER, 'Owner')];
+  sessionHistory(home, DRAIN_1, 'First turn.', { turned: true });
+  const app = fakeApp({ workspaces });
+  const d = testDeps(home, { app });
+  const reports = [];
+  const run = async (argv) => {
+    if (argv === runner.command) return printed({ wakes: [wake] });
+    reports.push(argv);
+    return printed({ ok: true, changed: true });
+  };
+  const go = async () => (await runWakeRunners(d.state, [runner], runnerDeps(d, NOW, run))).issues;
+  return { home, config, state, workspaces, wake, runner, app, d, reports, go };
+}
+
+test('an interrupted idle issue drain gets the actual Desk wake in one ordinary send', async (t) => {
+  const { go, wake, app, d, reports } = issuePoll(t);
+  const result = await go();
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+  assert.deepEqual(reports, [wake.done]);
+  assert.equal(result.lastDelivered, 1);
+  assert.equal(result.open[DRAIN_1].message, wake.message);
+  assert.equal(readWakeDecisions(d.state)[0].decision, 'delivered');
 });
 
 test('resolveRoleSession matches exact, case-insensitive, numbered generations, delimited suffixes, and Succeeds chains while rejecting missing and ambiguous roles', () => {
