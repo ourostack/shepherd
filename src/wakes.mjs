@@ -757,7 +757,7 @@ function resolveListedWake(d, listed, spec, { write = false, now = d?.now?.() ??
   }
 
   const checkLiveRow = (row, target, targetKind, extra = {}) => {
-    const interruptedDrain = issue && !extra.from && row.wasInterrupted && issue(row);
+    const interruptedDrain = issue && targetKind === 'session' && !extra.from && row.wasInterrupted === true && issue(row);
     const why = stoppedReason(d, interruptedDrain ? { ...row, wasInterrupted: false } : row);
     if (why) {
       const prefix = targetKind === 'role' ? `role "${target}" -> ` : '';
@@ -937,7 +937,7 @@ const remoteConfigOrError = () => {
 };
 export const runnerDeps = (d, now, run = runCommand, { remote, ssh = ['ssh'], remoteTimeoutMs } = {}) => ({
   run,
-  remote: { ...(remote ? { config: remote } : remoteConfigOrError()), state: d.state, ssh, ...(remoteTimeoutMs ? { timeoutMs: remoteTimeoutMs } : {}) },
+  remote: { ...(remote ? { config: remote } : { ...remoteConfigOrError(), refresh: remoteConfigOrError }), state: d.state, ssh, ...(remoteTimeoutMs ? { timeoutMs: remoteTimeoutMs } : {}) },
   send: wakeSender(d),
   delivered: (session, message, sinceMs) => wakeDelivered(d, session, message, sinceMs),
   listSessions: () => rowsWithArchivedMeta(d, now).then(({ live, archived }) => [...live, ...archived]),

@@ -11,6 +11,7 @@ import { UNANSWERED, UNANSWERED_KEEP_MS, WAKE_HOLD_MS, explicitStopReason, forma
 import { resolveRoleSession, send as operateSend } from '../src/operate.mjs';
 import { deps as realDeps } from '../src/sessions.mjs';
 import { drainsDir, drainTargets } from '../src/store.mjs';
+import { remoteFile } from '../src/remote-wakes.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { fakeApp, NOW, row, sessionHistory, sparseHistory, testDeps, writeHistory } from './fake-sidebar.mjs';
 
@@ -518,6 +519,9 @@ test('an interrupted drain accepts only its own current issue poll, never a role
 
 test('a changed issue drain cannot redirect the send or withdraw another targetâ€™s queue', async (t) => {
   const { go, app, workspaces, d, config, wake } = issuePoll(t);
+  const remote = remoteFile();
+  fs.mkdirSync(path.dirname(remote), { recursive: true });
+  t.after(() => fs.rmSync(remote, { force: true }));
   const writes = [];
   let change;
   d.exchange = async (messages, opts) => {
@@ -533,8 +537,10 @@ test('a changed issue drain cannot redirect the send or withdraw another targetâ
     () => { workspaces[0].hostId = 'elsewhere'; },
     () => { workspaces[0].id = 'different-workspace'; },
     () => { workspaces[0].session.sessionId = DRAIN_2; },
+    () => { fs.writeFileSync(remote, JSON.stringify({ sessions: { [DRAIN_1]: { host: 'elsewhere' } } })); },
     () => { fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: DRAIN_2 }] })); },
   ]) {
+    fs.rmSync(remote, { force: true });
     workspaces[0] = lane(DRAIN_1, 'Worker', { wasInterrupted: true });
     assert.match((await go()).lastError, /held:/);
     assert.deepEqual(writes, []);

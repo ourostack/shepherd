@@ -37,10 +37,12 @@ export function issueWakeCheck(runner, wake, remote) {
   ])) return null;
 
   return (row) => {
-    if (!row || row.remote !== false || row.state !== 'idle' || row.isRunning || !rowMatchesId(row, session, { exactOnly: true }) ||
-        remote?.configError || remote?.config?.sessions.has(row.id.toLowerCase())) return false;
+    if (!row || row.remote !== false || row.state !== 'idle' || row.isRunning || !rowMatchesId(row, session, { exactOnly: true })) return false;
+    const routing = remote?.refresh?.() ?? remote;
+    if (routing?.configError || [session, row.id].some((id) => routing?.config?.sessions.has(id.toLowerCase()))) return false;
     const drains = readJson(files.config, null)?.drains;
-    const matches = Array.isArray(drains) && drains.filter((drain) => drain?.repo === repo);
+    if (!Array.isArray(drains)) return false;
+    const matches = drains.filter((drain) => drain?.repo === repo);
     if (matches.length !== 1 || typeof matches[0].session !== 'string') return false;
     const configured = matches[0].session.trim();
     const state = readJson(files.state, null)?.[repo];
