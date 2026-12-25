@@ -344,7 +344,7 @@ test('coordinator preview distinguishes recent, protected, missing activity and 
   ]);
   assert.ok(preview.digest.every((r) => r.idleSince === iso(old + 3000)));
   assert.deepEqual(preview.unknownActivity.map((r) => r.sessionId).sort(), ['partial', 'queue', 'silent', 'waiting']);
-  assert.deepEqual(preview.handoffUnverified, [{ sessionId: 'gone', reason: 'handoff-unverified' }]);
+  assert.deepEqual(preview.handoffUnverified, [{ sessionId: 'gone', reason: 'handoff-unverified', cause: 'no-log' }]);
   assert.equal(preview.counts.recentOrRunning, 3);
   assert.deepEqual(preview.noCoordinator.map((r) => r.sessionId).sort(), ['creator', 'unassigned']);
   for (const row of preview.noCoordinator) {
@@ -464,7 +464,7 @@ test('coordinator preview never credits incomplete turns, stops, failed probes o
   assert.deepEqual(Object.fromEntries(result.unknownActivity.map((r) => [r.sessionId, r.reason])), {
     stop: 'stopped', 'no-time': 'unverified-activity', 'unknown-state': 'unverified-state', unstable: 'unverified-activity',
   });
-  assert.deepEqual(result.handoffUnverified.map((r) => r.sessionId), ['incomplete', 'scheduled']);
+  assert.deepEqual(result.handoffUnverified.map((r) => [r.sessionId, r.cause]), [['incomplete', 'no-user-message'], ['scheduled', 'no-log']]);
   assert.equal(result.counts.review, 0);
   assert.ok(frames.every((m) => ['delegate', 'unstable'].includes(m.session_id)));
 });
@@ -501,7 +501,7 @@ test('preview follows fresh local claims through aliases and archived intermedia
       assert.equal(result.counts.review, 0);
     } else if (mode === 'unreadable intermediary') {
       const result = await coordinatorPreview(d, P);
-      assert.deepEqual(result.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified' }]);
+      assert.deepEqual(result.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified', cause: 'no-log' }]);
       assert.deepEqual(result.handoffDependents, [{ sessionId: S, reason: 'handoff-unverified' }]);
       assert.deepEqual(result.digest.map((r) => [r.sessionId, r.status]), [[CHILD, 'review']]);
     } else {
@@ -526,7 +526,8 @@ test('preview holds an unreadable predecessor through alias claims and descendan
   db.prepare("UPDATE sessions SET title='Private details' WHERE id IN (?,?)").run(CHILD, S);
   writeJson(statePath(d, 'lineage'), { sessions: { [ORPHAN]: { predecessor: GONE }, [CHILD]: { predecessor: S } } });
   const preview = await coordinatorPreview(d, P);
-  assert.deepEqual(preview.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified' }]);
+  assert.deepEqual(preview.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified', cause: 'no-log' }]);
+  assert.deepEqual(preview.counts.handoffUnverifiedByCause, { 'no-log': 1 });
   assert.deepEqual(preview.handoffDependents, [S, CHILD, 'nested', 'worker'].sort().map((sessionId) => ({ sessionId, reason: 'handoff-unverified' })));
   assert.deepEqual(preview.digest.map((r) => [r.sessionId, r.status]), [['healthy', 'review']]);
   assert.deepEqual(preview.noCoordinator.map((r) => r.sessionId), ['independent']);
@@ -570,7 +571,7 @@ test('preview keeps the workspace and aliases of an unreadable archived predeces
     };
     const result = await coordinatorPreview(d, P);
     assert.equal(queries, 2);
-    assert.deepEqual(result.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified' }]);
+    assert.deepEqual(result.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified', cause: 'no-log' }]);
     assert.deepEqual(result.handoffDependents.map((r) => r.sessionId), mode === 'shared alias' ? [S, CHILD] : [P, S, CHILD]);
     assert.equal(result.counts.directHeld, 1);
     assert.deepEqual(result.digest.map((r) => [r.sessionId, r.status]), mode === 'shared alias' ? [['healthy', 'review']] : []);
@@ -606,39 +607,289 @@ test('preview holds the scoped owner and descendants on a missing kickoff but st
   assert.deepEqual(frames, []);
 });
 
-test('preview keeps either snapshot’s kickoff failure private, including size and extended-read errors', async (t) => {
+test('preview keeps either snapshot’s kickoff failure private, including size and mid-stream read errors', async (t) => {
   const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
-  for (const mode of ['size', 'extended', 'final']) await t.test(mode, async (t) => {
+  for (const mode of ['size', 'second chunk', 'final']) await t.test(mode, async (t) => {
     const { db, d, child, frames } = previewFixture(t);
     child('broken');
     child('healthy');
     db.exec("UPDATE sessions SET title='Private title' WHERE id='broken'");
     const file = d.historyPath('broken');
     const restore = fs.readFileSync(file);
+    let failed = false;
     if (mode === 'final') fs.appendFileSync(file, '{"type":');
-    else fs.writeFileSync(file, 'Private malformed JSON\n'.padEnd(65537, 'x'));
-    const size = d.historySize, pathOf = d.historyPath;
-    let calls = 0;
-    d.historySize = (id) => {
-      if (id === 'broken' && mode === 'size') throw new Error('Private size and callback');
-      return size(id);
-    };
-    d.historyPath = (id) => {
-      if (id === 'broken' && mode === 'extended' && ++calls === 2) throw new Error('Private path and callback');
-      return pathOf(id);
-    };
+    if (mode === 'size') {
+      const stat = fs.lstatSync;
+      t.mock.method(fs, 'lstatSync', (path, ...args) => {
+        if (!failed && path === file) { failed = true; throw new Error('Private size and callback'); }
+        return stat(path, ...args);
+      });
+    }
+    if (mode === 'second chunk') {
+      sessionHistory(d.copilotHome, 'broken', 'Private message'.repeat(6000), { turned: true });
+      const inode = fs.statSync(file).ino;
+      const read = fs.readSync;
+      t.mock.method(fs, 'readSync', (...args) => {
+        if (!failed && args[4] > 0 && fs.fstatSync(args[0]).ino === inode) { failed = true; throw new Error('Private path and callback'); }
+        return read(...args);
+      });
+    }
     d.checkLanded = async () => {
       fs.writeFileSync(file, mode === 'final' ? 'Private invalid kickoff\n' : restore);
       return { outcome: 'clean' };
     };
     const preview = await coordinatorPreview(d, P);
-    assert.deepEqual(preview.handoffUnverified, [{ sessionId: 'broken', reason: 'handoff-unverified' }]);
+    if (mode !== 'final') assert.ok(failed);
+    const cause = mode === 'final' ? 'parse-error' : 'read-error';
+    assert.deepEqual(preview.handoffUnverified, [{ sessionId: 'broken', reason: 'handoff-unverified', cause }]);
+    assert.deepEqual(preview.counts.handoffUnverifiedByCause, { [cause]: 1 });
     assert.deepEqual(preview.handoffDependents, []);
     assert.deepEqual(preview.digest.map((r) => r.sessionId), ['healthy']);
     assert.deepEqual(preview.unknownActivity, []);
     assert.doesNotMatch(JSON.stringify(preview) + renderCoordinatorPreview(preview), /Private|events\.jsonl|callback/);
     assert.ok(frames.every((m) => m.session_id === 'healthy'));
   });
+});
+
+const historyEvent = (type, data, extra = {}) => JSON.stringify({ type, data, timestamp: iso(NOW), ...extra }) + '\n';
+
+test('preview counts the first failed read once, distinguishes missing from lost logs, and excludes dependents', async (t) => {
+  const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, d, child } = previewFixture(t);
+  for (const id of ['absent', 'empty', 'nested', 'orphan', 'lost', 'removed', 'callback', 'partial', 'oversized']) child(id);
+  child('dependent', 'absent');
+  child('healthy');
+  db.exec("UPDATE sessions SET title='Private title' WHERE id <> 'healthy'");
+  fs.unlinkSync(d.historyPath('absent'));
+  fs.writeFileSync(d.historyPath('empty'), '');
+  fs.writeFileSync(d.historyPath('nested'), historyEvent('session.start', { sessionId: 'nested' })
+    + historyEvent('user.message', { content: 'Private' }, { agentId: 'worker' }));
+  fs.writeFileSync(d.historyPath('orphan'), historyEvent('user.message', { content: 'Private' }));
+  fs.writeFileSync(d.historyPath('partial'), historyEvent('session.start', { sessionId: 'partial' }) + '{"type":');
+  fs.writeFileSync(d.historyPath('oversized'), historyEvent('session.start', { sessionId: 'oversized' })
+    + historyEvent('user.message', { content: 'x'.repeat(1024 * 1024) }));
+  const lost = d.historyPath('lost'), open = fs.openSync;
+  t.mock.method(fs, 'openSync', (file, ...args) => {
+    if (file === lost && fs.existsSync(file)) fs.unlinkSync(file);
+    return open(file, ...args);
+  });
+  const historyPath = d.historyPath;
+  d.historyPath = (id) => {
+    if (id === 'callback') throw Object.assign(new Error('Private callback'), { code: 'ENOENT', cause: 'Private exception' });
+    return historyPath(id);
+  };
+  d.checkLanded = async (row) => {
+    if (row.id === 'healthy') {
+      fs.writeFileSync(d.historyPath('absent'), 'Private malformed replacement\n');
+      fs.unlinkSync(d.historyPath('removed'));
+    }
+    return { outcome: 'clean' };
+  };
+  const result = await coordinatorPreview(d, P);
+  const expected = {
+    absent: 'no-log', callback: 'read-error', empty: 'no-user-message', lost: 'read-error', nested: 'no-user-message',
+    orphan: 'not-session-owned', oversized: 'first-event-oversize', partial: 'parse-error', removed: 'read-error',
+  };
+  assert.deepEqual(result.handoffUnverified, Object.entries(expected).map(([sessionId, cause]) => ({ sessionId, reason: 'handoff-unverified', cause })));
+  assert.deepEqual(result.handoffDependents, [{ sessionId: 'dependent', reason: 'handoff-unverified' }]);
+  assert.deepEqual(result.counts.handoffUnverifiedByCause, {
+    'no-log': 1, 'no-user-message': 2, 'first-event-oversize': 1, 'parse-error': 1, 'not-session-owned': 1, 'read-error': 3,
+  });
+  assert.equal(result.counts.handoffUnverified, 9);
+  assert.deepEqual(result.digest.map((r) => r.sessionId), ['healthy']);
+  assert.doesNotMatch(JSON.stringify(result) + renderCoordinatorPreview(result), /Private|ENOENT|events\.jsonl|SyntaxError/);
+});
+
+test('preview diagnoses an invalid first event in a sparse 400 MiB log without scanning the tail', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { d, child, frames } = previewFixture(t);
+  child('large');
+  const file = d.historyPath('large');
+  fs.writeFileSync(file, historyEvent('session.start', { sessionId: 'large' }) + historyEvent('user.message', { content: null }));
+  fs.truncateSync(file, 400 * 1024 * 1024);
+  const stat = fs.statSync(file), read = fs.readSync;
+  assert.equal(stat.size, 400 * 1024 * 1024);
+  let bytes = 0;
+  t.mock.method(fs, 'readSync', (...args) => {
+    const n = read(...args);
+    if (fs.fstatSync(args[0]).ino === stat.ino) bytes += n;
+    return n;
+  });
+  const result = await coordinatorPreview(d, P);
+  assert.deepEqual(result.handoffUnverified, [{ sessionId: 'large', reason: 'handoff-unverified', cause: 'parse-error' }]);
+  assert.deepEqual(result.counts.handoffUnverifiedByCause, { 'parse-error': 1 });
+  assert.ok(bytes > 0 && bytes <= 2 * 16 * 1024, `read ${bytes} bytes across both snapshots`);
+  assert.deepEqual(frames, []);
+});
+
+test('a log lost during an otherwise clean read is a read error, not a missing log or a clean end', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { d, child } = previewFixture(t);
+  child('lost');
+  const file = d.historyPath('lost');
+  fs.writeFileSync(file, historyEvent('session.start', { sessionId: 'lost' }));
+  const inode = fs.statSync(file).ino, read = fs.readSync;
+  t.mock.method(fs, 'readSync', (...args) => {
+    const n = read(...args);
+    if (fs.fstatSync(args[0]).ino === inode && fs.existsSync(file)) fs.unlinkSync(file);
+    return n;
+  });
+  const result = await coordinatorPreview(d, P);
+  assert.deepEqual(result.handoffUnverified, [{ sessionId: 'lost', reason: 'handoff-unverified', cause: 'read-error' }]);
+  assert.deepEqual(result.counts.handoffUnverifiedByCause, { 'read-error': 1 });
+});
+
+test('preview reads only the first chunk of a 100 MiB history and rechecks its identity before reusing a claim', async (t) => {
+  const { kickoffReader } = await import('../src/retire-inventory.mjs');
+  const { home, d } = previewFixture(t);
+  const file = sessionHistory(home, S, `Succeeds: ${P}`, { turned: true });
+  const mib = 1024 * 1024;
+  const event = historyEvent('tool.execution_complete', { result: '' });
+  const block = (bytes) => Buffer.from(historyEvent('tool.execution_complete', { result: 'x'.repeat(bytes - event.length) }));
+  const tail = block(mib);
+  fs.appendFileSync(file, block(mib - fs.statSync(file).size));
+  for (let i = 1; i < 100; i++) fs.appendFileSync(file, tail);
+  assert.equal(fs.statSync(file).size, 100 * mib);
+  const read = fs.readSync;
+  let bytes = 0;
+  t.mock.method(fs, 'readSync', (...args) => {
+    const size = read(...args);
+    bytes += size;
+    return size;
+  });
+  const kickoff = kickoffReader(d, { preview: true });
+  assert.equal(kickoff(S), `Succeeds: ${P}`);
+  assert.ok(bytes > 0 && bytes <= 16 * 1024, `read ${bytes} bytes`);
+  const first = bytes;
+  assert.equal(kickoff(S), `Succeeds: ${P}`);
+  assert.equal(bytes, first);
+  sessionHistory(home, S, `Succeeds: ${CHILD}`, { turned: true });
+  assert.equal(kickoff(S), `Succeeds: ${CHILD}`);
+});
+
+test('preview rejects a log replaced while reading a multi-chunk kickoff', async (t) => {
+  const { kickoffReader } = await import('../src/retire-inventory.mjs');
+  const { home, d } = previewFixture(t);
+  const file = sessionHistory(home, S, 'A'.repeat(80000));
+  const newer = `${file}.new`;
+  fs.writeFileSync(newer, historyEvent('session.start', { sessionId: S }) + historyEvent('user.message', { content: `Succeeds: ${P}` }));
+  const read = fs.readSync;
+  t.mock.method(fs, 'readSync', (...args) => {
+    const n = read(...args);
+    fs.renameSync(newer, file);
+    return n;
+  }, { times: 1 });
+  const kickoff = kickoffReader(d, { preview: true });
+  assert.throws(() => kickoff(S), /changed/);
+  assert.equal(kickoff(S), `Succeeds: ${P}`);
+});
+
+test('preview finds a split root claim after a long startup, ignoring nested and later user messages', async (t) => {
+  const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { d, child, frames } = previewFixture(t);
+  child(S, null);
+  child('ready');
+  const file = d.historyPath(S);
+  const start = historyEvent('session.start', { sessionId: S });
+  const nested = historyEvent('user.message', { content: `Succeeds: ${P}` }, { agentId: 'nested' });
+  const setup = historyEvent('session.info', { text: 'x'.repeat(1200000) });
+  const user = (content) => historyEvent('user.message', { content });
+  const prefix = start + setup + nested;
+  const chunk = 16 * 1024;
+  const padding = chunk - 1 - (prefix.length + user('🪶').indexOf('🪶')) % chunk;
+  const first = (message) => prefix + user('x'.repeat(padding) + '🪶\n' + message);
+  fs.writeFileSync(file, first('Unrelated work.') + user(`Succeeds: ${P}`));
+  const result = await coordinatorPreview(d, P);
+  assert.deepEqual(result.handoffUnverified, []);
+  assert.deepEqual(result.counts.handoffUnverifiedByCause, {});
+  assert.doesNotMatch(renderCoordinatorPreview(result), /Causes:/);
+  assert.deepEqual(result.digest.map((r) => r.sessionId), ['ready']);
+  frames.length = 0;
+  fs.writeFileSync(file, first(`Succeeds: ${P}`) + user('Unrelated work.'));
+  await assert.rejects(coordinatorPreview(d, P), /unique current local coordinator/);
+  assert.deepEqual(frames, []);
+});
+
+test('preview holds a first claim with ambiguous agent attribution instead of accepting a later user message', async (t) => {
+  const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { d, db, child, old, frames } = previewFixture(t);
+  const invalid = { null: null, boolean: false, empty: '', whitespace: '  ', number: 1, object: {}, damaged: '\uFFFD' };
+  const setup = historyEvent('session.info', { text: 'x'.repeat(1024 * 1024) }, { timestamp: iso(old) });
+  for (const [id, agentId] of Object.entries({ ...invalid, nested: 'worker' })) {
+    child(id);
+    const file = d.historyPath(id);
+    const [start, ...later] = fs.readFileSync(file, 'utf8').split('\n');
+    const claim = historyEvent('user.message', { content: `Succeeds: ${P}` }, { agentId, timestamp: iso(old) });
+    fs.writeFileSync(file, `${start}\n${setup}${claim}${later.join('\n')}`);
+  }
+  db.exec("UPDATE sessions SET title='Private title' WHERE id <> 'nested'");
+  const result = await coordinatorPreview(d, P);
+  assert.deepEqual(result.handoffUnverified, Object.keys(invalid).sort().map((sessionId) => ({ sessionId, reason: 'handoff-unverified', cause: 'not-session-owned' })));
+  assert.equal(result.counts.directHeld, Object.keys(invalid).length);
+  assert.deepEqual(result.digest.map((r) => [r.sessionId, r.status]), [['nested', 'review']]);
+  assert.ok(frames.every((m) => m.session_id === 'nested'));
+  assert.doesNotMatch(JSON.stringify(result) + renderCoordinatorPreview(result), /Private title/);
+});
+
+test('cached kickoff preserves the last UTF-16 code unit even when it splits a surrogate pair', async (t) => {
+  const { kickoffReader } = await import('../src/retire-inventory.mjs');
+  const { home, d } = previewFixture(t);
+  const kickoff = kickoffReader(d, { preview: true });
+  const text = 'x'.repeat(16383) + '🪶' + 'y'.repeat(50000);
+  sessionHistory(home, S, text);
+  assert.equal(kickoff(S), text.slice(0, 16384));
+  assert.equal(kickoff(S), text.slice(0, 16384));
+});
+
+test('preview never skips an invalid, oversized or incomplete first user event to accept a later one', async (t) => {
+  const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { d, child, frames } = previewFixture(t);
+  const user = (content) => historyEvent('user.message', { content });
+  const line = (bytes) => user('x'.repeat(bytes - user('').length + 1));
+  const valid = user('Ordinary later event.');
+  const damaged = Buffer.from(user('Private') + valid);
+  damaged[damaged.indexOf('Private')] = 0xff;
+  const cases = {
+    oversized: line(1024 * 1024 + 1) + valid,
+    null: user(null) + valid,
+    damaged,
+    timestamp: historyEvent('user.message', { content: 'Private' }, { timestamp: 0 }) + valid,
+    malformed: '{"type":"user.message"\n' + valid,
+    foreign: historyEvent('session.resume', { sessionId: S }) + valid,
+    huge: historyEvent('session.info', { text: 'x'.repeat(8 * 1024 * 1024) }) + valid,
+    partial: valid.trimEnd(),
+  };
+  for (const [id, events] of Object.entries({ ...cases, boundary: line(1024 * 1024) })) {
+    child(id, null);
+    fs.writeFileSync(d.historyPath(id), historyEvent('session.start', { sessionId: id }));
+    fs.appendFileSync(d.historyPath(id), events);
+  }
+  child('ready');
+  const result = await coordinatorPreview(d, P);
+  const causes = { oversized: 'first-event-oversize', huge: 'first-event-oversize', foreign: 'not-session-owned' };
+  assert.deepEqual(result.handoffUnverified, Object.keys(cases).sort().map((sessionId) => ({
+    sessionId, reason: 'handoff-unverified', cause: causes[sessionId] ?? 'parse-error',
+  })));
+  assert.deepEqual(result.digest.map((r) => r.sessionId), ['ready']);
+  assert.ok(frames.every((m) => m.session_id === 'ready'));
+  assert.doesNotMatch(renderCoordinatorPreview(result) + JSON.stringify(result), /Private|Ordinary later event/);
+});
+
+test('preview gives every local session its own read even when earlier kickoffs exceed 64 MiB together', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { d, child } = previewFixture(t);
+  const startup = historyEvent('session.info', { details: 'x'.repeat(512 * 1024) });
+  for (const id of ['first', 'second', 'third']) {
+    child(id, null);
+    const file = d.historyPath(id);
+    fs.writeFileSync(file, historyEvent('session.start', { sessionId: id }));
+    for (let i = 0; i < 44; i++) fs.appendFileSync(file, startup);
+    fs.appendFileSync(file, historyEvent('user.message', { content: 'Other work.' }));
+  }
+  child('ready');
+  const result = await coordinatorPreview(d, P);
+  assert.deepEqual(result.handoffUnverified, []);
+  assert.deepEqual(result.digest.map((r) => r.sessionId), ['ready']);
 });
 
 test('preview never converts a failed database query into a per-session hold', async (t) => {
@@ -735,7 +986,7 @@ test('preview requires a valid user payload and complete permission evidence', a
   }
   const result = await coordinatorPreview(d, P);
   assert.equal(result.counts.idle, 0);
-  assert.deepEqual(result.handoffUnverified, [{ sessionId: 'null-message', reason: 'handoff-unverified' }]);
+  assert.deepEqual(result.handoffUnverified, [{ sessionId: 'null-message', reason: 'handoff-unverified', cause: 'parse-error' }]);
   assert.deepEqual(result.unknownActivity.map((r) => r.sessionId), ['no-request-id']);
   assert.deepEqual(frames, []);
 });

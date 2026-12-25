@@ -51,7 +51,7 @@ export function derivedFromHistory(d, id, now, kind, derive, valid = null) {
   return value;
 }
 
-const MAX_LINE_BYTES = 8 * 1024 * 1024;
+export const MAX_LINE_BYTES = 8 * 1024 * 1024;
 
 // The complete lines of a file from byte `from` on, about `maxBytes` of them at most (the line that crosses it is read
 // whole), and the byte offset they end at. A line over MAX_LINE_BYTES invokes onSkip and is cut short. Missing file:

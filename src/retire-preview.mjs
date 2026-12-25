@@ -1,9 +1,9 @@
 import { checkpoint, recentHistoryFacts, sessionActivity, stillIdle } from './delivery.mjs';
 import { ShepherdError } from './error.mjs';
-import { FIRST_MESSAGE_SCAN_BYTES, mergeSuccessions, namedPredecessor, succeedsAny } from './handoff.mjs';
+import { mergeSuccessions, namedPredecessor, succeedsAny } from './handoff.mjs';
 import { landedGate } from './landed.mjs';
 import { plain } from './notice.mjs';
-import { finished, kickoffReader, retirementInventory, runtimeReady } from './retire-inventory.mjs';
+import { finished, kickoffCause, kickoffReader, retirementInventory, runtimeReady } from './retire-inventory.mjs';
 import { excludedReason, primaryClassifier, remoteLocation, THREE_DAYS, timestamp } from './retire-report.mjs';
 import { parseLines, rowIds } from './rows.mjs';
 import { retirementTargets } from './retire.mjs';
@@ -50,7 +50,7 @@ function handoffGraph(d) {
     if (archives.size > 1024) fail('too many possible coordinator predecessors');
   };
   return {
-    kickoff: kickoffReader(d), seen: new Set(), edges: new Map(),
+    kickoff: kickoffReader(d, { preview: true }), seen: new Set(), edges: new Map(),
     archives, failed: new Map(), sessions: new Map(), dependencies: new Map(),
     async lookup(missing, prefixes) {
       const uncovered = [...prefixes.keys(), ...missing].filter((id) => !requested.has(id) && !requested.has(id.slice(0, 8)));
@@ -94,14 +94,10 @@ async function freshClaims(rows, [lineage, cached], evidence, previous, d) {
   }
   const read = (id) => {
     let head;
-    try { head = kickoff(id); } catch {
-      try {
-        if (d.historySize(id) > 64 * 1024) head = kickoff(id, FIRST_MESSAGE_SCAN_BYTES);
-      } catch { /* Neither the file nor the exception is safe to show. */ }
-      if (!head) {
-        evidence.failed.set(id.toLowerCase(), id);
-        return;
-      }
+    try { head = kickoff(id); } catch (error) {
+      const key = id.toLowerCase();
+      if (!evidence.failed.has(key)) evidence.failed.set(key, { sessionId: id, reason: 'handoff-unverified', cause: kickoffCause(error) });
+      return;
     }
     const claim = namedPredecessor(head, id.toLowerCase(), (prefix) => {
       if (validCoordinatorId(prefix)) return prefix;
@@ -411,13 +407,15 @@ export async function coordinatorPreview(d, requested) {
   }
   const { noCoordinator, remote, unverifiedLocation } = diagnostics(after, cutoff);
   const review = digest.filter((item) => item.status === 'review').length;
-  const holds = (ids) => ids.sort().map((sessionId) => ({ sessionId, reason: 'handoff-unverified' }));
-  const handoffUnverified = holds([...evidence.failed.values()]);
-  const handoffDependents = holds([...evidence.sessions].filter(([key]) => after.held.has(key) && !evidence.failed.has(key)).map(([, id]) => id));
+  const handoffUnverified = [...evidence.failed.values()].sort((a, b) => a.sessionId.localeCompare(b.sessionId));
+  const handoffUnverifiedByCause = {};
+  for (const { cause } of handoffUnverified) handoffUnverifiedByCause[cause] = (handoffUnverifiedByCause[cause] ?? 0) + 1;
+  const handoffDependents = [...evidence.sessions].filter(([key]) => after.held.has(key) && !evidence.failed.has(key))
+    .map(([, id]) => id).sort().map((sessionId) => ({ sessionId, reason: 'handoff-unverified' }));
   const direct = digest.length + unknownActivity.length + recentOrRunning + notLocal + directHeld;
   const unverifiedOwnership = new Set([...before.recorded, ...after.recorded]).size - direct;
   const counts = { direct, directHeld, idle: digest.length, review, protected: digest.length - review, unknownActivity: unknownActivity.length,
-    recentOrRunning, notLocal, unverifiedOwnership, handoffUnverified: handoffUnverified.length, handoffDependents: handoffDependents.length,
+    recentOrRunning, notLocal, unverifiedOwnership, handoffUnverified: handoffUnverified.length, handoffUnverifiedByCause, handoffDependents: handoffDependents.length,
     noCoordinator: noCoordinator.length, remote: remote.length, unverifiedLocation: unverifiedLocation.length };
   return { coordinatorId: after.owner.id, asOf: new Date(now).toISOString(), olderThan: new Date(cutoff).toISOString(),
     counts, digest, unknownActivity, handoffUnverified, handoffDependents, noCoordinator, remote, unverifiedLocation };
@@ -425,7 +423,12 @@ export async function coordinatorPreview(d, requested) {
 
 export function renderCoordinatorPreview(preview) {
   const { coordinatorId, counts, digest, unknownActivity, handoffUnverified, handoffDependents } = preview;
-  const held = (items, label) => items.length ? [`${items.length} ${label}:`, ...items.map((item) => `${item.sessionId} — ${item.reason}`)] : [];
+  const byCause = counts.handoffUnverifiedByCause;
+  const causes = Object.keys(byCause).sort().map((key) => `${key} ${byCause[key]}`).join(', ');
+  const held = (items, label, summary = []) => items.length ? [
+    `${items.length} ${label}:`, ...summary,
+    ...items.map(({ sessionId, reason, cause }) => `${sessionId} — ${reason}${cause ? ` (${cause})` : ''}`),
+  ] : [];
   const ownerHeld = [...handoffUnverified, ...handoffDependents].some((item) => same(item.sessionId, coordinatorId));
   return [
     `Coordinator preview ${ownerHeld ? '(coordinator held)' : coordinatorId}: nothing sent or archived.`,
@@ -433,7 +436,7 @@ export function renderCoordinatorPreview(preview) {
     ...digest.map((item) => `${item.title} (${item.sessionId}) — idle since ${item.idleSince}; ${item.status}: ${item.reason}`),
     `${counts.unknownActivity} with unknown inactivity; ${counts.recentOrRunning} running or recent; ${counts.notLocal} not verified local; ${counts.unverifiedOwnership} unverified relationships withheld.`,
     ...unknownActivity.map((item) => `${item.title} (${item.sessionId}) — ${item.reason}${item.protection ? `; protected: ${item.protection}` : ''}`),
-    ...held(handoffUnverified, `unverified first message${handoffUnverified.length === 1 ? '' : 's'}`),
+    ...held(handoffUnverified, `unverified first message${handoffUnverified.length === 1 ? '' : 's'}`, [`Causes: ${causes}.`]),
     ...held(handoffDependents, `dependent session${handoffDependents.length === 1 ? '' : 's'} held`),
     `Separate older workspaces: ${counts.noCoordinator} without a coordinator, ${counts.remote} remote, ${counts.unverifiedLocation} with unknown location. Use --json for IDs and checks.`,
   ].join('\n');
