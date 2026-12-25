@@ -514,23 +514,25 @@ test('retire plan --coordinator previews only explicitly owned idle work and can
       assert.deepEqual(preview.handoffUnverified, [
         { sessionId: prior, reason: 'handoff-unverified', cause: 'archived' },
         { sessionId: 'large', reason: 'handoff-unverified', cause: 'parse-error' },
-        { sessionId: 'unreadable', reason: 'handoff-unverified', cause: 'no-log' },
+        { sessionId: 'unreadable', reason: 'handoff-unverified', cause: 'no-log-local-missing' },
       ]);
-      assert.deepEqual(preview.handoffDependents, ['dependent', 'successor'].map((sessionId) => ({ sessionId, reason: 'handoff-unverified' })));
+      assert.deepEqual(preview.handoffDependents, [{ sessionId: 'dependent', reason: 'handoff-unverified' }]);
       assert.deepEqual(preview.counts, {
         direct: 4, directHeld: 2, idle: 2, review: 1, protected: 1, unknownActivity: 0, recentOrRunning: 0,
         notLocal: 0, unverifiedOwnership: 1, noCoordinator: 0, remote: 0, unverifiedLocation: 0,
-        handoffUnverified: 3, handoffUnverifiedByCause: { archived: 1, 'parse-error': 1, 'no-log': 1 }, handoffDependents: 2,
+        handoffUnverified: 3, handoffUnverifiedByCause: { archived: 1, 'parse-error': 1, 'no-log-local-missing': 1, 'no-log-remote-cloud': 0 },
+        handoffDependents: 1, handoffDependentsReleased: 1, handoffLogsUnchecked: { remoteCloud: 0, unverifiedLocation: 0 },
       });
     } else {
       assert.match(result.stdout, /Review notes.*child.*idle/i);
       assert.match(result.stdout, /Scheduled job.*automation/i);
       assert.match(result.stdout, /preview.*nothing sent or archived/i);
-      assert.match(result.stdout, /3 unverified first messages:\nCauses: archived 1, no-log 1, parse-error 1\./);
+      assert.match(result.stdout, /3 unverified first messages:\nCauses: archived 1, no-log-local-missing 1, no-log-remote-cloud 0, parse-error 1\./);
       assert.ok(result.stdout.includes(`${prior} — handoff-unverified (archived)`));
-      assert.match(result.stdout, /large — handoff-unverified \(parse-error\)\nunreadable — handoff-unverified \(no-log\)/);
-      assert.match(result.stdout, /2 dependent sessions held:\ndependent — handoff-unverified\nsuccessor — handoff-unverified/);
-      assert.equal(result.stdout.match(/handoff-unverified/g)?.length, 5);
+      assert.match(result.stdout, /large — handoff-unverified \(parse-error\)\nunreadable — handoff-unverified \(no-log-local-missing\)/);
+      assert.match(result.stdout, /1 dependent session held:\ndependent — handoff-unverified/);
+      assert.match(result.stdout, /1 dependent hold released/);
+      assert.equal(result.stdout.match(/handoff-unverified/g)?.length, 4);
     }
     assert.equal(fs.existsSync(stateDir(home)), false);
   }
