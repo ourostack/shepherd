@@ -317,7 +317,11 @@ export interface RetireAction {
   what: 'archive' | 'hold' | 'flag' | 'ask' | 'soft-ask' | 'handoff' | 'owner';
   id: string;
   name?: string;
-  reason?: 'handed-off' | 'finished' | 'oversize-handoff' | 'drain-target' | 'unlanded' | 'automation' | 'stopped' | 'successor-stopped' | 'unverified';
+  reason?: 'handed-off' | 'finished' | 'oversize-handoff' | 'drain-target' | 'unlanded' | 'automation' | 'stopped' | 'successor-stopped' | 'unverified' | 'ambiguous-identity';
+  /** Conflicting identifier, SQL row count and distinct matches, without session content. */
+  identity?: { keys: string[]; rowCount: number; sources: Array<{ kind: 'chat' | 'workspace'; sessionId: string; workspaceId: string | null; matches: Record<string, string[]> }> };
+  /** Earlier safety decisions retained when a later check discovers an identity conflict. */
+  alsoHeldFor?: NonNullable<RetireAction['reason']>[];
   done: boolean;
   why: string;
   to?: string[];

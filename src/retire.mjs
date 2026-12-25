@@ -18,7 +18,7 @@ import { coordinatorOf } from './coordinator.mjs';
 import { liveRivalClaimants, liveSuccessorOf, mergeSuccessions, readLineage, refreshSuccessions, succeedsAny, successorOf, verifySuccessionChain } from './handoff.mjs';
 import { plain } from './notice.mjs';
 import { rowIds } from './rows.mjs';
-import { retirementInventory, timerFingerprint } from './retire-inventory.mjs';
+import { identityHold, retirementInventory, timerFingerprint } from './retire-inventory.mjs';
 import { DELIVER_MS, archiveRow, drainTargets, drainsDir, isDrainProtected, isOversizeSession, readJson, statePath, writeJson } from './store.mjs';
 import { deps } from './sessions.mjs';
 import { sendOnce } from './socket.mjs';
@@ -105,6 +105,9 @@ function recordSupersession(d, { predecessor, successor, why } = {}, inventory =
   const at = new Date(typeof d.now === 'function' ? d.now() : Date.now()).toISOString();
   const record = { predecessor: pred, successor: succ, why: cleanWhy, at };
   if (inventory) {
+    if (inventory.listed.some((r) => r.identityHold && rowIds(r).some((id) => sameId(pred, id) || sameId(succ, id)))) {
+      throw new ShepherdError({ code: 'retire-supersede', problem: 'a hand-off session has an ambiguous identity', fix: 'check the conflicting links in shepherd retire plan' });
+    }
     const row = inventory.listed.find((r) => r.id === pred);
     const fingerprint = timerFingerprint(row, record);
     if (!fingerprint) throw new ShepherdError({ code: 'retire-supersede', problem: 'could not verify the current automation', fix: 'check the predecessor and its schedule before running shepherd retire supersede again' });
@@ -216,7 +219,7 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
   const busyChildren = (id, except) => childrenOf(id).filter((child) => child.id !== except && !(settled(child) || (!verify && settledRemote(child))));
   const entries = [];
   const gone = new Set();
-  const gated = new Set();
+  const gated = new Set(listed.filter((row) => row.identityHold).map((row) => row.id));
   const targets = new Set(d.drainTargets ? d.drainTargets() : drainTargets());
   for (const row of listed) if (rowIds(row).some((id) => targets.has(id))) targets.add(row.id);
   const fullSuccessions = mergeSuccessions(d?.state ? readLineage(d) : {}, successions);
@@ -251,6 +254,7 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
       }
     } catch { /* Missing evidence or an unanswered archive keeps the session. */ }
     gated.add(row.id);
+    if (row.identityHold) return false;
     if (gate) entries.push(gate);
     else if (holdReason) hold(row, holdReason);
     else if (verify || oversize) hold(row, authorized ? 'the app did not confirm the archive; check the session before retrying'
@@ -364,7 +368,8 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
     // coordinates is not finished.
     const live = coordinatorOf(row, listed, { d, successorOf: (id) => successorOf(id, fullSuccessions) });
     if (live && 'id' in live) {
-      if (verify) hold(row, `this session still reports to ${short(live.id)}`);
+      if (byId.get(live.id)?.identityHold) row.identityHold = byId.get(live.id).identityHold;
+      else if (verify) hold(row, `this session still reports to ${short(live.id)}`);
       continue;
     }
     if (busyChildren(row.id, null).length) continue;
@@ -394,6 +399,28 @@ export async function watchRetire(d, { apply = false, retire = false, autoHandof
   }
   const removed = new Set(out.retire.filter((e) => e.what === 'archive').map((e) => e.id));
   try { out.size = (await noticeOversizedSessions(listed.filter((r) => !removed.has(r.id)), d, { apply, autoHandoff, verify, attempted })).actions; } catch (e) { out.errors.push(`size watch: ${e.message}`); }
+  // A later probe can dispute a session already held by either duty. Keep
+  // one decision with all reasons, without copying titles or work details.
+  const disputed = new Map();
+  for (const row of listed) if (row.identityHold) disputed.set(row.id, identityHold(row.id, row.identityHold));
+  if (disputed.size) {
+    for (const action of [...out.retire, ...out.size]) if (action.what === 'archive') disputed.delete(action.id);
+    for (const duty of ['retire', 'size']) out[duty] = out[duty].filter((action) => {
+      const hold = disputed.get(action.id);
+      if (!hold || action.what !== 'hold') return true;
+      const reasons = hold.alsoHeldFor ??= [];
+      if (!reasons.includes(action.reason)) reasons.push(action.reason);
+      return false;
+    });
+    for (const entry of disputed.values()) {
+      if (entry.alsoHeldFor) {
+        const reasons = entry.alsoHeldFor.map((reason) => reason === 'drain-target' ? 'an issue drain sends wakes here' : reason);
+        entry.why += `. Also held because: ${reasons.join('; ')}`;
+      }
+      if (apply) entry.error = entry.why;
+      (retire ? out.retire : out.size).push(entry);
+    }
+  }
   return out;
 }
 
@@ -401,6 +428,7 @@ export async function watchRetire(d, { apply = false, retire = false, autoHandof
 export function actionLine(e) {
   const verb = e.done ? 'done' : 'plan';
   const reason = e.reason ? ` (${e.reason})` : '';
+  if (e.reason === 'ambiguous-identity') return `[${verb}] hold ${e.id}${reason}: ${e.why}`;
   return `[${verb}] ${e.what} ${short(e.id)} "${plain(e.name ?? short(e.id), 60)}"${reason}: ${e.why}`;
 }
 
