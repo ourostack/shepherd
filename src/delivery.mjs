@@ -12,6 +12,7 @@ const CHECK_FILE = /^\d+-[a-f0-9]{64}\.json$/;
 const checkDir = (d) => path.join(d.state, 'send-checks');
 const suffix = (d, id, ref) => `-${promptHash(JSON.stringify([path.resolve(d.copilotHome), id, ref]))}.json`;
 const checkFiles = (dir) => fs.readdirSync(dir).filter((name) => CHECK_FILE.test(name));
+export { CHECK_FILE, MAX_CHECKS, checkDir, suffix };
 
 // Only these short-lived observations expire. The retry key's reservation
 // lives separately and never becomes eligible to send again.
