@@ -7,7 +7,7 @@ import { defineCommand } from '../lib/ouro-ui/registry/ouro/ax/ax-command.ts';
 import { AxError, errorLine } from '../lib/ouro-ui/registry/ouro/ax/problem.ts';
 import { outcome } from '../lib/ouro-ui/registry/ouro/ax/outcome.ts';
 import { deps } from './sessions.mjs';
-import { SESSION_STATES, runOperation } from './operate.mjs';
+import { LOCAL_SENDER_NOTE, SEND_GUIDANCE, SESSION_STATES, runOperation } from './operate.mjs';
 import { readViaWatch } from './serve.mjs';
 import { parseDuration } from '../lib/ouro-ui/registry/ouro/ax/wait.ts';
 import { farCommand } from './far.mjs';
@@ -45,7 +45,8 @@ export const AGENT_VERBS = {
   },
   send: {
     summary: 'Send as the calling session when known, otherwise as an unknown agent. --wait returns its answer.', positional: 'session_id',
-    options: [['message', 'message', 'The text to send. For a checkable handoff, use a direct shepherd send command with literal text and --json.'], ['delivery', 'delivery_mode', 'immediate, or enqueue after current work. A confirmed idle session with a finished turn and empty queue gets immediate delivery. Acceptance is not receipt. Run next to check again.'], ['timeout', 'timeout_ms', 'With --wait, wait for a reply up to this duration (default 2m; e.g. 90s or 30m).'], ['idempotency-key', 'idempotency_key', 'Reuse the key, host and inputs to check the original request without sending twice. Use a new key for a new send.'], ['via', 'via', 'Run on the source machine and deliver over SSH to this trusted host. Forwarded identity is unverified. A remote-only send cannot identify the local session.']],
+    examples: ["shepherd send 12345678 --message 'Review the results' --why 'handoff' --json"],
+    options: [['message', 'message', `To be named, ${SEND_GUIDANCE} Use --json for a checkable handoff.`], ['delivery', 'delivery_mode', 'immediate, or enqueue after current work. A confirmed idle session with a finished turn and empty queue gets immediate delivery. Acceptance is not receipt. Run next to check again.'], ['timeout', 'timeout_ms', 'With --wait, wait for a reply up to this duration (default 2m; e.g. 90s or 30m).'], ['idempotency-key', 'idempotency_key', 'Reuse the key, host and inputs to check the original request without sending twice. Use a new key for a new send.'], ['via', 'via', 'Run on the source machine and deliver over SSH to this trusted host. Forwarded identity is unverified. A remote-only send cannot identify the local session.']],
     switches: [AS_USER, ['wait', 'wait', 'Wait for the session to finish and return its answer. Timeout exits 1 without resending.']],
   },
   create: {
@@ -194,6 +195,7 @@ export function agentCommands({ guard, copilotHome }) {
     return defineCommand({
       name: verb,
       summary: spec.summary,
+      examples: spec.examples,
       effect: spec.read ? 'private' : 'others',
       ...(spec.read ? {} : { why: 'required' }),
       args: spec.positional ? [{ name: 'id', source: spec.positional === 'session_id' ? 'sessions' : spec.summary.startsWith('Run') ? 'workflows' : 'sessions', description: spec.positional === 'session_id' || verb === 'open' ? 'The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.' : 'The id, as shepherd lists it.' }] : [],
@@ -233,7 +235,14 @@ export function agentCommands({ guard, copilotHome }) {
           // An older resident would ignore the lookup and return unrelated conversation text.
           if (verb === 'messages' && (args.sent !== undefined || args.request_id !== undefined)) return await guard(verb, () => runOperation(verb, args, deps({ copilotHome: home })));
           // A resident watch answers the reads over its one held app connection; without one, the read opens its own.
-          return await guard(verb, async () => (await readViaWatch(home, verb, args)) ?? runOperation(verb, args, deps({ copilotHome: home })));
+          const result = await guard(verb, async () => (await readViaWatch(home, verb, args)) ?? runOperation(verb, args, deps({ copilotHome: home })));
+          // A JSON filter can drop sender_note. Text callers need to see the warning only once.
+          if (verb === 'send' && args.via === undefined && result.sender_note === LOCAL_SENDER_NOTE) {
+            const { sender_note, ...delivery } = result;
+            process.stderr.write(`shepherd: ${sender_note}\n`);
+            if (!ctx?.json) return delivery;
+          }
+          return result;
         } catch (e) {
           // A caller reads `{ ok: false, code, error }` from the last line of stdout; the error line still goes to stderr.
           if (ctx?.json && e instanceof AxError && e.exit === 1) {

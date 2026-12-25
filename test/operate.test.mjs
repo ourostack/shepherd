@@ -1662,6 +1662,34 @@ test('the source record keeps an exact requested prefix, project alias or predec
   });
 });
 
+test('only a standalone literal send names the local caller or counts as recorded intent', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, home, app }) => {
+    d.hostname = () => 'source.invalid';
+    d.listProcesses = async () => [{ pid: process.ppid, ppid: 1, startMs: born(2000), command: 'copilot' }];
+    const file = writeHistory(home, WORKING, []);
+    fs.writeFileSync(path.join(path.dirname(file), `inuse.${process.ppid}.lock`), '');
+    const direct = `shepherd send ${IDLE} --message 'Review the results' --why handoff --json`;
+    const prefix = `PATH='/opt/tools/bin':"$PATH"; export PATH; `;
+    const pipe = ` | jq '{ok,status,request_id}'`;
+    for (const command of [direct, prefix + direct, direct + pipe, `/opt/tools/bin/${direct}`, prefix + direct + pipe, `sh -c "${direct}"`, `echo "${direct}"`]) {
+      fs.writeFileSync(file, entry('tool.execution_start', { toolCallId: 'literal', toolName: 'bash', arguments: { command } }));
+      const result = await send(d, { session_id: IDLE, message: 'Review the results' });
+      const proof = await runOperation('messages', { session_id: WORKING, sent: 'literal' }, d);
+      assert.equal(result.delivery_state, 'accepted', command);
+      if (command === direct) {
+        assert.equal(result.sender?.session_id, WORKING);
+        assert.equal(result.sender_note, undefined);
+        assert.equal(proof.evidence, 'recorded_intent');
+      } else {
+        assert.equal(result.sender, undefined, command);
+        assert.match(result.sender_note, /recipient.*an unknown agent.*next message/i, command);
+        assert.equal(proof.evidence, 'unverifiable', command);
+        assert.equal(app.received.find((m) => m.request_id === result.request_id).prompt, `${AGENT_LABEL}\nReview the results`, command);
+      }
+    }
+  });
+});
+
 test('explicit AX booleans preserve the actual wait mode and never attribute owner or dry-run commands', async () => {
   await withCopilot({ workspaces: sidebar() }, async ({ d, home }) => {
     d.hostname = () => 'source.invalid';
