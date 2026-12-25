@@ -33,19 +33,25 @@ function handoffGraph(d) {
     const quoted = (ids) => ids.map((id) => `'${id}'`).join(',');
     if (exact.length) where.push(`s.id COLLATE NOCASE IN (${quoted(exact)})`);
     if (short.length) where.push(`substr(s.id,1,8) COLLATE NOCASE IN (${quoted(short)})`);
-    const records = await d.sql(`SELECT s.id, s.execution_location, w.host_id FROM sessions s
-      LEFT JOIN workspaces w ON w.session_id = s.id WHERE ${where.join(' OR ')} LIMIT 1025`);
+    const records = await d.sql(`SELECT s.id, s.execution_location, w.host_id, w.id AS workspaceId,
+      (SELECT json_group_array(a.session_id) FROM workspace_session_aliases a WHERE a.workspace_id COLLATE NOCASE = w.id) AS aliases
+      FROM sessions s LEFT JOIN workspaces w ON w.session_id COLLATE NOCASE = s.id WHERE ${where.join(' OR ')} LIMIT 1025`);
     const seen = new Set();
     for (const row of records) {
       const key = row.id.toLowerCase();
-      if (seen.has(key) || !validCoordinatorId(key)) fail('ambiguous coordinator predecessor');
+      const aliases = JSON.parse(row.aliases);
+      const names = row.workspaceId === null ? aliases : [row.workspaceId, ...aliases];
+      if (seen.has(key) || !validCoordinatorId(key) || names.some((name) => typeof name !== 'string' || !/^[A-Za-z0-9-]+$/.test(name))) {
+        fail('ambiguous coordinator predecessor');
+      }
       seen.add(key);
-      archives.set(key, row);
+      archives.set(key, { ...row, aliases });
     }
     if (archives.size > 1024) fail('too many possible coordinator predecessors');
   };
   return {
     kickoff: kickoffReader(d), seen: new Set(), edges: new Map(),
+    archives, failed: new Map(), sessions: new Map(), dependencies: new Map(),
     async lookup(missing, prefixes) {
       const uncovered = [...prefixes.keys(), ...missing].filter((id) => !requested.has(id) && !requested.has(id.slice(0, 8)));
       for (const id of uncovered) requested.add(id);
@@ -86,17 +92,14 @@ async function freshClaims(rows, [lineage, cached], evidence, previous, d) {
   for (const [id, entry] of Object.entries(cached)) {
     if (live.has(id.toLowerCase()) || (entry.predecessor && live.has(entry.predecessor.toLowerCase()))) current[id] = entry;
   }
-  const read = (id, required) => {
+  const read = (id) => {
     let head;
     try { head = kickoff(id); } catch {
-      // Only extend a clipped first line. The ordinary plan's 64 KiB
-      // window and the shared 64 MiB read budget remain unchanged.
-      const clipped = d.historySize(id) > 64 * 1024;
-      if (clipped) {
-        try { head = kickoff(id, FIRST_MESSAGE_SCAN_BYTES); } catch { /* incomplete */ }
-      }
+      try {
+        if (d.historySize(id) > 64 * 1024) head = kickoff(id, FIRST_MESSAGE_SCAN_BYTES);
+      } catch { /* Neither the file nor the exception is safe to show. */ }
       if (!head) {
-        if (required || clipped) fail('could not verify the coordinator hand-off chain');
+        evidence.failed.set(id.toLowerCase(), id);
         return;
       }
     }
@@ -120,7 +123,7 @@ async function freshClaims(rows, [lineage, cached], evidence, previous, d) {
     if (row.remote) continue;
     const prior = previous?.children.get(row.id);
     if (prior && !same(direct(prior.inventory), direct(row.inventory))) continue;
-    read(row.id, false);
+    read(row.id);
   }
   const local = new Set(rows.filter((r) => !r.remote).flatMap(keys));
   const visited = new Set(live);
@@ -154,7 +157,7 @@ async function freshClaims(rows, [lineage, cached], evidence, previous, d) {
       if (!missing.delete(r.id.toLowerCase()) || r.execution_location !== 'local' || (r.host_id ?? 'local') !== 'local') {
         fail('could not verify a unique local coordinator predecessor');
       }
-      read(r.id, true);
+      read(r.id);
       visited.add(r.id.toLowerCase());
       frontier.push(r.id.toLowerCase());
     }
@@ -173,17 +176,17 @@ async function freshClaims(rows, [lineage, cached], evidence, previous, d) {
   const superseded = new Set();
   const linked = new Set();
   const neighbours = new Map();
-  const join = (from, to) => {
-    if (!neighbours.has(from)) neighbours.set(from, new Set());
-    neighbours.get(from).add(to);
+  const join = (graph, from, to) => {
+    if (!graph.has(from)) graph.set(from, new Set());
+    graph.get(from).add(to);
   };
   for (const [id, prior] of edges) {
     if (prior.size > 1) uncertain.add(id);
     linked.add(id);
     for (const old of prior) {
       linked.add(old);
-      join(old, id);
-      join(id, old);
+      join(neighbours, old, id);
+      join(neighbours, id, old);
     }
   }
   // A missing or disputed edge is relevant only in its own component.
@@ -192,6 +195,26 @@ async function freshClaims(rows, [lineage, cached], evidence, previous, d) {
     reachable.add(old);
     superseded.add(old);
   }
+  // Keep both snapshots. Aliases and hand-offs connect both ways, but a
+  // child's unreadable kickoff cannot implicate its parent or siblings.
+  const { dependencies, sessions, failed } = evidence;
+  for (const row of rows) {
+    const id = row.id.toLowerCase();
+    sessions.set(id, row.id);
+    for (const parent of row.parents) if (typeof parent === 'string') join(dependencies, parent.toLowerCase(), id);
+  }
+  for (const row of [...rows, ...evidence.archives.values()]) {
+    const id = row.id.toLowerCase();
+    for (const name of keys(row)) {
+      join(dependencies, name, id);
+      join(dependencies, id, name);
+    }
+  }
+  const held = new Set(failed.keys());
+  for (const id of held) for (const graph of [neighbours, dependencies]) {
+    for (const other of graph.get(id) ?? []) held.add(other);
+  }
+  evidence.held = held;
   evidence.superseded = superseded;
   evidence.linked = linked;
   evidence.uncertain = uncertain;
@@ -239,7 +262,7 @@ async function snapshot(d, requested, evidence, previous) {
   }
   const { binding, alias_links, repeated_location, ...inventory } = owner;
   const ownerRow = { id: owner.id, workspaceId: owner.workspace_id, aliases: JSON.parse(owner.aliases), inventory };
-  return { ...plan, owner, rows, listed, children, targets, drains, linked, primary, unresolved,
+  return { ...plan, owner, rows, listed, children, targets, drains, linked, primary, unresolved, held: evidence.held,
     current: (row) => plan.current(ownerRow, row),
     recorded: new Set(directRows.map((r) => r.id)) };
 }
@@ -290,7 +313,9 @@ function protection(d, row, view) {
 
 async function inspect(d, row, view, cutoff) {
   if (!await view.current(row)) return { changed: true };
-  const activity = history(d, row, cutoff);
+  let activity;
+  try { activity = history(d, row, cutoff); }
+  catch { return { reason: 'unverified-activity' }; }
   if (!activity.stamp) return activity;
   if (!await view.current(row)) return { changed: true };
   const observed = await sessionActivity(d, row.id, 1000, true);
@@ -313,7 +338,7 @@ function diagnostics(view, cutoff) {
   const noCoordinator = [], remote = [], unverifiedLocation = [];
   const classify = primaryClassifier(view.primary);
   for (const r of view.records) {
-    if (!r.workspace_id || !(timestamp(r.workspace_updated) < cutoff) || !r.id || r.archived) continue;
+    if (!r.workspace_id || !(timestamp(r.workspace_updated) < cutoff) || !r.id || r.archived || view.held.has(r.id.toLowerCase())) continue;
     const row = view.rows.get(r.id);
     if (!row?.inventory || row.identityHold || view.excluded.has(r.id)) continue;
     const reason = classify(row);
@@ -344,14 +369,14 @@ export async function coordinatorPreview(d, requested) {
   const before = await snapshot(d, requested, evidence);
   const observations = new Map();
   for (const row of before.children.values()) {
+    if (before.held.has(row.id.toLowerCase())) { observations.set(row.id, { held: true }); continue; }
     const r = row.inventory;
     if (row.isRunning || timestamp(r.updated_at) >= cutoff || timestamp(r.workspace_updated) >= cutoff) {
       observations.set(row.id, { recent: true });
       continue;
     }
     if (row.remote) { observations.set(row.id, { notLocal: true }); continue; }
-    try { observations.set(row.id, await inspect(d, row, before, cutoff)); }
-    catch { observations.set(row.id, { reason: 'unverified-activity' }); }
+    observations.set(row.id, await inspect(d, row, before, cutoff));
   }
   // A second child can take minutes to check. Revalidate earlier children
   // and the owner before any session titles leave this read-only preview.
@@ -365,12 +390,13 @@ export async function coordinatorPreview(d, requested) {
   const after = await snapshot(d, requested, evidence, before);
   if (JSON.stringify(before.owner) !== JSON.stringify(after.owner)) fail('the coordinator changed during the preview');
   const digest = [], unknownActivity = [];
-  let recentOrRunning = 0, notLocal = 0;
+  let recentOrRunning = 0, notLocal = 0, directHeld = 0;
   for (const [id, observation] of observations) {
     const row = after.children.get(id);
     if (observation.changed || !row || before.children.get(id).identityHold || JSON.stringify(before.children.get(id).inventory) !== JSON.stringify(row.inventory)) {
       continue;
     }
+    if (observation.held || after.held.has(id.toLowerCase())) { directHeld++; continue; }
     if (observation.recent) { recentOrRunning++; continue; }
     if (observation.notLocal) { notLocal++; continue; }
     const item = { sessionId: id, workspaceId: row.workspaceId, title: plain(row.inventory.title || row.name, 90) };
@@ -385,22 +411,30 @@ export async function coordinatorPreview(d, requested) {
   }
   const { noCoordinator, remote, unverifiedLocation } = diagnostics(after, cutoff);
   const review = digest.filter((item) => item.status === 'review').length;
-  const direct = digest.length + unknownActivity.length + recentOrRunning + notLocal;
+  const holds = (ids) => ids.sort().map((sessionId) => ({ sessionId, reason: 'handoff-unverified' }));
+  const handoffUnverified = holds([...evidence.failed.values()]);
+  const handoffDependents = holds([...evidence.sessions].filter(([key]) => after.held.has(key) && !evidence.failed.has(key)).map(([, id]) => id));
+  const direct = digest.length + unknownActivity.length + recentOrRunning + notLocal + directHeld;
   const unverifiedOwnership = new Set([...before.recorded, ...after.recorded]).size - direct;
-  const counts = { direct, idle: digest.length, review, protected: digest.length - review, unknownActivity: unknownActivity.length,
-    recentOrRunning, notLocal, unverifiedOwnership, noCoordinator: noCoordinator.length, remote: remote.length, unverifiedLocation: unverifiedLocation.length };
+  const counts = { direct, directHeld, idle: digest.length, review, protected: digest.length - review, unknownActivity: unknownActivity.length,
+    recentOrRunning, notLocal, unverifiedOwnership, handoffUnverified: handoffUnverified.length, handoffDependents: handoffDependents.length,
+    noCoordinator: noCoordinator.length, remote: remote.length, unverifiedLocation: unverifiedLocation.length };
   return { coordinatorId: after.owner.id, asOf: new Date(now).toISOString(), olderThan: new Date(cutoff).toISOString(),
-    counts, digest, unknownActivity, noCoordinator, remote, unverifiedLocation };
+    counts, digest, unknownActivity, handoffUnverified, handoffDependents, noCoordinator, remote, unverifiedLocation };
 }
 
 export function renderCoordinatorPreview(preview) {
-  const { coordinatorId, counts, digest, unknownActivity } = preview;
+  const { coordinatorId, counts, digest, unknownActivity, handoffUnverified, handoffDependents } = preview;
+  const held = (items, label) => items.length ? [`${items.length} ${label}:`, ...items.map((item) => `${item.sessionId} — ${item.reason}`)] : [];
+  const ownerHeld = [...handoffUnverified, ...handoffDependents].some((item) => same(item.sessionId, coordinatorId));
   return [
-    `Coordinator preview ${coordinatorId}: nothing sent or archived.`,
-    `${counts.direct} direct children. Idle over 72 hours: ${counts.review} to review, ${counts.protected} protected.`,
+    `Coordinator preview ${ownerHeld ? '(coordinator held)' : coordinatorId}: nothing sent or archived.`,
+    `${counts.direct} direct ${counts.direct === 1 ? 'child' : 'children'}${counts.directHeld ? `; ${counts.directHeld} held for hand-off checks` : ''}. Idle over 72 hours: ${counts.review} to review, ${counts.protected} protected.`,
     ...digest.map((item) => `${item.title} (${item.sessionId}) — idle since ${item.idleSince}; ${item.status}: ${item.reason}`),
     `${counts.unknownActivity} with unknown inactivity; ${counts.recentOrRunning} running or recent; ${counts.notLocal} not verified local; ${counts.unverifiedOwnership} unverified relationships withheld.`,
     ...unknownActivity.map((item) => `${item.title} (${item.sessionId}) — ${item.reason}${item.protection ? `; protected: ${item.protection}` : ''}`),
+    ...held(handoffUnverified, `unverified first message${handoffUnverified.length === 1 ? '' : 's'}`),
+    ...held(handoffDependents, `dependent session${handoffDependents.length === 1 ? '' : 's'} held`),
     `Separate older workspaces: ${counts.noCoordinator} without a coordinator, ${counts.remote} remote, ${counts.unverifiedLocation} with unknown location. Use --json for IDs and checks.`,
   ].join('\n');
 }
