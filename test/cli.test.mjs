@@ -373,6 +373,58 @@ esac\n`, { mode: 0o755 });
   assert.equal(app.received.find((m) => m.type === 'archive_workspace').delete_worktree, false);
 });
 
+test('retire isolates duplicate session rows and colliding aliases without losing a verified chat', { skip: !haveSqlite }, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'retire-identity-'));
+  const db = nativeRetirementDb(t, path.join(home, 'data.db'));
+  const old = Date.now() - 2 * 86400_000, stamp = new Date(old).toISOString();
+  db.prepare("INSERT INTO sessions(id,archived_at) VALUES ('former',?)").run(stamp);
+  for (const id of ['twice', 'project', 'chat', 'dependent', 'ready']) {
+    const chat = !['twice', 'project'].includes(id);
+    db.prepare(`INSERT INTO sessions(id,title,session_type,is_running,was_interrupted,execution_location,updated_at,lifecycle_generation)
+      VALUES (?, 'Private title', ?, 0, 0, 'local', ?, 1)`).run(id, chat ? 'general_chat' : 'project', stamp);
+    if (chat) db.prepare(`INSERT INTO chat_parent_links(session_id,coordinating_creator_session_id,coordination_generation)
+      VALUES (?, ?, 1)`).run(id, id === 'dependent' ? 'first' : 'former');
+    sessionHistory(home, id, 'Private prompt', { turned: true, at: old });
+  }
+  for (const [id, session] of [['first', 'twice'], ['second', 'twice'], ['third', 'project']]) {
+    db.prepare(`INSERT INTO workspaces(id,session_id,name,workspace_type,updated_at,agent_merge_enabled)
+      VALUES (?, ?, 'Private workspace', 'worktree', ?, 0)`).run(id, session, stamp);
+  }
+  db.exec("INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES ('chat','third')");
+  const app = await startFakeApp(home, { reply(m) {
+    if (m.type !== 'archive_session') return activityReply(m);
+    db.prepare('UPDATE sessions SET archived_at=? WHERE id=?').run(stamp, m.session_id);
+    fs.renameSync(path.join(home, 'session-state', m.session_id), path.join(home, `archived-${m.session_id}`));
+    return null;
+  } });
+  t.after(() => app.close());
+  for (const args of [['plan'], ['plan', '--json'], ['apply', '--json']]) {
+    const result = await runAsync(['retire', ...args, '--copilot-home', home], { HOME: home });
+    assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
+    if (args.length === 1) {
+      assert.match(result.stdout, /hold twice .*ambiguous-identity.*2 distinct.*first.*second/);
+      assert.match(result.stdout, /hold chat .*sessions\.id.*workspace_session_aliases\.session_id/);
+      assert.match(result.stdout, /archive ready/);
+      continue;
+    }
+    const { retire, errors } = JSON.parse(result.stdout);
+    assert.deepEqual(errors, []);
+    const held = retire.filter((entry) => entry.what === 'hold');
+    assert.deepEqual(held.map((entry) => entry.id).sort(), ['chat', 'dependent', 'project', 'twice']);
+    assert.ok(held.every((entry) => !entry.done && entry.reason === 'ambiguous-identity'));
+    assert.doesNotMatch(JSON.stringify(held), /Private/);
+    const duplicate = held.find((entry) => entry.id === 'twice').identity;
+    assert.equal(duplicate.rowCount, 2);
+    assert.deepEqual(duplicate.sources.map((s) => [s.sessionId, s.workspaceId]), [['twice', 'first'], ['twice', 'second']]);
+    const alias = held.find((entry) => entry.id === 'chat').identity;
+    assert.deepEqual(alias.keys, ['chat']);
+    assert.deepEqual(alias.sources.map((s) => [s.kind, s.matches.chat]), [['chat', ['sessions.id']], ['workspace', ['workspace_session_aliases.session_id']]]);
+    assert.deepEqual(retire.filter((entry) => entry.what === 'archive').map((entry) => [entry.id, entry.done]), [['ready', args[0] === 'apply']]);
+  }
+  assert.deepEqual(app.received.filter((m) => m.type.startsWith('archive_')).map((m) => m.session_id), ['ready']);
+  assert.ok(app.received.every((m) => !m.type.startsWith('list_') && m.session_id === 'ready'));
+});
+
 test('shepherd retire supersede, plan --json, and clear-supersede gate automated hand-offs end to end', { skip: !haveSqlite }, async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-retire-sup-cli-'));
   const appHome = path.join(home, '.copilot');

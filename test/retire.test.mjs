@@ -442,6 +442,239 @@ test('a dangling child blocks only its parent and explains why no archive was se
   }
 });
 
+test('identity collisions protect parents and hand-off chains through dispatch and the size watch', async (t) => {
+  for (const when of ['initial', 'during probe']) for (const relation of ['child', 'successor', 'predecessor']) {
+    await t.test(`${relation}: ${when}`, async (t) => {
+      const collide = (db) => db.prepare('INSERT OR IGNORE INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)')
+        .run(relation === 'child' ? CHILD : relation === 'successor' ? S : P, `w-${ORPHAN}`);
+      const { home, db, d, app, add } = linkedInventory(t, when === 'initial' ? undefined : collide);
+      add(ORPHAN);
+      add(S, true);
+      sessionHistory(home, S, `Succeeds: ${P}`, { turned: true });
+      if (relation === 'child') {
+        add(CHILD, true);
+        db.prepare('INSERT INTO chat_parent_links(session_id,parent_session_id) VALUES (?,?)').run(CHILD, P);
+      }
+      if (when === 'initial') collide(db);
+      d.historySize = (id) => id === P ? 501 * 1024 * 1024 : 1;
+      writeJson(statePath(d, 'oversize'), { sessions: { [P]: { successorId: S, handedOffAt: quiet.updatedAt, to: 'handoff' } } });
+      for (const retire of [true, false]) {
+        const result = await watchRetire(d, { retire, apply: true, autoHandoff: true });
+        assert.deepEqual(result.errors, []);
+        assert.ok([...result.retire, ...result.size].some((e) => e.id === P && e.what === 'hold' && e.reason === 'ambiguous-identity'));
+        assert.deepEqual(app.archived, []);
+        assert.deepEqual(app.sent, []);
+      }
+    });
+  }
+});
+
+test('a repeated identifier within one SQL row still identifies a single eligible workspace', async (t) => {
+  const { db, d, app } = linkedInventory(t);
+  db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(P, `w-${P}`);
+  const result = await watchRetire(d, { retire: true, apply: true });
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(app.archived, [`w-${P}`]);
+});
+
+test('a timer fingerprint does not authorize an ambiguous owner or target', async (t) => {
+  for (const endpoint of ['owner', 'target']) for (const when of ['before', 'during probe', 'mixed case before', 'mixed case during probe', 'unique']) {
+    await t.test(`${endpoint}: ${when}`, async (t) => {
+      for (const apply of [false, true]) {
+        const mixed = when.startsWith('mixed case');
+        const other = mixed ? 'TIMER-ALIAS' : CHILD;
+        const collide = (db) => db.prepare('INSERT OR IGNORE INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(other.toLowerCase(), `w-${ORPHAN}`);
+        const { db, d, add, home, app } = linkedInventory(t, when.endsWith('during probe') ? collide : undefined);
+        if (mixed) {
+          add(CHILD.toUpperCase());
+          db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run('Timer-Alias', `w-${CHILD.toUpperCase()}`);
+        } else add(CHILD, true);
+        add(ORPHAN);
+        add(S, true);
+        sessionHistory(home, S, `Succeeds: ${P}`, { turned: true });
+        db.prepare(`INSERT INTO session_automations(id,session_id,owner_session_id,prompt,execution,interval,every_minutes,updated_at)
+          VALUES ('timer',?,?,'Private duty','session','minutes',30,?)`).run(...(endpoint === 'owner' ? [P, other] : [other, P]), day.updatedAt);
+        const options = { predecessor: P, successor: S, why: 'moved' };
+        await supersedeCurrentAutomation(d, options);
+        if (when.endsWith('before')) collide(db);
+        const result = await watchRetire(d, { retire: true, apply });
+        assert.deepEqual(result.errors, []);
+        const decision = result.retire.find((e) => e.id === P);
+        assert.equal(decision?.reason, when === 'unique' ? 'handed-off' : 'ambiguous-identity');
+        if (mixed) {
+          const disputed = result.retire.find((e) => e.id === CHILD.toUpperCase());
+          assert.deepEqual(disputed.identity.keys, ['timer-alias']);
+          assert.match(disputed.why, /Timer-Alias/);
+          assert.ok(disputed.identity.sources.some((source) => source.sessionId === CHILD.toUpperCase()));
+        }
+        assert.deepEqual(app.archived, when === 'unique' && apply ? [`w-${P}`] : []);
+        if (when !== 'unique') {
+          assert.ok(readAutomationSupersessions(d)[P]);
+          await assert.rejects(supersedeCurrentAutomation(d, options), { code: 'retire-supersede' });
+          assert.doesNotMatch(JSON.stringify(result), /Private duty/);
+        }
+      }
+    });
+  }
+});
+
+test('a drain target caught in a later reciprocal collision has one hold with both reasons', async (t) => {
+  for (const apply of [false, true]) {
+    const { d, add, app } = linkedInventory(t, (db) => {
+      db.prepare('UPDATE workspaces SET id=? WHERE session_id=?').run(S, P);
+      db.prepare('UPDATE workspaces SET id=? WHERE session_id=?').run(P, S);
+    });
+    add(S);
+    d.drainTargets = () => new Set([S]);
+    const result = await watchRetire(d, { retire: true, apply });
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(result.retire.map((e) => e.id).sort(), [P, S]);
+    const held = result.retire.find((e) => e.id === S);
+    assert.equal(held.reason, 'ambiguous-identity');
+    assert.deepEqual(held.alsoHeldFor, ['drain-target']);
+    assert.match(held.why, /drain/);
+    assert.equal(held.identity.rowCount, 2);
+    assert.deepEqual(held.identity.keys, [P, S]);
+    assert.equal(held.identity.sources.length, 2);
+    assert.ok(result.retire.every((e) => e.what === 'hold' && !e.done));
+    assert.deepEqual(app.archived, []);
+  }
+});
+
+test('a new rival or unresolved claimant during a probe cannot authorize a hand-off', async (t) => {
+  for (const variant of ['rival', 'disputed rival', 'disputed unknown', 'disputed unrelated']) await t.test(variant, async (t) => {
+    for (const apply of [false, true]) {
+      let inserted = false;
+      const { db, d, add, home, app } = linkedInventory(t, () => {
+        if (inserted) return;
+        inserted = true;
+        add(CHILD, true);
+        const first = variant.endsWith('rival') ? `Succeeds: ${P}` : variant.endsWith('unknown') ? null : 'Other work.';
+        sessionHistory(home, CHILD, first, { turned: Boolean(first) });
+        if (variant.startsWith('disputed')) db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(CHILD, `w-${ORPHAN}`);
+      });
+      add(ORPHAN);
+      add(S, true);
+      sessionHistory(home, S, `Succeeds: ${P}`, { turned: true });
+      const result = await watchRetire(d, { retire: true, apply });
+      assert.ok(inserted);
+      assert.deepEqual(result.errors, []);
+      const eligible = variant === 'disputed unrelated';
+      assert.equal(result.retire.find((e) => e.id === P)?.what, eligible ? 'archive' : 'hold');
+      assert.deepEqual(app.archived, eligible && apply ? [`w-${P}`] : []);
+    }
+  });
+});
+
+test('a disputed child protects its live coordinator without blocking a sibling hand-off', async (t) => {
+  for (const apply of [false, true]) {
+    const { db, d, add, home, app } = linkedInventory(t);
+    add(S, true);
+    sessionHistory(home, S, `Succeeds: ${P}`, { turned: true });
+    add(ORPHAN);
+    add(CHILD, true);
+    const parent = 'parent';
+    add(parent, true);
+    db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(parent, P);
+    db.prepare('INSERT INTO chat_parent_links(session_id,coordinating_creator_session_id) VALUES (?,?)').run(CHILD, parent);
+    db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(CHILD, `w-${ORPHAN}`);
+    const result = await watchRetire(d, { retire: true, apply });
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.retire.find((e) => e.id === parent)?.reason, 'ambiguous-identity');
+    assert.equal(result.retire.find((e) => e.id === P)?.what, 'archive');
+    assert.deepEqual(app.archived, apply ? [`w-${P}`] : []);
+  }
+});
+
+test('reciprocal session and workspace matches report both keys without counting either workspace twice', async (t) => {
+  const { db, d, add, app } = linkedInventory(t);
+  add(S);
+  for (const [id, workspace] of [[P, S], [S, P]]) {
+    db.prepare('UPDATE workspaces SET id=? WHERE session_id=?').run(workspace, id);
+    db.prepare('UPDATE workspace_repo_contexts SET workspace_id=? WHERE workspace_id=?').run(workspace, `w-${id}`);
+  }
+  for (const apply of [false, true]) {
+    const result = await watchRetire(d, { retire: true, apply });
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(result.retire.map((e) => e.id).sort(), [P, S]);
+    for (const entry of result.retire) {
+      assert.equal(entry.reason, 'ambiguous-identity');
+      assert.equal(entry.identity.rowCount, 2);
+      assert.equal(entry.identity.sources.length, 2);
+      assert.deepEqual(entry.identity.keys, [P, S]);
+      for (const source of entry.identity.sources) {
+        assert.deepEqual(source.matches[source.sessionId], ['sessions.id', 'workspaces.session_id']);
+        assert.deepEqual(source.matches[source.workspaceId], ['workspaces.id']);
+      }
+    }
+    assert.deepEqual(app.archived, []);
+  }
+});
+
+test('a shared archived parent with older lineage does not spread a collision between independent orphans', async (t) => {
+  const { db, d, app, add } = linkedInventory(t);
+  add(ORPHAN);
+  add(CHILD);
+  db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(GONE, ORPHAN);
+  db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(CHILD, `w-${ORPHAN}`);
+  writeJson(statePath(d, 'lineage'), { sessions: { [GONE]: { predecessor: S, marker: 'structured', turned: true } } });
+  const result = await watchRetire(d, { apply: true, retire: true });
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(app.archived, [`w-${P}`]);
+  assert.deepEqual(result.retire.filter((e) => e.reason === 'ambiguous-identity').map((e) => e.id).sort(), [CHILD, ORPHAN]);
+});
+
+test('the size watch cannot treat a disputed reporting target as a missing coordinator', async (t) => {
+  const { home, db, d, app, add } = linkedInventory(t);
+  add(S, true);
+  add(CHILD);
+  db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(S, `w-${CHILD}`);
+  const history = fs.readFileSync(d.historyPath(P), 'utf8').trim().split('\n').map(JSON.parse);
+  history.find((e) => e.type === 'assistant.message').data.toolRequests = [{ name: 'send_session_message', arguments: { session_id: S } }];
+  writeHistory(home, P, history.map((event) => ({ ...event, at: Date.parse(event.timestamp) })));
+  d.historySize = (id) => id === P ? 501 * 1024 * 1024 : 1;
+  const handoffs = [];
+  d.handoff = async (row) => { handoffs.push(row.id); return { ok: true, successor_id: ORPHAN }; };
+  const result = await watchRetire(d, { apply: true, autoHandoff: true });
+  assert.deepEqual(handoffs, []);
+  assert.deepEqual(app.sent, []);
+  assert.ok(result.size.some((e) => e.id === P && e.reason === 'ambiguous-identity'));
+});
+
+test('a collision introduced while another oversized session hands off stops the queued hand-off', async (t) => {
+  const { db, d, add } = linkedInventory(t);
+  add(S);
+  add(CHILD);
+  d.historySize = (id) => [P, S].includes(id) ? 501 * 1024 * 1024 : 1;
+  const handedOff = [];
+  d.handoff = async (row) => {
+    handedOff.push(row.id);
+    db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(row.id === P ? S : P, `w-${CHILD}`);
+    return { ok: true, successor_id: ORPHAN };
+  };
+  const result = await watchRetire(d, { apply: true, autoHandoff: true });
+  assert.equal(handedOff.length, 1);
+  assert.ok(result.size.some((e) => e.id === (handedOff[0] === P ? S : P) && e.reason === 'ambiguous-identity'));
+});
+
+test('a collision while nudging the coordinator prevents sending to a disputed session', async (t) => {
+  const { db, d, add } = linkedInventory(t);
+  add(S, true, true);
+  add(CHILD);
+  db.prepare('INSERT INTO chat_parent_links(session_id,coordinating_creator_session_id) VALUES (?,?)').run(S, P);
+  d.exchange = async (messages) => messages.flatMap((m) => activityReply(m, { is_running: m.session_id === S }));
+  d.historySize = (id) => id === S ? 401 * 1024 * 1024 : 1;
+  const sent = [];
+  d.send = async (id) => {
+    sent.push(id);
+    db.prepare('INSERT OR IGNORE INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(S, `w-${CHILD}`);
+    return { ok: true };
+  };
+  const result = await watchRetire(d, { apply: true });
+  assert.deepEqual(sent, [P]);
+  assert.ok(result.size.some((e) => e.id === S && e.reason === 'ambiguous-identity'));
+});
+
 test('retirement rechecks the app and checkout when a GitHub lookup returns', async (t) => {
   for (const change of ['message queued', 'runtime busy', 'checkout dirty', 'new stash', 'different HEAD', 'branch changed']) {
     await t.test(change, async (t) => {
