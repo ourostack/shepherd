@@ -285,6 +285,23 @@ test('a confirmed create waits for a complete but stale inventory to include the
   assert.deepEqual([...f.refs.keys()], ['v1.2.9', 'v1.2.10']);
 });
 
+test('a stale count with another page after creation restarts the inventory', async () => {
+  const f = fixture(), sha = f.merge(f.dir('src'));
+  f.refs.set('notes', f.base);
+  const list = f.github.graphql;
+  f.github.graphql = async (...args) => {
+    const page = await list(...args);
+    if (f.refs.has('v1.2.10')) {
+      page.repository.refs.totalCount = 2;
+      f.github.graphql = list;
+    }
+    return page;
+  };
+  await f.release(sha);
+  assert.deepEqual(f.log.filter(value => typeof value === 'number'), [1000]);
+  assert.deepEqual([...f.refs.keys()], ['v1.2.9', 'notes', 'v1.2.10']);
+});
+
 test('a delayed higher legacy tag cannot hide a newer release or duplicate it on a rerun', async () => {
   const f = fixture();
   const older = f.merge(f.dir('bin'), ...f.manifests('1.2.15'));
@@ -293,9 +310,25 @@ test('a delayed higher legacy tag cannot hide a newer release or duplicate it on
   f.annotate('v1.2.10', f.refs.get('v1.2.10'));
   f.refs.set('v1.2.15', older);
   const published = [...f.refs];
-  for (const source of [middle, newest]) {
-    await assert.rejects(f.release(source), /v1\.2\.15.*v1\.2\.10/);
-    assert.deepEqual([...f.refs], published);
+  for (const title of ['Merge change', 'Release v1.2.15']) {
+    f.commits.get(older).message = title;
+    for (const source of [middle, newest]) {
+      await assert.rejects(f.release(source), /v1\.2\.15.*v1\.2\.10/);
+      assert.deepEqual([...f.refs], published);
+    }
+  }
+});
+
+test('preflight rejects escaped root versions that the release writer cannot edit', async () => {
+  for (const [path, body] of [
+    ['package.json', '{"version":"1.2.\\u0039"}'],
+    ['package-lock.json', '{"version":"1.2.9","packages":{"":{"version":"1.\\u0032.9"}}}'],
+    ['package-lock.json', '{"version":"1.2.\\u0039","packages":{"":{"version":"1.2.9"}}}'],
+  ]) {
+    const f = fixture();
+    const sha = f.merge(f.dir('src'), f.blob(path, body));
+    await assert.rejects(f.release(sha, pr), /unescaped|plain/i);
+    assert.equal(f.refs.size, 1);
   }
 });
 
