@@ -48,7 +48,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { ShepherdError } from './error.mjs';
 import { allSuccessions, successorOf, verifySuccessionChain } from './handoff.mjs';
-import { loopState, readTail } from './history.mjs';
+import { loopState, promptHash, readTail } from './history.mjs';
 import { sendOnce, sendTo } from './socket.mjs';
 import { issueWakeCheck, reserveIssueBatch } from './issue-wake.mjs';
 import { followSession, resolveListed, resolveRoleSession } from './operate.mjs';
@@ -62,7 +62,7 @@ export const WAKE_TIMEOUT_MS = 2 * 60000;
 export const WAKE_HOLD_MS = 30 * 60000;
 export const WAKE_SEND_MS = 120000;
 export const MAX_WAKE_DECISIONS = 500;
-export const WAKE_DECISIONS = ['counted', 'infra', 'below_threshold', 'delivered', 'fallback', 'held', 'undeliverable'];
+export const WAKE_DECISIONS = ['counted', 'infra', 'below_threshold', 'delivered', 'acknowledged', 'fallback', 'held', 'undeliverable'];
 const DECISION_ALIASES = { 'below threshold': 'below_threshold', 'below-threshold': 'below_threshold' };
 const MAX_STATUS_LINES = 20;
 const MAX_OUTPUT_DECISIONS = 200;
@@ -838,7 +838,9 @@ function resolveListedWake(d, listed, spec, { write = false, now = d?.now?.() ??
         : error?.code === 'no-session'
           ? `session ${shortId(spec.session)} is archived or missing`
           : error?.problem ?? error?.message ?? `session ${shortId(spec.session)} is unavailable`;
-      return { ok: false, code: archived ? 'archived' : error?.code ?? 'no-session', session: archived?.id ?? spec.session, name: archived?.name, target: spec.session, targetKind: 'session', reason };
+      // The issue fallback binds the archived primary's workspace and host as well as its own.
+      const row = facts && archived && { ...archived, remote: facts.archivedRemote.has(archived.id) };
+      return { ok: false, code: archived ? 'archived' : error?.code ?? 'no-session', session: archived?.id ?? spec.session, name: archived?.name, target: spec.session, targetKind: 'session', reason, ...(row && { row }) };
     }
   }
 
@@ -901,9 +903,10 @@ export const wakeSender = (d) => async (session, message, delivery, replaces, op
     if (facts.reason) return facts.reason;
     if (!row) return error?.code === 'no-session' ? 'issue-session-missing: the drain session is no longer listed' : 'issue-list-unavailable: the drain lookup failed';
     if (issue && from) return 'issue-redirected: the app resolved the drain to a successor';
-    if (row.id !== (issue ? session : target)) return 'issue-session-changed: the drain ID now resolves to another session';
+    if (row.id !== session) return 'issue-session-changed: the drain ID now resolves to another session';
     const conflict = drainIdentityProblem(facts, row.id);
     if (conflict) return conflict;
+    if (opts?.issueBatch && !opts.issueBatch.current(row)) return 'issue-claim-changed: the issue batch changed before dispatch';
     if (!issue) return stoppedReason(d, row);
     if (facts.remote.has(session)) return 'issue-host-remote: the app marked the drain host as remote';
     return issue(row) ?? stoppedReason(d, { ...row, wasInterrupted: false });
@@ -921,6 +924,9 @@ export const wakeSender = (d) => async (session, message, delivery, replaces, op
     let denied;
     const beforeSend = guardIssue ? async () => {
       denied = blocked ?? checkDrain(await lookup());
+      if (!denied && opts?.issueBatch?.beforeRetry && !await opts.issueBatch.beforeRetry()) {
+        denied = 'issue-delivery-unknown: the earlier request or its route changed before retry';
+      }
       return !denied;
     } : opts.beforeSend;
     try {
@@ -931,20 +937,22 @@ export const wakeSender = (d) => async (session, message, delivery, replaces, op
       if (denied) blocked = denied;
     }
   } };
-  if (replaces) {
+  // A retry to the same session must never withdraw its own first request.
+  if (replaces && opts?.issueBatch?.retrySession !== target) {
     const withdrawIds = new Set([target, ...(Array.isArray(opts?.withdrawFrom) ? opts.withdrawFrom : [])]);
     for (const wid of withdrawIds) await withdrawQueued(guarded, wid, replaces).catch(() => 0);
     if (blocked) return held();
   }
   // A verified drain already names one Copilot session. A not-found reply cannot authorize an alias retry.
   const sent = opts?.issueBatch
-    ? await sendOnce(guarded, target, message, WAKE_SEND_MS, delivery, { deliveryEvidence: true })
+    ? await sendOnce(guarded, target, message, WAKE_SEND_MS, delivery, { deliveryEvidence: true, requestId: opts.issueBatch.requestId })
     : await sendTo(guarded, target, message, WAKE_SEND_MS, delivery);
   if (blocked) return held();
-  if (sent.ok) return { ok: true, error: null, ...(found?.from ? { note: found.note } : {}) };
+  if (sent.ok) return { ok: true, error: null, ...(sent.message_id && { message_id: sent.message_id }), ...(found?.from ? { note: found.note } : {}) };
   return {
     ok: false,
     reply: sent.reply,
+    ...(sent.message_id && { message_id: sent.message_id }),
     ...(sent.notSent ? { notSent: true } : {}),
     error: sent.error ?? (sent.reply === 'no reply' ? UNANSWERED : `the app answered ${sent.reply}, not that it took the message`),
     ...(sent.reply === 'error' ? { refused: true } : {}),
@@ -1008,6 +1016,7 @@ const remoteConfigOrError = () => {
 };
 export const runnerDeps = (d, now, run = runCommand, { remote, ssh = ['ssh'], remoteTimeoutMs } = {}) => ({
   run,
+  issueApp: d,
   remote: { ...(remote ? { config: remote } : { ...remoteConfigOrError(), refresh: remoteConfigOrError }), state: d.state, ssh, ...(remoteTimeoutMs ? { timeoutMs: remoteTimeoutMs } : {}) },
   send: wakeSender(d),
   delivered: (session, message, sinceMs) => wakeDelivered(d, session, message, sinceMs),
@@ -1211,28 +1220,102 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     await reportWake(deps, problems, wake.done, reason);
   };
 
-  for (const wake of output.wakes) {
-    if (await remote.deliver(wake, resolveTarget)) continue;
-    const primarySpec = targetSpecOf(wake, runner);
+  const deliverLocal = async (wake, primarySpec, issue, batch) => {
     const fallbackSpec = fallbackSpecOf(wake, runner);
+    const primary = primarySpec && await resolveTarget(primarySpec, issue);
+    const holdIssue = async (report = false) => {
+      const age = deps.now - batch.since;
+      const elapsed = age >= WAKE_HOLD_MS ? ` ${ageLabel(age)} ago` : '';
+      const stopped = primary?.reason?.includes('interrupted') ? '; the session is interrupted' : '';
+      const reason = `held: issue-delivery-unknown: this issue batch was already claimed${elapsed}${stopped}. Leave it pending while Shepherd checks for a receipt`;
+      decisions.push(makeDecision({ at: nowIso, runner: runner.name, decision: 'held', repo: wake.repo, target: wake.session,
+        resolvedSession: batch.prior?.check.session_id, seenAt: wake.seenAt, reason }));
+      if (report) await finishWake(wake, reason);
+      else problems.push(`could not deliver a wake: ${reason}`);
+    };
+    if (batch?.held) return holdIssue();
     if (!primarySpec) {
       const reason = 'the wake names no session and the runner has none';
       decisions.push(makeDecision({ at: nowIso, runner: runner.name, decision: 'undeliverable', repo: wake.repo, seenAt: wake.seenAt, reason }));
       await finishWake(wake, reason);
-      continue;
+      return;
     }
 
-    const issue = hasCutoverSpec(primarySpec) ? null : issueWakeCheck(runner, wake, deps.remote);
+    const matches = (listing, target, route) => {
+      const facts = drainListing(listing);
+      return !facts.reason && !route.hold && !facts.remote.has(route.session) && !facts.remote.has(target.session)
+        && !drainIdentityProblem(facts, target.session) && batch.matches(target, batch.fallback && route);
+    };
+    const freshTarget = async () => {
+      try {
+        const fresh = await deps.listSessions();
+        const route = await deps.resolveTarget(fresh, primarySpec, issue);
+        const target = batch.fallback ? await deps.resolveTarget(fresh, fallbackSpec) : route;
+        if (matches(fresh, target, route) && batch.current() && remote.authorized(wake)) return target;
+      } catch { /* A failed lookup cannot authorize a write. */ }
+      return null;
+    };
+    const acknowledge = async () => {
+      if (!batch.current() || !remote.authorized(wake)) return false;
+      const reported = await reportWake(deps, problems, wake.done).catch(() => {
+        problems.push('could not report the issue wake to Desk');
+        return { ok: false };
+      });
+      if (!reported.ok) return false;
+      let receipt;
+      try { receipt = JSON.parse(reported.stdout); } catch { /* No confirmation. */ }
+      if (receipt?.changed !== true || receipt.ok !== true || receipt.error || reported.error || reported.signal || reported.killed || reported.code) {
+        problems.push('Desk did not confirm clearing this issue batch');
+        return false;
+      }
+      if (!batch.ack()) {
+        problems.push('could not save the issue acknowledgement');
+        return false;
+      }
+      return true;
+    };
+    const prior = batch?.prior;
+    if (prior) {
+      const target = prior.fallback && fallbackSpec ? await resolveTarget(fallbackSpec) : primary;
+      if (!matches(listed, target, primary)) return holdIssue();
+      let observed;
+      try { observed = await batch.observe(); } catch { return holdIssue(); }
+      // The queue lookup can overlap a handoff, a changed pending list or a different claim.
+      const current = await freshTarget();
+      if (!current) return holdIssue();
+      if (observed === 'received') {
+        const ok = await acknowledge();
+        decisions.push(makeDecision({ at: nowIso, runner: runner.name, decision: ok ? 'acknowledged' : 'held', repo: wake.repo,
+          target: current.target, targetKind: current.targetKind, resolvedSession: current.session, seenAt: wake.seenAt,
+          reason: ok ? 'The destination received the earlier issue wake. Desk cleared the batch.' : 'issue-ack-unconfirmed: Desk did not confirm clearing the batch' }));
+        return;
+      }
+      if (observed !== 'retry') return holdIssue(true);
+    }
+
     // A thrown transport error can say "closed" without proving the app refused this batch.
     const refused = (sent) => (!issue?.check || sent?.reply === 'error' || sent?.refused === true) && isDefiniteSendRefusal(sent);
-    const sendLocal = async (session, message, options) => {
-      const claim = issue?.check && reserveIssueBatch(deps.state ?? deps.remote?.state, wake.id, session);
-      if (claim?.held) return claim;
-      const sent = await remote.sendLocal(wake, session, message, claim ? { ...options, issueBatch: true } : options);
-      if (claim && (sent?.notSent === true || refused(sent))) claim.release();
+    const sendLocal = async (target, message, options, fallback = false) => {
+      if (!batch) return remote.sendLocal(wake, target.session, message, options);
+      const from = fallback && primary;
+      if (prior && (!batch.matches(target, from) || prior.check.hash !== promptHash(message))) return holdIssue();
+      const requestId = batch.begin(target, message, from);
+      if (!requestId) return holdIssue();
+      const current = (row) => batch.current() && (!(batch.retry || fallback) || batch.matches({ ...target, row }, from));
+      // Read history again after the queue and route lookups: either can outlive the first send.
+      const beforeRetry = (batch.retry || fallback) && (async () => {
+        if (batch.retry && !await batch.retryClear()) return false;
+        const destination = await freshTarget();
+        return destination && (!batch.retry || batch.historyClear()) && current(destination.row);
+      });
+      const issueBatch = { requestId, current, beforeRetry, retrySession: batch.retry?.session_id };
+      const sent = await remote.sendLocal(wake, target.session, message, { ...options, issueBatch });
+      if (!batch.finish(sent, refused(sent))) return holdIssue();
+      if (sent?.held && issueBatch.beforeRetry) return holdIssue();
+      // A normal handoff warning can be sent and acknowledged, but never authorizes recovery.
+      if (sent?.ok && (batch.trusted || batch.retry) && !await freshTarget()) return holdIssue();
       return sent;
     };
-    const primary = await resolveTarget(primarySpec, issue);
     let fallbackReason = null;
     let primaryFailedId = null;
     let supersededIds = null;
@@ -1248,14 +1331,14 @@ export async function runWakeRunner(runner, deps, previous = {}) {
           seenAt: wake.seenAt, reason,
         }));
         await finishWake(wake, reason);
-        continue;
+        return;
       }
 
       const sendOpts = primary.cutover
         ? { resolved: true, ...(primary.withdrawFrom?.length ? { withdrawFrom: primary.withdrawFrom } : {}) }
         : primary.issue ? { issue: primary.issue } : null;
-      const sent = await sendLocal(primary.session, wake.message, sendOpts);
-      if (!sent) continue;
+      const sent = await sendLocal(primary, wake.message, sendOpts);
+      if (!sent) return;
       if (sent.ok) {
         if (primary.withdrawFrom?.length && state.open) {
           for (const oldId of primary.withdrawFrom) {
@@ -1272,12 +1355,13 @@ export async function runWakeRunner(runner, deps, previous = {}) {
           target: primary.target, targetKind: primary.targetKind, resolvedSession: primary.session, resolvedName: primary.name,
           seenAt: wake.seenAt, sentAt: nowIso, reason: primary.note ?? sent.note,
         }));
-        await finishWake(wake, null);
-        continue;
+        if (batch) await acknowledge();
+        else await finishWake(wake, null);
+        return;
       }
 
       const sendErr = sent.error ?? 'the app refused the message';
-      if (fallbackSpec && refused(sent)) {
+      if (!prior && fallbackSpec && refused(sent)) {
         const label = primary.name ? `session "${primary.name}" (${shortId(primary.session)})` : `session ${shortId(primary.session)}`;
         fallbackReason = `${primary.targetKind === 'role' ? `role "${primary.target}" -> ` : ''}${label} refused the wake: ${sendErr}`;
         primaryFailedId = primary.session;
@@ -1289,7 +1373,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
           seenAt: wake.seenAt, reason: sendErr,
         }));
         await finishWake(wake, sendErr);
-        continue;
+        return;
       }
     } else if (primary.hold) {
       const reason = primary.reason?.startsWith('held:') ? primary.reason : `held: ${primary.reason}`;
@@ -1299,7 +1383,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         seenAt: wake.seenAt, reason,
       }));
       await finishWake(wake, reason);
-      continue;
+      return;
     } else {
       fallbackReason = primary.reason;
       primaryFailedId = primary.session ?? null;
@@ -1312,7 +1396,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         seenAt: wake.seenAt, reason: fallbackReason,
       }));
       await finishWake(wake, fallbackReason);
-      continue;
+      return;
     }
 
     const fb = await resolveTarget(fallbackSpec);
@@ -1323,7 +1407,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         target: primary.target, targetKind: primary.targetKind, fallbackFrom: primary.target, seenAt: wake.seenAt, reason,
       }));
       await finishWake(wake, reason);
-      continue;
+      return;
     }
 
     if ((primaryFailedId && fb.session === primaryFailedId) || supersededIds?.has(fb.session)) {
@@ -1335,7 +1419,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         target: primary.target, targetKind: primary.targetKind, resolvedSession: fb.session, resolvedName: fb.name, fallbackFrom: primary.target, seenAt: wake.seenAt, reason,
       }));
       await finishWake(wake, reason);
-      continue;
+      return;
     }
 
     const fbHolding = !wake.replaces ? state.open?.[fb.session] : undefined;
@@ -1346,12 +1430,12 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         target: fb.target, targetKind: fb.targetKind, resolvedSession: fb.session, resolvedName: fb.name, fallbackFrom: primary.target, seenAt: wake.seenAt, reason,
       }));
       await finishWake(wake, reason);
-      continue;
+      return;
     }
 
     const fallbackMessage = formatFallbackMessage(fallbackReason, wake.message);
-    const sentFb = await sendLocal(fb.session, fallbackMessage);
-    if (!sentFb) continue;
+    const sentFb = await sendLocal(fb, fallbackMessage, null, true);
+    if (!sentFb) return;
     if (sentFb.ok) {
       (state.open ??= {})[fb.session] = { at: nowIso, message: fallbackMessage };
       state.lastDelivered += 1;
@@ -1360,7 +1444,8 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         target: fb.target, targetKind: fb.targetKind, resolvedSession: fb.session, resolvedName: fb.name,
         fallbackFrom: primary.target, seenAt: wake.seenAt, sentAt: nowIso, reason: fallbackReason,
       }));
-      await finishWake(wake, null);
+      if (batch) await acknowledge();
+      else await finishWake(wake, null);
     } else {
       const fbErr = sentFb.error ?? 'the app refused the message';
       const reason = `${fallbackReason}; fallback failed: ${fbErr}`;
@@ -1372,6 +1457,15 @@ export async function runWakeRunner(runner, deps, previous = {}) {
       }));
       await finishWake(wake, reason);
     }
+  };
+
+  for (const wake of output.wakes) {
+    if (await remote.deliver(wake, resolveTarget)) continue;
+    const spec = targetSpecOf(wake, runner);
+    const issue = spec && !hasCutoverSpec(spec) ? issueWakeCheck(runner, wake, deps.remote) : null;
+    const batch = (issue || wake.events) && reserveIssueBatch(deps.state ?? deps.remote?.state, runner, wake, issue, deps.issueApp, deps.now);
+    try { await deliverLocal(wake, spec, issue, batch); }
+    finally { batch?.close?.(); }
   }
 
   await remote.settle();

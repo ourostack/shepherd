@@ -460,9 +460,474 @@ function issuePoll(t, ack = () => printed({ ok: true, changed: true })) {
     reports.push(argv);
     return ack(argv);
   };
-  const go = async () => (await runWakeRunners(d.state, [runner], runnerDeps(d, NOW, run))).issues;
+  const go = async (now = NOW) => (await runWakeRunners(d.state, [runner], runnerDeps(d, now, run))).issues;
   return { home, config, state, workspaces, wake, runner, app, d, reports, poll, go };
 }
+
+function capturedIssue(t, reply, ack) {
+  const poll = issuePoll(t, ack);
+  const { d, app, wake } = poll;
+  d.sql = async () => [];
+  const file = path.join(d.state, 'issue-wakes', wake.id);
+  const sends = [];
+  const writes = [];
+  d.exchange = async (frames, options) => {
+    const [frame] = frames;
+    if (frame.type === 'remove_session_queue_item' || frame.type === 'set_session_model') writes.push(frame);
+    if (frame.type !== 'send_message') return app.exchange(frames, options);
+    sends.push(frame);
+    return reply ? reply(frame, sends.length) : [];
+  };
+  const land = (data = {}, { session = sends.at(-1).session_id, at = NOW + 1000, agentId } = {}) => {
+    const frame = sends.at(-1);
+    const event = { type: 'user.message', timestamp: new Date(at).toISOString(), agentId,
+      data: { content: frame.prompt, requestId: frame.request_id, ...data } };
+    fs.appendFileSync(d.historyPath(session), `${JSON.stringify(event)}\n`);
+  };
+  return { ...poll, file, sends, writes, land };
+}
+
+for (const accepted of [false, true]) test(`a late exact issue receipt clears only Desk pending after restart (accepted: ${accepted})`, async (t) => {
+  let beforeWrite;
+  let attempts = 0;
+  const { go, file, sends, reports, writes, d, wake, workspaces, land, runner, config, state } = capturedIssue(t, (m) => {
+    beforeWrite = fs.readFileSync(file, 'utf8');
+    if (!accepted) throw new Error('socket closed');
+    return [{ type: 'session_message_queued', request_id: m.request_id, message_id: 'app-message' }];
+  }, (argv) => {
+    if (argv.includes('--error') || ++attempts <= Number(accepted) + 1) return { ok: false, error: 'ack unavailable' };
+    return printed({ ok: true, changed: true });
+  });
+  runner.command.push('--pickup-receipts', '--config', config, '--state', state);
+  runner.delivery = accepted ? 'enqueue' : 'immediate';
+  const first = await go();
+  assert.equal(first.lastDelivered, Number(accepted));
+  assert.ok(beforeWrite.includes(sends[0].request_id));
+  assert.ok(!beforeWrite.includes('Repair build'));
+  fs.rmSync(path.join(d.state, 'wake-runners.json'));
+  workspaces[0].session.isRunning = true;
+  land(accepted ? { requestId: undefined, message_id: 'app-message' } : {});
+  const failed = await go(NOW + 2000);
+  assert.match(failed.lastError, /ack unavailable/);
+  const recovered = await go(NOW + 3000);
+  assert.equal(recovered.lastError, undefined);
+  assert.equal(recovered.lastDelivered, 0);
+  assert.equal(recovered.open, undefined);
+  const entry = readWakeDecisions(d.state).at(-1);
+  assert.equal(entry.decision, 'acknowledged');
+  assert.equal(entry.sentAt, undefined);
+  assert.equal(entry.resolvedSession, DRAIN_1);
+  await go(NOW + 4000);
+  assert.equal(sends.length, 1);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(reports.slice(1), [wake.done, wake.done]);
+});
+
+test('issue delivery stays unknown across empty, unavailable, queued and ambiguous evidence and shows the original age', async (t) => {
+  const { go, d, reports, sends, writes, land, runner } = capturedIssue(t);
+  runner.fallback = OWNER;
+  const exchange = d.exchange;
+  let items = [];
+  d.exchange = async (frames, opts) => frames[0].type === 'get_session_queue'
+    ? [{ type: 'session_queue', request_id: frames[0].request_id, data: { items } }] : exchange(frames, opts);
+  await go();
+  const [m] = sends;
+  const held = async (minutes) => {
+    const result = await go(NOW + minutes * 60000);
+    assert.match(result.lastError, /held: issue-delivery-unknown:/);
+    const reason = readWakeDecisions(d.state).at(-1).reason;
+    assert.doesNotMatch(reason, /Repair build|[a-f0-9]{8}|\.json/);
+    if (minutes > 30) assert.ok(reason.includes(`${minutes} min`), reason);
+  };
+  await held(1);
+  items = [{ id: 'pending', kind: 'message', source: 'user', display_text: m.prompt, request_id: m.request_id }];
+  await held(31);
+  items = undefined;
+  land({}, { at: NOW - 1 });
+  land({}, { agentId: 'child' });
+  land({ content: 'different' });
+  land({ requestId: 'unrelated' });
+  land({ requestId: undefined });
+  await held(45);
+  land();
+  land();
+  await held(100);
+  assert.equal(sends.length, 1);
+  assert.deepEqual(writes, []);
+  assert.ok(reports.every((argv) => argv.includes('--error')));
+});
+
+for (const kind of ['plain', 'broken', 'edited']) test(`an issue claim with ${kind} data never authorizes an ack or resend`, async (t) => {
+  const { file, go, land, sends, reports } = capturedIssue(t);
+  await go();
+  land();
+  const text = kind === 'plain' ? DRAIN_1 : kind === 'broken' ? '{' : fs.readFileSync(file, 'utf8').replace(sends[0].request_id, OTHER);
+  fs.writeFileSync(file, text);
+  assert.match((await go()).lastError, /issue-delivery-unknown:/);
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+  assert.ok(reports.every((argv) => argv.includes('--error')));
+  assert.equal(sends.length, 1);
+});
+
+test('only one concurrent poll can report the exact issue receipt, even while the callback waits', async (t) => {
+  const finish = Promise.withResolvers();
+  const { go, land, sends, reports } = capturedIssue(t, null, (argv) => argv.includes('--error') ? printed({}) : finish.promise);
+  await go();
+  land();
+  const first = go();
+  const second = go();
+  await Promise.race([first, second]);
+  finish.resolve(printed({ ok: true, changed: true }));
+  await Promise.all([first, second]);
+  assert.equal(sends.length, 1);
+  assert.equal(reports.filter((argv) => !argv.includes('--error')).length, 1);
+});
+
+test('a changed Desk offer, route, callback or pending list cannot settle an earlier issue delivery', async (t) => {
+  const { go, land, sends, reports, wake, workspaces, state, runner } = capturedIssue(t);
+  workspaces[0].session.wasInterrupted = false;
+  runner.fallback = OWNER;
+  await go();
+  land();
+  const original = structuredClone(wake);
+  for (const change of [
+    () => { delete wake.id; },
+    () => { wake.id = 'feedfeedfeedfeed'; },
+    () => { wake.message += ' Check first.'; },
+    () => { wake.events[0].title = 'Different'; },
+    () => { wake.done[1] = '/other/mcp/scripts/drains.js'; },
+    () => { wake.done[6] = 'other'; },
+    () => { delete wake.done; },
+    () => { wake.replaces = 'Other:'; wake.message = 'Other prompt'; },
+    () => { wake.session = OWNER; wake.done[7] = `--session=${OWNER}`; },
+    () => { workspaces[0].session.hostId = 'elsewhere'; },
+    () => { delete workspaces[0].session.hostId; workspaces[0].id = 'changed'; },
+    () => { workspaces[0].archivedAt = new Date(NOW).toISOString(); },
+    () => { delete workspaces[0].archivedAt; workspaces[0].id = 'w-1111'; fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: [] } })); },
+  ]) {
+    Object.assign(wake, structuredClone(original));
+    change();
+    assert.match((await go()).lastError, /held:/);
+  }
+  assert.equal(reports.length, 1);
+  assert.equal(sends.length, 1);
+});
+
+test('a correlated issue refusal permits one retry across concurrent polls and restarts', async (t) => {
+  const { go, d, sends, reports } = capturedIssue(t, (m) => [{ type: 'error', request_id: m.request_id, message: 'not found' }]);
+  await go();
+  fs.rmSync(path.join(d.state, 'wake-runners.json'));
+  await Promise.all([go(), go()]);
+  fs.rmSync(path.join(d.state, 'wake-runners.json'));
+  assert.match((await go()).lastError, /held:/);
+  assert.equal(sends.length, 2);
+  assert.notEqual(sends[0].request_id, sends[1].request_id);
+  assert.ok(reports.every((argv) => argv.includes('--error')));
+});
+
+for (const kind of ['late receipt', 'queued', 'ambiguous', 'immediate fallback']) test(`a retry cannot erase prior issue evidence: ${kind}`, async (t) => {
+  const { go, runner, d, workspaces, sends, writes, reports, land, wake } = capturedIssue(t,
+    (m) => [{ type: 'error', request_id: m.request_id, message: 'session not found' }]);
+  Object.assign(workspaces[0].session, { wasInterrupted: false, isRunning: true });
+  const fallback = kind === 'immediate fallback';
+  if (fallback) runner.fallback = OWNER;
+  const exchange = d.exchange;
+  let checks = 0;
+  d.exchange = (frames, opts) => {
+    const [m] = frames;
+    if (m.type === 'get_session_queue' && sends.length === 1 && ++checks === (fallback ? 1 : 2)) {
+      if (kind === 'queued' || kind === 'ambiguous') {
+        const item = { kind: 'message', source: 'user', display_text: wake.message, id: 'old',
+          ...(kind === 'queued' && { request_id: sends[0].request_id }) };
+        return [{ type: 'session_queue', request_id: m.request_id, data: { items: [item] } }];
+      }
+      land();
+    }
+    return exchange(frames, opts);
+  };
+  await go();
+  if (!fallback) await go();
+  assert.equal(sends.length, 1);
+  assert.deepEqual(writes, []);
+  if (kind === 'queued' || kind === 'ambiguous') {
+    await go();
+    assert.equal(sends.length, 1);
+    assert.ok(reports.every((argv) => argv.includes('--error')));
+    land();
+  }
+  await go();
+  assert.deepEqual(reports.filter((argv) => !argv.includes('--error')), [wake.done]);
+  assert.equal(sends.length, 1);
+});
+
+for (const [kind, error] of [
+  ['empty', {}], ['generic', { message: 'provider failed' }], ['unknown', { delivery_state: 'unknown' }],
+  ['nested', { message: 'session not found', data: { error: { delivery_state: 'unknown' } } }],
+  ['nested dispatch', { code: 'session_not_found', error: { dispatch_may_have_started: true } }],
+  ['conflicting dispatch', { code: 'session_not_found', message: 'dispatch may have started' }],
+  ['unrecognized qualifier', { code: 'session_not_found', data: { error: { reason: 'unexpected provider answer' } } }],
+  ['unknown field', { code: 'session_not_found', warning: 'dispatch may have started' }],
+]) test(`a correlated ${kind} error is not a proven issue refusal`, async (t) => {
+  const { go, runner, sends } = capturedIssue(t, (m) => [{ type: 'error', request_id: m.request_id, ...error }]);
+  runner.fallback = OWNER;
+  await go();
+  await go();
+  assert.equal(sends.length, 1);
+});
+
+for (const change of ['retry workspace', 'fallback host', 'fallback workspace', 'pending', 'alias', 'broken routing']) {
+  test(`an issue ${change} change before dispatch preserves a late primary receipt`, async (t) => {
+    const fallback = change !== 'retry workspace';
+    const remote = remoteFile();
+    fs.mkdirSync(path.dirname(remote), { recursive: true });
+    t.after(() => fs.rmSync(remote, { force: true }));
+    const { d, runner, workspaces, state, wake, sends, go, land, reports } = capturedIssue(t, (m) => {
+      if (change === 'pending') fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: [] } }));
+      if (change === 'alias') fs.writeFileSync(remote, JSON.stringify({ sessions: { [OTHER]: { host: 'elsewhere' } } }));
+      if (change === 'broken routing') fs.writeFileSync(remote, '{');
+      return [{ type: 'error', request_id: m.request_id, code: 'session_not_found' }];
+    });
+    if (fallback) runner.fallback = change === 'alias' ? OTHER : OWNER;
+    workspaces[1].sessionAliases = [OTHER];
+    const exchange = d.exchange;
+    let queries = 0;
+    d.exchange = (frames, opts) => {
+      const [m] = frames;
+      if (m.type === 'get_session_queue' && m.session_id === DRAIN_1 && sends.length && ++queries === (fallback ? 1 : 2)) {
+        if (change === 'retry workspace') workspaces[0].id = 'moved';
+        if (change === 'fallback host') workspaces[0].session.hostId = 'elsewhere';
+        if (change === 'fallback workspace') workspaces[1].id = 'moved';
+      }
+      return exchange(frames, opts);
+    };
+    await go();
+    if (!fallback) await go();
+    assert.equal(sends.length, 1);
+    assert.ok(reports.every((argv) => argv.includes('--error')));
+    workspaces[0].id = 'w-1111';
+    delete workspaces[0].session.hostId;
+    // A rejected fallback is no longer relevant to checking the primary receipt.
+    workspaces.pop();
+    fs.rmSync(remote, { force: true });
+    fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events } }));
+    land();
+    for (const type of ['assistant.turn_start', 'assistant.turn_end']) {
+      fs.appendFileSync(d.historyPath(DRAIN_1), `${JSON.stringify({ type, timestamp: new Date(NOW + 2000).toISOString(), data: {} })}\n`);
+    }
+    await go(NOW + 3000);
+    assert.deepEqual(reports.filter((argv) => !argv.includes('--error')), [wake.done]);
+    assert.equal(sends.length, 1);
+  });
+}
+
+test('an archived primary cannot send its initial fallback after Desk clears pending during queue lookup', async (t) => {
+  const { d, runner, state, workspaces, go, sends, reports } = capturedIssue(t);
+  runner.fallback = OWNER;
+  workspaces[0].archivedAt = new Date(NOW).toISOString();
+  const exchange = d.exchange;
+  d.exchange = (frames, opts) => {
+    if (frames[0].type === 'get_session_queue') fs.writeFileSync(state, '{}');
+    return exchange(frames, opts);
+  };
+  await go();
+  assert.deepEqual(sends, []);
+  assert.ok(reports.every((argv) => argv.includes('--error')));
+});
+
+for (const change of ['workspace', 'workspace host', 'session host']) {
+  test(`an archived primary changing ${change} during queue lookup blocks issue fallback`, async (t) => {
+    const { d, runner, workspaces, go, sends, writes, reports, wake } = capturedIssue(t);
+    runner.fallback = OWNER;
+    const archived = workspaces[0];
+    archived.archivedAt = new Date(NOW).toISOString();
+    const exchange = d.exchange;
+    d.exchange = (frames, opts) => {
+      const [m] = frames;
+      if (m.type === 'get_session_queue') {
+        if (change === 'workspace') archived.id = 'moved';
+        if (change === 'workspace host') archived.hostId = 'elsewhere';
+        if (change === 'session host') archived.session.hostId = 'elsewhere';
+        return [{ type: 'session_queue', request_id: m.request_id, data: { items: [
+          { id: 'old', kind: 'message', source: 'user', display_text: wake.message },
+        ] } }];
+      }
+      return exchange(frames, opts);
+    };
+    assert.match((await go()).lastError, /held:/);
+    assert.deepEqual(writes, []);
+    assert.deepEqual(sends, []);
+    assert.deepEqual(reports, []);
+  });
+}
+
+for (const change of ['workspace', 'host', 'pending', 'fallback primary']) test(`a changed ${change} during issue retry acceptance blocks only the ack`, async (t) => {
+  const fallback = change === 'fallback primary';
+  const { go, state, home, runner, wake, workspaces, land, reports, sends } = capturedIssue(t, (m, count) => {
+    if (count === 1) return [{ type: 'error', request_id: m.request_id, code: 'session_not_found' }];
+    if (change === 'pending') fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: [] } }));
+    else if (change === 'workspace') workspaces[0].id = 'changed';
+    else workspaces[0].session.hostId = 'elsewhere';
+    return [{ type: 'session_message_sent', request_id: m.request_id }];
+  });
+  if (fallback) {
+    runner.fallback = OWNER;
+    sessionHistory(home, OWNER, 'First turn.', { turned: true });
+  }
+  await go();
+  if (!fallback) await go();
+  assert.equal(sends.length, 2);
+  assert.ok(reports.every((argv) => argv.includes('--error')));
+  land();
+  assert.match((await go()).lastError, /held:/);
+  assert.ok(reports.every((argv) => argv.includes('--error')));
+  workspaces[0].id = 'w-1111';
+  delete workspaces[0].session.hostId;
+  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events } }));
+  await go();
+  assert.deepEqual(reports.filter((argv) => !argv.includes('--error')), [wake.done]);
+  assert.equal(sends.length, 2);
+});
+
+test('a busy issue lock still shows the original claim age without trusting a damaged timestamp', async (t) => {
+  const { go, file, sends } = capturedIssue(t);
+  await go();
+  fs.mkdirSync(`${file}.lock`);
+  assert.match((await go(NOW + 100 * 60000)).lastError, /100 min/);
+  fs.writeFileSync(file, JSON.stringify({ data: { since: 1 } }));
+  fs.utimesSync(file, new Date(NOW), new Date(NOW));
+  assert.match((await go(NOW + 110 * 60000)).lastError, /110 min/);
+  assert.equal(sends.length, 1);
+});
+
+test('a healthy Desk successor still acknowledges its initial handoff warning normally', async (t) => {
+  const { go, workspaces, state, wake, reports, app } = issuePoll(t);
+  workspaces.push(lane(DRAIN_2, 'Next worker'));
+  wake.session = DRAIN_2;
+  wake.done[7] = `--session=${DRAIN_2}`;
+  wake.message += ' Check which issues the earlier worker handled.';
+  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events, successor: { from: DRAIN_1, to: DRAIN_2 } } }));
+  assert.equal((await go()).lastDelivered, 1);
+  assert.deepEqual(app.sent, [{ id: DRAIN_2, text: wake.message }]);
+  assert.deepEqual(reports, [wake.done]);
+});
+
+for (const reason of ['dispatch', 'unrelated', 'session', 'timeout', 'message ID']) test(`an issue error with ${reason} evidence cannot authorize a retry or fallback`, async (t) => {
+  const { go, runner, sends } = capturedIssue(t, (m) => [
+    ...(reason === 'dispatch' ? [{ type: 'session_dispatch_state', request_id: m.request_id, dispatch_may_have_started: true }] : []),
+    { type: 'error', request_id: reason === 'unrelated' ? OTHER : m.request_id, session_id: reason === 'session' ? OTHER : m.session_id,
+      ...(reason === 'message ID' ? { message_id: 'app-message' } : {}),
+      message: reason === 'timeout' ? 'delivery timed out' : 'not found' },
+  ]);
+  runner.fallback = OWNER;
+  await go();
+  await go();
+  assert.equal(sends.length, 1);
+});
+
+test('an exact issue receipt overrides an earlier refusal even if the ack fails and the history rotates', async (t) => {
+  const { go, d, sends, land, reports, wake } = capturedIssue(t, (m) => [{ type: 'error', request_id: m.request_id, message: 'session not found' }],
+    () => printed({ ok: true, changed: false }));
+  await go();
+  land();
+  assert.match((await go()).lastError, /did not confirm/);
+  assert.deepEqual(reports[1], wake.done);
+  fs.unlinkSync(d.historyPath(DRAIN_1));
+  await go();
+  assert.equal(sends.length, 1);
+});
+
+test('an abandoned issue owner can be replaced to check a late receipt without retrying', async (t) => {
+  const { go, file, land, sends, reports, wake } = capturedIssue(t);
+  await go();
+  const lock = `${file}.lock`;
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, `issue-12345-${DRAIN_1}`), '');
+  t.mock.method(process, 'kill', (pid, signal) => {
+    assert.deepEqual([pid, signal], [12345, 0]);
+    throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+  });
+  land();
+  assert.equal((await go()).lastDelivered, 0);
+  assert.deepEqual(reports[1], wake.done);
+  assert.equal(sends.length, 1);
+  assert.equal(fs.existsSync(lock), false);
+});
+
+test('Desk can decline an exact issue receipt without consuming the next acknowledgement', async (t) => {
+  let answer;
+  const { go, d, sends, reports, land, wake } = capturedIssue(t, null, () => ({ ...printed(answer), code: 0 }));
+  await go();
+  land();
+  for (answer of [{ ok: true, changed: false }, { ok: false, changed: true }, { changed: true }]) {
+    assert.match((await go()).lastError, /did not confirm/);
+    const entry = readWakeDecisions(d.state).at(-1);
+    assert.equal(entry.decision, 'held');
+    assert.match(entry.reason, /^issue-ack-unconfirmed:/);
+    assert.equal(entry.sentAt, undefined);
+  }
+  answer = { ok: true, changed: true };
+  assert.equal((await go()).lastError, undefined);
+  assert.deepEqual(reports.slice(1), [wake.done, wake.done, wake.done, wake.done]);
+  assert.equal(sends.length, 1);
+});
+
+test('a failed pre-write retry stays spent after a restart', async (t) => {
+  const { go, d, app, home } = issuePoll(t);
+  const offline = realDeps({ copilotHome: home, state: d.state });
+  let attempts = 0;
+  d.exchange = (messages, opts) => {
+    if (messages[0].type !== 'send_message') return app.exchange(messages, opts);
+    attempts++;
+    return offline.exchange(messages, opts);
+  };
+  await go();
+  await go();
+  assert.equal(attempts, 2);
+  fs.rmSync(path.join(d.state, 'wake-runners.json'));
+  d.exchange = app.exchange;
+  assert.match((await go()).lastError, /held:/);
+  assert.deepEqual(app.sent, []);
+});
+
+test('immediate issue fallback consumes the one retry and checks its own destination on a later poll', async (t) => {
+  const { go, runner, home, wake, sends, land, reports } = capturedIssue(t, (m, number) => number === 1
+    ? [{ type: 'error', request_id: m.request_id, message: 'session not found' }] : []);
+  runner.fallback = OWNER;
+  sessionHistory(home, OWNER, 'First turn.', { turned: true });
+  await go();
+  land({}, { session: DRAIN_1 });
+  assert.match((await go()).lastError, /held:/);
+  land();
+  assert.equal((await go()).lastDelivered, 0);
+  assert.deepEqual(sends.map((frame) => frame.session_id), [DRAIN_1, OWNER]);
+  assert.deepEqual(reports.filter((argv) => !argv.includes('--error')), [wake.done]);
+});
+
+for (const phase of ['queue', 'reply', 'receipt']) test(`a replaced issue claim survives a stale ${phase} handle`, async (t) => {
+  const { go, d, file, sends, writes, reports, land } = capturedIssue(t, (m) => {
+    if (phase === 'reply') fs.writeFileSync(file, OTHER);
+    return [{ type: 'error', request_id: m.request_id, message: 'session not found' }];
+  });
+  if (phase === 'receipt') {
+    await go();
+    land();
+  }
+  const exchange = d.exchange;
+  let listed = 0;
+  d.exchange = (messages, options) => {
+    const [m] = messages;
+    if ((phase === 'queue' && m.type === 'get_session_queue') || (phase === 'receipt' && m.type === 'list_workspaces' && ++listed === 2)) {
+      fs.writeFileSync(file, OTHER);
+    }
+    return exchange(messages, options);
+  };
+  assert.match((await go()).lastError, /held:/);
+  await go();
+  assert.equal(fs.readFileSync(file, 'utf8'), OTHER);
+  assert.equal(sends.length, phase === 'queue' ? 0 : 1);
+  assert.deepEqual(writes, []);
+  assert.ok(reports.every((argv) => argv.includes('--error')));
+});
 
 test('wakes status shows the shared pickup Shepherd did not send alongside the ordinary Desk wake it delivered', async (t) => {
   const repo = 'example/widgets';
@@ -688,7 +1153,7 @@ for (const phase of ['second listing', 'queue lookup']) for (const remoteFirst o
 }
 
 for (const successor of [true, false]) test(`an archived drain still routes an issue batch to its ${successor ? 'successor' : 'fallback'}`, async (t) => {
-  const { workspaces, runner, home, app, go } = issuePoll(t);
+  const { workspaces, runner, home, app, go, reports, wake } = issuePoll(t);
   workspaces[0].archivedAt = new Date(NOW).toISOString();
   runner.fallback = OWNER;
   if (successor) {
@@ -697,6 +1162,7 @@ for (const successor of [true, false]) test(`an archived drain still routes an i
   }
   assert.equal((await go()).lastDelivered, 1);
   assert.deepEqual(app.sent.map(({ id }) => id), [successor ? DRAIN_2 : OWNER]);
+  assert.deepEqual(reports, [wake.done]);
 });
 
 for (const [token, change] of [

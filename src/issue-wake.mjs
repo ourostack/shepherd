@@ -1,8 +1,10 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { drainsDir, readJson } from './store.mjs';
+import { checkpoint, historyMatches, observeDelivery } from './delivery.mjs';
+import { promptHash } from './history.mjs';
+import { drainsDir, ownedLock, readJson } from './store.mjs';
 import { rowMatchesId } from './rows.mjs';
 
 // Desk's launcher runs drains.js from a release or the plugin cache. A direct poll and its ack use the same script.
@@ -31,6 +33,8 @@ function pollFiles([node, script, ...args], ackScript) {
 }
 
 // Desk identifies the whole pending batch but prints only the first 20 titles, each on one line.
+const issueId = (repo, events) => createHash('sha1').update(JSON.stringify([repo, events])).digest('hex').slice(0, 16);
+
 function issueMessage(prefix, events) {
   const shown = events.slice(0, 20).map(({ number, title, why }) => {
     const flat = title.replace(/\s+/gu, ' ').trim();
@@ -61,7 +65,7 @@ export function issueWakeCheck(runner, wake, remote) {
     if (typeof event.title !== 'string') return { reason: 'issue-title: an issue title is not text' };
   }
   if (replaces !== `New or changed issues in ${repo}:`) return { reason: 'issue-prefix: the replacement prefix does not match the repository' };
-  if (id !== createHash('sha1').update(JSON.stringify([repo, events])).digest('hex').slice(0, 16)) {
+  if (id !== issueId(repo, events)) {
     return { reason: 'issue-digest: the batch ID does not match the issues' };
   }
   const [node, script, ...args] = done;
@@ -82,15 +86,14 @@ export function issueWakeCheck(runner, wake, remote) {
   if (args[9] !== files.state) return { reason: 'issue-ack-state: the callback uses a different drain state file' };
 
   const original = message === issueMessage(replaces, events);
-  function check(row) {
+  function current(row, redirected = false, requested = session) {
     if (!original) return 'issue-message: the prompt differs from the original issue batch';
     if (row.remote !== false) return 'issue-row-remote: the drain session is not local';
-    if (row.isRunning) return 'issue-running: the drain session started running';
-    if (row.state !== 'idle') return 'issue-not-idle: the drain session is no longer idle';
-    if (!rowMatchesId(row, session, { exactOnly: true })) return 'issue-alias-changed: the configured ID no longer names the drain session';
+    if (!redirected && !rowMatchesId(row, session, { exactOnly: true })) return 'issue-alias-changed: the configured ID no longer names the drain session';
     const routing = remote?.refresh?.() ?? remote;
     if (routing?.configError) return 'issue-routing-unavailable: the remote routing configuration is unreadable';
     if (routing?.config?.sessions.has(session.toLowerCase())) return 'issue-route-remote: the configured ID routes to another host';
+    if (routing?.config?.sessions.has(requested.toLowerCase())) return 'issue-route-remote: the requested ID routes to another host';
     if (routing?.config?.sessions.has(row.id.toLowerCase())) return 'issue-resolved-remote: the resolved session routes to another host';
     const config = readJson(files.config, null);
     if (!config) return 'issue-config-unavailable: the drain configuration is unreadable';
@@ -112,24 +115,150 @@ export function issueWakeCheck(runner, wake, remote) {
     if (JSON.stringify(state.pending) !== JSON.stringify(events)) return 'issue-pending-changed: the pending issues no longer match the wake';
     return null;
   }
-  return { check };
+  function check(row) {
+    if (row.isRunning) return 'issue-running: the drain session started running';
+    if (row.state !== 'idle') return 'issue-not-idle: the drain session is no longer idle';
+    return current(row);
+  }
+  return { check, current };
 }
 
-// The poll keeps offering the same batch until its ack succeeds. Claim it before any queue write,
-// independently of the runner snapshot, the target's interruption flag and concurrent polls.
-export function reserveIssueBatch(stateDir, id, session) {
+const digest = (value) => promptHash(JSON.stringify(value));
+const route = ({ session, row, from, code }) => [session, row?.workspaceId, row?.projectSessionId, from, code];
+const destination = (target, primary) => digest([route(target), primary && route(primary)]);
+const contradicts = (state) => ['received', 'queued', 'ambiguous'].includes(state);
+
+// A malformed reoffer may omit its ID. Its events or ack can still identify an existing hold,
+// but cannot grant permission to acknowledge it or start another delivery.
+function claimFile(dir, wake, issue) {
+  if (issue?.check) return path.join(dir, wake.id);
+  const ids = [wake.id, wake.events && issueId(wake.repo, wake.events), wake.done?.[2] === 'ack' && wake.done[6]];
+  for (const id of ids) {
+    if (typeof id !== 'string' || !/^[a-f0-9]{16}$/.test(id)) continue;
+    const file = path.join(dir, id);
+    if (fs.lstatSync(file, { throwIfNoEntry: false }) || fs.lstatSync(`${file}.lock`, { throwIfNoEntry: false })) return file;
+  }
+  return null;
+}
+
+function verifiedData(raw) {
+  const { data, checksum } = JSON.parse(raw);
+  return data && checksum === digest(data) && Number.isSafeInteger(data.since) ? data : null;
+}
+
+// Keep ownership through the callback. A crashed owner leaves its exact request, never a lease
+// that expires into permission to send. Plain session IDs and damaged files remain reservations.
+export function reserveIssueBatch(stateDir, runner, wake, issue, app, now) {
+  let marker, file, raw, record, since, original;
+  const close = () => {
+    if (!marker) return;
+    try {
+      fs.unlinkSync(marker);
+      fs.rmdirSync(path.dirname(marker));
+    } catch { /* Never remove a different owner's lock. */ }
+  };
   try {
     const dir = path.join(stateDir, 'issue-wakes');
-    const file = path.join(dir, id);
+    file = claimFile(dir, wake, issue);
+    if (!file) return null;
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(file, session, { flag: 'wx', mode: 0o600, flush: true });
-    return { release: () => {
-      try { fs.unlinkSync(file); } catch { /* Keep the hold if we cannot release it. */ }
-    } };
-  } catch (error) {
-    const reason = error.code === 'EEXIST'
-      ? `this issue batch was already claimed; delivery may be unknown. Check shepherd messages ${session} before sending it again`
-      : `could not reserve this issue batch (${error.code ?? 'state unavailable'})`;
-    return { ok: false, held: true, error: `held: ${reason}` };
+    marker = ownedLock(`${file}.lock`, 'issue');
+    const binding = digest([app.copilotHome, runner.command, runner.delivery, runner.fallback, runner.fallbackRole,
+      wake.id, wake.repo, wake.session, wake.events, wake.message, wake.replaces, wake.done, wake.fallback, wake.fallbackRole]);
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (stat) {
+      since = stat.mtimeMs;
+      if (!stat.isFile()) throw new Error();
+      raw = fs.readFileSync(file, 'utf8');
+      const data = verifiedData(raw);
+      if (!data) throw new Error();
+      since = data.since;
+      if (!issue?.check || data.binding !== binding || data.trusted !== true || !['unknown', 'not_sent'].includes(data.phase)
+        || ![1, 2].includes(data.attempt) || !data.check?.request_id || !data.check.session_id || !data.check.hash) throw new Error();
+      record = data;
+    }
+    if (!issue?.check) throw new Error();
+    const current = () => {
+      try {
+        return fs.existsSync(marker) && (raw === undefined ? !fs.lstatSync(file, { throwIfNoEntry: false })
+          : fs.lstatSync(file).isFile() && fs.readFileSync(file, 'utf8') === raw);
+      } catch { return false; }
+    };
+    const save = (data) => {
+      if (!current()) return false;
+      const text = JSON.stringify({ data, checksum: digest(data) });
+      const staged = raw === undefined ? file : `${file}.${randomUUID()}.new`;
+      try {
+        fs.writeFileSync(staged, text, { flag: 'wx', mode: 0o600, flush: true });
+        if (staged !== file) fs.renameSync(staged, file);
+        raw = text;
+        record = data;
+        return true;
+      } catch {
+        if (staged !== file) try { fs.unlinkSync(staged); } catch { /* keep the original claim */ }
+        return false;
+      }
+    };
+    const trustedRoute = (target, primary) => !!target.row
+      && !issue.current(target.row, !!primary || !!target.from, target.targetKind === 'session' ? target.target : undefined)
+      && (!primary?.row || !issue.current(primary.row, !!primary.from));
+    return {
+      close, current, since, prior: record,
+      get retry() { return record?.previous; },
+      get fallback() { return record.fallback; },
+      get trusted() { return record.trusted; },
+      matches: (target, primary) => target.ok && target.row && record.destination === destination(target, primary)
+        && record.check.session_id === target.session && trustedRoute(target, primary),
+      async retryClear() {
+        const observation = await observeDelivery(app, { ...record.previous, marked: false });
+        return !contradicts(observation.receipt_state);
+      },
+      historyClear() {
+        const { hits, ambiguous } = historyMatches(app, { ...record.previous, marked: false });
+        return !hits && !ambiguous;
+      },
+      async observe() {
+        const { receipt_state } = await observeDelivery(app, { ...record.check, marked: false });
+        // Never let a later history rotation revive a refusal contradicted by the destination.
+        if (record.phase === 'not_sent' && contradicts(receipt_state)
+          && !save({ ...record, phase: 'unknown' })) return 'held';
+        if (receipt_state === 'received') return 'received';
+        if (record.previous && (await observeDelivery(app, { ...record.previous, marked: false }, 0)).receipt_state === 'received') return 'received';
+        return record.phase === 'not_sent' && record.attempt === 1 ? 'retry' : 'held';
+      },
+      begin(target, message, primary) {
+        if (record && (record.phase !== 'not_sent' || record.attempt !== 1)) return null;
+        const trusted = trustedRoute(target, primary);
+        if ((record || primary) && !trusted) return null;
+        original = record;
+        const requestId = randomUUID();
+        const check = { session_id: target.session, request_id: requestId, hash: promptHash(message),
+          cursor: checkpoint(app, target.session), sent_at: new Date(app.now()).toISOString() };
+        return save({ binding, since: since ?? now, attempt: record ? 2 : 1, phase: 'unknown', check, previous: record?.check, fallback: !!primary,
+          destination: destination(target, primary), trusted }) ? requestId : null;
+      },
+      finish(sent, refused) {
+        if (!current()) return false;
+        // The guard denied the second write. Its route must not become a prerequisite for
+        // recognizing a late receipt on the original session. Keep the retry spent.
+        if (sent?.notSent && original) return save({ ...original, phase: 'unknown', attempt: 2 });
+        if (sent?.held && sent.notSent && record.attempt === 1) {
+          // A guard stopped the operation before dispatch. No send was attempted.
+          try { fs.unlinkSync(file); raw = undefined; record = undefined; return true; } catch { return false; }
+        }
+        if (sent?.notSent || refused) return save({ ...record, phase: 'not_sent' });
+        return !sent?.message_id || save({ ...record, check: { ...record.check, message_id: sent.message_id } });
+      },
+      ack: () => save({ ...record, phase: 'acked' }),
+    };
+  } catch {
+    close();
+    // A live or anonymous lock prevents settlement, but should not hide the age of an old claim.
+    if (!marker && file) try {
+      const stat = fs.lstatSync(file);
+      since = stat.mtimeMs;
+      if (stat.isFile()) since = verifiedData(fs.readFileSync(file, 'utf8'))?.since ?? since;
+    } catch { /* Only the file time is usable for a legacy or damaged claim. */ }
+    return { held: true, since };
   }
 }

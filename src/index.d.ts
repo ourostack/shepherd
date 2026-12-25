@@ -388,7 +388,7 @@ export function noticeOversizedSessions(listed: AppSessionRow[], deps: Deps, opt
 export function whereItLeftOff(row: { id: string; branch?: string | null; projectRepo?: string | null }, deps: Deps): string;
 
 export type WakeFallback = string | { session?: string; role?: string };
-export type WakeDecisionKind = 'counted' | 'infra' | 'below_threshold' | 'delivered' | 'fallback' | 'held' | 'undeliverable';
+export type WakeDecisionKind = 'counted' | 'infra' | 'below_threshold' | 'delivered' | 'acknowledged' | 'fallback' | 'held' | 'undeliverable';
 
 export interface WakeCutover {
   from: string;

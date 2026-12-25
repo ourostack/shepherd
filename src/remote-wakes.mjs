@@ -15,7 +15,7 @@
 // There, on the far Mac: `deliver-wake` reads the session's log first. If the id is there, it answers `present`. If a journal
 // in `<state>/wake-deliveries/` says it was dispatched before, it answers `uncertain` and never sends again. Only with neither
 // does it check that the exact id is a live session (never following a hand-off), write the journal, and send.
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -25,7 +25,7 @@ import { ShepherdError } from './error.mjs';
 import { rows } from './rows.mjs';
 import { OLD_SCHEDULE, legacyLanding, oldSchedule, scheduleId, scheduleReceipt } from './schedule-receipt.mjs';
 import { sendOnce } from './socket.mjs';
-import { readJson, writeJson } from './store.mjs';
+import { ownedLock, readJson, writeJson } from './store.mjs';
 import { stoppedReason } from './wakes.mjs';
 
 export const REMOTE_CONTRACT = 1;
@@ -353,36 +353,12 @@ export function readRecord(stateDir, occurrence) {
 export const saveRecord = (stateDir, rec) => writeJson(recordFile(stateDir, rec.occurrence),
   rec.scheduleRetirement ? { version: 2, occurrence: rec.occurrence, scheduleGuard: rec } : rec, { strict: true });
 
-// An explicit retry may recover its own abandoned lock. Never remove a live, anonymous or ambiguous lock.
-function retirementLock(lock) {
-  const marker = `retire-${process.pid}-${randomUUID()}`;
-  try {
-    fs.mkdirSync(lock, { mode: 0o700 });
-  } catch (error) {
-    if (error.code !== 'EEXIST' || !fs.lstatSync(lock).isDirectory()) throw error;
-    const entries = fs.readdirSync(lock);
-    const owner = entries.length === 1 && /^retire-([1-9]\d*)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.exec(entries[0]);
-    if (!owner || !fs.lstatSync(path.join(lock, entries[0])).isFile()) throw error;
-    try { process.kill(Number(owner[1]), 0); throw error; } catch (probe) {
-      if (probe.code !== 'ESRCH') throw error;
-    }
-    // Exactly one retry can unlink this unique name. A later writer's marker can never match.
-    fs.unlinkSync(path.join(lock, entries[0]));
-  }
-  const file = path.join(lock, marker);
-  try { fs.writeFileSync(file, '', { flag: 'wx' }); } catch (error) {
-    fs.rmdirSync(lock);
-    throw error;
-  }
-  return file;
-}
-
 // Only the read/modify/write is exclusive. Never wait for SSH or a wake callback under this lock.
 export function updateRecord(stateDir, occurrence, change, { retiring = false } = {}) {
   const file = recordFile(stateDir, occurrence);
   const lock = `${file}.lock`;
   if (!retiring) fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const marker = retiring && retirementLock(lock);
+  const marker = retiring && ownedLock(lock, 'retire');
   if (!retiring) fs.mkdirSync(lock, { mode: 0o700 });
   try {
     if (retiring && !fs.lstatSync(file).isFile()) throw new Error('the original occurrence is not a regular file');
