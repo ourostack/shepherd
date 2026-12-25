@@ -542,6 +542,25 @@ test('an interrupted idle issue drain gets the actual Desk wake in one ordinary 
   assert.equal(readWakeDecisions(d.state)[0].decision, 'delivered');
 });
 
+const remoteWorkspace = () => ({
+  id: 'remote-workspace', hostId: 'other', sessionAliases: [DRAIN_2],
+  session: { sessionId: DRAIN_2, isRunning: false, executionLocation: { remote: { host_id: 'other' } } },
+});
+const emptyWorkspace = () => ({ id: 'empty', hostId: 'local', session: null, sessionAliases: ['empty', OTHER] });
+
+for (const [kind, other] of [['remote', remoteWorkspace], ['sessionless', emptyWorkspace]]) {
+  for (const interrupted of [false, true]) test(`an unrelated ${kind} workspace cannot block an idle issue drain (interrupted: ${interrupted})`, async (t) => {
+    const { workspaces, app, wake, go, reports, d } = issuePoll(t);
+    workspaces[0].session.wasInterrupted = interrupted;
+    workspaces.push(other());
+    await go();
+    assert.equal(readWakeDecisions(d.state)[0].decision, 'delivered');
+    assert.deepEqual(reports, [wake.done]);
+    assert.match((await go()).lastError, /already claimed/);
+    assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+  });
+}
+
 test('a direct Desk poll can name its current drain by full project-session id', async (t) => {
   const { go, runner, wake, workspaces, app, config, state } = issuePoll(t);
   const project = '88888888-0000-4000-8000-000000000008';
@@ -554,45 +573,183 @@ test('a direct Desk poll can name its current drain by full project-session id',
   assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
 });
 
-test('an interrupted drain accepts only its own current issue poll, never a role, schedule or redirected wake', async (t) => {
-  const { go, wake, runner, config, app } = issuePoll(t);
-  const done = wake.done;
-  const command = runner.command;
-  const cases = [
-    ['unrelated poll', {}, ['node', '/other/run.mjs', 'poll']],
-    ['schedule poll', {}, [...command.slice(0, 2), 'schedule', 'poll']],
-    ['role', { role: 'Worker' }],
-    ['missing batch', { events: [] }],
-    ['different callback', { done: done.map((s) => s === wake.id ? 'other' : s) }],
-    ['different session', { done: done.map((s) => s.startsWith('--session=') ? `--session=${OWNER}` : s) }],
-    ['unrelated message', { message: 'Check the build' }],
-    ['forged message', { message: `${wake.replaces} #42 Unrelated task. Drain them.` }],
-    ['wrong batch id', { id: 'feedfeedfeedfeed', done: done.map((s) => s === wake.id ? 'feedfeedfeedfeed' : s) }],
-    ['different config', { done: done.map((s) => s === config ? `${s}.old` : s) }],
-  ];
-  const original = { ...wake, role: undefined };
-  for (const [label, changes, argv = command] of cases) {
-    runner.command = argv;
-    Object.assign(wake, original, changes);
-    assert.match((await go()).lastError, /interrupted/, label);
-  }
-  Object.assign(wake, original);
-  fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: 'example/other', session: DRAIN_1 }] }));
-  assert.match((await go()).lastError, /interrupted/);
+function checkIssueReason({ d, app, reports, wake, runner }, result, decision, token) {
+  const [entry] = readWakeDecisions(d.state);
+  assert.equal(entry.decision, decision);
+  assert.match(entry.reason, new RegExp(`^${decision === 'held' ? 'held: ' : ''}issue-${token}: .+`));
+  assert.doesNotMatch(entry.reason, /example\/|Worker|private|\.json|[0-9a-f]{8}/);
+  assert.ok(wakeStatusLines([runner], { issues: result }, NOW, [entry]).at(-1).includes(entry.reason));
+  assert.deepEqual(reports, wake.done ? [[...wake.done, '--error', entry.reason]] : []);
   assert.deepEqual(app.sent, []);
+}
+
+for (const [kind, remoteFirst, localAlias, dbAlias] of [
+  ['configured alias, remote first', true, OTHER],
+  ['configured alias, local first', false, OTHER],
+  ['selected session ID', true, DRAIN_2],
+  ['selected session ID from a database alias', true, DRAIN_2, true],
+]) test(`an ordinary issue wake holds before routing a shared ${kind}`, async (t) => {
+  const poll = issuePoll(t);
+  const { workspaces, wake, runner, config, d, app } = poll;
+  workspaces[0].session.wasInterrupted = false;
+  workspaces[0].sessionAliases = [localAlias];
+  const remote = remoteWorkspace();
+  if (dbAlias) {
+    d.sql = async (q) => q.includes('workspace_session_aliases') ? [{ alias_id: OTHER, session_id: DRAIN_2 }] : [];
+  } else remote.sessionAliases = [OTHER];
+  if (remoteFirst) workspaces.unshift(remote);
+  else workspaces.push(remote);
+  wake.session = OTHER;
+  wake.done[7] = `--session=${OTHER}`;
+  fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: OTHER }] }));
+  runner.fallback = OWNER;
+  const requests = [];
+  d.exchange = async (messages, opts) => {
+    requests.push(...messages.map((m) => m.type));
+    return app.exchange(messages, opts);
+  };
+  checkIssueReason(poll, await poll.go(), 'held', 'identity-shared');
+  assert.deepEqual(requests, ['list_workspaces', 'list_general_chat_sessions']);
+  assert.equal(fs.existsSync(path.join(d.state, 'issue-wakes', wake.id)), false);
+});
+
+test('a selected row absent from the verified session IDs has its own hold reason', async (t) => {
+  const { d, wake } = issuePoll(t);
+  const deps = runnerDeps(d, NOW);
+  const listed = await deps.listSessions();
+  listed[0] = { ...listed[0], id: OTHER, aliases: [DRAIN_1] };
+  const result = await deps.resolveTarget(listed, wake, { check: () => null });
+  assert.equal(result.hold, true);
+  assert.match(result.reason, /^issue-identity-missing: /);
+});
+
+test('an ordinary issue wake can still queue behind a running drain', async (t) => {
+  const { workspaces, wake, runner, d, app, go } = issuePoll(t);
+  workspaces[0].session.wasInterrupted = false;
+  workspaces[0].session.isRunning = true;
+  workspaces.push(remoteWorkspace());
+  runner.delivery = 'enqueue';
+  const modes = [];
+  d.exchange = async (messages, opts) => {
+    for (const m of messages) if (m.type === 'send_message') modes.push(m.delivery_mode);
+    return app.exchange(messages, opts);
+  };
+  assert.equal((await go()).lastDelivered, 1);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+  assert.deepEqual(modes, ['enqueue']);
+});
+
+for (const phase of ['second listing', 'queue lookup']) for (const remoteFirst of [false, true]) {
+  test(`a running drain holds a shared alias at ${phase} (remote first: ${remoteFirst})`, async (t) => {
+    const poll = issuePoll(t);
+    const { workspaces, wake, runner, config, d, app } = poll;
+    Object.assign(workspaces[0].session, { wasInterrupted: false, isRunning: true });
+    workspaces[0].sessionAliases = [OTHER];
+    wake.session = OTHER;
+    wake.done[7] = `--session=${OTHER}`;
+    fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: OTHER }] }));
+    runner.delivery = 'enqueue';
+    runner.fallback = OWNER;
+    const writes = [];
+    let listings = 0;
+    d.exchange = async (messages, opts) => {
+      const [m] = messages;
+      if (m.type === 'list_workspaces') listings++;
+      if (phase === 'second listing' ? m.type === 'list_workspaces' && listings === 2 : m.type === 'get_session_queue') {
+        const remote = { ...remoteWorkspace(), sessionAliases: [OTHER] };
+        if (remoteFirst) workspaces.unshift(remote);
+        else workspaces.push(remote);
+      }
+      if (m.type === 'get_session_queue') {
+        return [{ request_id: m.request_id, data: { items: [{ id: 'old', kind: 'message', source: 'user', display_text: wake.message }] } }];
+      }
+      if (['remove_session_queue_item', 'send_message', 'set_session_model'].includes(m.type)) writes.push(m.type);
+      return app.exchange(messages, opts);
+    };
+    const result = await poll.go();
+    assert.deepEqual(writes, []);
+    checkIssueReason(poll, result, 'held', 'identity-shared');
+    assert.equal(fs.existsSync(path.join(d.state, 'issue-wakes', wake.id)), false);
+  });
+}
+
+for (const successor of [true, false]) test(`an archived drain still routes an issue batch to its ${successor ? 'successor' : 'fallback'}`, async (t) => {
+  const { workspaces, runner, home, app, go } = issuePoll(t);
+  workspaces[0].archivedAt = new Date(NOW).toISOString();
+  runner.fallback = OWNER;
+  if (successor) {
+    workspaces.push(lane(DRAIN_2, 'Next worker'));
+    sessionHistory(home, DRAIN_2, `Succeeds: ${DRAIN_1}`, { turned: true });
+  }
+  assert.equal((await go()).lastDelivered, 1);
+  assert.deepEqual(app.sent.map(({ id }) => id), [successor ? DRAIN_2 : OWNER]);
+});
+
+for (const [token, change] of [
+  ['role', (w) => { w.role = 'Worker'; }],
+  ['schedule', (w) => { w.name = 'schedule'; }],
+  ['manifest', (w) => { w.occurrence = 'other'; }],
+  ['ack-missing', (w) => { delete w.done; }],
+  ['repo', (w) => { w.repo = 'private'; }],
+  ['session', (w) => { w.session = DRAIN_1.slice(0, 8); }],
+  ['id', (w) => { delete w.id; }],
+  ['id-empty', (w) => { w.id = ''; }],
+  ['events', (w) => { delete w.events; }],
+  ['events-empty', (w) => { w.events = []; }],
+  ['number', (w) => { w.events[0].number = 1.5; }],
+  ['number-range', (w) => { w.events[0].number = 0; }],
+  ['title', (w) => { delete w.events[0].title; }],
+  ['prefix', (w) => { w.replaces = 'private'; }],
+  ['digest', (w) => { w.id = w.done[6] = 'feedfeedfeedfeed'; }],
+  ['poll-missing', (_, argv) => { argv.length = 1; }],
+  ['poll-node', (_, argv) => { argv[0] = 'other'; }],
+  ['ack-script', (w) => { w.done[1] = '/other/run.mjs'; }],
+  ['ack-path', (w) => { w.done[1] = 'private/mcp/scripts/drains.js'; }],
+  ['poll-script', (_, argv) => { argv[1] = '/other/run.mjs'; }],
+  ['poll-arguments', (_, argv) => { argv.push('--private'); }],
+  ['poll-arity', (_, argv) => { argv.splice(2, 0, 'schedule'); }],
+  ['poll-action', (_, argv) => { argv[2] = 'status'; }],
+  ['ack-node', (w) => { w.done[0] = 'other'; }],
+  ['ack-arity', (w) => { w.done.push('--private'); }],
+  ['ack-action', (w) => { w.done[2] = 'status'; }],
+  ['ack-repo-flag', (w) => { w.done[3] = '--private'; }],
+  ['ack-wake-flag', (w) => { w.done[5] = '--private'; }],
+  ['ack-session-flag', (w) => { w.done[7] = `--private=${DRAIN_1}`; }],
+  ['ack-config-flag', (w) => { w.done[8] = '--private'; }],
+  ['ack-state-flag', (w) => { w.done[10] = '--private'; }],
+  ['ack-repo', (w) => { w.done[4] = 'example/other'; }],
+  ['ack-batch', (w) => { w.done[6] = 'other'; }],
+  ['ack-session', (w) => { w.done[7] = `--session=${OWNER}`; }],
+  ['ack-config', (w) => { w.done[9] += '.old'; }],
+  ['ack-state', (w) => { w.done[11] += '.old'; }],
+  ['message', (w) => { w.message = `${w.replaces} #42 Unrelated task. Drain them.`; }],
+]) test(`an interrupted drain reports issue-${token} without lifting the stop`, async (t) => {
+  const poll = issuePoll(t);
+  change(poll.wake, poll.runner.command);
+  const result = await poll.go();
+  assert.match(result.lastError, /interrupted/);
+  checkIssueReason(poll, result, 'undeliverable', token);
 });
 
 test('an interrupted successor stays stopped even when Desk names it directly in the poll and ack', async (t) => {
-  const { go, wake, state, workspaces, home, app } = issuePoll(t);
+  const { go, wake, state, workspaces, home, app, d } = issuePoll(t);
   fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events, successor: { from: DRAIN_1, to: DRAIN_2 } } }));
   assert.match((await go()).lastError, /interrupted/);
   workspaces.push(lane(DRAIN_2, 'Next worker', { wasInterrupted: true }));
   sessionHistory(home, DRAIN_2, `Succeeds: ${DRAIN_1}`, { turned: true });
-  assert.match((await go()).lastError, /Next worker.*interrupted/);
+  assert.match((await go()).lastError, /issue-handoff: .*interrupted/);
+  assert.equal(readWakeDecisions(d.state).at(-1).resolvedSession, DRAIN_2);
   wake.session = DRAIN_2;
   wake.done[7] = `--session=${DRAIN_2}`;
-  assert.match((await go()).lastError, /Next worker.*interrupted/);
+  assert.match((await go()).lastError, /issue-drain-changed: .*interrupted/);
+  assert.equal(readWakeDecisions(d.state).at(-1).resolvedSession, DRAIN_2);
   assert.deepEqual(app.sent, []);
+});
+
+test('an interrupted remote drain cannot use the local issue exception', async (t) => {
+  const poll = issuePoll(t);
+  poll.workspaces[0].hostId = 'elsewhere';
+  checkIssueReason(poll, await poll.go(), 'undeliverable', 'row-remote');
 });
 
 test('a Desk successor warning cannot bypass the previous issue batch reservation', async (t) => {
@@ -612,37 +769,116 @@ test('a Desk successor warning cannot bypass the previous issue batch reservatio
   assert.deepEqual(app.sent.map((send) => send.id), [DRAIN_1]);
 });
 
-test('a changed issue drain cannot redirect the send or withdraw another target’s queue', async (t) => {
-  const { go, app, workspaces, d, config, wake } = issuePoll(t);
+for (const [index, [reason, alter]] of [
+  ['list-unavailable', ({ d }) => { d.exchange = async () => { throw new Error('private'); }; }],
+  ['list-archive', ({ workspaces }) => { workspaces[0].session.archivedAt = new Date(NOW).toISOString(); }],
+  ['list-host', ({ workspaces }) => { workspaces.push({ ...remoteWorkspace(), hostId: 'wrong' }); }],
+  ['list-host', ({ workspaces }) => {
+    const other = remoteWorkspace();
+    other.session.hostId = 'local';
+    workspaces.push(other);
+  }],
+  ['list-host', ({ workspaces }) => {
+    const other = remoteWorkspace();
+    other.hostId = other.session.executionLocation.remote.host_id = '  ';
+    workspaces.push(other);
+  }],
+  ['list-host', ({ workspaces }) => { workspaces.push({ ...remoteWorkspace(), executionLocation: 'local' }); }],
+  ['list-host', ({ workspaces }) => {
+    const other = remoteWorkspace();
+    other.session.executionLocation.local = true;
+    workspaces.push(other);
+  }],
+  ['list-host', ({ workspaces }) => { workspaces[0].session.executionLocation = { remote: { host_id: 'other' } }; }],
+  ['list-running', ({ workspaces }) => { workspaces.push({ ...emptyWorkspace(), isRunning: true }); }],
+  ['list-sessionless', ({ workspaces }) => { workspaces.push({ ...emptyWorkspace(), sessionId: DRAIN_1 }); }],
+  ['list-duplicate', ({ workspaces }) => { workspaces.push({ ...workspaces[0] }); }],
+  ['list-session', ({ workspaces }) => { workspaces.push({ id: 'other', session: true }); }],
+  ['list-id', ({ workspaces }) => { workspaces.push({ ...emptyWorkspace(), sessionAliases: [null] }); }],
+  ['list-id', ({ workspaces }) => { workspaces[0].session.sessionId = 'not an id'; }],
+  ['list-unidentified', ({ workspaces }) => { workspaces.push({ id: 'other' }); }],
+  ['list-incomplete', ({ d, app }) => {
+    d.exchange = async (...args) => (await app.exchange(...args)).map((f) => ({ ...f, partial: true }));
+  }],
+  ['list-incomplete', ({ d, app }) => {
+    d.exchange = async (...args) => (await app.exchange(...args)).map((f) => ({ ...f, hasMore: true }));
+  }],
+  ['list-incomplete', ({ d, app, workspaces }) => {
+    workspaces.shift();
+    d.exchange = async (...args) => {
+      d.exchange = app.exchange;
+      return (await app.exchange(...args)).map((f) => ({ ...f, truncated: true }));
+    };
+  }],
+  ['identity-shared', ({ workspaces }) => { workspaces.push({ ...emptyWorkspace(), sessionAliases: ['empty', DRAIN_1] }); }],
+  ['identity-shared', ({ workspaces }) => { workspaces.push({ ...remoteWorkspace(), sessionAliases: [workspaces[0].id] }); }],
+  ['host-remote', ({ workspaces }) => { workspaces[0].session.hostId = 'elsewhere'; }],
+  ['host-remote', ({ workspaces }) => { workspaces[0].executionLocation = 'cloud'; }],
+  ['host-remote', ({ workspaces }) => { workspaces[0].hostId = 'elsewhere'; }],
+  ['workspace-changed', ({ workspaces }) => { workspaces[0].id = 'different-workspace'; }],
+  ['project-changed', ({ workspaces }) => { workspaces[0].projectSessionId = 'different-project'; }],
+  ['session-missing', ({ workspaces }) => { workspaces[0].session.sessionId = DRAIN_2; }],
+  ['session-changed', ({ workspaces }) => {
+    workspaces[0].session.sessionId = DRAIN_2;
+    workspaces[0].sessionAliases = [DRAIN_1];
+  }],
+  ['redirected', ({ workspaces, home }) => {
+    workspaces.push(lane(DRAIN_2, 'Next worker'));
+    sessionHistory(home, DRAIN_2, `Succeeds: ${DRAIN_1}`, { turned: true });
+  }],
+  ['running', ({ workspaces }) => { workspaces[0].session.isRunning = true; }],
+  ['not-idle', ({ home }) => { writeHistory(home, DRAIN_1, [{ type: 'assistant.turn_start', at: NOW - 600_000 }]); }],
+  ['alias-changed', ({ workspaces }) => { delete workspaces[0].sessionAliases; }],
+  ['routing-unavailable', () => { fs.writeFileSync(remoteFile(), 'private'); }],
+  ['route-remote', () => { fs.writeFileSync(remoteFile(), JSON.stringify({ sessions: { [DRAIN_1]: { host: 'elsewhere' } } })); }],
+  ['resolved-remote', () => { fs.writeFileSync(remoteFile(), JSON.stringify({ sessions: { [DRAIN_1]: { host: 'elsewhere' } } })); }],
+  ['config-unavailable', ({ config }) => { fs.rmSync(config); }],
+  ['drains-invalid', ({ config }) => { fs.writeFileSync(config, '{}'); }],
+  ['drain-missing', ({ setDrains }) => setDrains([])],
+  ['drain-duplicate', ({ setDrains }) => setDrains([DRAIN_1, DRAIN_2])],
+  ['drain-invalid', ({ setDrains }) => setDrains([null])],
+  ['drain-changed', ({ setDrains }) => setDrains([DRAIN_2])],
+  ['state-unavailable', ({ state }) => { fs.rmSync(state); }],
+  ['state-missing', ({ state }) => { fs.writeFileSync(state, '{}'); }],
+  ['successor-from', ({ setState }) => setState({ successor: { from: DRAIN_1, to: DRAIN_2 } })],
+  ['successor-to', ({ setState }) => setState({ successor: { from: DRAIN_2, to: DRAIN_1 } })],
+  ['target-gone', ({ setState }) => setState({ targetGone: { candidate: DRAIN_2 } })],
+  ['pending-changed', ({ setState }) => setState({ pending: [] })],
+].entries()) test(`a changed issue drain reports issue-${reason} before any write (case ${index + 1})`, async (t) => {
+  const poll = issuePoll(t);
+  const { go, app, workspaces, d, config, state, wake, runner } = poll;
+  runner.fallback = OWNER;
+  const setDrains = (sessions) => fs.writeFileSync(config, JSON.stringify({ drains: sessions.map((session) => ({ repo: wake.repo, session })) }));
+  const setState = (fields) => fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events, ...fields } }));
+  if (reason === 'alias-changed' || reason === 'resolved-remote') {
+    workspaces[0].sessionAliases = [OTHER];
+    wake.session = OTHER;
+    wake.done[7] = `--session=${OTHER}`;
+    setDrains([OTHER]);
+  }
   const remote = remoteFile();
   fs.mkdirSync(path.dirname(remote), { recursive: true });
   t.after(() => fs.rmSync(remote, { force: true }));
   const writes = [];
-  let change;
   d.exchange = async (messages, opts) => {
     const [m] = messages;
     if (m.type === 'get_session_queue') {
-      change();
+      alter({ ...poll, setDrains, setState });
       return [{ request_id: m.request_id, data: { items: [{ id: 'old', kind: 'message', source: 'user', display_text: wake.message }] } }];
     }
-    if (m.type === 'remove_session_queue_item' || m.type === 'send_message') writes.push(m.type);
+    if (['remove_session_queue_item', 'send_message', 'set_session_model'].includes(m.type)) writes.push(m.type);
     return app.exchange(messages, opts);
   };
-  for (change of [
-    () => { workspaces[0].hostId = 'elsewhere'; },
-    () => { workspaces[0].session.hostId = 'elsewhere'; },
-    () => { workspaces[0].executionLocation = 'cloud'; },
-    () => { workspaces[0].session.archivedAt = new Date(NOW).toISOString(); },
-    () => { workspaces[0].id = 'different-workspace'; },
-    () => { workspaces[0].session.sessionId = DRAIN_2; },
-    () => { fs.writeFileSync(remote, JSON.stringify({ sessions: { [DRAIN_1]: { host: 'elsewhere' } } })); },
-    () => { fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: DRAIN_2 }] })); },
-  ]) {
-    fs.rmSync(remote, { force: true });
-    workspaces[0] = lane(DRAIN_1, 'Worker', { wasInterrupted: true });
-    assert.match((await go()).lastError, /held:/);
-    assert.deepEqual(writes, []);
-  }
+  checkIssueReason(poll, await go(), 'held', reason);
+  assert.deepEqual(writes, []);
+  assert.equal(fs.existsSync(path.join(d.state, 'issue-wakes', wake.id)), false);
+});
+
+test('an issue listing error stays private and prevents fallback', async (t) => {
+  const poll = issuePoll(t);
+  poll.runner.fallback = OWNER;
+  poll.d.exchange = async () => { throw new Error('private'); };
+  checkIssueReason(poll, await poll.go(), 'held', 'list-failed');
 });
 
 test('a Desk issue wake still respects an interrupted session’s stop, stuck loop, archive and resume cap', async (t) => {
@@ -803,6 +1039,61 @@ for (const interrupted of [true, false]) {
     d.exchange = app.exchange;
     assert.match((await go()).lastError, /held:/);
     assert.deepEqual(app.sent, []);
+  });
+}
+
+test('a failed check on the active send socket holds the batch before dispatch', async (t) => {
+  const poll = issuePoll(t);
+  const { d, go, app, workspaces } = poll;
+  d.exchange = async (messages, opts) => {
+    if (messages[0].type === 'send_message') {
+      workspaces.push({ ...remoteWorkspace(), sessionAliases: [DRAIN_1] });
+      if (!await opts.beforeSend()) return [];
+    }
+    return app.exchange(messages, opts);
+  };
+  d.exchange.supportsBeforeSend = true;
+  checkIssueReason(poll, await go(), 'held', 'identity-shared');
+  workspaces.pop();
+  d.exchange = app.exchange;
+  assert.equal((await go()).lastDelivered, 1);
+});
+
+for (const running of [false, true]) for (const uncertain of [false, true]) {
+  test(`a late queue check cannot release a dispatched issue batch (running: ${running}, uncertain: ${uncertain})`, async (t) => {
+    const { go, wake, workspaces, d, app } = issuePoll(t);
+    Object.assign(workspaces[0].session, { isRunning: running, wasInterrupted: !running });
+    const stale = Promise.withResolvers();
+    let delayListing = false, queueCheck;
+    d.exchange = async (messages, opts) => {
+      const [m] = messages;
+      if (m.type === 'get_session_queue') {
+        return [{ request_id: m.request_id, data: { items: [{ id: 'old', kind: 'message', source: 'user', display_text: wake.message }] } }];
+      }
+      if (m.type === 'remove_session_queue_item') {
+        delayListing = true;
+        queueCheck = opts.beforeSend();
+        return [{ type: 'socket_error' }];
+      }
+      if (m.type === 'list_workspaces' && delayListing) {
+        delayListing = false;
+        return stale.promise;
+      }
+      if (m.type !== 'send_message') return app.exchange(messages, opts);
+      if (!await opts.beforeSend()) return [];
+      const reply = await app.exchange(messages, opts);
+      stale.resolve([]);
+      await queueCheck;
+      return uncertain ? [{ type: 'session_message_delivery_unknown', request_id: m.request_id, message: 'delivery is unknown' }] : reply;
+    };
+    d.exchange.supportsBeforeSend = true;
+    const first = await go();
+    d.exchange = app.exchange;
+    const second = await go();
+    assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+    assert.equal(first.lastDelivered, uncertain ? 0 : 1);
+    if (uncertain) assert.match(first.lastError, /delivery is unknown/);
+    assert.match(second.lastError, /already claimed/);
   });
 }
 
