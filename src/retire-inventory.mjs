@@ -240,7 +240,10 @@ async function inventoryQuery(d) {
   const aliasLinks = hasAliases ? `(SELECT json_group_array(json_array(a.session_id, a.workspace_id,
       CASE WHEN typeof(${created}) = 'text' THEN ${created} END))
     FROM workspace_session_aliases a WHERE a.workspace_id COLLATE NOCASE = w.id)` : 'NULL';
-  const planQuery = `${select(`w.session_id AS binding, ${aliasLinks} AS alias_links, `)}
+  // SQLite and JSON.parse can select different occurrences of a duplicate key.
+  const repeatedLocation = `EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(s.execution_location) THEN s.execution_location END)
+    WHERE key IN ('kind', 'host_id') GROUP BY key HAVING count(*) > 1)`;
+  const planQuery = `${select(`w.session_id AS binding, ${aliasLinks} AS alias_links, ${repeatedLocation} AS repeated_location, `)}
     WHERE w.archived_at IS NULL AND (w.id IS NOT NULL OR s.archived_at IS NULL)`;
   return { query: select(), planQuery, timerLinks, hasAliases, hasFlag, missingAuthority, relations, version: schema[0].version };
 }
@@ -448,7 +451,7 @@ export async function retirementInventory(d, plan = null) {
     plan.missingLinks = Boolean(missingAuthority || !hasAliases);
   }
   const records = plan ? snapshot.filter((r) => r.id !== null && r.archived === 0)
-    .map(({ binding, alias_links, ...record }) => record) : snapshot;
+    .map(({ binding, alias_links, repeated_location, ...record }) => record) : snapshot;
   const seen = new Set();
   const saved = claimRecords(d, seen);
   const rows = records.map(fromDb);

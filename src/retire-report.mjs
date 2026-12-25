@@ -31,7 +31,7 @@ export function excludedReason(row) {
   // justify a factual label in the report.
   if (row.wasInterrupted) return row.inventory.was_interrupted === 1 ? 'interrupted' : 'unverified-state';
   if (row.isRunning) return 'running';
-  if (row.remote) return remoteLocation(row.inventory.execution_location) ? 'remote' : 'unverified-location';
+  if (row.remote) return 'location';
   if (row.state !== 'idle') return 'unverified-state';
   if (row.openPullRequest) {
     // The gate also protects incomplete PR records. Do not call them open.
@@ -119,7 +119,9 @@ export function planReport(plan, actions) {
     if (action?.what === 'archive') return { sessionId, decision: 'eligible', reason: action.reason };
     if (action?.reason === 'ambiguous-identity') return held(action.reason);
     if (plan.missingLinks) return held('unverified-links');
-    return held(plan.excluded.get(sessionId) ?? action?.reason ?? 'unverified');
+    const reason = plan.excluded.get(sessionId) ?? action?.reason ?? 'unverified';
+    if (reason === 'location') return held(record.repeated_location === 0 && remoteLocation(record.execution_location) ? 'remote' : 'unverified-location');
+    return held(reason);
   };
   const workspaces = [...bound.values()].map((r) => {
     const updated = timestamp(r.workspace_updated);

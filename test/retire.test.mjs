@@ -429,6 +429,8 @@ test('plan recognizes structured remote locations without releasing or guessing 
     ['plain', 'remote', 'remote', false],
     ['malformed', '{"kind":"remote"', 'unverified-location', true],
     ['unknown', '{"kind":"other","host_id":"remote-1"}', 'unverified-location', true],
+    ['duplicate-host', '{"kind":"remote","host_id":"local","host_id":"remote-1"}', 'unverified-location', true],
+    ['duplicate-kind', '{"kind":"local","kind":"remote","host_id":"remote-1"}', 'unverified-location', true],
     ['bad-host', '{"kind":"remote","host_id":3}', 'unverified-location', false],
     ['empty-host', '{"kind":"remote","host_id":" "}', 'unverified-location', false],
     ['local-host', '{"kind":"remote","host_id":"local"}', 'unverified-location', false],
@@ -441,8 +443,8 @@ test('plan recognizes structured remote locations without releasing or guessing 
   }
   const result = await watchRetire(d, { retire: true });
   assert.deepEqual(result.errors, []);
-  assert.deepEqual(result.report.counts.all.byReason, { remote: 3, 'unverified-location': 6 });
-  assert.deepEqual(result.report.counts.olderThanThreeDays.byReason, { remote: 1, 'unverified-location': 2 });
+  assert.deepEqual(result.report.counts.all.byReason, { remote: 3, 'unverified-location': 8 });
+  assert.deepEqual(result.report.counts.olderThanThreeDays.byReason, { remote: 1, 'unverified-location': 4 });
   assert.deepEqual(Object.fromEntries(result.report.workspaces.map((w) => [w.sessionId, w.reason])),
     Object.fromEntries(cases.map(([id, , reason]) => [id, reason])));
   assert.ok(result.report.workspaces.every((w) => w.decision === 'held'));
