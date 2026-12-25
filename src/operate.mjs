@@ -351,7 +351,7 @@ export async function resolveSession(d, value, { follow = true } = {}) {
   return resolveListed(d, value, await rowsWithArchivedMeta(d), follow);
 }
 
-async function resolveListed(d, value, { live: listed, archived }, follow = true) {
+export async function resolveListed(d, value, { live: listed, archived }, follow = true) {
   try {
     if (follow) return { ...followSession(d, listed, value, { archived }), listed };
     return { row: findSession(listed, value), listed };

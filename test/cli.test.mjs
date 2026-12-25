@@ -233,17 +233,13 @@ test('shepherd quota and watch --every: bad arguments are usage errors; quota st
   }
 });
 
-test('the version the CLI reports is never behind a release tag, and matches the tag it is built from', () => {
-  const git = (...args) => spawnSync('git', args, { encoding: 'utf8', cwd: path.dirname(bin) });
+test('a tagged checkout reports its exact release version, even when newer tags exist', () => {
+  const tags = spawnSync('git', ['tag', '--list', '--points-at', 'HEAD', 'v*'], { encoding: 'utf8', cwd: path.dirname(bin) });
+  assert.equal(tags.status, 0, tags.stderr);
   const { version } = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  const num = (v) => v.replace(/^v/, '').split('.').map(Number);
-  const cmp = (x, y) => { for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i]; return 0; };
-  const tags = git('tag', '--list', 'v*').stdout.split('\n').filter((t) => /^v\d+\.\d+\.\d+$/.test(t));
-  if (!tags.length) return;
-  const latest = tags.sort((x, y) => cmp(num(x), num(y))).at(-1);
-  assert.ok(cmp(num(version), num(latest)) >= 0, `package.json says ${version} but ${latest} is tagged: bump the version in the release commit, so \`shepherd --version\` shows what was deployed`);
-  const here = git('describe', '--tags', '--exact-match', 'HEAD').stdout.trim();
-  if (/^v\d+\.\d+\.\d+$/.test(here)) assert.equal(version, here.slice(1));
+  for (const tag of tags.stdout.split('\n')) {
+    if (/^v\d+\.\d+\.\d+$/.test(tag)) assert.equal(version, tag.slice(1));
+  }
 });
 
 test('shepherd version and --version print the package version; --json prints it as JSON', () => {
@@ -487,6 +483,12 @@ test('retire plan --coordinator previews only explicitly owned idle work and can
   add('protected', 'Scheduled job', owner);
   add('unreadable', 'Private missing history', owner);
   fs.unlinkSync(path.join(home, 'session-state', 'unreadable', 'events.jsonl'));
+  const prior = 'dddddddd-0000-4000-8000-000000000004';
+  db.prepare("INSERT INTO sessions(id,session_type,execution_location) VALUES (?,'project','local')").run(prior);
+  db.prepare('INSERT INTO workspaces(id,session_id,archived_at) VALUES (?,?,?)').run(prior, prior, new Date(stamp).toISOString());
+  db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(prior, prior);
+  add('successor', 'Private successor');
+  sessionHistory(home, 'successor', `Succeeds: ${prior}`, { turned: true, at: stamp });
   add('large', 'Private large history', owner);
   fs.writeFileSync(path.join(home, 'session-state', 'large', 'events.jsonl'), 'Private invalid first event\n'.padEnd(65537, 'x'));
   add('dependent', 'Private descendant', 'large');
@@ -509,24 +511,33 @@ test('retire plan --coordinator previews only explicitly owned idle work and can
         [['child', 'review', 'idle'], ['protected', 'protected', 'automation']]);
       assert.equal(preview.digest.find((item) => item.sessionId === 'child').idleSince, new Date(stamp + 3000).toISOString());
       assert.deepEqual(preview.unknownActivity, []);
+      assert.deepEqual(preview.heldChildren, [
+        { sessionId: 'large', reason: 'parse-error' },
+        { sessionId: 'unreadable', reason: 'no-log-local-missing' },
+      ]);
       assert.deepEqual(preview.handoffUnverified, [
+        { sessionId: prior, reason: 'handoff-unverified', cause: 'archived' },
         { sessionId: 'large', reason: 'handoff-unverified', cause: 'parse-error' },
-        { sessionId: 'unreadable', reason: 'handoff-unverified', cause: 'no-log' },
+        { sessionId: 'unreadable', reason: 'handoff-unverified', cause: 'no-log-local-missing' },
       ]);
       assert.deepEqual(preview.handoffDependents, [{ sessionId: 'dependent', reason: 'handoff-unverified' }]);
       assert.deepEqual(preview.counts, {
         direct: 4, directHeld: 2, idle: 2, review: 1, protected: 1, unknownActivity: 0, recentOrRunning: 0,
         notLocal: 0, unverifiedOwnership: 1, noCoordinator: 0, remote: 0, unverifiedLocation: 0,
-        handoffUnverified: 2, handoffUnverifiedByCause: { 'parse-error': 1, 'no-log': 1 }, handoffDependents: 1,
+        handoffUnverified: 3, handoffUnverifiedByCause: { archived: 1, 'parse-error': 1, 'no-log-local-missing': 1, 'no-log-remote-cloud': 0 },
+        handoffDependents: 1, handoffDependentsReleased: 1, handoffLogsUnchecked: { remoteCloud: 0, unverifiedLocation: 0 },
       });
     } else {
       assert.match(result.stdout, /Review notes.*child.*idle/i);
       assert.match(result.stdout, /Scheduled job.*automation/i);
       assert.match(result.stdout, /preview.*nothing sent or archived/i);
-      assert.match(result.stdout, /2 unverified first messages:\nCauses: no-log 1, parse-error 1\./);
-      assert.match(result.stdout, /large — handoff-unverified \(parse-error\)\nunreadable — handoff-unverified \(no-log\)/);
-      assert.match(result.stdout, /1 dependent session held:\ndependent — handoff-unverified/);
-      assert.equal(result.stdout.match(/handoff-unverified/g)?.length, 3);
+      assert.match(result.stdout, /3 unverified first messages overall:\nCauses: archived 1, no-log-local-missing 1, no-log-remote-cloud 0, parse-error 1\./);
+      assert.ok(result.stdout.includes(`${prior} — handoff-unverified (archived)`));
+      assert.match(result.stdout, /Held direct children:\nlarge — parse-error\nunreadable — no-log-local-missing/);
+      assert.match(result.stdout, /1 dependent session held overall:\ndependent — handoff-unverified/);
+      assert.match(result.stdout, /1 dependent hold released/);
+      assert.equal(result.stdout.match(/handoff-unverified/g)?.length, 2);
+      assert.equal(result.stdout.match(/^(large|unreadable) — /gm)?.length, 2);
     }
     assert.equal(fs.existsSync(stateDir(home)), false);
   }
@@ -668,6 +679,25 @@ test('shepherd wakes shows recent decisions from wake-decisions.jsonl in text an
     const poll = run(['wakes', 'poll', '--copilot-home', home], env);
     assert.equal(poll.status, 0, poll.stderr);
     assert.match(poll.stdout, /role:widget issue drain: Red main/);
+
+    const mixed = { wakes: [{ message: 'ordinary' }], pickups: [null], status: ['Desk status'] };
+    fs.writeFileSync(configFile, JSON.stringify({
+      enabled: false, runners: [{ name: 'issues', command: [process.execPath, '-e', 'console.log(process.argv[1])', JSON.stringify(mixed)] }],
+    }));
+    const preview = run(['wakes', 'poll', '--copilot-home', home], env);
+    assert.equal(preview.status, 0, preview.stderr);
+    assert.match(preview.stdout, /wake runner issues: .*pickup/);
+    assert.match(preview.stdout, /Desk status/);
+    assert.match(preview.stdout, /no session: ordinary/);
+    const previewJson = run(['wakes', 'poll', '--json', '--copilot-home', home], env);
+    assert.equal(previewJson.status, 0, previewJson.stderr);
+    const [plan] = JSON.parse(previewJson.stdout).plans;
+    assert.match(plan.error, /shared pickup.*drains status/);
+    assert.deepEqual(plan.status, mixed.status);
+    assert.deepEqual(plan.wakes.map((wake) => wake.message), ['ordinary']);
+    const after = JSON.parse(run(['wakes', 'status', '--json', '--copilot-home', home], env).stdout);
+    assert.equal(after.runners[0].state, null);
+    assert.deepEqual(after.decisions, parsed.decisions);
 
     // Confirmed cutover shows in `shepherd wakes poll` plan output when wakes are off.
     fs.writeFileSync(configFile, JSON.stringify({

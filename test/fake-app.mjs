@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { historyFile } from '../src/index.mjs';
+import { waitingFor } from './watchdog.mjs';
 
 const frame = (text) => {
   const b = Buffer.from(text);
@@ -69,11 +70,15 @@ export async function startFakeApp(home, { token = 'tok', refuse = [], silent = 
       }
     });
   });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await waitingFor('fake app listen', new Promise((r) => server.listen(0, '127.0.0.1', r)));
   fs.writeFileSync(path.join(home, 'run', 'ws.port'), String(server.address().port));
   fs.writeFileSync(path.join(home, 'run', 'ws.token'), token);
   const push = (o) => { for (const s of open) s.write(frame(JSON.stringify(o))); };
-  return { received, push, get connections() { return connections; }, get active() { return open.size; }, close: () => new Promise((r) => { for (const s of open) s.destroy(); server.close(r); }) };
+  const close = () => waitingFor('fake app close', new Promise((r) => {
+    for (const s of open) s.destroy();
+    server.close(r);
+  }));
+  return { received, push, get connections() { return connections; }, get active() { return open.size; }, close };
 }
 
 function takeTurn(home, id, prompt, turnFollows) {

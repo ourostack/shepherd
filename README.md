@@ -47,7 +47,7 @@ flowchart LR
 
 ## Installing the `shepherd` CLI on an agent host
 
-- **Managed Macs:** run `housesitter deploy shepherd`. Housesitter installs the newest version tag and manages launch agents. For changes to `bin/`, `src/` or `lib/`, bump the version in `package.json` to an unused version. The required [CI](.github/workflows/ci.yml) job `test` checks for tag reuse on pull requests and again on `main`. A lockfile-only change needs no bump. After tests and syntax checks pass on `main`, the `tag` job creates the missing tag (for example, `v1.2.3`) at the tested commit. It never moves an existing tag.
+- **Managed Macs:** run `housesitter deploy shepherd`. Housesitter installs the highest stable version tag and manages launch agents.
 - **Any other agent host (macOS or Linux, Node 22.18+):** Shepherd's CLI imports vendored TypeScript (`lib/ouro-ui`), which Node runs only from a checkout or unpacked release folder and refuses from under `node_modules` (so `npx` and `npm install -g` fail). Install from a checkout or release folder instead; neither Housesitter nor the GitHub Copilot app is needed to run `shepherd place`.
 
 On a fresh agent host, clone and install the CLI shim onto `~/.local/bin` in one step:
@@ -69,6 +69,12 @@ git -C ~/.local/share/shepherd pull --ff-only && node ~/.local/share/shepherd/bi
 ```
 
 `install --cli` writes an executable `shepherd` shim pinned to the Node 22.18+ binary that installed it, defaults to `~/.local/bin` (`--bin-dir <dir>` overrides it), accepts `--dry-run` and `--json`, refuses to overwrite an unrelated file at the target path, and prints the `export PATH=...` line if `<bin-dir>` is not on `PATH`. Verify the install with `shepherd place` (answers `cloud`, `mini`, or `laptop`).
+
+### Releasing a change
+
+Leave the versions in `package.json` and `package-lock.json` unchanged. Changes to `bin/`, `src/`, `lib/` or package metadata, including exports and locked dependencies, ship automatically. After tests and syntax checks pass on `main`, [CI](.github/workflows/ci.yml) takes the next patch above the highest stable tag. The `tag` job commits just the three version fields on top of the tested commit and tags that child. It never moves `main` or an existing tag. Use the tag for an exact `shepherd --version`; `main` can trail it.
+
+Older PRs with matching version edits can still merge. Those edits reserve no number and trigger no release on their own. Docs and `upstream-sources.lock.json` alone also skip release. If a newer release already covers the change, the job names it. Rerun the `tag` job on the same push after a transient failure. If a higher legacy tag omits already released changes, inspect both tags before releasing again.
 
 ## CLI
 
@@ -237,20 +243,34 @@ An app whose protocol has no request for a project's sidebar visibility answers 
 
 In JSON, `preview.digest` contains the verified local children idle for **more than 72 hours**. Each entry gives `title`, `sessionId`, `workspaceId`, `idleSince`, `status` and `reason`. `review` means the coordinator can assess whether the work is finished. It does not mean the child is eligible for archive. `protected` names a reason to keep it. The latest session, workspace and history activity must all predate `preview.olderThan`; the history must show a completed turn, and the app must confirm idle activity and an empty queue. `preview.unknownActivity` keeps missing activity evidence separate. `preview.counts.direct` sums `idle`, `unknownActivity`, `recentOrRunning`, `notLocal` and `directHeld`; `idle` sums `review` and `protected`. Unverified relationships are counted separately without disclosing their titles. A creator or parent alone never establishes ownership. The preview checks local hand-offs through session IDs, aliases and legacy predecessor prefixes. It refreshes reachable archived predecessors before the final ownership and location check. Retry if a new hand-off changes that chain during the preview.
 
+`preview.heldChildren` lists exactly the `preview.counts.directHeld` children, sorted by session ID. Each entry has only `sessionId` and one `reason`. The text preview lists each held direct child once, then gives overall counts that include those children. The global JSON lists are unchanged. A changed or unverified relationship never qualifies for this direct list.
+
+The child’s own first-message cause takes priority. Otherwise `unverified-parent` means its coordinator is held. `remote-log-unchecked` and `location-unverified` mean the preview could not check the child locally. A failed hand-off link gives `unverified-predecessor` or `unverified-successor`, in that order, or `unverified-dependency` for an indirect failure. When only archive evidence remains, `conflicting-claim` identifies competing names or claims; `unresolved-archive-dependency` means the archive checks did not clear the hold.
+
 For hand-off checks, the preview reads each local log in 16 KiB chunks until the session’s first complete `user.message`, ignoring nested agents. Startup events do not count against the first message’s 1 MiB limit, and one session cannot use up another’s allowance. Each JSON line must fit within 8 MiB. A damaged, incomplete or oversized first message stays unverified; a later message cannot replace it. These preview reads do not expand the evidence accepted for archival.
 
-If Shepherd cannot verify a first message, the preview continues for independent sessions. `preview.handoffUnverified` lists each failed session once, including required local predecessors, with `sessionId`, `reason: "handoff-unverified"` and the first `cause` observed across both checks. `preview.counts.handoffUnverifiedByCause` counts these sessions by cause, omitting zero counts. Its values sum to `preview.counts.handoffUnverified`. The text preview shows the same counts and causes.
+If Shepherd cannot verify a first message, the preview continues for independent sessions. `preview.handoffUnverified` lists each failed session once, including required local predecessors, with `sessionId`, `reason: "handoff-unverified"` and one `cause`. `preview.counts.handoffUnverifiedByCause` counts these sessions by cause. Its values sum to `preview.counts.handoffUnverified`. Both missing-log counts appear even at zero; the other causes appear only when observed.
+
+The preview reads the log for `sessions.id`, which a workspace binds through `workspaces.session_id`. It does not try the workspace ID or an old alias as a substitute. The first failure determines the cause, except when both checks confirm an archived predecessor with no log. That session counts under `archived` instead of `no-log-local-missing` and stays on hold.
 
 | Cause | What Shepherd observed |
 | --- | --- |
-| `no-log` | No local log existed at the first check. |
+| `archived` | Both checks found the same archived session or directly bound archived workspace and no local log. |
+| `no-log-local-missing` | No local log existed at the first check and the archive condition above was not confirmed. |
+| `no-log-remote-cloud` | Confirmed missing remote or cloud logs. This is zero because the preview does not read remote logs. |
 | `no-user-message` | The log ended cleanly without a user message from this session. |
 | `first-event-oversize` | The first user event exceeded 1 MiB, or a line exceeded the 8 MiB safety limit while finding it. |
 | `parse-error` | Invalid UTF-8, malformed JSON, an incomplete line or an invalid message prevented verification. |
 | `not-session-owned` | The session identity was missing or mismatched, or the agent identifier was ambiguous. |
 | `read-error` | A log could not be read reliably, changed during a read, or disappeared after it was found. |
 
-`preview.handoffDependents` lists other sessions held through those hand-offs, aliases or parent links. They have only `sessionId` and `reason: "handoff-unverified"` and do not add to the cause counts. Neither list contributes titles to the digest or unknown activity. `directHeld` counts only the coordinator’s direct children among the holds. If the coordinator itself is held, all its children are withheld. A known replacement or disputed coordinator still stops the preview.
+`preview.counts.handoffLogsUnchecked` counts distinct active session IDs in the final inventory whose logs the preview skipped because they were remote or cloud (`remoteCloud`) or their location could not be verified (`unverifiedLocation`). These counts cover all ages. An unchecked log is never evidence that a log is missing.
+
+`preview.handoffDependents` lists other sessions held through hand-offs, aliases or parent links. They have only `sessionId` and `reason: "handoff-unverified"` and do not add to the cause counts. Neither list contributes titles to the digest or unknown activity. `directHeld` counts only the coordinator’s direct children among the holds. If the coordinator itself is held, all its children are withheld. A known replacement or disputed coordinator still stops the preview.
+
+An archived predecessor’s missing log no longer holds a verified local successor or the successor’s own recorded children by itself. Both checks must agree on the archive, succession and current bindings. A shared alias, a competing claim or another failed read can still keep them held. Children of the old coordinator never move to the successor by inference. Only the requested coordinator’s direct children go through the activity and checkout checks for the digest.
+
+`preview.counts.handoffDependentsReleased` counts distinct session IDs that would have been dependent holds under the previous rule but are no longer dependent holds on the same evidence. It excludes failed reads and includes verified successors and descendants, including those that other safety checks still protect. It does not count archive decisions or compare separate runs.
 
 Keep the following diagnostics separate from the digest. They use the ordinary plan’s primary hold reasons for workspaces last updated more than 72 hours ago. `preview.noCoordinator` lists the `no-coordinator` group, including both IDs and the missing `workspaces.coordinating_creator_session_id`. Earlier holds such as a running session, an automation or a drain target take precedence. `checks.aliasClaim` and `checks.aliasDrain` show extra alias evidence without changing the ordinary plan’s primary reason. `unchecked` means the check did not run, including the later quiet-period, archived-coordinator and completion checks. `preview.remote` and `preview.unverifiedLocation` classify the older `remote` and `unverified-location` groups from database evidence alone. Their age is based on `workspaces.updated_at`, not confirmed inactivity. The preview does not connect to those hosts.
 
@@ -306,9 +326,18 @@ Write `~/.config/shepherd/wakes.json`:
 - `cutover` (on a wake: `{ "from", "to", "confirmedAt", "schedule"? }`) or `cutovers` (on a runner in `wakes.json`, an array of those objects): routes scheduled wakes for a confirmed hand-off to a live successor while the non-oversize predecessor stays listed in the sidebar, without requiring archive or oversize retirement. A wake without a matching cutover stays on its listed predecessor even when a successor exists or claims `Succeeds:`. When a cutover is declared, Shepherd verifies every hop (`Succeeds:` structured marker, completed first turn, acyclic chain, zero live rival claimants), checks that the live target is healthy, preserves explicit stops on live predecessors, withdraws matching `replaces` queued messages from superseded predecessors, and holds (`decision: "held"`) on stale ownership, ambiguity, stopped sessions, or unverified targets. Direct `shepherd send`, independent schedules on the same predecessor, and legitimate issue-drain or oversize redirects are unaffected.
 - `decisions` (optional): runner-reported non-wake decisions (`counted`, `infra`, `below_threshold`, `delivered`, `fallback`, `held`, `undeliverable`) are merged with Shepherd's own delivery outcomes into `<state>/wake-decisions.jsonl` (bounded to 500 entries) with `seenAt`, `sentAt`, `delaySeconds`, and `reason`.
 - A wake's `done` runs after its send, with `--error <reason>` added when the send failed, so the command can keep the wake pending. `replaces` takes back the session's queued user messages that start with that prefix before the wake goes out.
+- An interrupted idle session can receive its pending Desk issue batch directly when it is the repository’s configured local drain. Shepherd checks the exact batch and sends the issue message without a separate resume prompt. Personal stops, stuck loops, archives, successors and the resume cap still block this exception.
+- For a blocked direct issue wake, `shepherd wakes status --json` gives the failed check and a short explanation in `reason`, for example `held: issue-pending-changed: the pending issues no longer match the wake`. A remote workspace or a workspace with no session can keep its aliases, but a shared drain ID blocks delivery.
+- Shepherd reserves each Desk issue batch under `<state>/issue-wakes/` before sending. An overlapping poll, an unknown delivery or a failed acknowledgement cannot send the same batch again, even if the session’s interruption flag changes. Check `shepherd messages <id>` before sending it yourself.
 - A session gets one wake at a time: while the last one has not reached its log, the next is held and offered again on the next run. A wake still missing after 30 minutes is taken as lost.
 
 `SHEPHERD_WAKES_CONFIG` overrides the file. `shepherd wakes` shows each runner's last run, wakes delivered, open wakes, and recent wake decisions. `shepherd wakes poll` runs each command now: it sends the wakes only when the config enables them, and otherwise shows what it would send.
+
+**Desk shared pickups are not wakes.** Shepherd cannot deliver `pickups` or a recovered `resumed` offer. It reports the error alongside ordinary wakes. With wakes enabled, `shepherd wakes status` keeps the error and recovery instructions among recent decisions after a quiet poll. This history is bounded, not proof of delivery or a claim.
+
+**Even with wakes disabled, `shepherd wakes poll` runs Desk's poll.** The preview can consume a one-time offer. It shows the error but records no Shepherd history. Use `shepherd wakes status` to inspect past runs without polling.
+
+Run `drains status` on the original machine with the same `--config` and `--state`. Check `pickupState`, the issue and existing workers. Ordinary polls do not repeat the offer. Only after confirming nobody is working on it, use Desk's listed `resume` arguments directly with a pickup-capable operator, not this runner. Only Desk can confirm a claim or answer from the marked issue comment.
 
 ### Wakes for sessions on another Mac
 
@@ -426,6 +455,10 @@ await archive(d, { ...sessions[0], workspaceType: "worktree" }, { keepWorktree: 
 - `deps({ copilotHome, ledger, state })`: the app-facing deps (`copilotHome`, `sql`, `history`, `historySize`, `exchange`, `historyPath`, `gzip`, `gunzip`, `openBy`, `ledger`, `now`, `sleep`, `state`). `ledger` defaults to `$SHEPHERD_DISK_LEDGER`, else Housesitter's disk ledger; `state` defaults to `~/Library/Caches/shepherd`. Tests inject fakes in their place.
 - `snapshot(deps, now?, skip?)`: every local, unarchived session, with `state`, `why` and `workspaceId`.
 - `sendTo(deps, id, prompt, waitMs)`: `{ ok, error }`. A compressed history is restored first, best effort: a restore that can't run never stops the send.
+- `inspectRetainedDeliveries({ copilotHome, state, timeoutMs, previous })` reads only Shepherd's retained destination checks and local histories. Pass absolute app and Shepherd state directories. Omit `previous` to discover retained checks. Pass the entire result back after restart to recheck exactly those requests, including ones whose checks have since expired. No app connection, message text, recovery or resend.
+- `scan` describes the retained set only. `partial` or `unavailable` includes reasons. A row's `history` is `received` for one exact match, `ambiguous` for conflicting evidence, `unavailable` for missing or incomplete evidence, or `not_observed` for no match in the checked history. Even with `scan: "complete"`, `queue` is `unavailable`, `complete` is false and `outstandingTotal` is null. Neither an empty result nor a process exit proves non-delivery.
+- A recheck considers newly retained records only for conflicts. It reports `previouslyReceived: true` if an earlier check saw the message, even if this check cannot read the history. A missing match after a confirmed arrival is ambiguous.
+- Each call allows up to 2,500 ms including reader startup, or a shorter positive `timeoutMs`. It caps discovery at 1,024 directory entries plus an overflow check, records at 16 KiB, history events at 8 MiB and total file reads at 64 MiB. `elapsedMs` measures time until the result. `bytesRead` is null if the reader could not report its final count. `cleanup-pending` means the deadline passed before the reader closed. Another inspection in the same process reports `reader-busy` until it closes.
 - `archive(deps, row, { keepWorktree, waitMs, compress })`: `{ ok, error, compressed }`. Once the app confirms and its database shows the session archived, the history is compressed (`compress: false` skips it).
 - `compressHistory(deps, id, { dryRun })` and `restoreHistory(deps, id)`: gzip an archived session's `events.jsonl` (never a live one, never an open one) and gunzip it back. Each compression appends a `history-compressed` row to the disk ledger.
 - `exchange(copilotHome, messages, { done, keep, waitMs })` and `appReady(deps)`: one conversation with the app's socket.

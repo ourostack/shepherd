@@ -192,7 +192,7 @@ export const COMMANDS = [
       to: { type: 'string', placeholder: '<id>', description: 'supersede: live successor session id that took over or retired the automation' },
       why: { type: 'string', placeholder: '<reason>', description: 'supersede: how the ongoing automation moved or retired' },
     },
-    output: 'plan/apply: retirement and size actions, errors. Plan also reports one decision per unarchived workspace, counts by reason for all and those older than three days, chats separately, and alias evidence in report. plan --coordinator: { preview } with digest, counts, unknown activity, first-message holds by ID and cause (handoffUnverified, counts.handoffUnverifiedByCause), dependent IDs (handoffDependents), and separate workspace diagnostics. supersede: { predecessor, successor, why, at }; clear-supersede: { predecessor, cleared }',
+    output: 'plan/apply: retirement and size actions, errors. Plan also reports one decision per unarchived workspace, counts by reason for all and those older than three days, chats separately, and alias evidence in report. plan --coordinator: { preview } with digest, counts, heldChildren (sessionId and one reason per direct hold), unknown activity, first-message holds by ID and cause (handoffUnverified, counts.handoffUnverifiedByCause), dependent IDs (handoffDependents), and separate workspace diagnostics. supersede: { predecessor, successor, why, at }; clear-supersede: { predecessor, cleared }',
     exit: (r) => (r.errors?.length ? 'error' : 'ok'),
     text: (r) => shown.get(r) ?? renderRetire(r),
     async run(input) {
@@ -245,7 +245,13 @@ export const COMMANDS = [
           const cut = w.cutover?.to ?? w.cutovers?.at(-1)?.to;
           return cut ? `${base} -> cutover ${cut.slice(0, 8)}` : base;
         };
-        return withText({ enabled: false, file, plans }, lines(`wakes are off (${file} does not say "enabled": true): nothing was sent`, plans.map((p) => (p.error ? `wake runner ${p.name}: ${p.error}` : lines(`wake runner ${p.name}: would send ${p.wakes.length} wake(s)`, p.wakes.map((w) => `  ${targetOf(w)}: ${w.message.slice(0, 80)}`))))));
+        const preview = (p) => lines(
+          p.error ? `wake runner ${p.name}: ${p.error}` : null,
+          p.error ? p.status : [],
+          !p.error || p.wakes.length ? `wake runner ${p.name}: would send ${p.wakes.length} wake(s)` : null,
+          p.wakes.map((w) => `  ${targetOf(w)}: ${w.message.slice(0, 80)}`),
+        );
+        return withText({ enabled: false, file, plans }, lines(`wakes are off (${file} does not say "enabled": true): nothing was sent`, plans.map(preview)));
       }
       const states = id === 'poll' ? await runWakeRunners(d.state, cfg.runners, runnerDeps(d, now)) : readWakeStates(d.state);
       const decisions = readWakeDecisions(d.state, { limit: 20 });

@@ -760,11 +760,12 @@ test('a sender can check one enqueue after other turns without reading private m
     assert.ok(send.prompt.startsWith('[Relayed at the owner'));
     assert.equal(send.prompt.split('\n').slice(1).join('\n'), 'Private job');
     assert.equal(first.next, `shepherd messages ${WORKING} --request-id ${first.request_id}`);
-    const check = async () => {
+    const check = async (exit = 0) => {
       const read = await cli([...first.next.split(' ').slice(1), ...flags], { home });
-      assert.equal(read.status, 0, read.stderr);
+      assert.equal(read.status, exit, read.stderr);
       assert.doesNotMatch(read.stdout, /Private|messages":/);
       const result = json(read);
+      assert.equal(result.delivery_state, 'accepted');
       assert.equal(result.sent_at, first.sent_at);
       assert.equal(result.request_id, first.request_id);
       assert.equal(result.message_id, first.message_id);
@@ -781,13 +782,23 @@ test('a sender can check one enqueue after other turns without reading private m
     append({ requestId: first.request_id, content: 'Different' });
     append({ requestId: first.request_id }, { timestamp: '2000-01-01T00:00:00Z' });
     pending.shift();
-    assert.equal((await check()).ahead, 0);
-    pending.length = 0;
-    assert.equal((await check()).receipt_state, 'not_observed');
+    const queued = await check();
+    assert.equal(queued.receipt_state, 'queued');
+    assert.equal(queued.ahead, 0);
+    assert.equal(queued.receipt_note, undefined);
+    pending = null;
+    const unavailable = await check(1);
+    assert.equal(unavailable.receipt_state, 'unavailable');
+    assert.equal(unavailable.receipt_note, 'Shepherd could not check both the history and the queue for this request. Do not resend.');
+    pending = [];
+    const missing = await check();
+    assert.equal(missing.receipt_state, 'not_observed');
+    assert.equal(missing.receipt_note, 'Neither the history nor the queue showed an exact match for this request. Do not resend.');
     append({ message_id: first.message_id });
     const final = await check();
     assert.equal(final.receipt_state, 'received');
     assert.equal(final.ahead, undefined);
+    assert.equal(final.receipt_note, undefined);
     const wrong = await cli(['messages', IDLE, '--request-id', first.request_id, ...flags], { home });
     assert.equal(wrong.status, 1);
     assert.doesNotMatch(wrong.stdout, /Private|messages":/);

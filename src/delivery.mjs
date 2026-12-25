@@ -12,6 +12,7 @@ const CHECK_FILE = /^\d+-[a-f0-9]{64}\.json$/;
 const checkDir = (d) => path.join(d.state, 'send-checks');
 const suffix = (d, id, ref) => `-${promptHash(JSON.stringify([path.resolve(d.copilotHome), id, ref]))}.json`;
 const checkFiles = (dir) => fs.readdirSync(dir).filter((name) => CHECK_FILE.test(name));
+export { CHECK_FILE, MAX_CHECKS, checkDir, suffix };
 
 // Only these short-lived observations expire. The retry key's reservation
 // lives separately and never becomes eligible to send again.
@@ -188,6 +189,6 @@ export async function observeDelivery(d, check, remaining = PROBE_MS) {
   if (hits === 1) return { ...checked, receipt_state: 'received' };
   if (queued?.length === 1) return { ...checked, receipt_state: 'queued', ahead: queued[0] };
   if (ambiguous || matches?.includes('ambiguous')) return { ...checked, receipt_state: 'ambiguous', receipt_note: 'Matching text has no app ID tying it to this request. Do not resend.' };
-  if (hits === undefined || !items) return { ...checked, receipt_state: 'unavailable', receipt_note: 'The history or queue could not be checked. The message may still arrive. Do not resend.' };
-  return { ...checked, receipt_state: 'not_observed', receipt_note: 'No exact match in the history or queue. The message may still arrive. Do not resend.' };
+  if (hits === undefined || !items) return { ...checked, receipt_state: 'unavailable', receipt_note: 'Shepherd could not check both the history and the queue for this request. Do not resend.' };
+  return { ...checked, receipt_state: 'not_observed', receipt_note: 'Neither the history nor the queue showed an exact match for this request. Do not resend.' };
 }

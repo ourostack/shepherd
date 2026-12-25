@@ -1112,6 +1112,8 @@ test('caller attribution reads every id an entry supplies, needs exactly one ans
     // Contradictory or malformed, with no lock anywhere: still unknown, not read as empty or as remote.
     await everywhere(unknown, 'an unlocked workspace with session null and a copilotSessionId', 'workspaces', plus({ id: 'w-x', session: null, copilotSessionId: B }));
     await everywhere(unknown, 'an unlocked workspace whose hostId is not text', 'workspaces', wait((w) => ({ ...w, hostId: 7 })));
+    await everywhere(unknown, 'an object location identifies a remote drain peer but not its caller locks', 'workspaces',
+      wait((w) => ({ ...w, hostId: 'other', session: { ...w.session, executionLocation: { remote: { host_id: 'other' } } } })));
     await everywhere(unknown, 'an unlocked chat whose session\'s executionLocation is empty', 'chats', () => [{ sessions: [{ id: BETA, title: 'Beta', session: { executionLocation: '' } }] }]);
     await everywhere(unknown, 'an archived chat whose session is running', 'chats', () => [{ sessions: [{ id: B, title: 'Old chat', archivedAt: '2026-01-01T00:00:00Z', session: { isRunning: true } }] }]);
     // The caller's own entry, with its own lock, marked archived or remote on either level: it cannot be named.

@@ -290,6 +290,8 @@ function linkedInventory(t, duringProbe = () => {}) {
   return { home, db, d, app, add };
 }
 
+const missingLogCounts = { 'no-log-local-missing': 0, 'no-log-remote-cloud': 0 };
+
 function previewFixture(t, change) {
   const { home, db, app, d, add } = linkedInventory(t);
   const old = NOW - 5 * 86400_000;
@@ -344,7 +346,7 @@ test('coordinator preview distinguishes recent, protected, missing activity and 
   ]);
   assert.ok(preview.digest.every((r) => r.idleSince === iso(old + 3000)));
   assert.deepEqual(preview.unknownActivity.map((r) => r.sessionId).sort(), ['partial', 'queue', 'silent', 'waiting']);
-  assert.deepEqual(preview.handoffUnverified, [{ sessionId: 'gone', reason: 'handoff-unverified', cause: 'no-log' }]);
+  assert.deepEqual(preview.handoffUnverified, [{ sessionId: 'gone', reason: 'handoff-unverified', cause: 'no-log-local-missing' }]);
   assert.equal(preview.counts.recentOrRunning, 3);
   assert.deepEqual(preview.noCoordinator.map((r) => r.sessionId).sort(), ['creator', 'unassigned']);
   for (const row of preview.noCoordinator) {
@@ -366,7 +368,9 @@ test('coordinator preview distinguishes recent, protected, missing activity and 
 test('coordinator preview rejects unknown, alias or disputed owners and permits an empty owner', async (t) => {
   const { coordinatorPreview } = await import('../src/retire-preview.mjs');
   const { db, d, child, frames } = previewFixture(t);
-  assert.deepEqual((await coordinatorPreview(d, P)).digest, []);
+  const empty = await coordinatorPreview(d, P);
+  assert.deepEqual(empty.digest, []);
+  assert.deepEqual(empty.heldChildren, []);
   child('other', null);
   db.prepare("INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?, 'w-other')").run(S);
   for (const id of [S, P.slice(0, 8), GONE, 'bad-id']) await assert.rejects(coordinatorPreview(d, id), /coordinator/i);
@@ -464,9 +468,86 @@ test('coordinator preview never credits incomplete turns, stops, failed probes o
   assert.deepEqual(Object.fromEntries(result.unknownActivity.map((r) => [r.sessionId, r.reason])), {
     stop: 'stopped', 'no-time': 'unverified-activity', 'unknown-state': 'unverified-state', unstable: 'unverified-activity',
   });
-  assert.deepEqual(result.handoffUnverified.map((r) => [r.sessionId, r.cause]), [['incomplete', 'no-user-message'], ['scheduled', 'no-log']]);
+  assert.deepEqual(result.handoffUnverified.map((r) => [r.sessionId, r.cause]), [['incomplete', 'no-user-message'], ['scheduled', 'no-log-local-missing']]);
   assert.equal(result.counts.review, 0);
   assert.ok(frames.every((m) => ['delegate', 'unstable'].includes(m.session_id)));
+});
+
+test('preview reads only the bound CLI session, never the workspace or a prior alias as a substitute', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { home, db, d, child, frames } = previewFixture(t);
+  child(CHILD);
+  db.prepare('UPDATE workspaces SET id=? WHERE session_id=?').run(ORPHAN, CHILD);
+  db.prepare('UPDATE workspace_repo_contexts SET workspace_id=? WHERE workspace_id=?').run(ORPHAN, `w-${CHILD}`);
+  db.prepare('INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES (?,?)').run(ORPHAN, S);
+  for (const decoy of [ORPHAN, S]) sessionHistory(home, decoy, `Succeeds: ${P}`, { turned: true });
+  const pathOf = d.historyPath;
+  const reads = [];
+  d.historyPath = (id) => { reads.push(id); return pathOf(id); };
+  const good = await coordinatorPreview(d, P);
+  assert.deepEqual(good.digest.map((r) => [r.sessionId, r.workspaceId, r.status]), [[CHILD, ORPHAN, 'review']]);
+  assert.deepEqual(good.handoffUnverified, []);
+  fs.unlinkSync(pathOf(CHILD));
+  const missing = await coordinatorPreview(d, P);
+  assert.deepEqual(missing.handoffUnverified, [{ sessionId: CHILD, reason: 'handoff-unverified', cause: 'no-log-local-missing' }]);
+  writeHistory(home, CHILD, [{ type: 'session.start', data: { sessionId: S } }, { type: 'user.message', data: { content: 'Private' } }]);
+  const disputed = await coordinatorPreview(d, P);
+  assert.deepEqual(disputed.handoffUnverified, [{ sessionId: CHILD, reason: 'handoff-unverified', cause: 'not-session-owned' }]);
+  assert.ok(reads.includes(CHILD) && reads.every((id) => id === CHILD || id === P));
+  assert.ok(frames.every((m) => m.session_id === CHILD));
+});
+
+test('only a stable archived predecessor with no log counts under archived', async (t) => {
+  const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
+  for (const mode of ['equal IDs', 'distinct IDs', 'session only', 'readable', 'damaged', 'wrong owner', 'read error', 'log returns',
+    'restored', 'changed timestamp', 'rebound', 'invalid timestamp']) await t.test(mode, async (t) => {
+    const { home, db, d, child, old } = previewFixture(t);
+    child('ready');
+    child(S, null);
+    sessionHistory(home, S, `Succeeds: ${GONE}`, { turned: true });
+    const workspace = mode === 'equal IDs' ? GONE : ORPHAN;
+    const alias = mode === 'equal IDs' ? GONE : CHILD;
+    const sessionOnly = mode === 'session only';
+    db.prepare(`UPDATE sessions SET execution_location='local', archived_at=?, session_type='project',
+      title='Private predecessor', updated_at=?, was_interrupted=0, is_running=0 WHERE id=?`).run(sessionOnly ? iso(old) : null, iso(old), GONE);
+    db.prepare(`INSERT INTO workspaces(id,session_id,host_id,archived_at) VALUES (?,?,'local',?)`)
+      .run(workspace, GONE, sessionOnly ? null : mode === 'invalid timestamp' ? 'unknown' : iso(old));
+    db.prepare('INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES (?,?)').run(workspace, alias);
+    if (mode !== 'equal IDs') for (const id of [workspace, alias]) sessionHistory(home, id, `Succeeds: ${P}`, { turned: true });
+    if (mode === 'readable') sessionHistory(home, GONE, 'Earlier job.', { turned: true });
+    if (mode === 'damaged') fs.writeFileSync(sessionHistory(home, GONE, null), 'Private broken log\n');
+    if (mode === 'wrong owner') writeHistory(home, GONE, [{ type: 'session.start', data: { sessionId: alias } }]);
+    const pathOf = d.historyPath, reads = [];
+    d.historyPath = (id) => {
+      reads.push(id);
+      if (mode === 'read error' && id === GONE) throw new Error('Private read error');
+      return pathOf(id);
+    };
+    d.checkLanded = async () => {
+      if (mode === 'restored') db.prepare('UPDATE workspaces SET archived_at=NULL WHERE id=?').run(workspace);
+      if (mode === 'changed timestamp') db.prepare('UPDATE workspaces SET archived_at=? WHERE id=?').run(iso(old + 1), workspace);
+      if (mode === 'rebound') db.prepare('UPDATE workspaces SET session_id=? WHERE id=?').run(alias, workspace);
+      if (mode === 'log returns') sessionHistory(home, GONE, 'Earlier job.', { turned: true });
+      return { outcome: 'clean' };
+    };
+    const result = await coordinatorPreview(d, P);
+    const cause = {
+      'equal IDs': 'archived', 'distinct IDs': 'archived', 'session only': 'archived',
+      damaged: 'parse-error', 'wrong owner': 'not-session-owned', 'read error': 'read-error',
+    }[mode] ?? 'no-log-local-missing';
+    const readable = mode === 'readable';
+    assert.deepEqual(result.handoffUnverified, readable ? [] : [
+      { sessionId: GONE, reason: 'handoff-unverified', cause },
+    ]);
+    assert.deepEqual(result.counts.handoffUnverifiedByCause, readable ? missingLogCounts : { ...missingLogCounts, [cause]: 1 });
+    assert.deepEqual(result.handoffDependents, readable || cause === 'archived' ? [] : [{ sessionId: S, reason: 'handoff-unverified' }]);
+    assert.equal(result.counts.handoffDependentsReleased, cause === 'archived' ? 1 : 0);
+    assert.deepEqual(result.digest.map((r) => [r.sessionId, r.status]), [['ready', 'review']]);
+    const text = renderCoordinatorPreview(result);
+    assert.equal(text.includes(`${GONE} — handoff-unverified (${cause})`), !readable);
+    assert.doesNotMatch(text + JSON.stringify(result), /Private|events\.jsonl/);
+    assert.ok(reads.includes(GONE) && reads.every((id) => [P, GONE, S, 'ready'].includes(id)));
+  });
 });
 
 test('preview follows fresh local claims through aliases and archived intermediaries despite negative caches', async (t) => {
@@ -501,8 +582,9 @@ test('preview follows fresh local claims through aliases and archived intermedia
       assert.equal(result.counts.review, 0);
     } else if (mode === 'unreadable intermediary') {
       const result = await coordinatorPreview(d, P);
-      assert.deepEqual(result.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified', cause: 'no-log' }]);
-      assert.deepEqual(result.handoffDependents, [{ sessionId: S, reason: 'handoff-unverified' }]);
+      assert.deepEqual(result.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified', cause: 'archived' }]);
+      assert.deepEqual(result.handoffDependents, []);
+      assert.equal(result.counts.handoffDependentsReleased, 1);
       assert.deepEqual(result.digest.map((r) => [r.sessionId, r.status]), [[CHILD, 'review']]);
     } else {
       await assert.rejects(coordinatorPreview(d, P), /coordinator/);
@@ -526,8 +608,8 @@ test('preview holds an unreadable predecessor through alias claims and descendan
   db.prepare("UPDATE sessions SET title='Private details' WHERE id IN (?,?)").run(CHILD, S);
   writeJson(statePath(d, 'lineage'), { sessions: { [ORPHAN]: { predecessor: GONE }, [CHILD]: { predecessor: S } } });
   const preview = await coordinatorPreview(d, P);
-  assert.deepEqual(preview.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified', cause: 'no-log' }]);
-  assert.deepEqual(preview.counts.handoffUnverifiedByCause, { 'no-log': 1 });
+  assert.deepEqual(preview.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified', cause: 'archived' }]);
+  assert.deepEqual(preview.counts.handoffUnverifiedByCause, { ...missingLogCounts, archived: 1 });
   assert.deepEqual(preview.handoffDependents, [S, CHILD, 'nested', 'worker'].sort().map((sessionId) => ({ sessionId, reason: 'handoff-unverified' })));
   assert.deepEqual(preview.digest.map((r) => [r.sessionId, r.status]), [['healthy', 'review']]);
   assert.deepEqual(preview.noCoordinator.map((r) => r.sessionId), ['independent']);
@@ -571,9 +653,11 @@ test('preview keeps the workspace and aliases of an unreadable archived predeces
     };
     const result = await coordinatorPreview(d, P);
     assert.equal(queries, 2);
-    assert.deepEqual(result.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified', cause: 'no-log' }]);
+    const cause = mode === 'shared alias' ? 'archived' : 'no-log-local-missing';
+    assert.deepEqual(result.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified', cause }]);
     assert.deepEqual(result.handoffDependents.map((r) => r.sessionId), mode === 'shared alias' ? [S, CHILD] : [P, S, CHILD]);
     assert.equal(result.counts.directHeld, 1);
+    assert.deepEqual(result.heldChildren, [{ sessionId: CHILD, reason: mode === 'shared alias' ? 'conflicting-claim' : 'unverified-parent' }]);
     assert.deepEqual(result.digest.map((r) => [r.sessionId, r.status]), mode === 'shared alias' ? [['healthy', 'review']] : []);
     assert.deepEqual(result.unknownActivity, []);
     assert.doesNotMatch(JSON.stringify(result) + renderCoordinatorPreview(result), /Private child/);
@@ -581,29 +665,383 @@ test('preview keeps the workspace and aliases of an unreadable archived predeces
   });
 });
 
-test('preview holds the scoped owner and descendants on a missing kickoff but still rejects a known replacement', async (t) => {
+test('preview verifies a successor’s own children, keeping the archived predecessor and independent failures held', async (t) => {
   const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
   const { db, d, child, frames } = previewFixture(t);
   child(CHILD);
   child('nested', CHILD);
+  child('healthy');
+  child('failing');
+  child('dependent', 'failing');
+  child('unrelated', S);
   child('independent', null);
+  fs.unlinkSync(d.historyPath('failing'));
   db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
   writeJson(statePath(d, 'successions'), { sessions: { [P]: { predecessor: GONE } } });
   const preview = await coordinatorPreview(d, P);
-  assert.deepEqual(preview.handoffUnverified.map((r) => r.sessionId), [GONE]);
-  assert.deepEqual(preview.handoffDependents.map((r) => r.sessionId), [P, CHILD, 'nested']);
+  assert.deepEqual(preview.handoffUnverified.map((r) => [r.sessionId, r.cause]), [[GONE, 'archived'], ['failing', 'no-log-local-missing']]);
+  assert.deepEqual(preview.handoffDependents.map((r) => r.sessionId), ['dependent']);
+  assert.equal(preview.counts.handoffDependentsReleased, 4);
+  assert.equal(preview.counts.directHeld, 1);
   assert.deepEqual(preview.noCoordinator.map((r) => r.sessionId), ['independent']);
-  assert.deepEqual(preview.digest, []);
+  assert.deepEqual(preview.digest.map((r) => [r.sessionId, r.status, r.reason]).sort(), [
+    [CHILD, 'protected', 'has-children'], ['healthy', 'review', 'idle'],
+  ]);
   assert.deepEqual(preview.unknownActivity, []);
+  assert.ok(frames.length > 0 && frames.every((m) => [CHILD, 'healthy'].includes(m.session_id)));
+  assert.match(renderCoordinatorPreview(preview), /4 dependent holds released/);
+  frames.length = 0;
   fs.unlinkSync(d.historyPath(P));
   const missing = await coordinatorPreview(d, P);
-  assert.deepEqual(missing.handoffUnverified.map((r) => r.sessionId), [P, GONE]);
-  assert.deepEqual(missing.handoffDependents.map((r) => r.sessionId), [CHILD, 'nested']);
+  assert.deepEqual(missing.handoffUnverified.map((r) => r.sessionId), [P, GONE, 'failing']);
+  assert.deepEqual(missing.handoffDependents.map((r) => r.sessionId), [CHILD, 'dependent', 'healthy', 'nested']);
+  assert.equal(missing.counts.handoffDependentsReleased, 0);
+  assert.deepEqual(missing.heldChildren, [
+    { sessionId: CHILD, reason: 'unverified-parent' },
+    { sessionId: 'failing', reason: 'no-log-local-missing' },
+    { sessionId: 'healthy', reason: 'unverified-parent' },
+  ]);
   assert.equal(renderCoordinatorPreview(missing).split(P).length, 2);
   child(S, null);
   fs.unlinkSync(d.historyPath(S));
   writeJson(statePath(d, 'lineage'), { sessions: { [S]: { predecessor: P } } });
   await assert.rejects(coordinatorPreview(d, P), /unique current local coordinator/);
+  assert.deepEqual(frames, []);
+});
+
+test('an archived hand-off is not permission to inspect another owner’s children or skip normal protections', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, home, d, child, old, frames } = previewFixture(t);
+  db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
+  sessionHistory(home, P, `Succeeds: ${GONE}`, { turned: true, at: old });
+  for (const id of ['ready', 'busy', 'scheduled', 'dirty', 'cloud', 'blocked', 'disputed']) child(id);
+  child('prior-child', GONE);
+  child('structural', null);
+  child('unrelated', S);
+  db.prepare("UPDATE workspaces SET creator_session_id=? WHERE session_id='structural'").run(P);
+  db.prepare("UPDATE workspaces SET creator_session_id=? WHERE session_id='disputed'").run(S);
+  db.exec(`UPDATE sessions SET is_running=1 WHERE id='busy';
+    UPDATE sessions SET execution_location='cloud' WHERE id='cloud';
+    INSERT INTO session_automations(id,session_id) VALUES ('schedule','scheduled')`);
+  writeHistory(home, 'blocked', [{ type: 'session.start', data: { sessionId: 'unknown' }, at: old }]);
+  const checked = [];
+  d.checkLanded = async (row) => {
+    checked.push(row.id);
+    return { outcome: row.id === 'dirty' ? 'hold' : 'clean' };
+  };
+  const result = await coordinatorPreview(d, P);
+  assert.deepEqual(result.digest.map((r) => [r.sessionId, r.reason]).sort(),
+    [['dirty', 'unlanded'], ['ready', 'idle'], ['scheduled', 'automation']]);
+  assert.deepEqual(checked.sort(), ['dirty', 'ready']);
+  assert.equal(result.counts.recentOrRunning, 1);
+  assert.deepEqual(result.handoffUnverified.map((r) => [r.sessionId, r.cause]), [['blocked', 'not-session-owned'], [GONE, 'archived']]);
+  assert.deepEqual(result.handoffDependents.map((r) => r.sessionId), ['cloud', 'disputed', 'prior-child', 'structural']);
+  assert.equal(result.counts.handoffDependentsReleased, 5);
+  assert.deepEqual(result.heldChildren, [
+    { sessionId: 'blocked', reason: 'not-session-owned' },
+    { sessionId: 'cloud', reason: 'remote-log-unchecked' },
+  ]);
+  assert.ok(frames.every((m) => ['ready', 'dirty', 'scheduled'].includes(m.session_id)));
+});
+
+test('preview explains six direct holds once, in ID order, without revealing titles or changing sibling checks', async (t) => {
+  const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, d, child, home, old, frames } = previewFixture(t);
+  const ids = ['z-missing', 'f-wrong', 'e-start', 'c-damaged', 'b-prior', 'a-conflict'];
+  for (const id of ids) child(id);
+  child('ready');
+  child('earlier', null);
+  child('separate', null);
+  db.exec("UPDATE sessions SET title='Private child' WHERE id <> 'ready'");
+  fs.unlinkSync(d.historyPath('z-missing'));
+  fs.unlinkSync(d.historyPath('earlier'));
+  writeHistory(home, 'f-wrong', [{ type: 'session.start', data: { sessionId: S }, at: old }]);
+  sessionHistory(home, 'e-start', null, { at: old });
+  fs.writeFileSync(d.historyPath('c-damaged'), 'Private malformed content\n');
+  db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
+  sessionHistory(home, 'a-conflict', `Succeeds: ${GONE}`, { turned: true, at: old });
+  sessionHistory(home, 'separate', `Succeeds: ${GONE}`, { turned: true, at: old });
+  writeJson(statePath(d, 'lineage'), { sessions: {
+    'b-prior': { predecessor: 'earlier' }, 'z-missing': { predecessor: 'earlier' },
+  } });
+  const result = await coordinatorPreview(d, P);
+  const expected = [
+    ['a-conflict', 'conflicting-claim'], ['b-prior', 'unverified-predecessor'], ['c-damaged', 'parse-error'],
+    ['e-start', 'no-user-message'], ['f-wrong', 'not-session-owned'], ['z-missing', 'no-log-local-missing'],
+  ];
+  assert.deepEqual(result.heldChildren, expected.map(([sessionId, reason]) => ({ sessionId, reason })));
+  assert.equal(result.counts.directHeld, 6);
+  assert.equal(result.counts.direct, 7);
+  assert.equal(result.counts.handoffUnverified, 6);
+  assert.equal(result.counts.handoffDependents, 3);
+  assert.deepEqual(result.digest.map((r) => [r.sessionId, r.status]), [['ready', 'review']]);
+  assert.ok(frames.length && frames.every((m) => m.session_id === 'ready'));
+  const text = renderCoordinatorPreview(result);
+  assert.ok(text.includes(expected.map(([id, why]) => `${id} — ${why}`).join('\n')));
+  for (const id of ids) assert.equal(text.split(id).length, 2);
+  assert.doesNotMatch(text + JSON.stringify(result), /Private|events\.jsonl|SyntaxError/);
+});
+
+test('held child explanations follow retained failures rather than nearby released archives', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, d, child, home } = previewFixture(t);
+  for (const id of ['before', 'indirect', 'unknown', 'competing', 'pending']) child(id);
+  for (const id of ['later', 'prior', 'middle']) child(id, null);
+  for (const id of ['later', 'prior']) fs.unlinkSync(d.historyPath(id));
+  db.exec("UPDATE sessions SET execution_location=NULL WHERE id='unknown'");
+  db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
+  db.prepare("INSERT INTO sessions(id,execution_location,archived_at) VALUES (?,'local',?)").run(ORPHAN, iso(NOW));
+  db.prepare("INSERT INTO workspaces(id,session_id,archived_at) VALUES ('past','other',?)").run(iso(NOW));
+  db.exec("INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES ('past','COMPETING')");
+  sessionHistory(home, P, `Succeeds: ${GONE}`, { turned: true });
+  writeJson(statePath(d, 'successions'), { sessions: {
+    later: { predecessor: 'before' }, middle: { predecessor: 'prior' }, indirect: { predecessor: 'middle' },
+    competing: { predecessor: 'prior' }, pending: { predecessor: ORPHAN, pending: true },
+  } });
+  const result = await coordinatorPreview(d, P);
+  assert.deepEqual(result.heldChildren.map((r) => [r.sessionId, r.reason]), [
+    ['before', 'unverified-successor'], ['competing', 'unverified-predecessor'], ['indirect', 'unverified-dependency'],
+    ['pending', 'unresolved-archive-dependency'], ['unknown', 'location-unverified'],
+  ]);
+  assert.equal(result.counts.directHeld, result.heldChildren.length);
+  assert.deepEqual(result.counts.handoffLogsUnchecked, { remoteCloud: 0, unverifiedLocation: 1 });
+});
+
+test('a direct hold requires unchanged ownership in both snapshots', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, d, child } = previewFixture(t);
+  child('moved');
+  child('incoming', S);
+  child('checked');
+  for (const id of ['moved', 'incoming']) fs.unlinkSync(d.historyPath(id));
+  d.checkLanded = async () => {
+    db.prepare("UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id='moved'").run(S);
+    db.prepare("UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id='incoming'").run(P);
+    return { outcome: 'clean' };
+  };
+  const result = await coordinatorPreview(d, P);
+  assert.deepEqual(result.heldChildren, []);
+  assert.equal(result.counts.directHeld, 0);
+  assert.equal(result.counts.unverifiedOwnership, 2);
+  assert.equal(result.counts.handoffUnverified, 2);
+  assert.deepEqual(result.digest.map((r) => r.sessionId), ['checked']);
+});
+
+test('a disputed child does not spread its archive-only hold to a separately verified sibling', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, home, d, child, frames } = previewFixture(t);
+  db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
+  sessionHistory(home, P, `Succeeds: ${GONE}`, { turned: true });
+  child('ready');
+  child('conflict');
+  child('other', null);
+  db.exec("INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES ('w-other','CONFLICT')");
+  const result = await coordinatorPreview(d, P);
+  assert.deepEqual(result.handoffDependents.map((r) => r.sessionId), ['conflict', 'other']);
+  assert.equal(result.counts.handoffDependentsReleased, 2);
+  assert.deepEqual(result.digest.map((r) => r.sessionId), ['ready']);
+  assert.ok(frames.every((m) => m.session_id === 'ready'));
+});
+
+test('an archived predecessor never erases another failure reaching the same successor', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  for (const mode of ['local missing', 'not owned', 'malformed', 'overlap', 'rival', 'remote successor', 'alias conflict',
+    'archived alias rival', 'quoted claim', 'malformed claim', 'pending claim', 'shared parent', 'independent parent']) await t.test(mode, async (t) => {
+    const { db, d, home, child, frames } = previewFixture(t);
+    child('work');
+    db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
+    sessionHistory(home, P, `Succeeds: ${GONE}`, { turned: true });
+    if (mode === 'local missing') db.prepare("UPDATE sessions SET archived_at=NULL, session_type='general_chat' WHERE id=?").run(GONE);
+    if (mode === 'not owned') writeHistory(home, GONE, [{ type: 'session.start', data: { sessionId: S } }]);
+    if (mode === 'malformed') fs.writeFileSync(sessionHistory(home, GONE, null), '{bad\n');
+    if (mode === 'quoted claim') sessionHistory(home, P, `For example:\n> Succeeds: ${GONE}`);
+    if (mode === 'malformed claim') sessionHistory(home, P, `Succeeds: ${GONE}\nSucceeds: invalid`);
+    if (mode === 'pending claim') {
+      sessionHistory(home, P, 'New work.');
+      writeJson(statePath(d, 'successions'), { sessions: { [P]: { predecessor: GONE, pending: true } } });
+    }
+    if (mode === 'shared parent') db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(GONE, P);
+    if (mode === 'independent parent') {
+      child(S, null);
+      fs.unlinkSync(d.historyPath(S));
+      db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(S, P);
+    }
+    if (mode === 'alias conflict') {
+      child(S, null);
+      db.prepare('INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES (?,?)').run(`w-${P}`, ORPHAN);
+      writeJson(statePath(d, 'lineage'), { sessions: { [ORPHAN]: { predecessor: S } } });
+    }
+    if (mode === 'archived alias rival') {
+      child(S, null);
+      db.prepare("INSERT INTO workspaces(id,session_id,archived_at) VALUES ('past',?,?)").run(GONE, iso(NOW));
+      db.prepare("INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES ('past',?)").run(ORPHAN);
+      writeJson(statePath(d, 'lineage'), { sessions: { [S]: { predecessor: ORPHAN } } });
+    }
+    if (mode === 'overlap') {
+      child(S, null);
+      fs.unlinkSync(d.historyPath(S));
+      writeJson(statePath(d, 'lineage'), { sessions: { [GONE]: { predecessor: S } } });
+    }
+    if (mode === 'rival' || mode === 'remote successor') {
+      child(S, null);
+      if (mode === 'remote successor') db.prepare("UPDATE sessions SET execution_location='cloud' WHERE id=?").run(S);
+      writeJson(statePath(d, 'successions'), { sessions: { [S]: { predecessor: GONE } } });
+    }
+    const result = await coordinatorPreview(d, P);
+    assert.equal(result.counts.handoffDependentsReleased, 0);
+    assert.ok(result.handoffDependents.some((r) => r.sessionId === 'work'));
+    assert.deepEqual(result.digest, []);
+    assert.deepEqual(result.unknownActivity, []);
+    assert.deepEqual(frames, []);
+  });
+});
+
+test('a separately verified succession never bypasses a held parent', async (t) => {
+  const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, d, home, child, frames, old } = previewFixture(t);
+  child(S, null);
+  child(CHILD);
+  child('grandchild', CHILD);
+  db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
+  db.prepare("INSERT INTO sessions(id,execution_location,archived_at) VALUES (?,'local',?)").run(ORPHAN, iso(old));
+  db.prepare('UPDATE workspaces SET creator_session_id=? WHERE session_id=?').run(S, P);
+  db.prepare("UPDATE sessions SET title='Private dependent' WHERE id=?").run(CHILD);
+  sessionHistory(home, S, `Succeeds: ${GONE}`, { turned: true, at: old });
+  sessionHistory(home, CHILD, `Succeeds: ${ORPHAN}`, { turned: true, at: old });
+  const result = await coordinatorPreview(d, P);
+  assert.deepEqual(result.handoffDependents.map((r) => r.sessionId), [P, CHILD, 'grandchild']);
+  assert.equal(result.counts.handoffDependentsReleased, 1);
+  assert.equal(result.counts.directHeld, 1);
+  assert.deepEqual(result.digest, []);
+  assert.deepEqual(result.unknownActivity, []);
+  assert.deepEqual(frames, []);
+  assert.doesNotMatch(JSON.stringify(result) + renderCoordinatorPreview(result), /Private dependent/);
+});
+
+test('an unreachable archived workspace can still dispute the verified predecessor’s identities', async (t) => {
+  const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
+  for (const mode of ['alias', 'workspace', 'session']) await t.test(mode, async (t) => {
+    const { db, home, d, child, frames, old } = previewFixture(t);
+    child('first');
+    child('second');
+    db.exec("UPDATE sessions SET title='Private dependent' WHERE id IN ('first','second')");
+    db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
+    db.prepare("INSERT INTO sessions(id,execution_location,archived_at) VALUES (?,'local',?)").run(S, iso(old));
+    db.prepare("INSERT INTO workspaces(id,session_id,archived_at) VALUES ('old',?,?), ('other',?,?)").run(GONE, iso(old), S, iso(old));
+    const name = mode === 'alias' ? ORPHAN : mode === 'session' ? S : 'other';
+    db.prepare("INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES ('old',?)").run(name.toUpperCase());
+    if (mode === 'alias') db.prepare("INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES ('other',?)").run(name);
+    sessionHistory(home, P, `Succeeds: ${GONE}`, { turned: true });
+    const result = await coordinatorPreview(d, P);
+    assert.equal(result.counts.handoffDependentsReleased, 0);
+    assert.equal(result.counts.directHeld, 2);
+    assert.deepEqual(result.handoffDependents.map((r) => r.sessionId), [P, 'first', 'second']);
+    assert.deepEqual(frames, []);
+    assert.doesNotMatch(JSON.stringify(result) + renderCoordinatorPreview(result), /Private dependent/);
+  });
+});
+
+test('archive relief checks successor and child names against unrelated archived bindings', async (t) => {
+  const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
+  for (const mode of ['owner', 'child', 'workspace', 'alias', 'archived session', 'during checkout', 'during probe', 'unrelated']) await t.test(mode, async (t) => {
+    const { db, home, d, child, frames, old } = previewFixture(t, (m) => {
+      if (mode === 'during probe' && m.session_id === CHILD && m.type === 'probe_session_liveness') compete();
+    });
+    child('ready');
+    child(CHILD);
+    db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
+    db.prepare("UPDATE sessions SET title='Private child' WHERE id=?").run(CHILD);
+    db.prepare("INSERT INTO workspaces(id,session_id,archived_at) VALUES ('other','old-one',?), ('another','old-two',?)").run(iso(old), iso(old));
+    sessionHistory(home, P, `Succeeds: ${GONE}`, { turned: true });
+    const target = mode === 'owner' ? P : mode === 'workspace' ? `w-${CHILD}` : ['alias', 'unrelated'].includes(mode) ? S : CHILD;
+    if (mode === 'alias') db.prepare('INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES (?,?)').run(`w-${CHILD}`, S);
+    const compete = () => {
+      db.prepare("INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES ('other',?)").run(target.toUpperCase());
+      if (mode !== 'alias') db.prepare("INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES ('another',?)").run(target);
+    };
+    if (mode === 'archived session') db.prepare('INSERT INTO sessions(id,archived_at) VALUES (?,?)').run(`W-${CHILD.toUpperCase()}`, iso(old));
+    else if (!mode.startsWith('during')) compete();
+    const checkouts = [];
+    d.checkLanded = async (row) => {
+      checkouts.push(row.id);
+      if (mode === 'during checkout' && row.id === 'ready') compete();
+      return { outcome: 'clean' };
+    };
+    const result = await coordinatorPreview(d, P);
+    const visible = mode === 'owner' ? [] : mode === 'unrelated' ? [CHILD, 'ready'] : ['ready'];
+    assert.deepEqual(result.digest.map((r) => r.sessionId).sort(), visible);
+    assert.equal(result.counts.handoffDependentsReleased, mode === 'owner' ? 0 : mode === 'unrelated' ? 3 : 2);
+    if (mode === 'unrelated' || mode.startsWith('during')) assert.deepEqual(result.heldChildren, []);
+    else if (mode !== 'owner') assert.deepEqual(result.heldChildren, [{ sessionId: CHILD, reason: 'conflicting-claim' }]);
+    assert.deepEqual(result.handoffDependents.map((r) => r.sessionId), mode === 'owner' ? [P, CHILD, 'ready'] : mode === 'unrelated' ? [] : [CHILD]);
+    assert.deepEqual(checkouts.sort(), visible);
+    if (mode !== 'during probe') assert.ok(frames.every((m) => visible.includes(m.session_id)));
+    if (mode !== 'unrelated') assert.doesNotMatch(JSON.stringify(result) + renderCoordinatorPreview(result), /Private child/);
+  });
+});
+
+test('provisional archive relief is checked again after a change in ownership, host or archive evidence', async (t) => {
+  const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
+  for (const mode of ['restored', 'rebound', 'timestamp', 'claim lost', 'cached claim lost', 'alias', 'owner', 'host']) await t.test(mode, async (t) => {
+    const { db, home, d, child, frames, old } = previewFixture(t);
+    child('first');
+    child('second');
+    db.exec("UPDATE sessions SET title='Hidden result' WHERE id='second'");
+    db.prepare("UPDATE sessions SET execution_location='local',archived_at=NULL WHERE id=?").run(GONE);
+    db.prepare("INSERT INTO workspaces(id,session_id,archived_at) VALUES ('past',?,?)").run(GONE, iso(old));
+    sessionHistory(home, P, `Succeeds: ${GONE}`, { turned: true });
+    if (mode === 'cached claim lost') writeJson(statePath(d, 'successions'), { sessions: { [P]: { predecessor: GONE } } });
+    let changed = false;
+    d.checkLanded = async (row) => {
+      if (row.id === 'first') {
+        changed = true;
+        if (mode === 'restored') db.exec("UPDATE workspaces SET archived_at=NULL WHERE id='past'");
+        if (mode === 'rebound') db.exec("UPDATE workspaces SET session_id='other' WHERE id='past'");
+        if (mode === 'timestamp') db.prepare("UPDATE workspaces SET archived_at=? WHERE id='past'").run(iso(NOW));
+        if (mode.endsWith('claim lost')) sessionHistory(home, P, 'Different job.', { turned: true });
+        if (mode === 'alias') db.exec("INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES ('past','SECOND')");
+        if (mode === 'owner') db.prepare("UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id='second'").run(S);
+        if (mode === 'host') db.exec("UPDATE sessions SET execution_location='cloud' WHERE id='second'");
+      }
+      return { outcome: 'clean' };
+    };
+    const result = await coordinatorPreview(d, P);
+    assert.ok(changed);
+    assert.doesNotMatch(JSON.stringify(result) + renderCoordinatorPreview(result), /Hidden result/);
+    if (mode === 'alias') assert.equal(result.handoffUnverified[0].cause, 'archived');
+    if (mode === 'host' || mode === 'owner') {
+      assert.ok(frames.every((m) => m.session_id === 'first'));
+      assert.equal(result.counts.handoffDependentsReleased, 2);
+      assert.deepEqual(result.heldChildren, []);
+    } else {
+      assert.equal(result.counts.handoffDependentsReleased, 0);
+      assert.deepEqual(result.digest, []);
+    }
+  });
+});
+
+test('preview separates confirmed missing local logs from remote and unknown logs it never checked', async (t) => {
+  const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, d, child, frames } = previewFixture(t);
+  for (const id of ['missing', 'cloud', 'remote', 'unknown', 'busy-cloud']) child(id, null);
+  db.exec(`UPDATE sessions SET execution_location='cloud' WHERE id IN ('cloud','busy-cloud');
+    UPDATE sessions SET execution_location='{"kind":"remote","host_id":"example"}' WHERE id='remote';
+    UPDATE sessions SET execution_location=NULL WHERE id='unknown';
+    UPDATE sessions SET is_running=1 WHERE id='busy-cloud'`);
+  fs.unlinkSync(d.historyPath('missing'));
+  const attempts = [];
+  for (const name of ['historyPath', 'historySize', 'history']) {
+    const read = d[name];
+    d[name] = (id) => { if (id !== 'missing' && id !== P) attempts.push(id); return read(id); };
+  }
+  const result = await coordinatorPreview(d, P);
+  assert.deepEqual(result.counts.handoffUnverifiedByCause, { 'no-log-local-missing': 1, 'no-log-remote-cloud': 0 });
+  assert.deepEqual(result.counts.handoffLogsUnchecked, { remoteCloud: 3, unverifiedLocation: 1 });
+  assert.deepEqual(result.handoffUnverified, [{ sessionId: 'missing', reason: 'handoff-unverified', cause: 'no-log-local-missing' }]);
+  assert.equal(result.counts.remote, 2);
+  assert.ok([...result.remote, ...result.unverifiedLocation].every((r) => r.checks.handoff === 'unchecked'));
+  assert.match(renderCoordinatorPreview(result), /3 remote\/cloud logs unchecked/);
+  assert.deepEqual(attempts, []);
   assert.deepEqual(frames, []);
 });
 
@@ -642,7 +1080,8 @@ test('preview keeps either snapshot’s kickoff failure private, including size 
     if (mode !== 'final') assert.ok(failed);
     const cause = mode === 'final' ? 'parse-error' : 'read-error';
     assert.deepEqual(preview.handoffUnverified, [{ sessionId: 'broken', reason: 'handoff-unverified', cause }]);
-    assert.deepEqual(preview.counts.handoffUnverifiedByCause, { [cause]: 1 });
+    assert.deepEqual(preview.heldChildren, [{ sessionId: 'broken', reason: cause }]);
+    assert.deepEqual(preview.counts.handoffUnverifiedByCause, { ...missingLogCounts, [cause]: 1 });
     assert.deepEqual(preview.handoffDependents, []);
     assert.deepEqual(preview.digest.map((r) => r.sessionId), ['healthy']);
     assert.deepEqual(preview.unknownActivity, []);
@@ -687,13 +1126,13 @@ test('preview counts the first failed read once, distinguishes missing from lost
   };
   const result = await coordinatorPreview(d, P);
   const expected = {
-    absent: 'no-log', callback: 'read-error', empty: 'no-user-message', lost: 'read-error', nested: 'no-user-message',
+    absent: 'no-log-local-missing', callback: 'read-error', empty: 'no-user-message', lost: 'read-error', nested: 'no-user-message',
     orphan: 'not-session-owned', oversized: 'first-event-oversize', partial: 'parse-error', removed: 'read-error',
   };
   assert.deepEqual(result.handoffUnverified, Object.entries(expected).map(([sessionId, cause]) => ({ sessionId, reason: 'handoff-unverified', cause })));
   assert.deepEqual(result.handoffDependents, [{ sessionId: 'dependent', reason: 'handoff-unverified' }]);
   assert.deepEqual(result.counts.handoffUnverifiedByCause, {
-    'no-log': 1, 'no-user-message': 2, 'first-event-oversize': 1, 'parse-error': 1, 'not-session-owned': 1, 'read-error': 3,
+    'no-log-local-missing': 1, 'no-log-remote-cloud': 0, 'no-user-message': 2, 'first-event-oversize': 1, 'parse-error': 1, 'not-session-owned': 1, 'read-error': 3,
   });
   assert.equal(result.counts.handoffUnverified, 9);
   assert.deepEqual(result.digest.map((r) => r.sessionId), ['healthy']);
@@ -717,7 +1156,7 @@ test('preview diagnoses an invalid first event in a sparse 400 MiB log without s
   });
   const result = await coordinatorPreview(d, P);
   assert.deepEqual(result.handoffUnverified, [{ sessionId: 'large', reason: 'handoff-unverified', cause: 'parse-error' }]);
-  assert.deepEqual(result.counts.handoffUnverifiedByCause, { 'parse-error': 1 });
+  assert.deepEqual(result.counts.handoffUnverifiedByCause, { ...missingLogCounts, 'parse-error': 1 });
   assert.ok(bytes > 0 && bytes <= 2 * 16 * 1024, `read ${bytes} bytes across both snapshots`);
   assert.deepEqual(frames, []);
 });
@@ -736,7 +1175,7 @@ test('a log lost during an otherwise clean read is a read error, not a missing l
   });
   const result = await coordinatorPreview(d, P);
   assert.deepEqual(result.handoffUnverified, [{ sessionId: 'lost', reason: 'handoff-unverified', cause: 'read-error' }]);
-  assert.deepEqual(result.counts.handoffUnverifiedByCause, { 'read-error': 1 });
+  assert.deepEqual(result.counts.handoffUnverifiedByCause, { ...missingLogCounts, 'read-error': 1 });
 });
 
 test('preview reads only the first chunk of a 100 MiB history and rechecks its identity before reusing a claim', async (t) => {
@@ -801,7 +1240,7 @@ test('preview finds a split root claim after a long startup, ignoring nested and
   fs.writeFileSync(file, first('Unrelated work.') + user(`Succeeds: ${P}`));
   const result = await coordinatorPreview(d, P);
   assert.deepEqual(result.handoffUnverified, []);
-  assert.deepEqual(result.counts.handoffUnverifiedByCause, {});
+  assert.deepEqual(result.counts.handoffUnverifiedByCause, missingLogCounts);
   assert.doesNotMatch(renderCoordinatorPreview(result), /Causes:/);
   assert.deepEqual(result.digest.map((r) => r.sessionId), ['ready']);
   frames.length = 0;
