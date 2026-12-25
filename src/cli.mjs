@@ -189,7 +189,7 @@ export const COMMANDS = [
       to: { type: 'string', placeholder: '<id>', description: 'supersede: live successor session id that took over or retired the automation' },
       why: { type: 'string', placeholder: '<reason>', description: 'supersede: how the ongoing automation moved or retired' },
     },
-    output: 'plan/apply: the retirement result and errors; supersede: { predecessor, successor, why, at }; clear-supersede: { predecessor, cleared }',
+    output: 'plan/apply: retirement and size actions, errors. Plan also reports one decision per unarchived workspace, counts by reason for all and those older than three days, chats separately, and alias evidence in report. supersede: { predecessor, successor, why, at }; clear-supersede: { predecessor, cleared }',
     exit: (r) => (r.errors?.length ? 'error' : 'ok'),
     text: (r) => shown.get(r) ?? renderRetire(r),
     async run(input) {

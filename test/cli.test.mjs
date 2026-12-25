@@ -405,10 +405,20 @@ test('retire isolates duplicate session rows and colliding aliases without losin
       assert.match(result.stdout, /hold twice .*ambiguous-identity.*2 distinct.*first.*second/);
       assert.match(result.stdout, /hold chat .*sessions\.id.*workspace_session_aliases\.session_id/);
       assert.match(result.stdout, /archive ready/);
+      assert.match(result.stdout, /3 workspaces: 0 eligible, 3 held/);
+      assert.match(result.stdout, /older than 3 days/i);
       continue;
     }
-    const { retire, errors } = JSON.parse(result.stdout);
+    const { retire, errors, report } = JSON.parse(result.stdout);
     assert.deepEqual(errors, []);
+    if (args[0] === 'plan') {
+      assert.deepEqual(report.workspaces.map((r) => r.workspaceId).sort(), ['first', 'second', 'third']);
+      assert.deepEqual(report.counts.all.byReason, { 'ambiguous-identity': 3 });
+      assert.equal(report.counts.chats.eligible, 1);
+      assert.equal(report.counts.chats.held, 2);
+      assert.equal(report.collisions.length, 2);
+      assert.doesNotMatch(JSON.stringify(report), /Private/);
+    } else assert.equal(report, undefined);
     const held = retire.filter((entry) => entry.what === 'hold');
     assert.deepEqual(held.map((entry) => entry.id).sort(), ['chat', 'dependent', 'project', 'twice']);
     assert.ok(held.every((entry) => !entry.done && entry.reason === 'ambiguous-identity'));
@@ -423,6 +433,40 @@ test('retire isolates duplicate session rows and colliding aliases without losin
   }
   assert.deepEqual(app.received.filter((m) => m.type.startsWith('archive_')).map((m) => m.session_id), ['ready']);
   assert.ok(app.received.every((m) => !m.type.startsWith('list_') && m.session_id === 'ready'));
+});
+
+test('plan describes an unbound project as a session and tolerates a non-text alias time', { skip: !haveSqlite }, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'retire-alias-'));
+  const db = nativeRetirementDb(t, path.join(home, 'data.db'));
+  const stamp = new Date(Date.now() - 2 * 86400_000).toISOString();
+  for (const id of ['current', 'prior']) {
+    db.prepare(`INSERT INTO sessions(id,session_type,is_running,was_interrupted,execution_location,updated_at)
+      VALUES (?,'project',0,0,'local',?)`).run(id, stamp);
+  }
+  db.prepare(`INSERT INTO workspaces(id,session_id,workspace_type,agent_merge_enabled,updated_at)
+    VALUES ('workspace','current','worktree',0,?)`).run(stamp);
+  db.prepare("INSERT INTO workspace_session_aliases(session_id,workspace_id,created_at) VALUES ('prior','workspace',?)").run(stamp);
+  const plan = (...args) => runAsync(['retire', 'plan', '--copilot-home', home, ...args], { HOME: home });
+  const original = JSON.parse((await plan('--json')).stdout);
+  await t.test('timestamp storage class', async () => {
+    db.exec("UPDATE workspace_session_aliases SET created_at=X'FF00'");
+    const result = await plan('--json');
+    assert.equal(result.status, 0, result.stdout);
+    const changed = JSON.parse(result.stdout);
+    assert.deepEqual(changed.retire, original.retire);
+    assert.deepEqual(changed.errors, []);
+    assert.equal(changed.report.collisions[0].reason, 'missing-alias-time');
+    assert.equal(changed.report.counts.all.held, 1);
+  });
+  await t.test('text uses the session type, not the absence of a workspace', async () => {
+    db.exec('UPDATE workspace_session_aliases SET created_at=NULL');
+    const result = await plan();
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /0 chats/);
+    assert.match(result.stdout, /unbound session prior/);
+    assert.doesNotMatch(result.stdout, /chat prior/);
+    assert.deepEqual(JSON.parse((await plan('--json')).stdout).retire, original.retire);
+  });
 });
 
 test('shepherd retire supersede, plan --json, and clear-supersede gate automated hand-offs end to end', { skip: !haveSqlite }, async (t) => {

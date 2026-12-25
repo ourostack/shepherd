@@ -113,11 +113,12 @@ function identityConflicts(rows, claims, timers) {
   return affected;
 }
 
-export function identityHold(id, identity) {
+export function identityHold(id, identity, chatIds = null) {
   const { keys, rowCount, sources } = identity;
   const evidence = sources.map((s) => {
     const fields = Object.entries(s.matches).map(([key, names]) => `${names.join(' and ')}${keys.length > 1 || keys[0] !== key ? ` = ${key}` : ''}`);
-    return `${s.kind} ${s.workspaceId ? `${s.workspaceId} (session ${s.sessionId})` : s.sessionId} via ${fields.join(', ')}`;
+    const kind = chatIds && !s.workspaceId && !chatIds.has(s.sessionId) ? 'unbound session' : s.kind;
+    return `${kind} ${s.workspaceId ? `${s.workspaceId} (session ${s.sessionId})` : s.sessionId} via ${fields.join(', ')}`;
   });
   const depends = sources.some((s) => s.sessionId === id) ? '' : 'depends on a disputed session: ';
   const why = `${depends}${keys.join(', ')} ${keys.length === 1 ? 'matches' : 'match'} ${rowCount} rows (${sources.length} distinct): ${evidence.join('; ')}. Check these links and retry shepherd retire plan`;
@@ -210,7 +211,7 @@ async function inventoryQuery(d) {
   const hasAliases = columns.has('workspace_session_aliases.session_id') && columns.has('workspace_session_aliases.workspace_id');
   const aliases = hasAliases ? '(SELECT json_group_array(a.session_id) FROM workspace_session_aliases a WHERE a.workspace_id COLLATE NOCASE = w.id)' : `'[]'`;
   // A migration can add an authority field between discovery and dispatch.
-  const query = `SELECT (SELECT schema_version FROM pragma_schema_version) AS version,
+  const select = (extra = '') => `SELECT ${extra}(SELECT schema_version FROM pragma_schema_version) AS version,
       s.id, s.title, s.session_type, s.is_running, s.was_interrupted, s.execution_location, s.updated_at,
       w.id AS workspace_id, w.project_id, w.worktree_id, w.name, w.workspace_type, w.branch, w.host_id, w.updated_at AS workspace_updated,
       w.creator_session_id, ${coordinator} AS coordinator, ${session('parent_session_id')} AS parent,
@@ -235,7 +236,16 @@ async function inventoryQuery(d) {
     FROM sessions s FULL JOIN workspaces w ON w.session_id = s.id
     ${joins.join('\n    ')}`;
   const timerLinks = `(SELECT json_group_array(json_array(a.session_id, ${owner})) FROM session_automations a)`;
-  return { query, timerLinks, hasAliases, hasFlag, missingAuthority, relations, version: schema[0].version };
+  const created = field('workspace_session_aliases', 'a', 'created_at');
+  const aliasLinks = hasAliases ? `(SELECT json_group_array(json_array(a.session_id, a.workspace_id,
+      CASE WHEN typeof(${created}) = 'text' THEN ${created} END))
+    FROM workspace_session_aliases a WHERE a.workspace_id COLLATE NOCASE = w.id)` : 'NULL';
+  // SQLite and JSON.parse can select different occurrences of a duplicate key.
+  const repeatedLocation = `EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(s.execution_location) THEN s.execution_location END)
+    WHERE key IN ('kind', 'host_id') GROUP BY key HAVING count(*) > 1)`;
+  const planQuery = `${select(`w.session_id AS binding, ${aliasLinks} AS alias_links, ${repeatedLocation} AS repeated_location, `)}
+    WHERE w.archived_at IS NULL AND (w.id IS NOT NULL OR s.archived_at IS NULL)`;
+  return { query: select(), planQuery, timerLinks, hasAliases, hasFlag, missingAuthority, relations, version: schema[0].version };
 }
 
 function knownTimer(timer, authorization) {
@@ -430,10 +440,18 @@ function kickoffReader(d) {
   };
 }
 
-export async function retirementInventory(d) {
-  const { query, timerLinks, hasAliases, hasFlag, missingAuthority, relations, version } = await inventoryQuery(d);
-  const records = await d.sql(`${query} WHERE s.id IS NOT NULL AND s.archived_at IS NULL AND w.archived_at IS NULL`);
-  if (records.some((r) => r.version !== version)) throw new Error('data.db schema changed; retry shepherd retire plan');
+export async function retirementInventory(d, plan = null) {
+  const { query, planQuery, timerLinks, hasAliases, hasFlag, missingAuthority, relations, version } = await inventoryQuery(d);
+  const snapshot = await d.sql(plan ? planQuery : `${query} WHERE s.id IS NOT NULL AND s.archived_at IS NULL AND w.archived_at IS NULL`);
+  if (snapshot.some((r) => r.version !== version)) throw new Error('data.db schema changed; retry shepherd retire plan');
+  // A plan needs the missing and archived bindings too. Keep that evidence
+  // out of candidate selection and out of the dispatch-time comparison.
+  if (plan) {
+    plan.records = snapshot;
+    plan.missingLinks = Boolean(missingAuthority || !hasAliases);
+  }
+  const records = plan ? snapshot.filter((r) => r.id !== null && r.archived === 0)
+    .map(({ binding, alias_links, repeated_location, ...record }) => record) : snapshot;
   const seen = new Set();
   const saved = claimRecords(d, seen);
   const rows = records.map(fromDb);
@@ -479,6 +497,7 @@ export async function retirementInventory(d) {
       || (record.workspace_link && (!record.parent_workspace || !record.workspace_parent_session))
       || (record.side_link && !record.side_parent) || (row.workspaceId && (record.chat_link || record.side_link))) {
       row.state = 'stopped';
+      plan?.excluded.set(row.id, 'unverified-links');
     }
   }
 
