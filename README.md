@@ -72,9 +72,9 @@ git -C ~/.local/share/shepherd pull --ff-only && node ~/.local/share/shepherd/bi
 
 ### Releasing a change
 
-Leave the versions in `package.json` and `package-lock.json` unchanged. When `bin/`, `src/` or `lib/` changes, [CI](.github/workflows/ci.yml) waits for tests and syntax checks on `main`, then takes the next patch above the highest stable tag. The `tag` job commits just the three version fields on top of the tested commit and tags that child. It never moves `main` or an existing tag. Use the tag for an exact `shepherd --version`; `main` can trail it.
+Leave the versions in `package.json` and `package-lock.json` unchanged. Changes to `bin/`, `src/`, `lib/` or package metadata, including exports and locked dependencies, ship automatically. After tests and syntax checks pass on `main`, [CI](.github/workflows/ci.yml) takes the next patch above the highest stable tag. The `tag` job commits just the three version fields on top of the tested commit and tags that child. It never moves `main` or an existing tag. Use the tag for an exact `shepherd --version`; `main` can trail it.
 
-Older PRs with matching version edits can still merge. Those edits reserve no number and trigger no release on their own. Docs and `upstream-sources.lock.json` alone also skip release. If a newer release already covers the change, the job names it. After a failed publication, rerun the `tag` job on the same push.
+Older PRs with matching version edits can still merge. Those edits reserve no number and trigger no release on their own. Docs and `upstream-sources.lock.json` alone also skip release. If a newer release already covers the change, the job names it. Rerun the `tag` job on the same push after a transient failure. If a higher legacy tag omits already released changes, inspect both tags before releasing again.
 
 ## CLI
 

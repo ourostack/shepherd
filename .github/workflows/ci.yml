@@ -40,15 +40,19 @@ jobs:
               return entries;
             }
             const [before, after] = await Promise.all([root(base), root(context.sha)]);
-            async function manifest(path) {
-              const entry = after.get(path);
+            const paths = ['package.json', 'package-lock.json'];
+            async function manifest(root, path) {
+              const entry = root.get(path);
               if (entry?.type !== 'blob' || entry.mode !== '100644') throw new Error(`Missing regular file: ${path}.`);
               const { data } = await github.rest.git.getBlob({ ...context.repo, file_sha: entry.sha });
               const bytes = Buffer.from(data.content, 'base64');
               if (data.sha !== entry.sha || data.encoding !== 'base64' || bytes.length !== data.size) throw new Error(`Incomplete ${path}.`);
-              return JSON.parse(bytes);
+              // Retain the original number tokens when comparing metadata beyond the version fields.
+              return JSON.parse(bytes, (key, value, context) => typeof value === 'number' ? JSON.rawJSON(context.source) : value);
             }
-            const [{ version }, lock] = await Promise.all([manifest('package.json'), manifest('package-lock.json')]);
+            const manifests = root => Promise.all(paths.map(path => manifest(root, path)));
+            const [pkg, lock] = await manifests(after);
+            const { version } = pkg;
             if (typeof version !== 'string' || !/^(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}$/.test(version) ||
                 !version.split('.').every(n => Number.isSafeInteger(Number(n)))) {
               throw new Error('Set package.json version to three numbers, for example 1.2.3.');
@@ -57,6 +61,12 @@ jobs:
               throw new Error('Match both root versions in package-lock.json to package.json.');
             }
             const changed = shipped.filter(path => before.get(path).sha !== after.get(path).sha);
+            if (paths.some(path => before.get(path)?.sha !== after.get(path).sha)) {
+              const [previous, previousLock] = await manifests(before);
+              previous.version = previousLock.version = previousLock.packages[''].version = version;
+              if (JSON.stringify(previous) !== JSON.stringify(pkg)) changed.push('package.json');
+              if (JSON.stringify(previousLock) !== JSON.stringify(lock)) changed.push('package-lock.json');
+            }
             core.setOutput('shipped', changed.length > 0);
             core.info(changed.length ? `Shipped changes: ${changed.join(', ')}. CI assigns the patch after main passes.` : 'No shipped code changed.');
       - uses: actions/checkout@v4
@@ -91,35 +101,60 @@ jobs:
             const compare = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
 
             // Require a complete inventory. A missing page could make a lower hole look like the next patch.
-            async function latest() {
+            async function inventory() {
               const seen = new Set();
-              let after, total, best;
+              let after, total, best, generated;
               for (;;) {
                 const { repository: { refs } } = await github.graphql(`
                   query($owner: String!, $repo: String!, $after: String) {
                     repository(owner: $owner, name: $repo) {
                       refs(refPrefix: "refs/tags/", first: 100, after: $after) {
-                        totalCount nodes { name target { oid } } pageInfo { hasNextPage endCursor }
+                        totalCount pageInfo { hasNextPage endCursor }
+                        nodes { name target {
+                          oid
+                          ... on Commit { messageHeadline }
+                          ... on Tag { target { ... on Commit { messageHeadline } } }
+                        } }
                       }
                     }
                   }`, { ...repo, after });
                 total ??= refs.totalCount;
-                if (!Number.isSafeInteger(total) || total !== refs.totalCount || !Array.isArray(refs.nodes)) throw new Error('Incomplete tag list.');
+                if (!Number.isSafeInteger(total) || !Array.isArray(refs.nodes)) throw new Error('Incomplete tag list.');
+                if (total !== refs.totalCount) return;
                 for (const { name, target } of refs.nodes) {
-                  if (typeof name !== 'string' || !name || seen.has(name) || !validSha(target?.oid)) throw new Error('Invalid tag list.');
+                  if (typeof name !== 'string' || !name || !validSha(target?.oid)) throw new Error('Invalid tag list.');
+                  if (seen.has(name)) return;
                   seen.add(name);
                   if (!/^v(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}$/.test(name)) continue;
                   const parts = name.slice(1).split('.').map(Number);
                   if (!parts.every(Number.isSafeInteger)) throw new Error(`Unsafe tag version: ${name}.`);
-                  if (!best || compare(parts, best.parts) > 0) best = { name, parts, oid: target.oid };
+                  const title = target.messageHeadline ?? target.target?.messageHeadline;
+                  if (typeof title !== 'string') throw new Error(`Incomplete tag target for ${name}.`);
+                  const tag = { name, parts, oid: target.oid };
+                  if (!best || compare(parts, best.parts) > 0) best = tag;
+                  // A delayed legacy writer can leapfrog a generated release. The title only selects a candidate for verification.
+                  if (title === `Release ${name}` && (!generated || compare(parts, generated.parts) > 0)) generated = tag;
                 }
                 const { hasNextPage, endCursor } = refs.pageInfo;
                 if (hasNextPage === false) break;
                 if (hasNextPage !== true || !endCursor || endCursor === after || !refs.nodes.length || seen.size >= total) throw new Error('Incomplete tag page.');
                 after = endCursor;
               }
-              if (seen.size !== total || !best) throw new Error('Cannot verify the highest stable tag.');
-              return best;
+              if (seen.size !== total) return;
+              if (!best) throw new Error('Cannot verify the highest stable tag.');
+              return { best, generated };
+            }
+
+            async function latest(floor) {
+              for (const delay of [0, 1000, 2000, 4000]) {
+                if (delay) {
+                  core.info(`Tag inventory changed or is stale. Reading all pages again in ${delay / 1000}s.`);
+                  await new Promise(resolve => setTimeout(resolve, delay));
+                }
+                const result = await inventory();
+                if (result && (!floor || compare(result.best.parts, floor) >= 0)) return result;
+              }
+              throw new Error('Cannot verify a complete, current tag inventory. Rerun the tag job.');
             }
 
             async function resolve(name, oid, created = false) {
@@ -172,10 +207,18 @@ jobs:
                 throw new Error('Inconsistent release versions.');
               }
               const other = data.tree.filter(e => !paths.includes(e.path)).map(e => [e.path, e.type, e.mode, e.sha]);
-              function edits(next) {
-                pkg.version = lock.version = lock.packages[''].version = next;
-                return [pkg, lock].map((value, i) => ({ path: paths[i], type: 'blob', mode: '100644', content: JSON.stringify(value, null, 2) + '\n' }));
-              }
+              // Number the version tokens in a disposable copy. The parser identifies the root slots, even
+              // when a dependency has the same version. Splice only those tokens in the original bytes.
+              const edits = next => files.map((text, i) => {
+                const field = /("version"\s*:\s*)"\d+\.\d+\.\d+"/g;
+                let index = 0;
+                const marked = JSON.parse(text.replace(field, (_, key) => key + index++));
+                const slots = i === 0 ? [marked.version] : [marked.version, marked.packages[''].version];
+                if (!slots.every(Number.isInteger)) throw new Error(`Cannot locate the root version in ${paths[i]}.`);
+                index = 0;
+                const content = text.replace(field, (original, key) => slots.includes(index++) ? key + JSON.stringify(next) : original);
+                return { path: paths[i], type: 'blob', mode: '100644', content };
+              });
               return { commit, version, files, other: JSON.stringify(other), edits };
             }
 
@@ -199,17 +242,27 @@ jobs:
             }
 
             const tested = await snapshot(sha);
-            let attempted, published;
-            for (let round = 0; round < 5; round++) {
-              const { name, parts, oid } = await latest();
-              if (attempted && compare(parts, attempted) < 0) throw new Error('Tag inventory is stale. Rerun the tag job.');
-              const target = await resolve(name, oid);
-              if (published === target && compare(parts, attempted) === 0) return core.info(`Verified ${name} at ${target} for ${sha}.`);
-
+            async function sourceOf(name, target) {
               // Old tags sit on main. A generated release must be exactly one version-only child of main.
               const [source, release] = await Promise.all([common(target, 'main'), snapshot(target)]);
               if (`v${release.version}` !== name) throw new Error(`The manifests do not match ${name}.`);
               if (source !== target) verify(source === sha ? tested : await snapshot(source), release, name.slice(1));
+              return source;
+            }
+
+            let attempted, published;
+            for (let round = 0; round < 5; round++) {
+              const { best: { name, parts, oid }, generated } = await latest(attempted);
+              const target = await resolve(name, oid);
+              if (published === target && compare(parts, attempted) === 0) return core.info(`Verified ${name} at ${target} for ${sha}.`);
+
+              const source = await sourceOf(name, target);
+              if (generated && generated.name !== name) {
+                const prior = await sourceOf(generated.name, await resolve(generated.name, generated.oid));
+                if (await common(prior, source) !== prior) {
+                  throw new Error(`${name} omits changes in ${generated.name}. Check the tag history before releasing again.`);
+                }
+              }
               const ancestor = source === sha ? sha : await common(source, sha);
               if (ancestor === sha) return core.info(`${name} at ${target} already covers ${sha} through ${source}.`);
               if (ancestor !== source || published) throw new Error(`Cannot advance ${name} safely. Check the tag history for ${sha}.`);

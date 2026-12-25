@@ -128,7 +128,11 @@ function fixture() {
   const github = {
     rest: { git, repos },
     async graphql(query, { after }) {
-      const all = [...refs].map(([name, oid]) => ({ name, target: { oid } }));
+      const all = [...refs].map(([name, oid]) => {
+        const tag = tags.get(oid);
+        const messageHeadline = commits.get(tag?.object.sha ?? oid)?.message;
+        return { name, target: tag ? { oid, target: { messageHeadline } } : { oid, messageHeadline } };
+      });
       const start = Number(after ?? 0), nodes = all.slice(start, start + 2);
       const pageInfo = { hasNextPage: start + 2 < all.length, endCursor: String(start + 2) };
       return { repository: { refs: { nodes, pageInfo, totalCount: all.length } } };
@@ -224,6 +228,94 @@ test('a concurrent legacy tag is immutable, and its successor still ships', asyn
   await f.release(next);
   assert.deepEqual([...f.refs.keys()], ['v1.2.9', 'v1.2.10', 'v1.2.11']);
   assert.equal(f.commits.get(f.refs.get('v1.2.11')).parents[0].sha, next);
+});
+
+test('a merge between pages and a stale page after creation restart the inventory without another write', async () => {
+  const f = fixture();
+  f.refs.set('v1.1.1', f.base);
+  f.refs.set('notes', f.base);
+  const first = f.merge(f.dir('lib')), second = f.merge(f.dir('bin'));
+  const list = f.github.graphql;
+  let stale, publishing = false;
+  f.github.graphql = async (query, variables) => {
+    if (!publishing && variables.after) {
+      publishing = true;
+      await f.release(first);
+      stale = await list(query, variables);
+    } else if (stale && f.refs.has('v1.2.11') && variables.after) {
+      const old = stale;
+      stale = null;
+      return old;
+    }
+    return list(query, variables);
+  };
+  await f.release(second);
+  assert.deepEqual([...f.refs.keys()].slice(-2), ['v1.2.10', 'v1.2.11']);
+  assert.equal(f.commits.get(f.refs.get('v1.2.11')).parents[0].sha, second);
+  assert.deepEqual(f.log.filter(value => typeof value === 'number'), [1000, 1000]);
+});
+
+test('inventory retries are bounded and never retry an API denial or rate limit', async () => {
+  for (const status of [403, 429, null]) {
+    const f = fixture(), sha = f.merge(f.dir('src'));
+    const list = f.github.graphql;
+    f.github.graphql = async (...args) => {
+      if (status) throw error(status);
+      const page = await list(...args);
+      page.repository.refs.totalCount++;
+      return page;
+    };
+    await assert.rejects(f.release(sha), /HTTP|tag/i);
+    assert.deepEqual(f.log.filter(value => typeof value === 'number'), status ? [] : [1000, 2000, 4000]);
+    assert.equal(f.refs.size, 1);
+  }
+});
+
+test('a confirmed create waits for a complete but stale inventory to include the tag', async () => {
+  const f = fixture(), sha = f.merge(f.dir('src'));
+  const list = f.github.graphql;
+  let cached;
+  f.github.graphql = async (...args) => {
+    if (!cached) return cached = await list(...args);
+    f.github.graphql = list;
+    return cached;
+  };
+  await f.release(sha);
+  assert.deepEqual(f.log.filter(value => typeof value === 'number'), [1000]);
+  assert.deepEqual([...f.refs.keys()], ['v1.2.9', 'v1.2.10']);
+});
+
+test('a delayed higher legacy tag cannot hide a newer release or duplicate it on a rerun', async () => {
+  const f = fixture();
+  const older = f.merge(f.dir('bin'), ...f.manifests('1.2.15'));
+  const middle = f.merge(f.dir('lib')), newest = f.merge(f.dir('src'));
+  await f.release(newest);
+  f.annotate('v1.2.10', f.refs.get('v1.2.10'));
+  f.refs.set('v1.2.15', older);
+  const published = [...f.refs];
+  for (const source of [middle, newest]) {
+    await assert.rejects(f.release(source), /v1\.2\.15.*v1\.2\.10/);
+    assert.deepEqual([...f.refs], published);
+  }
+});
+
+test('package exports and dependency pins ship without source edits, preserving non-version bytes', async () => {
+  const f = fixture();
+  const exported = '{"exports": {"./new": "./src/new.mjs"}, "version" : "1.2.9", "metadata": 9007199254740993}\n';
+  const first = f.merge(f.blob('package.json', exported));
+  await f.release(first);
+  assert.equal(f.content(f.refs.get('v1.2.10'), 'package.json'), exported.replace('1.2.9', '1.2.10'));
+  const pinned = '{"packages":{"dep":{"version":"1.2.9","pin":"new"},"":{"version":"1.2.9"}},"version":"1.2.9"}';
+  await f.release(f.merge(f.blob('package-lock.json', pinned)));
+  assert.equal(f.content(f.refs.get('v1.2.11'), 'package-lock.json'),
+    '{"packages":{"dep":{"version":"1.2.9","pin":"new"},"":{"version":"1.2.11"}},"version":"1.2.11"}');
+});
+
+test('a version-only child must not round an unrelated integer in the tested source', async () => {
+  const f = fixture();
+  const source = '{\n  "version": "1.2.9",\n  "metadata": 9007199254740993\n}\n';
+  await f.release(f.merge(f.dir('src'), f.blob('package.json', source)));
+  assert.equal(f.content(f.refs.get('v1.2.10'), 'package.json'), source.replace('1.2.9', '1.2.10'));
 });
 
 test('a conflict with the wrong version fails without moving the winner or skipping ahead', async () => {
