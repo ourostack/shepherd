@@ -442,7 +442,11 @@ export function kickoffReader(d, { preview = false } = {}) {
       for (const line of kickoffLines(fd, length)) {
         const event = JSON.parse(decoder.decode(line));
         if (typeof event?.type !== 'string' || !event.type) break;
-        if (event.agentId !== undefined) continue;
+        const { agentId } = event;
+        if (agentId !== undefined) {
+          if (typeof agentId !== 'string' || !agentId.trim() || !agentId.isWellFormed() || agentId.includes('\uFFFD')) break;
+          continue;
+        }
         if (event.type === 'session.start' || event.type === 'session.resume') {
           if (event.data?.sessionId !== id) break;
           identified = true;
@@ -454,7 +458,9 @@ export function kickoffReader(d, { preview = false } = {}) {
         if (line.length > FIRST_MESSAGE_SCAN_BYTES || typeof text !== 'string' || !text.trim() || !text.isWellFormed()
           || text.includes('\uFFFD') || typeof event.timestamp !== 'string' || !Number.isFinite(Date.parse(event.timestamp))) break;
         if (kickoffStamp(fs.fstatSync(fd)) !== stamp || kickoffStamp(fs.lstatSync(file)) !== stamp) throw new Error('session kickoff changed');
-        const head = text.slice(0, MESSAGE_HEAD_CHARS);
+        // A slice can pin the whole message. Copy just the UTF-16 units,
+        // even if the prefix ends between the halves of a surrogate pair.
+        const head = Buffer.from(text.slice(0, MESSAGE_HEAD_CHARS), 'utf16le').toString('utf16le');
         cache.set(id, { stamp, head });
         return head;
       }

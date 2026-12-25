@@ -719,6 +719,37 @@ test('preview finds a split root claim after a long startup, ignoring nested and
   assert.deepEqual(frames, []);
 });
 
+test('preview holds a first claim with ambiguous agent attribution instead of accepting a later user message', async (t) => {
+  const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { d, db, child, old, frames } = previewFixture(t);
+  const invalid = { null: null, boolean: false, empty: '', whitespace: '  ', number: 1, object: {}, damaged: '\uFFFD' };
+  const setup = historyEvent('session.info', { text: 'x'.repeat(1024 * 1024) }, { timestamp: iso(old) });
+  for (const [id, agentId] of Object.entries({ ...invalid, nested: 'worker' })) {
+    child(id);
+    const file = d.historyPath(id);
+    const [start, ...later] = fs.readFileSync(file, 'utf8').split('\n');
+    const claim = historyEvent('user.message', { content: `Succeeds: ${P}` }, { agentId, timestamp: iso(old) });
+    fs.writeFileSync(file, `${start}\n${setup}${claim}${later.join('\n')}`);
+  }
+  db.exec("UPDATE sessions SET title='Private title' WHERE id <> 'nested'");
+  const result = await coordinatorPreview(d, P);
+  assert.deepEqual(result.handoffUnverified, Object.keys(invalid).sort().map((sessionId) => ({ sessionId, reason: 'handoff-unverified' })));
+  assert.equal(result.counts.directHeld, Object.keys(invalid).length);
+  assert.deepEqual(result.digest.map((r) => [r.sessionId, r.status]), [['nested', 'review']]);
+  assert.ok(frames.every((m) => m.session_id === 'nested'));
+  assert.doesNotMatch(JSON.stringify(result) + renderCoordinatorPreview(result), /Private title/);
+});
+
+test('cached kickoff preserves the last UTF-16 code unit even when it splits a surrogate pair', async (t) => {
+  const { kickoffReader } = await import('../src/retire-inventory.mjs');
+  const { home, d } = previewFixture(t);
+  const kickoff = kickoffReader(d, { preview: true });
+  const text = 'x'.repeat(16383) + '🪶' + 'y'.repeat(50000);
+  sessionHistory(home, S, text);
+  assert.equal(kickoff(S), text.slice(0, 16384));
+  assert.equal(kickoff(S), text.slice(0, 16384));
+});
+
 test('preview never skips an invalid, oversized or incomplete first user event to accept a later one', async (t) => {
   const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
   const { d, child, frames } = previewFixture(t);
