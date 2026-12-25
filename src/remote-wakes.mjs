@@ -23,7 +23,7 @@ import { REMOTE_NODES, REMOTE_SHEPHERD } from './far.mjs';
 import { execFileGroup } from './group-exec.mjs';
 import { ShepherdError } from './error.mjs';
 import { rows } from './rows.mjs';
-import { scheduleReceipt } from './schedule-receipt.mjs';
+import { OLD_SCHEDULE, oldSchedule, scheduleReceipt } from './schedule-receipt.mjs';
 import { sendOnce } from './socket.mjs';
 import { readJson, writeJson } from './store.mjs';
 import { stoppedReason } from './wakes.mjs';
@@ -352,7 +352,15 @@ export function readRecords(stateDir) {
       if (Array.isArray(rec.held)) out.push(...rec.held);
     }
   }
-  return out.sort((a, b) => String(a.firstAt).localeCompare(String(b.firstAt)));
+  return out.filter(isRecord).sort((a, b) => String(a.firstAt).localeCompare(String(b.firstAt)));
+}
+
+// Include the acknowledged original only while there is an unresolved copy to compare with it.
+export function remoteStatus(records, details) {
+  if (!details) return records.filter((r) => r.phase !== 'acked').map(({ manifest, ...record }) => record);
+  const open = new Set(records.filter((r) => r.phase !== 'acked').map((r) => r.occurrence));
+  return records.filter((r) => open.has(r.occurrence)).map((offer) =>
+    offer.phase !== 'acked' && oldSchedule(offer) ? { ...offer, lastError: OLD_SCHEDULE } : offer);
 }
 
 const ago = (iso, now) => {
@@ -364,11 +372,12 @@ const ago = (iso, now) => {
 export function remoteWakeLines(records, now) {
   return records.filter((r) => r.phase !== 'acked').map((r) => {
     const what = `remote wake ${r.name ?? '(unnamed)'} [${r.runner}] occurrence ${short(r.occurrence)} -> ${short(r.session)}${r.host ? ` on ${r.host}` : ''}`;
+    if (oldSchedule(r)) return `${what}: ${r.blocked ? 'held, not sent' : 'receipt held'} (${OLD_SCHEDULE}); do not resend it`;
     if (r.blocked) return `${what}: offer ${short(r.offerId)} held, not sent (${r.lastError}); check the original destination before retrying`;
     if (r.host === null) return `${what}: local replacement held${r.lastError ? ` (${r.lastError})` : ''}; check shepherd messages ${r.session} before retrying`;
     const phase = r.phase === 'landed' ? 'landed, receipt held' : `held since ${ago(r.firstAt, now)}`;
     const next = r.phase === 'landed'
-      ? 'check the current offer with the runner before reporting delivery'
+      ? 'compare the original offer and any held copies with shepherd wakes status --json'
       : `nothing is acked until ${r.host} shows it in that session's log; on ${r.host}, shepherd messages ${r.session} shows that session`;
     return `${what}: ${phase}${r.lastError ? ` (${r.lastError})` : ''}; ${next}`;
   });

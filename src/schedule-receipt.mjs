@@ -6,9 +6,46 @@ const SCRIPT = '/plugins/desk/mcp/scripts/drains.js';
 const RELEASE = /^(.*\/drains\/releases\/)[0-9a-f]{40}\/plugins\/desk\/mcp\/scripts\/drains\.js$/;
 
 export const scheduleReceipt = (pin) => pin?.manifest?.receipt === 'desk-schedule-v1';
+export const OLD_SCHEDULE = 'the original schedule predates verified receipts; its wake key cannot prove delivery';
 export const oldSchedule = (pin) => !scheduleReceipt(pin) && pin?.manifest?.generation === undefined &&
   typeof pin?.done?.[1] === 'string' && pin.done[1].endsWith(SCRIPT) && pin.done[2] === 'schedule' && pin.done[3] === 'ack' &&
   !String(pin.manifest?.id).startsWith('alert-');
+
+// Check identities before routing. A missing occurrence must not route a second copy locally.
+export function conflictingSchedules(wakes, records) {
+  const byId = new Map();
+  const keysOf = (offer) => {
+    const keys = [offer.manifest?.id ?? offer.id];
+    if (Array.isArray(offer.done)) {
+      for (const [i, arg] of offer.done.entries()) if (arg === '--wake') keys.push(offer.done[i + 1]);
+    }
+    return new Set(keys);
+  };
+  for (const offer of wakes) {
+    for (const id of keysOf(offer)) {
+      if (typeof id !== 'string' || !UUID.test(id)) continue;
+      if (!byId.has(id)) byId.set(id, []);
+      byId.get(id).push(offer);
+    }
+  }
+  if (byId.size) for (const record of records) {
+    for (const id of keysOf(record)) byId.get(id)?.push(record);
+  }
+  const conflicts = new Set(wakes.filter((wake) => scheduleReceipt(wake) && !wake.occurrence));
+  for (const group of byId.values()) {
+    if (!group.some(scheduleReceipt) || group.every((offer) => offer.occurrence === group[0].occurrence)) continue;
+    for (const offer of group) conflicts.add(offer);
+  }
+  return conflicts;
+}
+
+// Only an identical poll can leave sendOwner intact. It may have finished a read-only check in the meantime.
+export function sameScheduleSend(slot, claim) {
+  if (!claim || slot.sendOwner !== claim.sendOwner || slot.observation === claim.observation || slot.pin.phase !== 'pending' ||
+      !UUID.test(slot.observation) || !Number.isSafeInteger(slot.pin.attempts) || slot.pin.attempts < claim.pin.attempts) return false;
+  const withoutCheck = ({ observation, pin: { attempts, lastTriedAt, lastError, ...pin }, ...rest }) => ({ ...rest, pin });
+  return isDeepStrictEqual(withoutCheck(slot), withoutCheck(claim));
+}
 
 function scheduleAck({ done, manifest: { id, name } }) {
   if (typeof id !== 'string' || !UUID.test(id) || !name || !Array.isArray(done) || done.length < 8 ||
@@ -39,7 +76,8 @@ function unattempted(offer) {
 
 export function scheduleHold(slot, batch, runner, host) {
   const { pin, held } = slot;
-  if (!pin.offerId || pin.manifest.generation !== undefined || slot.highest !== undefined ||
+  if (!UUID.test(pin.offerId) || pin.manifest.generation !== undefined || slot.highest !== undefined ||
+      (slot.scheduleSettlement !== undefined && pin.phase !== 'acked') ||
       slot.conflict !== undefined || slot.declined || slot.retired || slot.releasedSession || pin.rejected) {
     return 'a conflicting offer or earlier receipt prevents confirming the original schedule';
   }
@@ -59,7 +97,8 @@ export function scheduleHold(slot, batch, runner, host) {
   }
   const ids = new Set([pin.offerId]);
   for (const other of held) {
-    if (!other.offerId || ids.has(other.offerId) || other.name !== pin.name || other.session !== pin.session || other.host !== pin.host ||
+    if (!UUID.test(other.offerId) || ids.has(other.offerId) || other.name !== pin.name || other.session !== pin.session || other.host !== pin.host ||
+        other.done?.[1] === pin.done[1] || JSON.stringify(other.manifest) !== JSON.stringify(pin.manifest) ||
         other.delivery !== pin.delivery || other.message !== pin.message || !matches(pin, other)) {
       return 'a held schedule differs from the original offer or destination';
     }

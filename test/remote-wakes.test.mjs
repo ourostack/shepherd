@@ -157,17 +157,134 @@ test('a fresh landing and exact schedule receipt settle only the original across
   await w.go([]);
   assert.equal(w.records()[0].phase, 'landed');
   assert.deepEqual(w.reports, []);
+  const retired = readRecord(w.state, 'scheduled').held;
   const result = await w.go([schedule('c'), schedule('c')]);
   assert.equal(result.lastDelivered, 1);
   assert.deepEqual(w.reports, [schedule('a').done]);
   assert.equal(w.records().length, 1);
   assert.equal(w.records()[0].phase, 'acked');
   for (const release of ['b', 'a', 'c', 'd']) assert.equal((await w.go([schedule(release)])).lastDelivered, 0);
+  assert.deepEqual(readRecord(w.state, 'scheduled').scheduleSettlement, { id: token, retired });
   assert.deepEqual(remoteWakeLines(w.records(), Date.now()), []);
   assert.equal(w.decisions.filter((d) => d.decision === 'delivered').length, 1);
   assert.equal(w.reports.length, 1);
   assert.equal(w.calls.filter((c) => !c.check).length, 1);
   assert.ok(w.calls.every((c) => c.record.wakeId === w.records()[0].wakeId));
+});
+
+test('one schedule UUID cannot route to different occurrences or escape to local delivery', async () => {
+  for (const occurrence of ['other', undefined]) {
+    for (const prior of [false, true]) {
+      const w = prior ? await waitingSchedule() : runnerWorld();
+      const local = [];
+      w.send = async (session) => { local.push(session); return { ok: true }; };
+      w.receipt = () => accepted;
+      const other = { ...schedule('b'), occurrence, session: occurrence ? FAR : LOCAL, message: 'Changed.' };
+      const result = await w.go(prior ? [other] : [schedule('a'), other]);
+      assert.equal(result.lastDelivered, 0);
+      assert.match(result.lastError, /occurrence/);
+      assert.deepEqual(local, []);
+      assert.deepEqual(w.reports, []);
+      assert.equal(w.calls.filter((c) => !c.check).length, prior ? 1 : 0);
+      if (prior) {
+        await w.go([schedule('a')]);
+        assert.deepEqual(w.reports, []);
+      }
+    }
+  }
+});
+
+test('a local-only runner rejects conflicting schedule UUIDs before routing', async () => {
+  const wakes = [schedule('a'), { ...schedule('b'), occurrence: 'other', message: 'Changed.' }];
+  const sent = [];
+  const result = await runWakeRunner(RUNNER, {
+    now: Date.now(),
+    run: async () => ({ ok: true, stdout: JSON.stringify({ wakes }) }),
+    send: async (session) => { sent.push(session); return { ok: true }; },
+  });
+  assert.deepEqual(sent, []);
+  assert.equal(result.lastDelivered, 0);
+});
+
+test('another runner revokes outstanding schedule authority without taking ownership', async () => {
+  for (const stage of ['answer', 'receipt']) {
+    const w = await waitingSchedule();
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    w[stage] = () => { started.resolve(); return release.promise; };
+    const first = w.go([schedule('b')]);
+    await started.promise;
+    const other = { ...schedule('b'), message: 'Changed.' };
+    await w.go([other], { ...RUNNER, name: 'other' });
+    release.resolve(stage === 'answer' ? 'present' : accepted);
+    assert.equal((await first).lastDelivered, 0);
+    await w.go([schedule('b')]);
+    const slot = readRecord(w.state, 'scheduled');
+    assert.equal(slot.owner, RUNNER.name);
+    assert.ok(slot.conflict);
+    assert.equal(slot.scheduleSettlement, undefined);
+    assert.equal(w.reports.length, stage === 'answer' ? 0 : 1);
+    assert.equal(w.calls.filter((c) => !c.check).length, 1);
+  }
+});
+
+test('an identical schedule check cannot steal the initial send owner’s confirmed refusal', async () => {
+  const w = runnerWorld();
+  const a = schedule('a');
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  w.answer = (_record, check) => {
+    if (check) return 'absent';
+    started.resolve();
+    return release.promise;
+  };
+  const first = w.go([a]);
+  await started.promise;
+  await w.go([a]);
+  release.resolve('refused');
+  await first;
+  assert.deepEqual(w.calls.map((c) => c.check), [false, true]);
+  assert.deepEqual(w.reports, [[...a.done, '--error', 'far refused it, nothing was sent: not live']]);
+  assert.deepEqual(w.records(), []);
+});
+
+test('a post-ack conflict preserves the original proof and shows both manifests in status', async () => {
+  const w = await waitingSchedule();
+  await w.go([schedule('b')]);
+  const before = readRecord(w.state, 'scheduled');
+  w.answer = () => 'absent';
+  const conflict = { ...schedule('c'), message: 'Changed.' };
+  await w.go([conflict]);
+  const after = readRecord(w.state, 'scheduled');
+  assert.deepEqual(after.pin, before.pin);
+  assert.deepEqual(after.scheduleSettlement, before.scheduleSettlement);
+  assert.equal(after.held.length, 1);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'status-'));
+  saveRecord(stateDir(root), after);
+  const result = JSON.parse(execFileSync(process.execPath, [BIN, 'wakes', 'status', '--json'], {
+    encoding: 'utf8', timeout: 10000, env: { HOME: root, SHEPHERD_HOME: root, TMPDIR: os.tmpdir() },
+  }));
+  assert.deepEqual(result.remote.map((r) => r.manifest), [before.pin.manifest, after.held[0].manifest]);
+  assert.deepEqual(w.reports, [schedule('a').done]);
+});
+
+test('schedule success requires a string reason as well as the exact UUID', async () => {
+  for (const reason of [undefined, 1]) {
+    const w = await waitingSchedule();
+    w.receipt = () => ({ ...accepted, reason });
+    assert.equal((await w.go([schedule('b')])).lastDelivered, 0);
+    const slot = readRecord(w.state, 'scheduled');
+    assert.equal(slot.scheduleSettlement, undefined);
+    assert.equal(slot.held.length, 1);
+    assert.equal(slot.pin.phase, 'landed');
+  }
+});
+
+test('status explains an old schedule hold before another poll without suggesting a manual receipt', () => {
+  const { done, receipt, ...manifest } = schedule('a', '1234567890abcdef');
+  const [line] = remoteWakeLines([{ manifest, done, phase: 'landed', runner: RUNNER.name, session: FAR, host: 'far' }], Date.now());
+  assert.match(line, /predates verified receipts|no verified receipt/i);
+  assert.doesNotMatch(line, /before reporting|retrying/);
 });
 
 test('a confirmed refusal still reports --error without demanding a delivery receipt', async () => {
