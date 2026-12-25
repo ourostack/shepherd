@@ -20,6 +20,30 @@ export function readJson(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
 }
 
+// A later pass can recover a dead owner's lock. Never remove a live, anonymous or ambiguous lock.
+export function ownedLock(lock, kind) {
+  const marker = `${kind}-${process.pid}-${randomUUID()}`;
+  try {
+    fs.mkdirSync(lock, { mode: 0o700 });
+  } catch (error) {
+    if (error.code !== 'EEXIST' || !fs.lstatSync(lock).isDirectory()) throw error;
+    const entries = fs.readdirSync(lock);
+    const owner = entries.length === 1 && /^([a-z]+)-([1-9]\d*)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.exec(entries[0]);
+    if (!owner || owner[1] !== kind || !fs.lstatSync(path.join(lock, entries[0])).isFile()) throw error;
+    try { process.kill(Number(owner[2]), 0); throw error; } catch (probe) {
+      if (probe.code !== 'ESRCH') throw error;
+    }
+    // Exactly one retry can unlink this unique name. A later writer's marker can never match.
+    fs.unlinkSync(path.join(lock, entries[0]));
+  }
+  const file = path.join(lock, marker);
+  try { fs.writeFileSync(file, '', { flag: 'wx' }); } catch (error) {
+    fs.rmdirSync(lock);
+    throw error;
+  }
+  return file;
+}
+
 // The agent's CLI: on PATH, or where its installer puts it (launchd's PATH is short).
 export function findOuro(home = os.homedir(), env = process.env) {
   const onPath = (env.PATH || '').split(path.delimiter).filter(Boolean).map((d) => path.join(d, 'ouro')).find((p) => fs.existsSync(p));

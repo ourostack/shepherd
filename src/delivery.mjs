@@ -144,7 +144,7 @@ function match(check, data, text) {
 
 // The queue's item ID is not a socket message ID. Match the whole payload,
 // including its unique send label, and reject any conflicting app IDs.
-function historyMatches(d, check) {
+export function historyMatches(d, check) {
   const { session_id: id, cursor } = check;
   const before = checkpoint(d, id);
   if (!cursor || !before?.identity || (cursor.identity && before.identity !== cursor.identity)

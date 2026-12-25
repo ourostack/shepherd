@@ -78,6 +78,7 @@ function listingFacts(workspaces, chats) {
   const invalid = (reason) => ({ drain: { reason } });
   const folders = new Map();
   const remote = new Set();
+  const archivedRemote = new Set();
   const elsewhere = new Set();
   const seen = new Set();
   const shared = new Set();
@@ -128,13 +129,14 @@ function listingFacts(workspaces, chats) {
       if (!levels.every((x) => x.isRunning === undefined || x.isRunning === false)) {
         return invalid('issue-list-running: an entry without a live session may be running');
       }
+      if (m && places.some((v) => v !== 'local')) archivedRemote.add(m.id);
       for (const id of ids) elsewhere.add(id);
     }
   }
   for (const ids of folders.values()) for (const id of ids) elsewhere.delete(id);
   return {
     attribution: callerComplete ? { folders, remote, elsewhere: [...elsewhere] } : null,
-    drain: { folders, remote, shared },
+    drain: { folders, remote, archivedRemote, shared },
   };
 }
 

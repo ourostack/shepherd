@@ -118,32 +118,65 @@ export function sendError(last) {
 
 const NOT_FOUND = /not found/i;
 
-function historyPreserved(frame) {
-  return [frame, frame.data].some((part) => part &&
-    [part.code, part.error_code, part.reason, part.message, part.error, part.error?.code, part.error?.message].includes('history_preserved'));
+// Only an affirmative rejection of this request permits an issue retry. A generic error may
+// describe a failure after dispatch, and a nested uncertainty overrides a refusal label.
+function issueDispatchError(frames, id) {
+  const rejection = (v) => /^(?:session[ _-])?(?:not[ _-]found|(?:is )?archived|(?:is )?stopped|(?:is )?inactive)$/i.test(v.trim())
+    || v === `${id} is archived` || v === `Failed to send message: not found: session ${id}`;
+  const last = frames.at(-1);
+  let refused = false, uncertain = false;
+  for (const frame of frames) {
+    const parts = [frame];
+    for (const part of parts) {
+      for (const [key, value] of Object.entries(part)) {
+        if (typeof value === 'string' && /history_preserved/i.test(value)) return 'history_preserved: delivery is unknown';
+        if ((key === 'data' || key === 'error') && value && typeof value === 'object' && !Array.isArray(value)) {
+          parts.push(value);
+          continue;
+        }
+        if ((key === 'request_id' && value === last.request_id) || (key === 'session_id' && value === id)
+          || (key === 'type' && (value === 'error' || (value === 'session_dispatch_state' && part.dispatch_may_have_started === false)))) continue;
+        const negative = (key === 'delivery_state' && value === 'not_sent') || (key === 'dispatch_may_have_started' && value === false)
+          || (['code', 'error_code', 'message', 'error', 'reason'].includes(key) && typeof value === 'string' && rejection(value));
+        if (!negative) uncertain = true;
+        else if (frame === last) refused = true;
+      }
+    }
+  }
+  return uncertain || !refused ? 'delivery is unknown' : null;
 }
 
-export async function sendOnce(deps, id, prompt, waitMs, delivery, { deliveryEvidence = false } = {}) {
+export async function sendOnce(deps, id, prompt, waitMs, delivery, { deliveryEvidence = false, requestId } = {}) {
   // Best effort: a session restored after its history was compressed gets it back before it resumes. A restore that
   // can't run (deps without historyPath, an id that isn't a session id, a failed gunzip) never stops the send.
   if (typeof deps.historyPath === 'function') await restoreHistory(deps, id);
   const error = await prepareSend(deps, id);
   if (error) return { ok: false, reply: 'model_fallback_failed', error, ...(deliveryEvidence ? { notSent: true } : {}) };
-  const request_id = randomUUID();
+  const request_id = requestId ?? randomUUID();
+  const mine = (j) => j.request_id === request_id && (j.session_id === undefined || j.session_id === id)
+    && (j.data?.session_id === undefined || j.data.session_id === id);
   const got = await deps.exchange([{ type: 'send_message', session_id: id, prompt, delivery_mode: delivery, request_id }], {
-    keep: (j) => j.request_id === request_id || (j.session_id === id && /message_(sent|queued|delivery)/.test(j.type)) || j.type === 'socket_error',
+    keep: (j) => j.type === 'socket_error' || (deliveryEvidence ? mine(j)
+      : j.request_id === request_id || (j.session_id === id && /message_(sent|queued|delivery)/.test(j.type))),
     done: (j) => /^(session_message_sent|session_message_queued|session_message_delivery_unknown|error|socket_error)$/.test(j.type),
     // A session whose runtime is not loaded loads first, often for more than 20 s; closing early cancels the send.
     waitMs,
   });
   const last = got.at(-1);
   if (deliveryEvidence && unwritten.has(got)) return { ok: false, reply: last?.type === 'socket_error' ? 'socket_error' : 'no reply', notSent: true, error: sendError(last) };
-  if (deliveryEvidence && last?.type === 'error' && historyPreserved(last)) {
-    return { ok: false, reply: 'session_message_delivery_unknown', error: 'history_preserved: delivery is unknown' };
+  const message = deliveryEvidence && last && mine(last) && typeof last.message_id === 'string' && last.message_id.trim()
+    ? { message_id: last.message_id } : {};
+  if (deliveryEvidence && last && last.type !== 'socket_error') {
+    if (!mine(last)) return { ok: false, reply: 'session_message_delivery_unknown', error: 'delivery is unknown' };
+    if (last.type === 'error') {
+      const error = issueDispatchError(got, id);
+      if (error) return { ...message, ok: false, reply: 'session_message_delivery_unknown', error };
+    }
   }
   return {
     ok: Boolean(last && /session_message_(sent|queued)/.test(last.type)),
     reply: last?.type || 'no reply',
+    ...message,
     error: sendError(last),
   };
 }
