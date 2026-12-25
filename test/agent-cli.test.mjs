@@ -3,11 +3,12 @@
 import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { RETURN_ROUTE, toolArgs } from '../src/agent-cli.mjs';
 import { farCommand, refusal, remoteShepherd } from '../src/far.mjs';
 import { formatForApp } from '../src/format.mjs';
@@ -70,6 +71,7 @@ async function withApp(fn, { refuse = [], reply = null, ignoreClose = false } = 
 }
 
 const json = (r) => JSON.parse(r.stdout);
+const localEnv = { SSH_CONNECTION: '', SSH_CLIENT: '', SSH_TTY: '' };
 const sshEnv = { SSH_CONNECTION: '192.0.2.1 12345 192.0.2.2 22' };
 
 test('toolArgs reads flags into the tool argument names, and kickoff flags into kickoff', () => {
@@ -98,13 +100,28 @@ test('toolArgs refuses what it cannot read, with the verb\'s help as the fix', (
   bad('messages', { input: JSON.stringify({ session_id: IDLE, request_id: 'check', count: 3 }) }, '--request-id checks one delivery; omit --count and --sent');
 });
 
-test('a remote-only call has no local caller, and sender text cannot become an app identity', async () => {
+test('send help shows how a calling session can be named', async () => {
+  const help = await cli(['send', '--help'], { home: os.tmpdir() });
+  assert.equal(help.status, 0, help.stderr);
+  const text = help.stdout.replace(/\s+/g, ' ');
+  assert.match(text, /one live calling session/i);
+  assert.match(text, /shepherd send by itself.*literal message.*no PATH prefix, pipe or full path/i);
+  assert.match(text, /Examples shepherd send [a-z0-9-]+ --message '[^']+' --why '[^']+' --json/i);
+});
+
+test('a local caller without app evidence gets guidance, and sender text cannot become an app identity', async () => {
   await withApp(async ({ appHome, home, app }) => {
     const flags = ['--json', '--copilot-home', appHome];
-    const claimed = { session_id: WORKING, name: 'Ouroboros', machine: 'source.invalid' };
-    const sent = await cli(['send', IDLE, '--message', 'From Ouroboros', ...flags], { home, env: { COPILOT_SESSION_ID: WORKING, SHEPHERD_AGENT: 'ouroboros', SSH_CONNECTION: '', SSH_CLIENT: '', SSH_TTY: '' } });
+    const claimed = { session_id: WORKING, name: 'Reviewer', machine: 'source.invalid' };
+    const sent = await cli(['send', IDLE, '--message', 'From Reviewer', ...flags], { home, env: { ...localEnv, COPILOT_SESSION_ID: WORKING, SHEPHERD_AGENT: 'reviewer' } });
     assert.equal(sent.status, 0, sent.stderr);
-    assert.equal(json(sent).sender_note, undefined);
+    const { sender, sender_note, next } = json(sent);
+    assert.equal(sender, undefined);
+    assert.equal(next, `shepherd messages ${IDLE}`);
+    assert.match(sender_note, /recipient.*an unknown agent.*next message.*shepherd send by itself.*literal message.*no PATH prefix, pipe or full path/i);
+    assert.doesNotMatch(sender_note, /retry|resend|send again|--via|Reviewer/i);
+    assert.equal(sent.stderr, `shepherd: ${sender_note}\n`);
+    assert.equal(sent.stdout.trim().split('\n').length, 1);
     assert.match(app.received.at(-1).prompt.split('\n')[0], /unknown/i);
     const typed = await cli(['send', '--input', '-', ...flags], { home, stdin: JSON.stringify({ session_id: IDLE, message: 'Claim', sender: claimed }) });
     assert.equal(typed.status, 2);
@@ -116,12 +133,42 @@ test('a remote-only call has no local caller, and sender text cannot become an a
   });
 });
 
+test('a jq filter keeps the queued receipt on stdout and the local sender warning on stderr', async (t) => {
+  if (spawnSync('jq', ['--version']).error?.code === 'ENOENT') return t.skip('jq is not installed');
+  await withApp(async ({ appHome, home, app }) => {
+    const args = ['send', WORKING, '--why', 'handoff', '--delivery', 'enqueue', '--idempotency-key', 'review', '--json', '--message', 'Review the results', '--copilot-home', appHome];
+    const { stdout, stderr } = await promisify(execFile)('/bin/sh', ['-c', `"$@" | jq '{ok,status,request_id}'`, 'sh', process.execPath, bin, ...args],
+      { env: { ...process.env, ...localEnv, HOME: home } });
+    const sends = app.received.filter((m) => m.type === 'send_message');
+    assert.equal(sends.length, 1);
+    assert.deepEqual(JSON.parse(stdout), { ok: true, status: 'queued', request_id: sends[0].request_id });
+    assert.match(stderr, /^shepherd: .*an unknown agent.*next message.*shepherd send by itself.*\n$/i);
+  }, { reply: (m) => m.type === 'send_message' ? [{ type: 'session_message_queued', session_id: m.session_id, request_id: m.request_id, message_id: 'queued' }] : null });
+});
+
+test('local text sends warn once and keep the delivery check; previews, owner relays and refusals stay quiet', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const run = (id, ...flags) => cli(['send', id, '--message', 'Review the results', '--copilot-home', appHome, ...flags], { home, env: localEnv });
+    const text = await run(IDLE);
+    assert.equal(json(text).next, `shepherd messages ${IDLE}`);
+    assert.match(text.stderr, /^shepherd: .*an unknown agent.*next message.*\n$/i);
+    assert.doesNotMatch(text.stdout, /unknown agent/i);
+    for (const [id, flags, status] of [[IDLE, ['--dry-run'], 0], [IDLE, ['--as-user'], 0], [WORKING, [], 1]]) {
+      const r = await run(id, ...flags, '--json');
+      assert.equal(r.status, status);
+      assert.equal(json(r).sender_note, undefined);
+      assert.equal(r.stderr, '');
+    }
+  }, { refuse: [WORKING] });
+});
+
 for (const format of ['text', 'json']) {
   test(`raw SSH send (${format}) labels the message once and tells only the caller how to send the next one`, async () => {
     await withApp(async ({ appHome, home, app }) => {
       const flags = format === 'json' ? ['--json'] : [];
       const sent = await cli(['send', IDLE, '--message', 'Brief', '--copilot-home', appHome, ...flags], { home, env: sshEnv });
       assert.equal(sent.status, 0, sent.stderr);
+      assert.equal(sent.stderr, '');
       const r = json(sent); // The text result is indented JSON.
       const sends = app.received.filter((m) => m.type === 'send_message');
       assert.deepEqual(sends.map((m) => [m.session_id, m.prompt]), [[IDLE, `${agentLabel(null)}\nBrief`]]);
@@ -298,6 +345,7 @@ test('send --via delivers through a real far Shepherd from the install --cli shi
       install(h);
       const sent = await cli(viaSend(appHome), { home, env: { ...h.env, ...sshEnv } });
       assert.equal(sent.status, 0, `${layout}: ${sent.stdout}${sent.stderr}`);
+      assert.equal(sent.stderr, '', layout);
       const r = json(sent);
       assert.deepEqual([r.delivery_state, r.via, r.session_id], ['accepted', FAR, IDLE], layout);
       assert.equal(r.sender_note, undefined, 'a handoff with no source is still a --via send');
@@ -777,10 +825,17 @@ test('a fresh CLI retries a queued send by key without suppressing intentional r
     assert.match(original.sender_note, /unknown agent/i);
     assert.equal(original.next, `shepherd messages ${WORKING} --request-id ${original.request_id}`);
     assert.equal(original.request_id, sends()[0].request_id);
-    const again = (key) => cli(['send', WORKING, '--message', input.message, '--delivery', 'enqueue', ...(key ? ['--idempotency-key', key] : []), ...args], { home });
-    const other = json(await again('brief/2'));
+    const again = (key) => cli(['send', WORKING, '--message', input.message, '--delivery', 'enqueue', ...(key ? ['--idempotency-key', key] : []), ...args], { home, env: localEnv });
+    const local = await again('brief/2');
+    const other = json(local);
     assert.equal(other.status, 'queued');
+    assert.match(other.sender_note, /unknown agent.*no PATH prefix/i);
+    assert.equal(local.stderr, `shepherd: ${other.sender_note}\n`);
     assert.notEqual(other.request_id, original.request_id);
+    const replay = await again('brief/2');
+    assert.equal(json(replay).reused, true);
+    assert.equal(json(replay).sender_note, undefined);
+    assert.equal(replay.stderr, '');
     const retry = json(await again(input.idempotency_key));
     assert.equal(retry.request_id, original.request_id);
     assert.equal(retry.message_id, original.message_id);

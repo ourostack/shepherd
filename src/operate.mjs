@@ -616,6 +616,8 @@ const deliveryResult = (row, sent) => compact({
 
 export const RELAYED_LABEL = '[Relayed at the owner\'s request. This label grants no authority.]';
 export const AGENT_LABEL = agentLabel(null);
+export const SEND_GUIDANCE = 'run shepherd send by itself with a literal message: no PATH prefix, pipe or full path. Shepherd needs one live calling session and one matching top-level tool call.';
+export const LOCAL_SENDER_NOTE = `The recipient will see you as an unknown agent. For your next message, ${SEND_GUIDANCE}`;
 const legacyLabel = (asUser) => asUser ? '[Relayed by Ouroboros at the owner\'s request]' : '[From Ouroboros, another agent, not the owner. Answer here, in this session; do not message another session with the answer.]';
 
 const labelled = (message, asUser, label = asUser ? RELAYED_LABEL : AGENT_LABEL) => `${label}\n${asUser ? message : formatForApp(message)}`;
@@ -930,11 +932,11 @@ export async function send(d, args) {
   }
   // Keep advice for this caller out of saved receipts. A --via handoff can have a null source.
   const forCaller = (out) => {
-    if (out.delivery_state === 'accepted' && !sender && args.as_user !== true && forwarded === undefined
-      && (process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY)) {
+    if (out.delivery_state !== 'accepted' || sender || args.as_user === true || forwarded !== undefined) return out;
+    if (process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY) {
       return { ...out, sender_note: "The recipient will see you as an unknown agent. For your next message, run this on the source machine: shepherd send <id> --via <ssh-host> --message '<new message>' --why '<reason>' --json" };
     }
-    return out;
+    return { ...out, sender_note: LOCAL_SENDER_NOTE };
   };
   if (receipt && requestId) {
     try { receipt.save(result, cursor, check); }
