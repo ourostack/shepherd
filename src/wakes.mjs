@@ -2,7 +2,7 @@
 // command watches whatever it likes and prints one JSON value:
 //
 //   {
-//     "wakes": [{ "id"?, "name"?, "occurrence"?, "generation"?, "session"?, "role"?, "fallback"?, "fallbackRole"?, "cutover"?: { "from", "to", "confirmedAt", "schedule"? }, "repo"?, "seenAt"?, "message", "done"?, "replaces"? }],
+//     "wakes": [{ "id"?, "name"?, "occurrence"?, "generation"?, "receipt"?, "session"?, "role"?, "fallback"?, "fallbackRole"?, "cutover"?: { "from", "to", "confirmedAt", "schedule"? }, "repo"?, "seenAt"?, "message", "done"?, "replaces"? }],
 //     "decisions": [{ "repo"?, "decision", "target"?, "role"?, "session"?, "seenAt"?, "sentAt"?, "at"?, "reason"? }],
 //     "status": ["…"]
 //   }
@@ -54,6 +54,7 @@ import { followSession, resolveRoleSession, resolveSession } from './operate.mjs
 import { lookupSessionIds, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
 import { isOversizeSession, readJson, writeJson } from './store.mjs';
 import { callRemote, judgeRemote, payloadDigest, readRecord, readRecords, remoteConfig, updateRecord, wakeId, wireOccurrence } from './remote-wakes.mjs';
+import { oldSchedule, scheduleHold, scheduleReceipt } from './schedule-receipt.mjs';
 
 export const WAKE_DEFAULT_SECONDS = 300;
 export const WAKE_TIMEOUT_MS = 2 * 60000;
@@ -1358,12 +1359,20 @@ function observeOffer(slot, wake, runner, session, host, nowIso, local) {
   return null;
 }
 
-function receiptError(reported, versioned) {
+function receiptError(reported, rec, refused) {
   let receipt;
   try { receipt = JSON.parse(reported.stdout); } catch { /* Legacy callbacks need only exit successfully. */ }
+  if (scheduleReceipt(rec)) {
+    if (reported.ok !== true || reported.error || reported.killed || reported.signal ||
+        (reported.code !== undefined && reported.code !== 0) || receipt?.ok !== true ||
+        receipt.changed !== true || (!refused && receipt.id !== rec.manifest.id) || receipt.error) {
+      return 'the runner did not confirm the exact schedule receipt; it will not be retried';
+    }
+    return null;
+  }
   if (receipt?.changed === false || receipt?.ok === false) return REJECTED_RECEIPT;
   if (!reported.ok) return reported.error ?? 'the command failed';
-  if (versioned && (receipt?.changed !== true || receipt?.ok !== true)) return 'the runner did not confirm the receipt for this generation';
+  if (rec.manifest.generation !== undefined && (receipt?.changed !== true || receipt?.ok !== true)) return 'the runner did not confirm the receipt for this generation';
   return null;
 }
 
@@ -1400,6 +1409,7 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
     const token = randomUUID();
     const wake = batch && offeredWake(batch);
     let rejection;
+    let scheduleReport;
     const where = `occurrence ${shortId(occurrence)}`;
     try {
       const reserved = updateRecord(remote.state, occurrence, (prior) => {
@@ -1408,6 +1418,10 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
         if (slot.owner !== runner.name) throw new Error('another runner owns this occurrence');
         const hadPin = !!slot.pin;
         const session = wake && sessionOf(wake);
+        const host = remote.configError ? undefined : hostOf(session);
+        // Keep the acknowledged pin as the occurrence guard. A replay of a retired release is not a new hold.
+        if (slot.scheduleReport && slot.pin?.phase === 'acked' && !slot.held.length && batch &&
+            !scheduleHold(slot, batch, runner, host)) return;
         const local = !remote.configError && !!slot.releasedSession && slot.releasedSession !== session &&
           wake?.session && !wake.role && session.length === 36 && SESSION_ID_LIKE.test(session);
         rejection = observeOffer(slot, wake, runner, session, hostOf(session), nowIso, local);
@@ -1423,29 +1437,47 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
             rejection = wake.error;
           }
         }
+        // An older runner may have recorded a failed callback only in the landing's diagnostic.
+        if (scheduleReceipt(slot.pin) && String(slot.pin.lastError).startsWith('could not report this offer:')) slot.pin.rejected = true;
+        if (batch && scheduleReceipt(slot.pin)) {
+          rejection = scheduleHold(slot, batch, runner, host);
+          if (slot.held.some((other) => legacyDispatch(other.lastError))) rejection = 'a held schedule has dispatch evidence';
+          if (!rejection) {
+            scheduleReport = payloadDigest(JSON.stringify(wake.done));
+            if (slot.scheduleReport !== undefined && (!slot.reporting || slot.scheduleReport !== scheduleReport)) {
+              rejection = 'the original schedule receipt was already attempted; it will not be retried';
+            }
+          }
+        } else if ((hadPin || slot.pin?.manifest?.receipt !== undefined) && oldSchedule(slot.pin)) {
+          rejection = 'the original schedule predates verified receipts; its wake key cannot prove delivery';
+        }
         if (slot.reporting && !rejection) throw new Error('a receipt for this offer is already in progress');
+        if (rejection && slot.claimed === false && slot.pin) slot.pin.lastError = rejection;
         // An identical check need not cancel the send owner's answer. Any loss of authority does, permanently.
-        if (rejection) delete slot.sendOwner;
+        if (rejection || (scheduleReport && slot.held.length)) delete slot.sendOwner;
         slot.observation = token;
         // A newer offer arrived before anyone claimed the send. Retire this reservation under the same lock;
         // the next poll must still confirm the replacement before it can go out.
-        if (hadPin && slot.claimed === false && slot.held.length && slot.conflict === undefined &&
+        if (hadPin && !scheduleReceipt(slot.pin) && !oldSchedule(slot.pin) && slot.claimed === false && slot.held.length && slot.conflict === undefined &&
             batch?.every((other) => samePollCopy(wake, other)) && sameOffer(slot.held.at(-1), wake, session, runner.delivery ?? 'immediate')) {
           rejection = 'the earlier offer was not dispatched; waiting for the next poll';
           return release(slot);
         }
         return slot;
       });
+      if (!reserved) return;
       if (!reserved.pin || reserved.reporting) return hold(where, rejection ?? NO_OFFER, wake, reserved.pin);
-      return { occurrence, wake, rec: reserved.pin, token, highest: reserved.highest, rejection };
+      return { occurrence, wake, rec: reserved.pin, token, highest: reserved.highest, rejection, scheduleReport, reserved };
     } catch (error) {
       hold(where, error.message, wake);
     }
   };
 
-  const settleOne = async ({ occurrence, wake, rec, token, highest, rejection }, resolveTarget) => {
+  const settleOne = async ({ occurrence, wake, rec, token, highest, rejection, scheduleReport, reserved }, resolveTarget) => {
     const where = rec.host ? `${shortId(rec.session)} on ${rec.host}` : shortId(rec.session);
     const currentOffer = (slot) => slot?.observation === token && slot.highest === highest && slot.pin?.wakeId === rec.wakeId;
+    const scheduleChanged = (slot, before) => scheduleReport && (remote.configError || hostOf(rec.session) !== rec.host ||
+      runner.name !== rec.runner || (runner.delivery ?? 'immediate') !== rec.delivery || !isDeepStrictEqual(slot, before));
     try {
       if (rec.host === null && !rejection && rec.phase === 'pending') {
         const primary = await resolveTarget(targetSpecOf(wake, runner));
@@ -1455,8 +1487,9 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
       // Listing may overlap a second poll. Only the current observer may turn a reservation into a possible send.
       // A missing claim field is an older pin: never infer non-dispatch from it.
       let check = true;
-      updateRecord(remote.state, occurrence, (slot) => {
+      const claimed = updateRecord(remote.state, occurrence, (slot) => {
         if (!currentOffer(slot)) throw new Error(STALE_OFFER);
+        if (scheduleChanged(slot, reserved)) throw new Error(STALE_OFFER);
         if (slot.claimed !== false || !rec.offerId || rec.phase !== 'pending' || rec.attempts || rec.dispatched) return;
         if (rejection) throw new Error(rejection);
         slot.claimed = true;
@@ -1467,7 +1500,7 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
       let verdict;
       if (rec.host !== null) {
         const ran = await (remote.call ?? callRemote)(remote.ssh, rec, remote.config?.hosts, { check, ...(remote.timeoutMs ? { timeoutMs: remote.timeoutMs } : {}) });
-        verdict = judgeRemote(ran, rec);
+        verdict = judgeRemote(ran, rec, { check });
       } else if (check) {
         if (rec.phase === 'pending') return hold(where, rejection ?? 'the local send is unconfirmed; check the session before retrying', wake, rec);
         verdict = { state: 'present' };
@@ -1486,6 +1519,7 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
       const observed = updateRecord(remote.state, occurrence, (slot) => {
         const pin = slot?.pin;
         if (!pin || pin.wakeId !== rec.wakeId || pin.offerId !== rec.offerId || slot.reporting) throw new Error(STALE_OFFER);
+        if (scheduleChanged(slot, claimed ?? reserved)) throw new Error(STALE_OFFER);
         if (refused && (pin.dispatched || pin.phase !== 'pending')) throw new Error('the refusal conflicts with earlier dispatch evidence');
         if (slot.sendOwner === token && slot.highest === highest && (refused || verdict.state === 'present') && pin.phase === 'pending') {
           slot.observation = token;
@@ -1510,9 +1544,9 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
           pin.phase = 'landed';
           pin.landedAt ??= nowIso;
           delete pin.lastError;
-          if (slot.held.length) rejection ??= STALE_OFFER;
+          if (slot.held.length && !scheduleReport) rejection ??= STALE_OFFER;
         }
-        if (rejection === NO_OFFER && !pin.done && pin.offerId) rejection = null;
+        if (rejection === NO_OFFER && !pin.done && pin.offerId && !scheduleReceipt(pin)) rejection = null;
         if (rejection) {
           pin.lastError = rejection;
           return refused ? release(slot) : slot;
@@ -1520,6 +1554,11 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
         if (pin.done) {
           report = true;
           slot.reporting = token;
+          // Write before invoking the original argv. A lost answer is not permission to run it again.
+          if (scheduleReport) {
+            slot.scheduleReport = scheduleReport;
+            pin.lastError = 'the original schedule receipt was requested but has not been confirmed';
+          }
         } else if (refused) return release(slot, true);
         else {
           pin.phase = 'acked';
@@ -1529,21 +1568,26 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
       });
       if (report) {
         const result = await reportWake(deps, problems, rec.done, reason);
-        const error = receiptError(result, rec.manifest.generation !== undefined);
+        const error = receiptError(result, rec, refused);
         updateRecord(remote.state, occurrence, (slot) => {
           if (slot?.reporting !== token || slot.pin?.wakeId !== rec.wakeId) throw new Error(STALE_OFFER);
+          const stale = !currentOffer(slot) || scheduleChanged(slot, observed);
           delete slot.reporting;
-          if (!currentOffer(slot)) rejection = STALE_OFFER;
+          if (stale) rejection = scheduleReport ? 'the schedule or its landing changed before the receipt was confirmed' : STALE_OFFER;
           else if (error) rejection = `could not report this offer: ${error}`;
-          if (refused) {
+          if (refused && !(scheduleReport && rejection)) {
             if (error === REJECTED_RECEIPT && rec.manifest.generation === undefined) {
               (slot.declined ??= []).push(payloadDigest(JSON.stringify(rec.done)));
             }
-            return release(slot, currentOffer(slot));
+            return release(slot, !stale);
           }
-          if (error === REJECTED_RECEIPT || !currentOffer(slot)) slot.pin.rejected = true;
+          if (error === REJECTED_RECEIPT || (scheduleReport && error) || stale) slot.pin.rejected = true;
           if (rejection) slot.pin.lastError = rejection;
           else {
+            if (scheduleReport) {
+              slot.held = [];
+              delete slot.pin.lastError;
+            }
             slot.pin.phase = 'acked';
             slot.pin.ackedAt = nowIso;
           }

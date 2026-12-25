@@ -1,0 +1,72 @@
+import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const SCRIPT = '/plugins/desk/mcp/scripts/drains.js';
+const RELEASE = /^(.*\/drains\/releases\/)[0-9a-f]{40}\/plugins\/desk\/mcp\/scripts\/drains\.js$/;
+
+export const scheduleReceipt = (pin) => pin?.manifest?.receipt === 'desk-schedule-v1';
+export const oldSchedule = (pin) => !scheduleReceipt(pin) && pin?.manifest?.generation === undefined &&
+  typeof pin?.done?.[1] === 'string' && pin.done[1].endsWith(SCRIPT) && pin.done[2] === 'schedule' && pin.done[3] === 'ack' &&
+  !String(pin.manifest?.id).startsWith('alert-');
+
+function scheduleAck({ done, manifest: { id, name } }) {
+  if (typeof id !== 'string' || !UUID.test(id) || !name || !Array.isArray(done) || done.length < 8 ||
+      !done.every((part) => typeof part === 'string' && part && !part.includes('\0'))) return false;
+  const [node, script, command, action, ...args] = done;
+  if ((node !== 'node' && (!path.isAbsolute(node) || path.basename(node) !== 'node')) ||
+      !script.endsWith(SCRIPT) || !path.isAbsolute(script) || (script.includes('/drains/releases/') && !RELEASE.test(script)) ||
+      path.normalize(script) !== script || command !== 'schedule' || action !== 'ack') return false;
+  if (args.at(-1) === '--json') args.pop();
+  if (args[0] === '--config' && args[1] && !args[1].startsWith('-')) args.splice(0, 2);
+  if (args.at(-2) === '--state' && !args.at(-1).startsWith('-')) args.splice(-2);
+  return isDeepStrictEqual(args, ['--name', name, '--wake', id]);
+}
+
+// Only the pinned release SHA at argv[1] may differ.
+function matches(pin, offer) {
+  if (!isDeepStrictEqual(pin.manifest, offer.manifest) || !Array.isArray(offer.done)) return false;
+  if (isDeepStrictEqual(pin.done, offer.done)) return true;
+  const root = RELEASE.exec(pin.done[1])?.[1];
+  return !!root && typeof offer.done[1] === 'string' && RELEASE.exec(offer.done[1])?.[1] === root &&
+    isDeepStrictEqual(pin.done, offer.done.with(1, pin.done[1]));
+}
+
+function unattempted(offer) {
+  return offer.phase === 'pending' && offer.attempts === 0 && (offer.dispatched === undefined || offer.dispatched === false) &&
+    !['lastTriedAt', 'landedAt', 'ackedAt', 'journal', 'rejected', 'claimed', 'sendOwner', 'reporting'].some((field) => Object.hasOwn(offer, field));
+}
+
+export function scheduleHold(slot, batch, runner, host) {
+  const { pin, held } = slot;
+  if (!pin.offerId || pin.manifest.generation !== undefined || slot.highest !== undefined ||
+      slot.conflict !== undefined || slot.declined || slot.retired || slot.releasedSession || pin.rejected) {
+    return 'a conflicting offer or earlier receipt prevents confirming the original schedule';
+  }
+  if (!scheduleAck(pin) || pin.message !== pin.manifest.message || pin.occurrence !== pin.manifest.occurrence ||
+      pin.session !== pin.manifest.session || pin.name !== pin.manifest.name) {
+    return 'the original schedule lacks a valid receipt ID or matching schedule callback';
+  }
+  if (!host || pin.host !== host || pin.runner !== runner.name || pin.delivery !== (runner.delivery ?? 'immediate')) {
+    return 'the original schedule destination, runner or delivery mode changed';
+  }
+  if (!batch.every((offer) => matches(pin, offer))) return 'the current schedule or its callback differs from the original';
+  const fresh = slot.claimed === false && !slot.sendOwner && !held.length && unattempted(pin);
+  if (pin.blocked || !Number.isSafeInteger(pin.attempts) || pin.attempts < 0 || (slot.claimed !== true && !fresh) ||
+      !['pending', 'landed', 'acked'].includes(pin.phase) || (pin.phase !== 'pending' && (!pin.landedAt || !pin.attempts)) ||
+      (pin.phase === 'pending' && pin.landedAt) || (pin.phase !== 'acked' && pin.ackedAt)) {
+    return 'the original schedule has inconsistent dispatch or landing records';
+  }
+  const ids = new Set([pin.offerId]);
+  for (const other of held) {
+    if (!other.offerId || ids.has(other.offerId) || other.name !== pin.name || other.session !== pin.session || other.host !== pin.host ||
+        other.delivery !== pin.delivery || other.message !== pin.message || !matches(pin, other)) {
+      return 'a held schedule differs from the original offer or destination';
+    }
+    if (other.blocked !== true || !unattempted(other)) {
+      return 'a held schedule may already have been attempted';
+    }
+    ids.add(other.offerId);
+  }
+  return null;
+}

@@ -23,6 +23,7 @@ import { REMOTE_NODES, REMOTE_SHEPHERD } from './far.mjs';
 import { execFileGroup } from './group-exec.mjs';
 import { ShepherdError } from './error.mjs';
 import { rows } from './rows.mjs';
+import { scheduleReceipt } from './schedule-receipt.mjs';
 import { sendOnce } from './socket.mjs';
 import { readJson, writeJson } from './store.mjs';
 import { stoppedReason } from './wakes.mjs';
@@ -251,7 +252,7 @@ export function callRemote(ssh, record, hosts, { check = false, timeoutMs = REMO
 }
 
 // Both success and refusal require this contract and an exact match on session, occurrence, id and digest.
-export function judgeRemote(ran, record) {
+export function judgeRemote(ran, record, { check = false } = {}) {
   const lastJson = String(ran.stdout).trim().split('\n').reverse().find((l) => l.trim().startsWith('{'));
   let r = null;
   try { r = lastJson ? JSON.parse(lastJson) : null; } catch { r = null; }
@@ -278,6 +279,11 @@ export function judgeRemote(ran, record) {
     if (ran.code !== 0 && ran.code !== 1) return transportError();
   }
   if (r.state === 'present' && ran.code !== 0) return transportError();
+  if (r.state === 'present' && scheduleReceipt(record) &&
+      (r.error || r.ok === false || Object.hasOwn(r, 'journal') ||
+       (r.dispatched !== undefined && r.dispatched !== false && (check || r.dispatched !== true)))) {
+    return { state: 'uncertain', dispatched, reason: `${record.host} gave conflicting evidence for the original schedule` };
+  }
   return { state: r.state, reason: r.error ? firstLine(r.error) : null, dispatched };
 }
 

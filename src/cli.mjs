@@ -218,10 +218,10 @@ export const COMMANDS = [
   command({
     name: 'wakes', summary: 'each wake runner\'s last run, wakes delivered, open wakes, recent decisions and status lines (status); poll runs each now and sends only when wakes.json says "enabled": true', effect: 'private',
     args: [sub('wakes', ['status', 'poll'], 'status')],
-    output: '{ enabled, file, runners: [{ name, state }], decisions, remote: [held remote wakes] }; poll while off: { enabled, file, plans }',
+    output: '{ enabled, file, runners: [{ name, state }], decisions, remote: [held remote wakes] }; status --json includes full offer manifests, which may contain private data. Poll while off: { enabled, file, plans }',
     exit: () => 'ok',
     text: (r) => textOf(r),
-    async run(input) {
+    async run(input, ctx) {
       takes('wakes', ['status', 'poll'], input.action, 'shepherd wakes status');
       const id = input.action ?? 'status';
       const file = wakesFile();
@@ -239,7 +239,8 @@ export const COMMANDS = [
       }
       const states = id === 'poll' ? await runWakeRunners(d.state, cfg.runners, runnerDeps(d, now)) : readWakeStates(d.state);
       const decisions = readWakeDecisions(d.state, { limit: 20 });
-      const remote = readRemoteWakes(d.state, now).filter((r) => r.phase !== 'acked').map(({ manifest, ...record }) => record);
+      const held = readRemoteWakes(d.state, now).filter((r) => r.phase !== 'acked');
+      const remote = id === 'status' && ctx.json ? held : held.map(({ manifest, ...record }) => record);
       return withText({ enabled: cfg.enabled, file, runners: cfg.runners.map((r) => ({ name: r.name, state: states[r.name] ?? null })), decisions, remote }, lines(!cfg.enabled ? `wakes are off: ${file} does not say "enabled": true` : null, !cfg.runners.length ? `no wake runners in ${file}` : null, wakeStatusLines(cfg.runners, states, now, decisions), remoteWakeLines(remote, now)));
     },
   }),

@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { REMOTE_NODES, REMOTE_SHEPHERD, deliveriesDir, findWake, judgeRemote, markedText, markerLine, payloadDigest, readRecords, remoteCommand, remoteConfig, remoteWakeLines, saveRecord, wakeId, wireOccurrence } from '../src/remote-wakes.mjs';
+import { REMOTE_NODES, REMOTE_SHEPHERD, deliveriesDir, findWake, judgeRemote, markedText, markerLine, payloadDigest, readRecord, readRecords, remoteCommand, remoteConfig, remoteWakeLines, saveRecord, wakeId, wireOccurrence } from '../src/remote-wakes.mjs';
 import { parseWakeOutput, runDueWakes, runWakeRunner, runWakeRunners, wakeSender } from '../src/wakes.mjs';
 import { historyFile, stateDir } from '../src/sessions.mjs';
 import { startFakeApp } from './fake-app.mjs';
@@ -97,7 +97,7 @@ function runnerWorld() {
   const reports = [];
   const decisions = [];
   const w = {
-    state, calls, reports, decisions,
+    state, calls, reports, decisions, sessions: new Map([[FAR, { host: 'far' }]]),
     answer: () => 'present',
     receipt: () => ({ ok: true, changed: true }),
     records: () => readRecords(state),
@@ -112,13 +112,13 @@ function runnerWorld() {
       },
       send: w.send ?? (async () => assert.fail('unexpected local send')),
       remote: {
-        state, config: { sessions: new Map([[FAR, { host: 'far' }]]) }, configError: w.configError,
+        state, config: { sessions: w.sessions }, configError: w.configError,
         call: async (_ssh, record, _hosts, { check }) => {
           calls.push({ check, record });
           const result = await w.answer(record, check);
           return { code: 0, stdout: JSON.stringify({
             contract: 1, state: result, session_id: record.session, occurrence: wireOccurrence(record),
-            wake_id: record.wakeId, payload_digest: record.digest, ...(result === 'refused' ? { error: 'not live' } : {}),
+            wake_id: record.wakeId, payload_digest: record.digest, ...(result === 'refused' ? { error: 'not live' } : {}), ...w.evidence,
           }) };
         },
       },
@@ -128,6 +128,274 @@ function runnerWorld() {
 }
 
 const version = (generation, id = `token-${generation}`) => wake('slot', 'Same text.', { generation, id, done: ['ack', id] });
+
+const token = 'b4000000-0000-4000-8000-0000000000b4';
+const schedule = (release, id = token) => wake('scheduled', 'A gate passed.', {
+  receipt: 'desk-schedule-v1', id, alertOnly: true, gate: { events: ['one'] },
+  done: [process.execPath, `/example/drains/releases/${release.repeat(40)}/plugins/desk/mcp/scripts/drains.js`,
+    'schedule', 'ack', '--config', '/config', '--name', 'nightly', '--wake', id, '--state', '/state'],
+});
+const accepted = { ok: true, changed: true, id: token, reason: 'recorded' };
+
+async function waitingSchedule(original = schedule('a')) {
+  const w = runnerWorld();
+  w.answer = () => 'uncertain';
+  await w.go([original]);
+  w.answer = () => 'present';
+  w.receipt = () => accepted;
+  return w;
+}
+
+test('a fresh landing and exact schedule receipt settle only the original across releases', async () => {
+  const w = await waitingSchedule();
+  w.answer = () => 'absent';
+  await w.go([schedule('b')]);
+  await w.go([schedule('c'), schedule('c')]);
+  assert.deepEqual(w.reports, []);
+  assert.equal(w.records().filter((r) => r.blocked).length, 2);
+  w.answer = () => 'present';
+  await w.go([]);
+  assert.equal(w.records()[0].phase, 'landed');
+  assert.deepEqual(w.reports, []);
+  const result = await w.go([schedule('c'), schedule('c')]);
+  assert.equal(result.lastDelivered, 1);
+  assert.deepEqual(w.reports, [schedule('a').done]);
+  assert.equal(w.records().length, 1);
+  assert.equal(w.records()[0].phase, 'acked');
+  for (const release of ['b', 'a', 'c', 'd']) assert.equal((await w.go([schedule(release)])).lastDelivered, 0);
+  assert.deepEqual(remoteWakeLines(w.records(), Date.now()), []);
+  assert.equal(w.decisions.filter((d) => d.decision === 'delivered').length, 1);
+  assert.equal(w.reports.length, 1);
+  assert.equal(w.calls.filter((c) => !c.check).length, 1);
+  assert.ok(w.calls.every((c) => c.record.wakeId === w.records()[0].wakeId));
+});
+
+test('a confirmed refusal still reports --error without demanding a delivery receipt', async () => {
+  const w = runnerWorld();
+  const a = schedule('a');
+  w.answer = () => 'refused';
+  const failed = await w.go([a]);
+  assert.equal(failed.lastDelivered, 0);
+  assert.deepEqual(w.reports, [[...a.done, '--error', 'far refused it, nothing was sent: not live']]);
+  assert.deepEqual(w.records(), []);
+  w.answer = () => 'present';
+  w.receipt = () => accepted;
+  assert.equal((await w.go([a])).lastDelivered, 1);
+  assert.deepEqual(w.reports.at(-1), a.done);
+});
+
+test('the original callback works with the default schedule paths and a JSON flag', async () => {
+  const minimal = (release) => {
+    const a = schedule(release);
+    return { ...a, done: [...a.done.slice(0, 4), '--name', 'nightly', '--wake', token, '--json'] };
+  };
+  const w = await waitingSchedule(minimal('a'));
+  assert.equal((await w.go([minimal('b')])).lastDelivered, 1);
+  assert.deepEqual(w.reports, [minimal('a').done]);
+});
+
+test('a cached landing cannot replace positive evidence on the current check', async () => {
+  for (const evidence of [{ error: 'unknown' }, { journal: null }, { dispatched: true }, { wake_id: token }]) {
+    const w = await waitingSchedule();
+    await w.go([]);
+    w.evidence = evidence;
+    assert.equal((await w.go([schedule('b')])).lastDelivered, 0);
+    assert.deepEqual(w.reports, []);
+    assert.equal(w.records().length, 2);
+  }
+});
+
+test('a release change cannot clear an old hold without proof that every replacement was untouched', async () => {
+  for (const change of [
+    { attempts: 1 }, { claimed: true }, { dispatched: true }, { dispatched: null }, { journal: {} },
+    { lastTriedAt: 'earlier' }, { blocked: false }, { lastError: 'the app took it (session_message_queued)' },
+  ]) {
+    const w = await waitingSchedule();
+    w.answer = () => 'absent';
+    await w.go([schedule('b')]);
+    const slot = readRecord(w.state, 'scheduled');
+    Object.assign(slot.held[0], change);
+    saveRecord(w.state, slot);
+    w.answer = () => 'present';
+    assert.equal((await w.go([schedule('c')])).lastDelivered, 0);
+    assert.deepEqual(w.reports, []);
+    assert.equal(w.records().length, 3);
+  }
+});
+
+test('an unconfirmed callback on the pinned release leaves every replacement held, including after restart', async () => {
+  const w = await waitingSchedule();
+  w.receipt = () => { throw new Error('lost callback result'); };
+  await w.go([schedule('b')]);
+  w.receipt = () => accepted;
+  await w.go([schedule('b')]);
+  await w.go([schedule('c')]);
+  assert.deepEqual(w.reports, [schedule('a').done]);
+  assert.equal(w.records().length, 3);
+  assert.equal(w.records()[0].phase, 'landed');
+  assert.match(w.records()[0].lastError, /receipt/i);
+});
+
+test('an ambiguous or negative schedule receipt is never retried, even on the same release', async () => {
+  for (const exit of [
+    { stdout: '' }, { stdout: '{' }, { stdout: '{"ok":true,"changed":true}' },
+    { stdout: JSON.stringify({ ...accepted, id: FAR }) },
+    { stdout: JSON.stringify({ ...accepted, changed: false }) },
+    { stdout: JSON.stringify({ ...accepted, ok: false }) },
+    { ok: false, error: 'lost exit' },
+  ]) {
+    const w = await waitingSchedule();
+    w.exit = exit;
+    assert.equal((await w.go([schedule('a')])).lastDelivered, 0);
+    delete w.exit;
+    await w.go([schedule('a')]);
+    await w.go([schedule('b')]);
+    assert.deepEqual(w.reports, [schedule('a').done]);
+    assert.equal(w.records()[0].phase, 'landed');
+    assert.equal(w.records().length, 2);
+    assert.match(w.records()[0].lastError, /receipt/i);
+  }
+});
+
+test('a lost original callback result keeps all release holds, even when the runner later returns', async () => {
+  for (const exit of [{ ok: false }, { stdout: JSON.stringify({ ...accepted, id: FAR }) }, { stdout: 'no proof' }]) {
+    const w = await waitingSchedule();
+    w.exit = exit;
+    assert.equal((await w.go([schedule('b')])).lastDelivered, 0);
+    delete w.exit;
+    await w.go([schedule('a')]);
+    await w.go([schedule('b')]);
+    assert.deepEqual(w.reports, [schedule('a').done]);
+    assert.equal(w.records().length, 2);
+    assert.equal(w.records()[0].phase, 'landed');
+  }
+});
+
+test('an overlapping poll withdraws schedule authority while checking the landing', async () => {
+  for (const poll of [[], [schedule('c')], [{ ...schedule('b'), gate: {} }]]) {
+    const w = await waitingSchedule();
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    w.answer = () => { started.resolve(); return release.promise; };
+    const first = w.go([schedule('b')]);
+    await started.promise;
+    w.answer = () => 'absent';
+    await w.go(poll);
+    release.resolve('present');
+    assert.equal((await first).lastDelivered, 0);
+    assert.deepEqual(w.reports, []);
+    assert.ok(w.records().some((r) => r.blocked));
+  }
+});
+
+test('an old schedule key cannot prove a late landing, even on its original release', async () => {
+  const old = { ...schedule('a', '1234567890abcdef'), receipt: undefined };
+  const w = await waitingSchedule(old);
+  await w.go([old]);
+  await w.go([{ ...old, done: schedule('b', old.id).done }]);
+  await w.go([schedule('b')]);
+  assert.deepEqual(w.reports, []);
+  assert.match(w.records()[0].lastError, /original.*receipt|receipt.*original/i);
+  assert.equal(w.calls.filter((c) => !c.check).length, 1);
+});
+
+test('a previous failed report remains ambiguous, even if the receipt marker is missing', async () => {
+  const w = await waitingSchedule();
+  await w.go([]);
+  const slot = readRecord(w.state, 'scheduled');
+  slot.pin.lastError = 'could not report this offer: timed out';
+  saveRecord(w.state, slot);
+  await w.go([schedule('b')]);
+  await w.go([schedule('b')]);
+  assert.deepEqual(w.reports, []);
+  assert.equal(w.records().length, 2);
+});
+
+test('every schedule copy needs the complete original offer and callback, except the release SHA', async () => {
+  const b = schedule('b');
+  for (const change of [
+    { done: undefined }, { done: [...b.done, '--wake', token] }, { done: b.done.with(0, 'sh') },
+    { done: b.done.with(1, b.done[1].replace('example', 'other')) },
+    { done: b.done.with(1, b.done[1].replace('b'.repeat(40), 'latest')) },
+    { done: b.done.with(5, '/different') }, { done: b.done.with(9, FAR) },
+    { receipt: undefined }, { id: FAR }, { generation: 0 }, { gate: { events: ['two'] } }, { session: LOCAL },
+  ]) {
+    const w = await waitingSchedule();
+    await w.go([b, { ...b, ...change }]);
+    assert.deepEqual(w.reports, [], JSON.stringify(change));
+    assert.equal(w.calls.filter((c) => !c.check).length, 1);
+  }
+  for (const invalid of [
+    schedule('a', 'short'), { ...b, done: b.done.with(0, 'sh') }, { ...b, done: b.done.with(9, FAR) },
+    { ...b, done: b.done.with(1, b.done[1].replace('b'.repeat(40), 'latest')) },
+  ]) {
+    const w = runnerWorld();
+    await w.go([invalid]);
+    assert.deepEqual(w.reports, []);
+    assert.deepEqual(w.calls, []);
+  }
+});
+
+test('a remap, a different delivery mode or a prior contradictory offer prevents schedule settlement', async () => {
+  for (const change of ['remap', 'mode', 'versioned', 'changed']) {
+    const w = await waitingSchedule();
+    if (change === 'remap') w.sessions.set(FAR, { host: 'moved' });
+    if (change === 'versioned') await w.go([{ ...schedule('b'), generation: 1 }]);
+    if (change === 'changed') await w.go([{ ...schedule('b'), message: 'edited' }]);
+    await w.go([schedule('c')], change === 'mode' ? { ...RUNNER, delivery: 'enqueue' } : RUNNER);
+    assert.deepEqual(w.reports, []);
+    assert.equal(w.calls.filter((c) => !c.check).length, 1);
+  }
+});
+
+test('only the same current schedule can overlap a receipt without withdrawing it', async () => {
+  for (const poll of [[schedule('b'), schedule('b')], [schedule('c')], [schedule('b'), { ...schedule('b'), done: undefined }], []]) {
+    const w = await waitingSchedule();
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    w.receipt = () => { started.resolve(); return release.promise; };
+    const first = w.go([schedule('b')]);
+    await started.promise;
+    await w.go(poll);
+    release.resolve(accepted);
+    const identical = poll.length === 2 && !!poll[1].done;
+    assert.equal((await first).lastDelivered, identical ? 1 : 0);
+    await w.go([schedule('b')]);
+    assert.equal(w.records()[0].phase, identical ? 'acked' : 'landed');
+    assert.deepEqual(w.reports, [schedule('a').done]);
+    assert.equal(w.calls.filter((c) => !c.check).length, 1);
+  }
+});
+
+test('the runner rechecks the entire hold and its landing before and after a schedule callback', async () => {
+  for (const when of ['check', 'callback']) {
+    for (const change of [
+      (s) => { s.held[0].attempts = 1; }, (s) => { s.held[0].dispatched = true; },
+      (s) => { delete s.held[0].blocked; }, (s) => { s.held[0].phase = 'landed'; },
+      (s) => { s.pin.rejected = true; }, (s) => { s.highest = 4; },
+      (s) => { delete s.claimed; }, (s) => { delete s.pin.landedAt; s.pin.phase = 'pending'; },
+      (s) => { s.observation = 'changed'; }, (s) => { s.reporting = 'changed'; },
+    ]) {
+      const w = await waitingSchedule();
+      await w.go([]);
+      const race = () => {
+        const slot = readRecord(w.state, 'scheduled');
+        change(slot);
+        saveRecord(w.state, slot);
+      };
+      if (when === 'check') w.answer = () => { race(); return 'present'; };
+      else w.receipt = () => { race(); return accepted; };
+      assert.equal((await w.go([schedule('b')])).lastDelivered, 0);
+      assert.equal(w.reports.length, when === 'check' ? 0 : 1);
+      assert.equal(w.records().length, 2);
+      assert.ok(w.records().every((r) => r.phase !== 'acked'));
+      if (when === 'callback') {
+        await w.go([schedule('b')]);
+        assert.equal(w.reports.length, 1);
+      }
+    }
+  }
+});
 
 test('concurrent identical polls before listing finishes make exactly one dispatch claim', async () => {
   const w = runnerWorld();
@@ -685,7 +953,7 @@ test('an unreachable host holds the wake; reconnecting only checks for the origi
 
 test('after a lost ack, the original landing never credits a replacement with a different prompt and session', async () => {
   await withMacs(async (w) => {
-    const first = wake('4444444444444444');
+    const first = wake('4444444444444444', undefined, { events: [{ detail: 'private-manifest' }] });
     w.reportOk = false;
     const s1 = await w.go([first]);
     assert.equal(w.sends().length, 1);
@@ -704,8 +972,21 @@ test('after a lost ack, the original landing never credits a replacement with a 
     assert.ok(result.decisions.some((entry) => entry.decision === 'held'));
     assert.equal(result.decisions.some((entry) => entry.decision === 'delivered'), false);
     assert.equal(result.remote.length, 2);
-    assert.ok(result.remote.every((r) => r.offerId && !Object.hasOwn(r, 'manifest')));
+    for (const { done, ...manifest } of [first, rekeyed]) {
+      const record = result.remote.find((r) => r.manifest?.id === manifest.id);
+      assert.deepEqual(record?.manifest, manifest);
+      assert.deepEqual(record.done, done);
+      assert.ok(record.offerId && record.lastError);
+    }
     const lines = status();
+    assert.doesNotMatch(lines, /private-manifest/);
+    const config = path.join(w.root, 'wakes.json');
+    fs.writeFileSync(config, JSON.stringify({ enabled: true, runners: [] }));
+    const poll = execFileSync(process.execPath, [BIN, 'wakes', 'poll', '--json'], {
+      encoding: 'utf8', timeout: 10000, env: { HOME: w.root, SHEPHERD_HOME: w.root, SHEPHERD_WAKES_CONFIG: config, TMPDIR: os.tmpdir() },
+    });
+    assert.equal(JSON.parse(poll).remote.length, 2);
+    assert.doesNotMatch(poll, /private-manifest|"manifest"/);
     assert.match(lines, /landed, receipt held/);
     assert.match(lines, /held, not sent/);
     assert.equal(w.sends().length, 1);
