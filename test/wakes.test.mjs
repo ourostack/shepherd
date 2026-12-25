@@ -542,6 +542,20 @@ test('an interrupted idle issue drain gets the actual Desk wake in one ordinary 
   assert.equal(readWakeDecisions(d.state)[0].decision, 'delivered');
 });
 
+for (const interrupted of [false, true]) test(`a mixed Desk receipt poll sends the named batch only once (interrupted: ${interrupted})`, async (t) => {
+  const { runner, config, state, workspaces, poll, go, wake, reports, app } = issuePoll(t, () => ({ ok: false, error: 'ack unavailable' }));
+  workspaces[0].session.wasInterrupted = interrupted;
+  runner.command.push('--pickup-receipts', '--config', config, '--state', state);
+  poll.pickups = [{ repo: 'example/widgets', number: 7, message: 'Shared pickup', ack: ['unused'] }];
+  const first = await go();
+  assert.match(first.lastError, /cannot deliver 1 shared pickup: example\/widgets#7/);
+  assert.deepEqual(reports, [wake.done]);
+  const second = await go();
+  assert.deepEqual([first.lastDelivered, second.lastDelivered], [1, 0]);
+  assert.match(second.lastError, /already claimed/);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+});
+
 const remoteWorkspace = () => ({
   id: 'remote-workspace', hostId: 'other', sessionAliases: [DRAIN_2],
   session: { sessionId: DRAIN_2, isRunning: false, executionLocation: { remote: { host_id: 'other' } } },
@@ -707,6 +721,10 @@ for (const [token, change] of [
   ['ack-path', (w) => { w.done[1] = 'private/mcp/scripts/drains.js'; }],
   ['poll-script', (_, argv) => { argv[1] = '/other/run.mjs'; }],
   ['poll-arguments', (_, argv) => { argv.push('--private'); }],
+  ['poll-arguments', (_, argv) => { argv.push('--pickup-receipts', '--private'); }],
+  ['poll-arguments', (_, argv) => { argv.push('--pickup-receipts', '--resume', 'example/widgets#7'); }],
+  ['poll-arguments', (_, argv) => { argv.push('--pickup-receipts=false'); }],
+  ['poll-arity', (_, argv) => { argv.push('--pickup-receipts', 'true'); }],
   ['poll-arity', (_, argv) => { argv.splice(2, 0, 'schedule'); }],
   ['poll-action', (_, argv) => { argv[2] = 'status'; }],
   ['ack-node', (w) => { w.done[0] = 'other'; }],
