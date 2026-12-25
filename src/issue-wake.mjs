@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { drainsDir, readJson } from './store.mjs';
@@ -22,14 +23,25 @@ function pollFiles([node, script, ...args], ackScript) {
   } catch { return null; }
 }
 
+// Desk identifies the whole pending batch but prints only the first 20 titles, each on one line.
+function issueMessage(prefix, events) {
+  const shown = events.slice(0, 20).map(({ number, title, why }) => {
+    const flat = title.replace(/\s+/gu, ' ').trim();
+    return `#${number} ${flat.length > 120 ? `${flat.slice(0, 119)}…` : flat}${why ? ` (${why})` : ''}`;
+  });
+  const more = events.length > shown.length ? `, and ${events.length - shown.length} more` : '';
+  return `${prefix} ${shown.join(', ')}${more}. Drain them.`;
+}
+
 // Only the issue poll's explicit primary may use the interruption exception. A scheduled hand-off, role
 // resolution or a redirect to a different session needs the ordinary stop checks.
 export function issueWakeCheck(runner, wake, remote) {
   const { id, repo, session, events, done, replaces, message } = wake;
   if (wake.role || wake.name || wake.manifest || !done || !/^[\w.-]+\/[\w.-]+$/.test(repo) ||
       !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(session) || typeof id !== 'string' || !id ||
-      !Array.isArray(events) || !events.length || !events.every((e) => Number.isSafeInteger(e?.number) && e.number > 0) ||
-      replaces !== `New or changed issues in ${repo}:` || !message.startsWith(`${replaces} #${events[0].number} `)) return null;
+      !Array.isArray(events) || !events.length || !events.every((e) => Number.isSafeInteger(e?.number) && e.number > 0 && typeof e.title === 'string') ||
+      replaces !== `New or changed issues in ${repo}:` || message !== issueMessage(replaces, events) ||
+      id !== createHash('sha1').update(JSON.stringify([repo, events])).digest('hex').slice(0, 16)) return null;
   const [node, script, ...args] = done;
   const files = pollFiles(runner.command, script);
   if (!files || path.basename(node) !== 'node' || !isDeepStrictEqual(args, [
@@ -46,7 +58,7 @@ export function issueWakeCheck(runner, wake, remote) {
     if (matches.length !== 1 || typeof matches[0].session !== 'string') return false;
     const configured = matches[0].session.trim();
     const state = readJson(files.state, null)?.[repo];
-    const target = state?.successor?.from === configured ? state.successor.to : configured;
-    return session === target && !state?.targetGone?.candidate && isDeepStrictEqual(state?.pending, events);
+    return session === configured && state?.successor?.from !== configured && state?.successor?.to !== session &&
+      !state?.targetGone?.candidate && JSON.stringify(state?.pending) === JSON.stringify(events);
   };
 }

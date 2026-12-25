@@ -486,7 +486,7 @@ test('a direct Desk poll can name its current drain by full project-session id',
 });
 
 test('an interrupted drain accepts only its own current issue poll, never a role, schedule or redirected wake', async (t) => {
-  const { go, wake, runner, config, state, workspaces, home, app } = issuePoll(t);
+  const { go, wake, runner, config, app } = issuePoll(t);
   const done = wake.done;
   const command = runner.command;
   const cases = [
@@ -497,9 +497,11 @@ test('an interrupted drain accepts only its own current issue poll, never a role
     ['different callback', { done: done.map((s) => s === wake.id ? 'other' : s) }],
     ['different session', { done: done.map((s) => s.startsWith('--session=') ? `--session=${OWNER}` : s) }],
     ['unrelated message', { message: 'Check the build' }],
+    ['forged message', { message: `${wake.replaces} #42 Unrelated task. Drain them.` }],
+    ['wrong batch id', { id: 'feedfeedfeedfeed', done: done.map((s) => s === wake.id ? 'feedfeedfeedfeed' : s) }],
     ['different config', { done: done.map((s) => s === config ? `${s}.old` : s) }],
   ];
-  const original = { ...wake };
+  const original = { ...wake, role: undefined };
   for (const [label, changes, argv = command] of cases) {
     runner.command = argv;
     Object.assign(wake, original, changes);
@@ -508,11 +510,18 @@ test('an interrupted drain accepts only its own current issue poll, never a role
   Object.assign(wake, original);
   fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: 'example/other', session: DRAIN_1 }] }));
   assert.match((await go()).lastError, /interrupted/);
-  fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: DRAIN_1 }] }));
+  assert.deepEqual(app.sent, []);
+});
+
+test('an interrupted successor stays stopped even when Desk names it directly in the poll and ack', async (t) => {
+  const { go, wake, state, workspaces, home, app } = issuePoll(t);
   fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events, successor: { from: DRAIN_1, to: DRAIN_2 } } }));
   assert.match((await go()).lastError, /interrupted/);
   workspaces.push(lane(DRAIN_2, 'Next worker', { wasInterrupted: true }));
   sessionHistory(home, DRAIN_2, `Succeeds: ${DRAIN_1}`, { turned: true });
+  assert.match((await go()).lastError, /Next worker.*interrupted/);
+  wake.session = DRAIN_2;
+  wake.done[7] = `--session=${DRAIN_2}`;
   assert.match((await go()).lastError, /Next worker.*interrupted/);
   assert.deepEqual(app.sent, []);
 });
@@ -535,6 +544,9 @@ test('a changed issue drain cannot redirect the send or withdraw another targetâ
   };
   for (change of [
     () => { workspaces[0].hostId = 'elsewhere'; },
+    () => { workspaces[0].session.hostId = 'elsewhere'; },
+    () => { workspaces[0].executionLocation = 'cloud'; },
+    () => { workspaces[0].session.archivedAt = new Date(NOW).toISOString(); },
     () => { workspaces[0].id = 'different-workspace'; },
     () => { workspaces[0].session.sessionId = DRAIN_2; },
     () => { fs.writeFileSync(remote, JSON.stringify({ sessions: { [DRAIN_1]: { host: 'elsewhere' } } })); },

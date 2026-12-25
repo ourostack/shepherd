@@ -52,7 +52,7 @@ import { loopState, readTail } from './history.mjs';
 import { sendOnce, sendTo } from './socket.mjs';
 import { issueWakeCheck } from './issue-wake.mjs';
 import { followSession, resolveRoleSession, resolveSession } from './operate.mjs';
-import { lookupSessionIds, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
+import { listedForAttribution, lookupSessionIds, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
 import { isOversizeSession, readJson, writeJson } from './store.mjs';
 import { bindScheduleOccurrence, callRemote, judgeRemote, payloadDigest, readRecord, readRecords, remoteConfig, scheduleBound, updateRecord, wakeId, wireOccurrence } from './remote-wakes.mjs';
 import { OLD_SCHEDULE, conflictingSchedules, missingScheduleProof, oldSchedule, sameScheduleSend, scheduleHold, scheduleReceipt } from './schedule-receipt.mjs';
@@ -842,7 +842,11 @@ export const wakeSender = (d) => async (session, message, delivery, replaces, op
   }
   const issue = opts?.issue;
   const checkDrain = (hit) => {
-    if (hit?.row.id !== session || hit.from || !issue(hit.row)) return 'the issue drain target changed or could not be verified';
+    // The display row omits some host and archive fields. Require a complete listing checked at both levels.
+    const facts = listedForAttribution(hit?.listed);
+    if (!facts?.folders.has(session) || facts.remote.has(session) || hit.row.id !== session || hit.from || !issue(hit.row)) {
+      return 'the issue drain target changed or could not be verified';
+    }
     return stoppedReason(d, { ...hit.row, wasInterrupted: false });
   };
   let blocked = issue && checkDrain(found);
