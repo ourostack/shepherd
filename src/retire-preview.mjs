@@ -33,20 +33,25 @@ function handoffGraph(d) {
     const quoted = (ids) => ids.map((id) => `'${id}'`).join(',');
     if (exact.length) where.push(`s.id COLLATE NOCASE IN (${quoted(exact)})`);
     if (short.length) where.push(`substr(s.id,1,8) COLLATE NOCASE IN (${quoted(short)})`);
-    const records = await d.sql(`SELECT s.id, s.execution_location, w.host_id FROM sessions s
-      LEFT JOIN workspaces w ON w.session_id = s.id WHERE ${where.join(' OR ')} LIMIT 1025`);
+    const records = await d.sql(`SELECT s.id, s.execution_location, w.host_id, w.id AS workspaceId,
+      (SELECT json_group_array(a.session_id) FROM workspace_session_aliases a WHERE a.workspace_id COLLATE NOCASE = w.id) AS aliases
+      FROM sessions s LEFT JOIN workspaces w ON w.session_id COLLATE NOCASE = s.id WHERE ${where.join(' OR ')} LIMIT 1025`);
     const seen = new Set();
     for (const row of records) {
       const key = row.id.toLowerCase();
-      if (seen.has(key) || !validCoordinatorId(key)) fail('ambiguous coordinator predecessor');
+      const aliases = JSON.parse(row.aliases);
+      const names = row.workspaceId === null ? aliases : [row.workspaceId, ...aliases];
+      if (seen.has(key) || !validCoordinatorId(key) || names.some((name) => typeof name !== 'string' || !/^[A-Za-z0-9-]+$/.test(name))) {
+        fail('ambiguous coordinator predecessor');
+      }
       seen.add(key);
-      archives.set(key, row);
+      archives.set(key, { ...row, aliases });
     }
     if (archives.size > 1024) fail('too many possible coordinator predecessors');
   };
   return {
     kickoff: kickoffReader(d), seen: new Set(), edges: new Map(),
-    failed: new Map(), sessions: new Map(), dependencies: new Map(),
+    archives, failed: new Map(), sessions: new Map(), dependencies: new Map(),
     async lookup(missing, prefixes) {
       const uncovered = [...prefixes.keys(), ...missing].filter((id) => !requested.has(id) && !requested.has(id.slice(0, 8)));
       for (const id of uncovered) requested.add(id);
@@ -196,11 +201,14 @@ async function freshClaims(rows, [lineage, cached], evidence, previous, d) {
   for (const row of rows) {
     const id = row.id.toLowerCase();
     sessions.set(id, row.id);
+    for (const parent of row.parents) if (typeof parent === 'string') join(dependencies, parent.toLowerCase(), id);
+  }
+  for (const row of [...rows, ...evidence.archives.values()]) {
+    const id = row.id.toLowerCase();
     for (const name of keys(row)) {
       join(dependencies, name, id);
       join(dependencies, id, name);
     }
-    for (const parent of row.parents) if (typeof parent === 'string') join(dependencies, parent.toLowerCase(), id);
   }
   const held = new Set(failed.keys());
   for (const id of held) for (const graph of [neighbours, dependencies]) {

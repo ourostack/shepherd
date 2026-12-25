@@ -535,6 +535,51 @@ test('preview holds an unreadable predecessor through alias claims and descendan
   assert.doesNotMatch(JSON.stringify(preview) + renderCoordinatorPreview(preview), /Private details/);
 });
 
+test('preview keeps the workspace and aliases of an unreadable archived predecessor from either snapshot', async (t) => {
+  const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
+  for (const mode of ['first alias', 'final alias', 'first workspace', 'final workspace', 'shared alias', 'ambiguous']) await t.test(mode, async (t) => {
+    const { home, db, d, child, frames } = previewFixture(t);
+    child(CHILD);
+    child(S, null);
+    sessionHistory(home, S, `Succeeds: ${GONE}`, { turned: true });
+    db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
+    db.prepare("UPDATE sessions SET title='Private child' WHERE id=?").run(CHILD);
+    const attach = () => {
+      db.prepare("INSERT INTO workspaces(id,session_id,host_id,archived_at) VALUES ('past',?,'local',?)").run(GONE, iso(NOW));
+      db.prepare("INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES ('past',?)")
+        .run(mode === 'shared alias' ? CHILD.toUpperCase() : ORPHAN.toUpperCase());
+    };
+    if (mode === 'shared alias') child('healthy');
+    else db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?')
+      .run(mode.endsWith('workspace') ? 'PAST' : ORPHAN, P);
+    if (!mode.startsWith('final')) attach();
+    if (mode === 'ambiguous') {
+      db.prepare("INSERT INTO workspaces(id,session_id,archived_at) VALUES ('other',?,?)").run(GONE.toUpperCase(), iso(NOW));
+      await assert.rejects(coordinatorPreview(d, P), /ambiguous coordinator predecessor/);
+      assert.deepEqual(frames, []);
+      return;
+    }
+    const sql = d.sql;
+    let queries = 0;
+    d.sql = async (q) => {
+      if (q.includes('SELECT s.id, s.execution_location, w.host_id') && ++queries === 2) {
+        if (mode.startsWith('final')) attach();
+        if (mode.startsWith('first')) db.exec("DELETE FROM workspace_session_aliases; DELETE FROM workspaces WHERE id='past'");
+      }
+      return sql(q);
+    };
+    const result = await coordinatorPreview(d, P);
+    assert.equal(queries, 2);
+    assert.deepEqual(result.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified' }]);
+    assert.deepEqual(result.handoffDependents.map((r) => r.sessionId), mode === 'shared alias' ? [S, CHILD] : [P, S, CHILD]);
+    assert.equal(result.counts.directHeld, 1);
+    assert.deepEqual(result.digest.map((r) => [r.sessionId, r.status]), mode === 'shared alias' ? [['healthy', 'review']] : []);
+    assert.deepEqual(result.unknownActivity, []);
+    assert.doesNotMatch(JSON.stringify(result) + renderCoordinatorPreview(result), /Private child/);
+    if (!mode.startsWith('final')) assert.ok(frames.every((m) => m.session_id === 'healthy'));
+  });
+});
+
 test('preview holds the scoped owner and descendants on a missing kickoff but still rejects a known replacement', async (t) => {
   const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
   const { db, d, child, frames } = previewFixture(t);
