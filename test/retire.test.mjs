@@ -368,7 +368,9 @@ test('coordinator preview distinguishes recent, protected, missing activity and 
 test('coordinator preview rejects unknown, alias or disputed owners and permits an empty owner', async (t) => {
   const { coordinatorPreview } = await import('../src/retire-preview.mjs');
   const { db, d, child, frames } = previewFixture(t);
-  assert.deepEqual((await coordinatorPreview(d, P)).digest, []);
+  const empty = await coordinatorPreview(d, P);
+  assert.deepEqual(empty.digest, []);
+  assert.deepEqual(empty.heldChildren, []);
   child('other', null);
   db.prepare("INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?, 'w-other')").run(S);
   for (const id of [S, P.slice(0, 8), GONE, 'bad-id']) await assert.rejects(coordinatorPreview(d, id), /coordinator/i);
@@ -655,6 +657,7 @@ test('preview keeps the workspace and aliases of an unreadable archived predeces
     assert.deepEqual(result.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified', cause }]);
     assert.deepEqual(result.handoffDependents.map((r) => r.sessionId), mode === 'shared alias' ? [S, CHILD] : [P, S, CHILD]);
     assert.equal(result.counts.directHeld, 1);
+    assert.deepEqual(result.heldChildren, [{ sessionId: CHILD, reason: mode === 'shared alias' ? 'conflicting-claim' : 'unverified-parent' }]);
     assert.deepEqual(result.digest.map((r) => [r.sessionId, r.status]), mode === 'shared alias' ? [['healthy', 'review']] : []);
     assert.deepEqual(result.unknownActivity, []);
     assert.doesNotMatch(JSON.stringify(result) + renderCoordinatorPreview(result), /Private child/);
@@ -693,6 +696,11 @@ test('preview verifies a successor’s own children, keeping the archived predec
   assert.deepEqual(missing.handoffUnverified.map((r) => r.sessionId), [P, GONE, 'failing']);
   assert.deepEqual(missing.handoffDependents.map((r) => r.sessionId), [CHILD, 'dependent', 'healthy', 'nested']);
   assert.equal(missing.counts.handoffDependentsReleased, 0);
+  assert.deepEqual(missing.heldChildren, [
+    { sessionId: CHILD, reason: 'unverified-parent' },
+    { sessionId: 'failing', reason: 'no-log-local-missing' },
+    { sessionId: 'healthy', reason: 'unverified-parent' },
+  ]);
   assert.equal(renderCoordinatorPreview(missing).split(P).length, 2);
   child(S, null);
   fs.unlinkSync(d.historyPath(S));
@@ -729,7 +737,94 @@ test('an archived hand-off is not permission to inspect another owner’s childr
   assert.deepEqual(result.handoffUnverified.map((r) => [r.sessionId, r.cause]), [['blocked', 'not-session-owned'], [GONE, 'archived']]);
   assert.deepEqual(result.handoffDependents.map((r) => r.sessionId), ['cloud', 'disputed', 'prior-child', 'structural']);
   assert.equal(result.counts.handoffDependentsReleased, 5);
+  assert.deepEqual(result.heldChildren, [
+    { sessionId: 'blocked', reason: 'not-session-owned' },
+    { sessionId: 'cloud', reason: 'remote-log-unchecked' },
+  ]);
   assert.ok(frames.every((m) => ['ready', 'dirty', 'scheduled'].includes(m.session_id)));
+});
+
+test('preview explains six direct holds once, in ID order, without revealing titles or changing sibling checks', async (t) => {
+  const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, d, child, home, old, frames } = previewFixture(t);
+  const ids = ['z-missing', 'f-wrong', 'e-start', 'c-damaged', 'b-prior', 'a-conflict'];
+  for (const id of ids) child(id);
+  child('ready');
+  child('earlier', null);
+  child('separate', null);
+  db.exec("UPDATE sessions SET title='Private child' WHERE id <> 'ready'");
+  fs.unlinkSync(d.historyPath('z-missing'));
+  fs.unlinkSync(d.historyPath('earlier'));
+  writeHistory(home, 'f-wrong', [{ type: 'session.start', data: { sessionId: S }, at: old }]);
+  sessionHistory(home, 'e-start', null, { at: old });
+  fs.writeFileSync(d.historyPath('c-damaged'), 'Private malformed content\n');
+  db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
+  sessionHistory(home, 'a-conflict', `Succeeds: ${GONE}`, { turned: true, at: old });
+  sessionHistory(home, 'separate', `Succeeds: ${GONE}`, { turned: true, at: old });
+  writeJson(statePath(d, 'lineage'), { sessions: {
+    'b-prior': { predecessor: 'earlier' }, 'z-missing': { predecessor: 'earlier' },
+  } });
+  const result = await coordinatorPreview(d, P);
+  const expected = [
+    ['a-conflict', 'conflicting-claim'], ['b-prior', 'unverified-predecessor'], ['c-damaged', 'parse-error'],
+    ['e-start', 'no-user-message'], ['f-wrong', 'not-session-owned'], ['z-missing', 'no-log-local-missing'],
+  ];
+  assert.deepEqual(result.heldChildren, expected.map(([sessionId, reason]) => ({ sessionId, reason })));
+  assert.equal(result.counts.directHeld, 6);
+  assert.equal(result.counts.direct, 7);
+  assert.equal(result.counts.handoffUnverified, 6);
+  assert.equal(result.counts.handoffDependents, 3);
+  assert.deepEqual(result.digest.map((r) => [r.sessionId, r.status]), [['ready', 'review']]);
+  assert.ok(frames.length && frames.every((m) => m.session_id === 'ready'));
+  const text = renderCoordinatorPreview(result);
+  assert.ok(text.includes(expected.map(([id, why]) => `${id} — ${why}`).join('\n')));
+  for (const id of ids) assert.equal(text.split(id).length, 2);
+  assert.doesNotMatch(text + JSON.stringify(result), /Private|events\.jsonl|SyntaxError/);
+});
+
+test('held child explanations follow retained failures rather than nearby released archives', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, d, child, home } = previewFixture(t);
+  for (const id of ['before', 'indirect', 'unknown', 'competing', 'pending']) child(id);
+  for (const id of ['later', 'prior', 'middle']) child(id, null);
+  for (const id of ['later', 'prior']) fs.unlinkSync(d.historyPath(id));
+  db.exec("UPDATE sessions SET execution_location=NULL WHERE id='unknown'");
+  db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
+  db.prepare("INSERT INTO sessions(id,execution_location,archived_at) VALUES (?,'local',?)").run(ORPHAN, iso(NOW));
+  db.prepare("INSERT INTO workspaces(id,session_id,archived_at) VALUES ('past','other',?)").run(iso(NOW));
+  db.exec("INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES ('past','COMPETING')");
+  sessionHistory(home, P, `Succeeds: ${GONE}`, { turned: true });
+  writeJson(statePath(d, 'successions'), { sessions: {
+    later: { predecessor: 'before' }, middle: { predecessor: 'prior' }, indirect: { predecessor: 'middle' },
+    competing: { predecessor: 'prior' }, pending: { predecessor: ORPHAN, pending: true },
+  } });
+  const result = await coordinatorPreview(d, P);
+  assert.deepEqual(result.heldChildren.map((r) => [r.sessionId, r.reason]), [
+    ['before', 'unverified-successor'], ['competing', 'unverified-predecessor'], ['indirect', 'unverified-dependency'],
+    ['pending', 'unresolved-archive-dependency'], ['unknown', 'location-unverified'],
+  ]);
+  assert.equal(result.counts.directHeld, result.heldChildren.length);
+  assert.deepEqual(result.counts.handoffLogsUnchecked, { remoteCloud: 0, unverifiedLocation: 1 });
+});
+
+test('a direct hold requires unchanged ownership in both snapshots', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, d, child } = previewFixture(t);
+  child('moved');
+  child('incoming', S);
+  child('checked');
+  for (const id of ['moved', 'incoming']) fs.unlinkSync(d.historyPath(id));
+  d.checkLanded = async () => {
+    db.prepare("UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id='moved'").run(S);
+    db.prepare("UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id='incoming'").run(P);
+    return { outcome: 'clean' };
+  };
+  const result = await coordinatorPreview(d, P);
+  assert.deepEqual(result.heldChildren, []);
+  assert.equal(result.counts.directHeld, 0);
+  assert.equal(result.counts.unverifiedOwnership, 2);
+  assert.equal(result.counts.handoffUnverified, 2);
+  assert.deepEqual(result.digest.map((r) => r.sessionId), ['checked']);
 });
 
 test('a disputed child does not spread its archive-only hold to a separately verified sibling', async (t) => {
@@ -876,6 +971,8 @@ test('archive relief checks successor and child names against unrelated archived
     const visible = mode === 'owner' ? [] : mode === 'unrelated' ? [CHILD, 'ready'] : ['ready'];
     assert.deepEqual(result.digest.map((r) => r.sessionId).sort(), visible);
     assert.equal(result.counts.handoffDependentsReleased, mode === 'owner' ? 0 : mode === 'unrelated' ? 3 : 2);
+    if (mode === 'unrelated' || mode.startsWith('during')) assert.deepEqual(result.heldChildren, []);
+    else if (mode !== 'owner') assert.deepEqual(result.heldChildren, [{ sessionId: CHILD, reason: 'conflicting-claim' }]);
     assert.deepEqual(result.handoffDependents.map((r) => r.sessionId), mode === 'owner' ? [P, CHILD, 'ready'] : mode === 'unrelated' ? [] : [CHILD]);
     assert.deepEqual(checkouts.sort(), visible);
     if (mode !== 'during probe') assert.ok(frames.every((m) => visible.includes(m.session_id)));
@@ -915,6 +1012,7 @@ test('provisional archive relief is checked again after a change in ownership, h
     if (mode === 'host' || mode === 'owner') {
       assert.ok(frames.every((m) => m.session_id === 'first'));
       assert.equal(result.counts.handoffDependentsReleased, 2);
+      assert.deepEqual(result.heldChildren, []);
     } else {
       assert.equal(result.counts.handoffDependentsReleased, 0);
       assert.deepEqual(result.digest, []);
@@ -982,6 +1080,7 @@ test('preview keeps either snapshot’s kickoff failure private, including size 
     if (mode !== 'final') assert.ok(failed);
     const cause = mode === 'final' ? 'parse-error' : 'read-error';
     assert.deepEqual(preview.handoffUnverified, [{ sessionId: 'broken', reason: 'handoff-unverified', cause }]);
+    assert.deepEqual(preview.heldChildren, [{ sessionId: 'broken', reason: cause }]);
     assert.deepEqual(preview.counts.handoffUnverifiedByCause, { ...missingLogCounts, [cause]: 1 });
     assert.deepEqual(preview.handoffDependents, []);
     assert.deepEqual(preview.digest.map((r) => r.sessionId), ['healthy']);

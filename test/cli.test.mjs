@@ -511,6 +511,10 @@ test('retire plan --coordinator previews only explicitly owned idle work and can
         [['child', 'review', 'idle'], ['protected', 'protected', 'automation']]);
       assert.equal(preview.digest.find((item) => item.sessionId === 'child').idleSince, new Date(stamp + 3000).toISOString());
       assert.deepEqual(preview.unknownActivity, []);
+      assert.deepEqual(preview.heldChildren, [
+        { sessionId: 'large', reason: 'parse-error' },
+        { sessionId: 'unreadable', reason: 'no-log-local-missing' },
+      ]);
       assert.deepEqual(preview.handoffUnverified, [
         { sessionId: prior, reason: 'handoff-unverified', cause: 'archived' },
         { sessionId: 'large', reason: 'handoff-unverified', cause: 'parse-error' },
@@ -527,12 +531,13 @@ test('retire plan --coordinator previews only explicitly owned idle work and can
       assert.match(result.stdout, /Review notes.*child.*idle/i);
       assert.match(result.stdout, /Scheduled job.*automation/i);
       assert.match(result.stdout, /preview.*nothing sent or archived/i);
-      assert.match(result.stdout, /3 unverified first messages:\nCauses: archived 1, no-log-local-missing 1, no-log-remote-cloud 0, parse-error 1\./);
+      assert.match(result.stdout, /3 unverified first messages overall:\nCauses: archived 1, no-log-local-missing 1, no-log-remote-cloud 0, parse-error 1\./);
       assert.ok(result.stdout.includes(`${prior} — handoff-unverified (archived)`));
-      assert.match(result.stdout, /large — handoff-unverified \(parse-error\)\nunreadable — handoff-unverified \(no-log-local-missing\)/);
-      assert.match(result.stdout, /1 dependent session held:\ndependent — handoff-unverified/);
+      assert.match(result.stdout, /Held direct children:\nlarge — parse-error\nunreadable — no-log-local-missing/);
+      assert.match(result.stdout, /1 dependent session held overall:\ndependent — handoff-unverified/);
       assert.match(result.stdout, /1 dependent hold released/);
-      assert.equal(result.stdout.match(/handoff-unverified/g)?.length, 4);
+      assert.equal(result.stdout.match(/handoff-unverified/g)?.length, 2);
+      assert.equal(result.stdout.match(/^(large|unreadable) — /gm)?.length, 2);
     }
     assert.equal(fs.existsSync(stateDir(home)), false);
   }
