@@ -214,6 +214,7 @@ async function freshClaims(rows, [lineage, cached], evidence, previous, d) {
   const reachable = new Set(aliases);
   const superseded = new Set();
   const linked = new Set();
+  const claimed = new Set(), competing = new Set();
   const neighbours = new Map();
   const join = (graph, from, to) => {
     if (!graph.has(from)) graph.set(from, new Set());
@@ -224,6 +225,8 @@ async function freshClaims(rows, [lineage, cached], evidence, previous, d) {
     linked.add(id);
     for (const old of prior) {
       linked.add(old);
+      if (claimed.has(old)) competing.add(old);
+      claimed.add(old);
       join(neighbours, old, id);
       join(neighbours, id, old);
     }
@@ -251,6 +254,7 @@ async function freshClaims(rows, [lineage, cached], evidence, previous, d) {
   }
   evidence.archived = archived;
   evidence.confirmed = confirmed;
+  evidence.competing = competing;
   evidence.readable = readable;
   evidence.neighbours = neighbours;
   evidence.superseded = superseded;
@@ -270,9 +274,14 @@ function dependentHolds(evidence, plan, verified, previous) {
     return reached;
   };
   const baseline = walk(failed.keys());
+  // For reporting only: a released archive edge is not the reason for a
+  // hold that also has a path from a failed current log.
+  const nonArchive = archived.size
+    ? walk([...failed.keys()].filter((key) => !archived.has(key))) : baseline;
   const held = new Set(baseline);
   const boundaries = new Map();
-  if (!archived.size) return { baseline, held, boundaries };
+  const comparison = { baseline, held, boundaries, nonArchive };
+  if (!archived.size) return comparison;
 
   const occupied = new Set(plan.dangling.alias);
   for (const record of plan.records) {
@@ -294,7 +303,7 @@ function dependentHolds(evidence, plan, verified, previous) {
     if (keys(archives.get(old)).some((name) => occupied.has(name) || (name !== old && neighbours.has(name)))) continue;
     boundaries.set(old, { key, source });
   }
-  if (!boundaries.size) return { baseline, held, boundaries };
+  if (!boundaries.size) return comparison;
   const successors = new Set([...boundaries.values()].map(({ key }) => key));
   for (const key of successors) for (const child of children.get(key) ?? []) successors.add(child);
   // A separate succession cannot free a child of an otherwise held parent.
@@ -309,7 +318,7 @@ function dependentHolds(evidence, plan, verified, previous) {
     if (independent.has(key) || otherPaths.has(key)) continue;
     held.delete(key);
   }
-  return { baseline, held, boundaries };
+  return comparison;
 }
 
 async function snapshot(d, requested, evidence, previous) {
@@ -471,6 +480,31 @@ function diagnostics(view, cutoff) {
   return { noCoordinator, remote, unverifiedLocation };
 }
 
+function heldChildReason(row, before, after, evidence) {
+  const key = row.id.toLowerCase();
+  const own = evidence.failed.get(key);
+  if (own) return own.cause;
+  const owner = after.owner.id.toLowerCase();
+  if (before.held.has(owner) || after.held.has(owner)) return 'unverified-parent';
+  if (after.unchecked.has(key)) return after.unchecked.get(key) === 'remoteCloud' ? 'remote-log-unchecked' : 'location-unverified';
+
+  const names = keys(row);
+  const prior = names.flatMap((name) => [...(evidence.edges.get(name) ?? [])]);
+  if (after.nonArchive.has(key)) {
+    const failed = (id) => evidence.failed.has(id) && !evidence.archived.has(id);
+    if (prior.some(failed)) return 'unverified-predecessor';
+    for (const name of names) for (const id of evidence.neighbours.get(name) ?? []) {
+      if (failed(id) && evidence.edges.get(id)?.has(name)) return 'unverified-successor';
+    }
+    return 'unverified-dependency';
+  }
+  if (names.some((name) => before.dangling.archive.has(name) || after.dangling.archive.has(name))
+    || prior.some((id) => evidence.archived.has(id) && (evidence.archives.get(id)?.disputed || evidence.competing.has(id)))) {
+    return 'conflicting-claim';
+  }
+  return 'unresolved-archive-dependency';
+}
+
 export async function coordinatorPreview(d, requested) {
   if (!validCoordinatorId(requested)) fail('a full coordinator session UUID is required');
   const now = d.now(), cutoff = now - THREE_DAYS;
@@ -498,14 +532,17 @@ export async function coordinatorPreview(d, requested) {
   await evidence.refresh();
   const after = await snapshot(d, requested, evidence, before);
   if (JSON.stringify(before.owner) !== JSON.stringify(after.owner)) fail('the coordinator changed during the preview');
-  const digest = [], unknownActivity = [];
-  let recentOrRunning = 0, notLocal = 0, directHeld = 0;
+  const digest = [], unknownActivity = [], heldChildren = [];
+  let recentOrRunning = 0, notLocal = 0;
   for (const [id, observation] of observations) {
     const row = after.children.get(id);
     if (observation.changed || !row || before.children.get(id).identityHold || JSON.stringify(before.children.get(id).inventory) !== JSON.stringify(row.inventory)) {
       continue;
     }
-    if (observation.held || after.held.has(id.toLowerCase())) { directHeld++; continue; }
+    if (observation.held || after.held.has(id.toLowerCase())) {
+      heldChildren.push({ sessionId: id, reason: heldChildReason(row, before, after, evidence) });
+      continue;
+    }
     if (observation.recent) { recentOrRunning++; continue; }
     if (observation.notLocal) { notLocal++; continue; }
     const item = { sessionId: id, workspaceId: row.workspaceId, title: plain(row.inventory.title || row.name, 90) };
@@ -529,6 +566,8 @@ export async function coordinatorPreview(d, requested) {
   const handoffDependentsReleased = prior.filter(([key]) => !after.held.has(key)).length;
   const handoffDependents = prior.filter(([key]) => after.held.has(key))
     .map(([, id]) => id).sort().map((sessionId) => ({ sessionId, reason: 'handoff-unverified' }));
+  heldChildren.sort((a, b) => a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0);
+  const directHeld = heldChildren.length;
   const direct = digest.length + unknownActivity.length + recentOrRunning + notLocal + directHeld;
   const unverifiedOwnership = new Set([...before.recorded, ...after.recorded]).size - direct;
   const counts = { direct, directHeld, idle: digest.length, review, protected: digest.length - review, unknownActivity: unknownActivity.length,
@@ -536,21 +575,24 @@ export async function coordinatorPreview(d, requested) {
     handoffDependents: handoffDependents.length, handoffDependentsReleased,
     noCoordinator: noCoordinator.length, remote: remote.length, unverifiedLocation: unverifiedLocation.length };
   return { coordinatorId: after.owner.id, asOf: new Date(now).toISOString(), olderThan: new Date(cutoff).toISOString(),
-    counts, digest, unknownActivity, handoffUnverified, handoffDependents, noCoordinator, remote, unverifiedLocation };
+    counts, digest, unknownActivity, heldChildren, handoffUnverified, handoffDependents, noCoordinator, remote, unverifiedLocation };
 }
 
 export function renderCoordinatorPreview(preview) {
-  const { coordinatorId, counts, digest, unknownActivity, handoffUnverified, handoffDependents } = preview;
+  const { coordinatorId, counts, digest, unknownActivity, heldChildren, handoffUnverified, handoffDependents } = preview;
+  const direct = new Set(heldChildren.map(({ sessionId }) => sessionId.toLowerCase()));
   const byCause = counts.handoffUnverifiedByCause;
   const causes = Object.keys(byCause).sort().map((key) => `${key} ${byCause[key]}`).join(', ');
   const held = (items, label, summary = []) => items.length ? [
-    `${items.length} ${label}:`, ...summary,
-    ...items.map(({ sessionId, reason, cause }) => `${sessionId} — ${reason}${cause ? ` (${cause})` : ''}`),
+    `${items.length} ${label} overall:`, ...summary,
+    ...items.filter(({ sessionId }) => !direct.has(sessionId.toLowerCase()))
+      .map(({ sessionId, reason, cause }) => `${sessionId} — ${reason}${cause ? ` (${cause})` : ''}`),
   ] : [];
   const ownerHeld = [...handoffUnverified, ...handoffDependents].some((item) => same(item.sessionId, coordinatorId));
   return [
     `Coordinator preview ${ownerHeld ? '(coordinator held)' : coordinatorId}: nothing sent or archived.`,
     `${counts.direct} direct ${counts.direct === 1 ? 'child' : 'children'}${counts.directHeld ? `; ${counts.directHeld} held for hand-off checks` : ''}. Idle over 72 hours: ${counts.review} to review, ${counts.protected} protected.`,
+    ...(heldChildren.length ? ['Held direct children:', ...heldChildren.map(({ sessionId, reason }) => `${sessionId} — ${reason}`)] : []),
     ...digest.map((item) => `${item.title} (${item.sessionId}) — idle since ${item.idleSince}; ${item.status}: ${item.reason}`),
     `${counts.unknownActivity} with unknown inactivity; ${counts.recentOrRunning} running or recent; ${counts.notLocal} not verified local; ${counts.unverifiedOwnership} unverified relationships withheld.`,
     ...unknownActivity.map((item) => `${item.title} (${item.sessionId}) — ${item.reason}${item.protection ? `; protected: ${item.protection}` : ''}`),
