@@ -23,6 +23,7 @@ import { REMOTE_NODES, REMOTE_SHEPHERD } from './far.mjs';
 import { execFileGroup } from './group-exec.mjs';
 import { ShepherdError } from './error.mjs';
 import { rows } from './rows.mjs';
+import { OLD_SCHEDULE, oldSchedule, scheduleId, scheduleReceipt } from './schedule-receipt.mjs';
 import { sendOnce } from './socket.mjs';
 import { readJson, writeJson } from './store.mjs';
 import { stoppedReason } from './wakes.mjs';
@@ -161,6 +162,30 @@ function reserveFile(file, data) {
   }
 }
 
+const scheduleFile = (stateDir, id) => path.join(stateDir, 'schedule-occurrences', `${id}.json`);
+export const scheduleBound = (stateDir, id) => stateDir && fs.existsSync(scheduleFile(stateDir, id));
+
+// No-replace publication arbitrates concurrent polls, including a local offer with no remote pin.
+// Keep this index separate from the offer files consumed by the Desk launcher.
+export function bindScheduleOccurrence(stateDir, wake) {
+  const id = scheduleId(wake);
+  const { occurrence } = wake;
+  if (!stateDir || !id || !occurrence) throw new Error('the schedule needs a state directory, an occurrence and a callback matching its receipt UUID');
+  const file = scheduleFile(stateDir, id);
+  if (!scheduleBound(stateDir, id)) {
+    try { reserveFile(file, { id, occurrence }); } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+  }
+  const matches = () => {
+    try { if (!fs.lstatSync(file).isFile()) return false; } catch { return false; }
+    const saved = readJson(file, null);
+    return saved?.id === id && saved.occurrence === occurrence;
+  };
+  if (!matches()) throw new Error('the schedule receipt belongs to a different occurrence or its binding is unreadable');
+  return matches;
+}
+
 // The far side of a remote wake: `shepherd deliver-wake`. input: { session_id, message, delivery_mode, occurrence, wake_id,
 // payload_digest }. check: read only. Returns { contract, state, session_id, occurrence, wake_id, payload_digest, dispatched?, error? }
 // with state present | absent (check, no evidence here) | uncertain | mismatch | refused (this call sent nothing).
@@ -251,7 +276,7 @@ export function callRemote(ssh, record, hosts, { check = false, timeoutMs = REMO
 }
 
 // Both success and refusal require this contract and an exact match on session, occurrence, id and digest.
-export function judgeRemote(ran, record) {
+export function judgeRemote(ran, record, { check = false } = {}) {
   const lastJson = String(ran.stdout).trim().split('\n').reverse().find((l) => l.trim().startsWith('{'));
   let r = null;
   try { r = lastJson ? JSON.parse(lastJson) : null; } catch { r = null; }
@@ -278,6 +303,11 @@ export function judgeRemote(ran, record) {
     if (ran.code !== 0 && ran.code !== 1) return transportError();
   }
   if (r.state === 'present' && ran.code !== 0) return transportError();
+  if (r.state === 'present' && scheduleReceipt(record) &&
+      (r.error || r.ok === false || Object.hasOwn(r, 'journal') ||
+       (r.dispatched !== undefined && r.dispatched !== false && (check || r.dispatched !== true)))) {
+    return { state: 'uncertain', dispatched, reason: `${record.host} gave conflicting evidence for the original schedule` };
+  }
   return { state: r.state, reason: r.error ? firstLine(r.error) : null, dispatched };
 }
 
@@ -346,7 +376,15 @@ export function readRecords(stateDir) {
       if (Array.isArray(rec.held)) out.push(...rec.held);
     }
   }
-  return out.sort((a, b) => String(a.firstAt).localeCompare(String(b.firstAt)));
+  return out.filter(isRecord).sort((a, b) => String(a.firstAt).localeCompare(String(b.firstAt)));
+}
+
+// Include the acknowledged original only while there is an unresolved copy to compare with it.
+export function remoteStatus(records, details) {
+  if (!details) return records.filter((r) => r.phase !== 'acked').map(({ manifest, ...record }) => record);
+  const open = new Set(records.filter((r) => r.phase !== 'acked').map((r) => r.occurrence));
+  return records.filter((r) => open.has(r.occurrence)).map((offer) =>
+    offer.phase !== 'acked' && oldSchedule(offer) ? { ...offer, lastError: OLD_SCHEDULE } : offer);
 }
 
 const ago = (iso, now) => {
@@ -358,11 +396,12 @@ const ago = (iso, now) => {
 export function remoteWakeLines(records, now) {
   return records.filter((r) => r.phase !== 'acked').map((r) => {
     const what = `remote wake ${r.name ?? '(unnamed)'} [${r.runner}] occurrence ${short(r.occurrence)} -> ${short(r.session)}${r.host ? ` on ${r.host}` : ''}`;
+    if (oldSchedule(r)) return `${what}: ${r.blocked ? 'held, not sent' : 'receipt held'} (${OLD_SCHEDULE}); do not resend it`;
     if (r.blocked) return `${what}: offer ${short(r.offerId)} held, not sent (${r.lastError}); check the original destination before retrying`;
     if (r.host === null) return `${what}: local replacement held${r.lastError ? ` (${r.lastError})` : ''}; check shepherd messages ${r.session} before retrying`;
     const phase = r.phase === 'landed' ? 'landed, receipt held' : `held since ${ago(r.firstAt, now)}`;
     const next = r.phase === 'landed'
-      ? 'check the current offer with the runner before reporting delivery'
+      ? 'compare the original offer and any held copies with shepherd wakes status --json'
       : `nothing is acked until ${r.host} shows it in that session's log; on ${r.host}, shepherd messages ${r.session} shows that session`;
     return `${what}: ${phase}${r.lastError ? ` (${r.lastError})` : ''}; ${next}`;
   });

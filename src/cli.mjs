@@ -19,6 +19,7 @@ import * as signin from './signin.mjs';
 import { install, installCli, renderCliInstall } from './install.mjs';
 import { blockCloud, clearCloud, place, renderPlace, renderReport, report } from './place.mjs';
 import { renderQuota, renderReadings } from './quota.mjs';
+import { remoteStatus } from './remote-wakes.mjs';
 import { renderSpend, spend } from './spend.mjs';
 import { runResident, watchDuties } from './resident.mjs';
 import { agentCommands } from './agent-cli.mjs';
@@ -218,10 +219,10 @@ export const COMMANDS = [
   command({
     name: 'wakes', summary: 'each wake runner\'s last run, wakes delivered, open wakes, recent decisions and status lines (status); poll runs each now and sends only when wakes.json says "enabled": true', effect: 'private',
     args: [sub('wakes', ['status', 'poll'], 'status')],
-    output: '{ enabled, file, runners: [{ name, state }], decisions, remote: [held remote wakes] }; poll while off: { enabled, file, plans }',
+    output: '{ enabled, file, runners: [{ name, state }], decisions, remote: [held remote wakes] }; status --json includes full offer manifests, which may contain private data. Poll while off: { enabled, file, plans }',
     exit: () => 'ok',
     text: (r) => textOf(r),
-    async run(input) {
+    async run(input, ctx) {
       takes('wakes', ['status', 'poll'], input.action, 'shepherd wakes status');
       const id = input.action ?? 'status';
       const file = wakesFile();
@@ -239,8 +240,9 @@ export const COMMANDS = [
       }
       const states = id === 'poll' ? await runWakeRunners(d.state, cfg.runners, runnerDeps(d, now)) : readWakeStates(d.state);
       const decisions = readWakeDecisions(d.state, { limit: 20 });
-      const remote = readRemoteWakes(d.state, now).filter((r) => r.phase !== 'acked').map(({ manifest, ...record }) => record);
-      return withText({ enabled: cfg.enabled, file, runners: cfg.runners.map((r) => ({ name: r.name, state: states[r.name] ?? null })), decisions, remote }, lines(!cfg.enabled ? `wakes are off: ${file} does not say "enabled": true` : null, !cfg.runners.length ? `no wake runners in ${file}` : null, wakeStatusLines(cfg.runners, states, now, decisions), remoteWakeLines(remote, now)));
+      const records = readRemoteWakes(d.state, now);
+      const remote = remoteStatus(records, id === 'status' && ctx.json);
+      return withText({ enabled: cfg.enabled, file, runners: cfg.runners.map((r) => ({ name: r.name, state: states[r.name] ?? null })), decisions, remote }, lines(!cfg.enabled ? `wakes are off: ${file} does not say "enabled": true` : null, !cfg.runners.length ? `no wake runners in ${file}` : null, wakeStatusLines(cfg.runners, states, now, decisions), remoteWakeLines(records, now)));
     },
   }),
   command({
