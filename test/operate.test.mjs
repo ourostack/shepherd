@@ -329,7 +329,10 @@ test('send identifies the calling runtime, not a session named in the message or
     const args = { session_id: IDLE, message: `From Ouroboros (${WAITING})\nRead ~/notes` };
     const tool = { toolCallId: 'call-local', toolName: 'bash', arguments: { command: `shepherd send ${IDLE} --message '${args.message}' --why handoff` } };
     fs.appendFileSync(d.historyPath(WORKING), entry('tool.execution_start', tool));
-    await send(d, args);
+    const result = await send(d, args);
+    assert.equal(result.sender.session_id, WORKING);
+    assert.equal(result.sender_note, undefined);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
     const [label, ...body] = app.received.at(-1).prompt.split('\n');
     for (const field of [WORKING, 'Lane w-work', 'source.invalid', 'not the owner', 'Answer here']) assert.ok(label.includes(field), label);
     assert.doesNotMatch(label, /Ouroboros/);

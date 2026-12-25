@@ -496,6 +496,8 @@ export interface AgentOperation {
   message_id?: string;
   /** Attribution only. A forwarded session is an unverified claim. */
   sender?: { session_id: string; name: string; machine: string; send_id: string; unverified?: true };
+  /** Guidance for the next message when an unidentified agent sent this one over raw SSH. */
+  sender_note?: string;
   /** When a short ID or alias resolves, these identify the original address before any handoff. */
   requested_session_id?: string;
   resolved_session_id?: string;

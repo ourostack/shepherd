@@ -928,11 +928,19 @@ export async function send(d, args) {
     try { saveCheck(d, check); }
     catch (error) { result.receipt_error = `Could not save the delivery check (${error.code ?? 'storage unavailable'}). Do not resend.`; }
   }
+  // Keep advice for this caller out of saved receipts. A --via handoff can have a null source.
+  const forCaller = (out) => {
+    if (out.delivery_state === 'accepted' && !sender && args.as_user !== true && forwarded === undefined
+      && (process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY)) {
+      return { ...out, sender_note: "The recipient will see you as an unknown agent. For your next message, run this on the source machine: shepherd send <id> --via <ssh-host> --message '<new message>' --why '<reason>' --json" };
+    }
+    return out;
+  };
   if (receipt && requestId) {
     try { receipt.save(result, cursor, check); }
-    catch (error) { return { ...result, ok: false, error: `delivery is ${result.delivery_state}; could not save the receipt (${error.message}). Run shepherd messages ${row.id} before sending again` }; }
+    catch (error) { return forCaller({ ...result, ok: false, error: `delivery is ${result.delivery_state}; could not save the receipt (${error.message}). Run shepherd messages ${row.id} before sending again` }); }
   }
-  return finish({ result, cursor, check });
+  return forCaller(await finish({ result, cursor, check }));
 }
 
 const badRepository = (problem) => new ShepherdError({ code: 'bad-repository', problem, fix: 'use shepherd create --project with an existing absolute path, ./directory or GitHub owner/repo; use --add only with permission to register or clone it' });

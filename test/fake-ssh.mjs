@@ -36,7 +36,7 @@ const shell = far.shell ?? ['/bin/zsh', '/usr/bin/zsh'].find((p) => fs.existsSyn
 const child = spawn(shell, ['-c', command], {
   detached: true,
   cwd: far.home,
-  env: { HOME: far.home, PATH: far.path ?? `${path.dirname(process.execPath)}:/usr/bin:/bin`, LANG: 'C.UTF-8' },
+  env: { HOME: far.home, PATH: far.path ?? `${path.dirname(process.execPath)}:/usr/bin:/bin`, LANG: 'C.UTF-8', SSH_CONNECTION: '192.0.2.1 12345 192.0.2.2 22' },
   stdio: ['pipe', 'pipe', 'pipe'],
 });
 // Everything the far side says before the client's stdin ends reaches it; after that, only an "up" host answers.
