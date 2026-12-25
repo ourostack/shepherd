@@ -233,17 +233,13 @@ test('shepherd quota and watch --every: bad arguments are usage errors; quota st
   }
 });
 
-test('the version the CLI reports is never behind a release tag, and matches the tag it is built from', () => {
-  const git = (...args) => spawnSync('git', args, { encoding: 'utf8', cwd: path.dirname(bin) });
+test('a tagged checkout reports its exact release version, even when newer tags exist', () => {
+  const tags = spawnSync('git', ['tag', '--list', '--points-at', 'HEAD', 'v*'], { encoding: 'utf8', cwd: path.dirname(bin) });
+  assert.equal(tags.status, 0, tags.stderr);
   const { version } = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  const num = (v) => v.replace(/^v/, '').split('.').map(Number);
-  const cmp = (x, y) => { for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i]; return 0; };
-  const tags = git('tag', '--list', 'v*').stdout.split('\n').filter((t) => /^v\d+\.\d+\.\d+$/.test(t));
-  if (!tags.length) return;
-  const latest = tags.sort((x, y) => cmp(num(x), num(y))).at(-1);
-  assert.ok(cmp(num(version), num(latest)) >= 0, `package.json says ${version} but ${latest} is tagged: bump the version in the release commit, so \`shepherd --version\` shows what was deployed`);
-  const here = git('describe', '--tags', '--exact-match', 'HEAD').stdout.trim();
-  if (/^v\d+\.\d+\.\d+$/.test(here)) assert.equal(version, here.slice(1));
+  for (const tag of tags.stdout.split('\n')) {
+    if (/^v\d+\.\d+\.\d+$/.test(tag)) assert.equal(version, tag.slice(1));
+  }
 });
 
 test('shepherd version and --version print the package version; --json prints it as JSON', () => {
