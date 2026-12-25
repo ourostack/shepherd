@@ -1,0 +1,109 @@
+{
+  "sessions": [
+    ["id","TEXT",1],
+    ["title","TEXT",0],
+    ["session_type","TEXT",0],
+    ["is_running","INTEGER",0],
+    ["was_interrupted","INTEGER",0],
+    ["execution_location","TEXT",0],
+    ["updated_at","TEXT",0],
+    ["archived_at","TEXT",0],
+    ["lifecycle_generation","INTEGER",0]
+  ],
+  "chat_parent_links": [
+    ["session_id","TEXT",1],
+    ["parent_session_id","TEXT",0],
+    ["coordinating_creator_session_id","TEXT",0],
+    ["coordination_generation","INTEGER",0]
+  ],
+  "session_side_chats": [
+    ["session_id","TEXT",1],
+    ["parent_session_id","TEXT",0]
+  ],
+  "workspaces": [
+    ["id","TEXT",1],
+    ["project_id","TEXT",0],
+    ["worktree_id","TEXT",0],
+    ["workspace_type","TEXT",0],
+    ["branch","TEXT",0],
+    ["name","TEXT",0],
+    ["host_id","TEXT",0],
+    ["updated_at","TEXT",0],
+    ["creator_session_id","TEXT",0],
+    ["coordinating_creator_session_id","TEXT",0],
+    ["agent_merge_enabled","INTEGER",0],
+    ["session_id","TEXT",0],
+    ["archived_at","TEXT",0],
+    ["lifecycle_generation","INTEGER",0],
+    ["coordination_generation","INTEGER",0],
+    ["created_pr_number","INTEGER",0],
+    ["created_pr_id","INTEGER",0],
+    ["created_pr_html_url","TEXT",0],
+    ["created_pr_state","TEXT",0],
+    ["created_pr_merged_at","TEXT",0],
+    ["source_pr_number","INTEGER",0],
+    ["source_pr_id","INTEGER",0],
+    ["source_pr_html_url","TEXT",0],
+    ["source_pr_state","TEXT",0],
+    ["source_pr_merged_at","TEXT",0],
+    ["source_pr_title","TEXT",0],
+    ["source_pr_author_login","TEXT",0],
+    ["source_pr_author_avatar_url","TEXT",0],
+    ["source_pr_base_ref","TEXT",0],
+    ["source_pr_head_ref","TEXT",0],
+    ["created_pr_repo_full_name","TEXT",0],
+    ["created_pr_head_sha","TEXT",0],
+    ["source_pr_repo_full_name","TEXT",0],
+    ["provider_pr_badge_title","TEXT",0]
+  ],
+  "workspace_parent_links": [
+    ["child_workspace_id","TEXT",1],
+    ["parent_workspace_id","TEXT",0],
+    ["creator_session_id","TEXT",0]
+  ],
+  "workspace_session_aliases": [
+    ["session_id","TEXT",1],
+    ["workspace_id","TEXT",0]
+  ],
+  "workspace_repo_contexts": [
+    ["workspace_id","TEXT",1],
+    ["repo_full_name","TEXT",2],
+    ["created_pr_number","INTEGER",0],
+    ["created_pr_id","INTEGER",0],
+    ["created_pr_html_url","TEXT",0],
+    ["created_pr_state","TEXT",0],
+    ["created_pr_merged_at","TEXT",0],
+    ["source_pr_number","INTEGER",0],
+    ["source_pr_id","INTEGER",0],
+    ["source_pr_html_url","TEXT",0],
+    ["source_pr_state","TEXT",0],
+    ["source_pr_merged_at","TEXT",0],
+    ["source_pr_title","TEXT",0],
+    ["source_pr_author_login","TEXT",0],
+    ["source_pr_author_avatar_url","TEXT",0],
+    ["source_pr_base_ref","TEXT",0],
+    ["source_pr_head_ref","TEXT",0]
+  ],
+  "worktrees": [
+    ["id","TEXT",1],
+    ["path","TEXT",0]
+  ],
+  "session_automations": [
+    ["id","TEXT",1],
+    ["session_id","TEXT",0],
+    ["prompt","TEXT",0],
+    ["interval","TEXT",0],
+    ["every_minutes","INTEGER",0],
+    ["schedule_hour","INTEGER",0],
+    ["schedule_day","INTEGER",0],
+    ["last_run_at","TEXT",0],
+    ["next_run_at","TEXT",0],
+    ["updated_at","TEXT",0],
+    ["name","TEXT",0],
+    ["owner_session_id","TEXT",0],
+    ["paused_at","TEXT",0],
+    ["execution","TEXT",0],
+    ["schedule_minute","INTEGER",0],
+    ["cron_expression","TEXT",0]
+  ]
+}

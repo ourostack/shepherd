@@ -1,4 +1,21 @@
 import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+
+export function nativeRetirementDb(t, file = ':memory:') {
+  const schema = JSON.parse(fs.readFileSync(new URL('./fixtures/retirement-schema.json', import.meta.url)));
+  const db = new DatabaseSync(file);
+  t.after(() => db.close());
+  const quote = (s) => `"${s.replaceAll('"', '""')}"`;
+  for (const [name, fields] of Object.entries(schema)) {
+    const columns = fields.map(([column, type]) => {
+      if (!['TEXT', 'INTEGER'].includes(type)) throw new Error('unsupported fixture type');
+      return `${quote(column)} ${type}`;
+    });
+    const key = fields.filter(([, , pos]) => pos).sort((a, b) => a[2] - b[2]).map(([column]) => quote(column));
+    db.exec(`CREATE TABLE ${quote(name)} (${columns.join(', ')}, PRIMARY KEY (${key.join(', ')}))`);
+  }
+  return db;
+}
 
 export function retirementDb(t, file = ':memory:') {
   const db = new DatabaseSync(file);

@@ -13,48 +13,120 @@ const ids = (values) => values.map((id) => {
   return `'${id}'`;
 }).join(',');
 
-// Do not interpret an older schema without PR or agent-merge metadata as "none".
+const prFields = ['number', 'id', 'html_url', 'state', 'merged_at'];
+const sourceHints = ['title', 'author_login', 'author_avatar_url', 'base_ref', 'head_ref'];
+const parentFields = ['coordinator', 'parent', 'inline_coordinator', 'workspace_coordinator', 'creator_session_id', 'chat_parent', 'chat_coordinator',
+  'side_parent', 'link_creator', 'workspace_parent_session'];
+
+// Validate columns before looking at rows: an empty context table can also
+// have an unsupported shape. Only presence is needed for descriptive hints.
+function prGroup(columns, table, alias, linked) {
+  const has = (key) => columns.has(`${table}.${key}`);
+  const links = has('created_pull_request') ? [`${alias}.created_pull_request`] : [];
+  if (linked) {
+    for (const role of ['created', 'source']) {
+      const field = (key) => `${role}_pr_${key}`;
+      const fields = prFields.map(field);
+      const hints = role === 'source' ? sourceHints.map(field) : [];
+      const repo = table === 'workspaces' ? field('repo_full_name') : 'repo_full_name';
+      if (table === 'workspaces') hints.push(repo);
+      if (table === 'workspaces' && role === 'created') hints.push(field('head_sha'));
+      if (![...fields, ...hints, repo].every(has)) return null;
+      const hint = hints.map((key) => `${alias}.${key} IS NOT NULL`).join(' OR ') || '0';
+      links.push(`json_array(${fields.map((key) => `${alias}.${key}`).join(', ')}, (${hint}), ${alias}.${repo})`);
+    }
+  }
+  return links.length ? `json_array(${links.join(', ')})` : null;
+}
+
 async function inventoryQuery(d) {
-  const columns = new Set((await d.sql(`SELECT m.name || '.' || p.name AS field
+  const schema = await d.sql(`SELECT m.name || '.' || p.name AS field, (SELECT schema_version FROM pragma_schema_version) AS version
     FROM sqlite_schema m JOIN pragma_table_info(m.name) p
-    WHERE m.name IN ('sessions','workspaces','workspace_repo_contexts','session_automations')`)).map((r) => r.field));
+    WHERE m.name IN ('sessions','workspaces','workspace_repo_contexts','session_automations','worktrees',
+      'chat_parent_links','session_side_chats','workspace_parent_links','workspace_session_aliases')`);
+  const columns = new Set(schema.map((r) => r.field));
   if (!columns.has('sessions.id') || !columns.has('workspaces.id') || !columns.has('session_automations.session_id')) {
     throw new Error('data.db needs sessions, workspaces and session_automations');
   }
-  const session = (key) => columns.has(`sessions.${key}`) ? `s.${key}` : 'NULL';
-  const workspace = (key) => columns.has(`workspaces.${key}`) ? `w.${key}` : 'NULL';
-  const parent = session('parent_session_id');
-  const chatCoordinator = session('coordinating_creator_session_id');
-  if (parent === 'NULL' && chatCoordinator === 'NULL') throw new Error('data.db does not identify the sessions a chat reports to');
-  const workspaceCoordinator = columns.has('workspaces.coordinate_with_creator')
-    ? 'CASE WHEN w.coordinate_with_creator = 1 THEN w.creator_session_id END'
-    : workspace('coordinating_creator_session_id');
-  const coordinator = `CASE WHEN w.id IS NULL THEN coalesce(${chatCoordinator}, ${parent})
-    ELSE coalesce(${workspaceCoordinator}, ${chatCoordinator}, ${parent}) END`;
-  const prs = columns.has('workspace_repo_contexts.created_pull_request')
-    ? `(SELECT json_group_array(c.created_pull_request) FROM workspace_repo_contexts c
-        WHERE c.workspace_id = w.id HAVING count(*) > 0)`
-    : columns.has('workspaces.created_pull_request')
-      ? `CASE WHEN w.created_pull_request IS NULL THEN '[]' ELSE json_array(w.created_pull_request) END`
-      : 'NULL';
+  const hasTable = (table) => [...columns].some((key) => key.startsWith(`${table}.`));
+  const field = (table, alias, key) => columns.has(`${table}.${key}`) ? `${alias}.${key}` : 'NULL';
+  const session = (key) => field('sessions', 's', key);
+  const workspace = (key) => field('workspaces', 'w', key);
+  const chat = (key) => field('chat_parent_links', 'cp', key);
+  const side = (key) => field('session_side_chats', 'sc', key);
+  const link = (key) => field('workspace_parent_links', 'wp', key);
+  const nativeChats = hasTable('chat_parent_links');
+  // Inline chat fields and JSON PRs belong to the older shape. Losing a
+  // table or column in the linked shape must never select the older rules.
+  const linked = nativeChats || hasTable('session_side_chats') || hasTable('workspace_parent_links')
+    || [...columns].some((key) => /\.(?:created_pr_|source_pr_|provider_pr_|lifecycle_generation)/.test(key));
+  const hasFlag = columns.has('workspaces.coordinate_with_creator');
+  const required = ['session_automations.owner_session_id', 'workspaces.creator_session_id', 'workspaces.coordinating_creator_session_id'];
+  if (linked) {
+    required.push('chat_parent_links.session_id', 'session_side_chats.session_id', 'workspace_parent_links.child_workspace_id',
+      'workspaces.lifecycle_generation', 'workspaces.coordination_generation', 'sessions.lifecycle_generation', 'chat_parent_links.coordination_generation');
+  } else {
+    required.push('sessions.parent_session_id', 'sessions.coordinating_creator_session_id');
+  }
+  const missingAuthority = required.find((key) => !columns.has(key));
+  const legacyCoordinator = `coalesce(${session('coordinating_creator_session_id')}, ${session('parent_session_id')})`;
+  // Structural parents can protect a live child, but do not establish that a
+  // coordinator took responsibility and later retired.
+  const coordinator = `CASE WHEN w.id IS NOT NULL THEN ${workspace('coordinating_creator_session_id')}
+    ELSE ${nativeChats ? chat('coordinating_creator_session_id') : legacyCoordinator} END`;
+  const direct = prGroup(columns, 'workspaces', 'w', linked);
+  const context = prGroup(columns, 'workspace_repo_contexts', 'c', linked);
+  const completePrs = !linked || (direct && columns.has('workspaces.provider_pr_badge_title'));
+  const contexts = completePrs && context && columns.has('workspace_repo_contexts.workspace_id')
+    ? `(SELECT json_group_array(json_object('repo', ${field('workspace_repo_contexts', 'c', 'repo_full_name')}, 'links', ${context}))
+       FROM workspace_repo_contexts c WHERE c.workspace_id = w.id)`
+    : !linked && !hasTable('workspace_repo_contexts') && direct ? `'[]'` : 'NULL';
+  const relations = [
+    ['chat_parent_links', 'cp', 'session_id', 's.id', 'parent_session_id', 'coordinating_creator_session_id'],
+    ['session_side_chats', 'sc', 'session_id', 's.id', 'parent_session_id'],
+    ['workspace_parent_links', 'wp', 'child_workspace_id', 'w.id', 'parent_workspace_id', 'creator_session_id'],
+  ].filter(([table]) => hasTable(table));
+  for (const [table, , key, , ...fields] of relations) {
+    if (![key, ...fields].every((name) => columns.has(`${table}.${name}`))) throw new Error(`incomplete ${table} relationships in data.db`);
+  }
+  const joins = relations.map(([table, alias, key, target]) => `LEFT JOIN ${table} ${alias} ON ${alias}.${key} = ${target}`);
+  if (hasTable('workspace_parent_links')) joins.push('LEFT JOIN workspaces pw ON pw.id = wp.parent_workspace_id');
+  const worktrees = columns.has('worktrees.id') && columns.has('worktrees.path');
+  if (worktrees) joins.push('LEFT JOIN worktrees t ON t.id = w.worktree_id');
   // A schedule or prompt can change without a new updated_at. Compare the
   // entire timer row in memory, including fields introduced by newer builds.
   const timerFields = [...columns].filter((key) => key.startsWith('session_automations.')).map((key) => key.slice('session_automations.'.length));
   if (timerFields.some((key) => !/^[a-z_][a-z0-9_]*$/i.test(key))) throw new Error('unrecognized automation schema');
   const timer = timerFields.map((key) => `'${key}', a."${key}"`).join(', ');
   const owner = columns.has('session_automations.owner_session_id') ? 'a.owner_session_id' : 'NULL';
-  return `SELECT s.id, s.title, s.session_type, s.is_running, s.was_interrupted, s.execution_location, s.updated_at,
-      w.id AS workspace_id, w.project_id, w.name, w.workspace_type, w.branch, w.host_id, w.updated_at AS workspace_updated,
-      w.creator_session_id, ${coordinator} AS coordinator, ${parent} AS parent, t.path,
-      ${workspace('agent_merge_enabled')} AS agent_merge, ${prs} AS prs,
-      (SELECT json_group_array(a.session_id) FROM workspace_session_aliases a WHERE a.workspace_id = w.id) AS aliases,
+  const hasAliases = columns.has('workspace_session_aliases.session_id') && columns.has('workspace_session_aliases.workspace_id');
+  const aliases = hasAliases ? '(SELECT json_group_array(a.session_id) FROM workspace_session_aliases a WHERE a.workspace_id = w.id)' : `'[]'`;
+  // A migration can add an authority field between discovery and dispatch.
+  const query = `SELECT (SELECT schema_version FROM pragma_schema_version) AS version,
+      s.id, s.title, s.session_type, s.is_running, s.was_interrupted, s.execution_location, s.updated_at,
+      w.id AS workspace_id, w.project_id, w.worktree_id, w.name, w.workspace_type, w.branch, w.host_id, w.updated_at AS workspace_updated,
+      w.creator_session_id, ${coordinator} AS coordinator, ${session('parent_session_id')} AS parent,
+      ${session('coordinating_creator_session_id')} AS inline_coordinator,
+      ${workspace('coordinating_creator_session_id')} AS workspace_coordinator,
+      ${workspace('coordinate_with_creator')} AS coordinate_flag,
+      ${chat('session_id')} AS chat_link, ${chat('parent_session_id')} AS chat_parent,
+      ${chat('coordinating_creator_session_id')} AS chat_coordinator,
+      ${side('session_id')} AS side_link, ${side('parent_session_id')} AS side_parent,
+      ${link('child_workspace_id')} AS workspace_link, ${link('parent_workspace_id')} AS parent_workspace,
+      ${link('creator_session_id')} AS link_creator, ${hasTable('workspace_parent_links') ? 'pw.session_id' : 'NULL'} AS workspace_parent_session,
+      ${session('lifecycle_generation')} AS session_generation, ${workspace('lifecycle_generation')} AS workspace_generation,
+      ${workspace('coordination_generation')} AS workspace_coordination, ${chat('coordination_generation')} AS chat_coordination,
+      ${worktrees ? 't.path' : 'NULL'} AS path, ${workspace('agent_merge_enabled')} AS agent_merge,
+      ${direct ?? 'NULL'} AS workspace_prs, ${contexts} AS contexts, (${workspace('provider_pr_badge_title')} IS NOT NULL) AS badge,
+      ${aliases} AS aliases,
       (SELECT json_group_array(json_object(${timer}))
        FROM session_automations a WHERE a.session_id IN (s.id, w.id) OR ${owner} IN (s.id, w.id)
-        OR a.session_id IN (SELECT session_id FROM workspace_session_aliases WHERE workspace_id = w.id)
-        OR ${owner} IN (SELECT session_id FROM workspace_session_aliases WHERE workspace_id = w.id)) AS timers,
+        ${hasAliases ? `OR a.session_id IN (SELECT session_id FROM workspace_session_aliases WHERE workspace_id = w.id)
+        OR ${owner} IN (SELECT session_id FROM workspace_session_aliases WHERE workspace_id = w.id)` : ''}) AS timers,
       (s.archived_at IS NOT NULL OR w.archived_at IS NOT NULL) AS archived, coalesce(s.archived_at, w.archived_at) AS archived_at
     FROM sessions s FULL JOIN workspaces w ON w.session_id = s.id
-    LEFT JOIN worktrees t ON t.id = w.worktree_id`;
+    ${joins.join('\n    ')}`;
+  return { query, aliases, hasAliases, hasFlag, missingAuthority, relations, version: schema[0].version };
 }
 
 function knownTimer(timer, authorization) {
@@ -81,14 +153,28 @@ export function timerFingerprint(row, authorization) {
   return promptHash(JSON.stringify(timers));
 }
 
-function linkedPr(raw) {
+function linkedPr(row) {
+  const active = (value) => {
+    if (value === null) return false;
+    if (typeof value === 'string') return !/^(closed|merged)$/i.test(JSON.parse(value)?.state);
+    if (!Array.isArray(value) || value.length !== 7) return true;
+    const [number, id, url, state, mergedAt, hint, repo] = value;
+    if (!hint && [number, id, url, state, mergedAt].every((v) => v === null)) return false;
+    if (number === null && id === null && url === null) return true;
+    if ([number, id].some((n) => n !== null && (!Number.isSafeInteger(n) || n <= 0))) return true;
+    if (url !== null) {
+      const match = /^https:\/\/[^/\s]+\/([^/\s]+\/[^/\s]+)\/pull\/([1-9]\d*)\/?$/.exec(url);
+      if (!match || (number !== null && String(number) !== match[2]) || (repo !== null && repo.toLowerCase() !== match[1].toLowerCase())) return true;
+    }
+    return !/^(closed|merged)$/i.test(state)
+      || (mergedAt !== null && !Number.isFinite(Date.parse(mergedAt)));
+  };
   try {
-    const prs = JSON.parse(raw);
-    return !Array.isArray(prs) || prs.some((value) => {
-      if (value === null) return false;
-      const pr = typeof value === 'string' ? JSON.parse(value) : value;
-      return !/^(closed|merged)$/i.test(pr?.state);
-    });
+    const direct = JSON.parse(row.workspace_prs);
+    const contexts = JSON.parse(row.contexts);
+    if (row.badge || !Array.isArray(contexts) || (!direct && !contexts.length)) return true;
+    if (direct && direct.some(active)) return true;
+    return contexts.some(({ repo, links }) => (links.some(Array.isArray) && !repo) || links.some(active));
   } catch { return true; }
 }
 
@@ -105,9 +191,9 @@ function fromDb(r) {
   return {
     id: r.id, aliases, name: r.name || r.title || r.id, kind: workspace ? 'workspace' : 'chat',
     workspaceId: r.workspace_id, projectId: r.project_id, workspaceType: r.workspace_type, branch: r.branch, path: r.path,
-    coordinatingCreatorSessionId: r.coordinator, parentSessionId: r.parent, creatorSessionId: r.creator_session_id,
+    coordinatingCreatorSessionId: r.coordinator, parentSessionId: r.chat_parent ?? r.side_parent ?? r.parent, creatorSessionId: r.creator_session_id,
     updatedAt: Date.parse(r.workspace_updated) > Date.parse(r.updated_at) ? r.workspace_updated : r.updated_at,
-    timers, automation: Boolean(timers?.length || r.agent_merge), openPullRequest: workspace && linkedPr(r.prs),
+    timers, automation: Boolean(timers?.length || r.agent_merge), openPullRequest: workspace && linkedPr(r),
     remote: r.execution_location !== 'local' || (workspace && (r.host_id ?? 'local') !== 'local'),
     isRunning: r.is_running === 1, wasInterrupted: r.was_interrupted !== 0,
     state: unknown ? 'stopped' : r.is_running ? 'working' : 'idle', inventory: r,
@@ -236,8 +322,11 @@ function kickoffReader(d) {
 }
 
 export async function retirementInventory(d) {
-  const query = await inventoryQuery(d);
-  const listed = (await d.sql(`${query} WHERE s.id IS NOT NULL AND s.archived_at IS NULL AND w.archived_at IS NULL`)).map(fromDb);
+  const { query, aliases, hasAliases, hasFlag, missingAuthority, relations, version } = await inventoryQuery(d);
+  const records = await d.sql(`${query} WHERE s.id IS NOT NULL AND s.archived_at IS NULL AND w.archived_at IS NULL`);
+  if (records.some((r) => r.version !== version)) throw new Error('data.db schema changed; retry shepherd retire plan');
+  const listed = records.map(fromDb);
+  const missingAliases = !hasAliases && listed.some((row) => row.workspaceId);
   const owners = new Map();
   for (const row of listed) {
     for (const id of rowIds(row)) {
@@ -250,14 +339,25 @@ export async function retirementInventory(d) {
   const kickoff = kickoffReader(d);
   let unresolvedOwnership = null;
   for (const row of listed) {
-    const owner = owners.get(row.coordinatingCreatorSessionId);
-    if (owner) row.coordinatingCreatorSessionId = owner.id;
+    const record = row.inventory;
+    const canonical = (id) => owners.get(id)?.id ?? id;
+    row.coordinatingCreatorSessionId = canonical(record.coordinator);
+    row.relatedParents = new Set(parentFields.map((field) => record[field]).filter((id) => id !== null).map(canonical));
+    if (record.parent_workspace && owners.has(record.parent_workspace)) row.relatedParents.add(canonical(record.parent_workspace));
+    const flagConflict = hasFlag && row.workspaceId && record.coordinate_flag !== Number(Boolean(record.coordinator));
+    if (flagConflict || row.relatedParents.size > 1 || row.relatedParents.has(row.id) || [...row.relatedParents].some((id) => !validId(id))
+      || (record.workspace_link && (!record.parent_workspace || !record.workspace_parent_session))
+      || (record.side_link && !record.side_parent) || (row.workspaceId && (record.chat_link || record.side_link))) {
+      row.state = 'stopped';
+    }
   }
 
   // Check dependants first. The last probe is always the session about to leave.
   // Read its bindings again after the probes: a workspace can switch sessions while git runs.
   async function verify(row, { successor, chain = [], children = [], quietBefore = d.now(), orphan = false, authorization, checkWork, explain } = {}) {
     const keep = (why) => { explain?.(why); return false; };
+    if (checkWork && missingAliases) return keep('could not verify workspace aliases');
+    if (checkWork && missingAuthority) return keep(`could not verify retirement authority: data.db lacks ${missingAuthority}`);
     if (orphan && unresolvedOwnership) return keep(unresolvedOwnership);
     // An applied pass may have just created its first claim records.
     if (orphan && seen.size < 2) claimRecords(d, seen);
@@ -290,15 +390,22 @@ export async function retirementInventory(d) {
     const parent = orphan ? ids([row.inventory.coordinator]) : null;
     // A workspace whose session record is missing still counts as a possible child.
     const checkChildren = orphan || successor;
+    const childLinks = [...parentFields, 'parent_workspace'].map((key) => `${key} IN (${names})`).join(' OR ');
+    // A dangling link cannot prove its child idle. Use the same snapshot as
+    // the final identity check, including links that appeared during Git I/O.
+    const missingChild = relations.map(([table, , key, , ...fields]) =>
+      `EXISTS (SELECT 1 FROM ${table} l LEFT JOIN ${key === 'session_id' ? 'sessions' : 'workspaces'} child ON child.id = l.${key}
+        WHERE child.id IS NULL AND (${fields.map((field) => `l.${field} IN (${names})`).join(' OR ')}))`).join(' OR ');
+    const childCheck = checkChildren && missingChild ? `, (${missingChild}) AS missing_child` : '';
     // A restored replacement need not name the child or its parent in SQL.
     // Read live IDs in the same snapshot as the final candidate check.
-    const roster = orphan ? `, (SELECT json_group_array(json_array(s.id, w.id,
-        json((SELECT json_group_array(a.session_id) FROM workspace_session_aliases a WHERE a.workspace_id = w.id))))
+    const roster = orphan ? `, (SELECT json_group_array(json_array(s.id, w.id, json(${aliases})))
       FROM sessions s LEFT JOIN workspaces w ON w.session_id = s.id
       WHERE s.archived_at IS NULL AND w.archived_at IS NULL) AS live_ids` : '';
-    const current = await d.sql(`SELECT *${roster} FROM (${query}) WHERE id IN (${ids([...related].map((item) => item.id))})
-      ${checkChildren ? `OR (archived = 0 AND (coordinator IN (${names}) OR parent IN (${names}) OR creator_session_id IN (${names})))` : ''}
+    const current = await d.sql(`SELECT *${roster}${childCheck} FROM (${query}) WHERE id IN (${ids([...related].map((item) => item.id))})
+      ${checkChildren ? `OR (archived = 0 AND (${childLinks}))` : ''}
       ${parent ? `OR id IN (${parent}) OR workspace_id IN (${parent})` : ''}`);
+    if (current.some((r) => r.missing_child)) return keep('a child link has no matching session or workspace; no archive request was sent');
     if (orphan) {
       const coordinators = current.filter((r) => [r.id, r.workspace_id].includes(row.inventory.coordinator));
       if (coordinators.length !== 1 || coordinators[0].id !== row.inventory.coordinator || !Number.isFinite(Date.parse(coordinators[0].archived_at))) return keep('could not confirm that its coordinator is archived');
@@ -347,7 +454,7 @@ export async function retirementInventory(d) {
     }
     const active = current.filter((r) => r.archived === 0);
     const unchanged = active.length === related.size && [...related].every((item) => {
-      const { live_ids: _roster, ...found } = active.find((r) => r.id === item.id) ?? {};
+      const { live_ids: _roster, missing_child: _missing, ...found } = active.find((r) => r.id === item.id) ?? {};
       return JSON.stringify(found) === JSON.stringify(item.inventory)
         && ((!checkWork && item.isRunning) || stillIdle(d, item.id, stamps.get(item), checkpoint(d, item.id)));
     });

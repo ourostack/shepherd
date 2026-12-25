@@ -38,7 +38,7 @@ const settled = (row) => !row.isRunning && row.state === 'idle' && !row.awaiting
 // A cloud-hosted session has no working folder here and no local history to read, so its idle state rests on the app's own
 // word (not running, nothing awaited) and its last update. That is weaker than a local session's, so it waits a full day.
 const settledRemote = (row) => row.remote && !row.isRunning && row.state === 'idle' && !row.awaiting;
-const recordedCoordinator = (row) => row.coordinatingCreatorSessionId ?? row.parentSessionId;
+const recordedCoordinator = (row) => row.coordinatingCreatorSessionId ?? (row.inventory ? null : row.parentSessionId);
 const short = (id) => id.slice(0, 8);
 
 const SESSION_ID = /^[A-Za-z0-9-]+$/;
@@ -212,7 +212,7 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
   const successions = refreshSuccessions(d, listed.map((row) => row.id), { write: apply });
   const supersessions = normalizeSuperseded(d, superseded);
   const byId = new Map(listed.map((row) => [row.id, row]));
-  const childrenOf = (id) => listed.filter((row) => recordedCoordinator(row) === id);
+  const childrenOf = (id) => listed.filter((row) => row.relatedParents?.has(id) || recordedCoordinator(row) === id);
   const busyChildren = (id, except) => childrenOf(id).filter((child) => child.id !== except && !(settled(child) || (!verify && settledRemote(child))));
   const entries = [];
   const gone = new Set();

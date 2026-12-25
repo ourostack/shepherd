@@ -9,7 +9,7 @@ import path from 'node:path';
 import { archiveRow, statePath, writeJson } from '../src/store.mjs';
 import { FINISHED_IDLE_MS, HANDOFF_QUIET_MS, childrenNote, clearAutomationSupersession, drainTargets, readAutomationSupersessions, retireSessions, retireSupersessionsFile, supersedeAutomation, supersedeCurrentAutomation, watchRetire } from '../src/retire.mjs';
 import { fakeApp, iso, NOW, row, sessionHistory, sparseHistory, testDeps, working, writeHistory } from './fake-sidebar.mjs';
-import { activityReply, retirementDb } from './fake-retire.mjs';
+import { activityReply, nativeRetirementDb, retirementDb } from './fake-retire.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { deps } from '../src/sessions.mjs';
 import { TAIL_BYTES } from '../src/history.mjs';
@@ -229,6 +229,217 @@ test('a clean worktree with a confirmed archived coordinator can retire, even wi
   assert.deepEqual(app.archived, ['workspace']);
   assert.equal(d.calls.filter((line) => line.startsWith('gh pr list')).length, 1);
   assert.equal(frames.filter((m) => m.type === 'probe_session_liveness').length, 2);
+});
+
+test('the inline creator flag cannot replace a missing workspace coordinator column', async (t) => {
+  for (const relation of ['live coordinator', 'running child']) await t.test(relation, async (t) => {
+    const { db, d, app, add } = inventory(t);
+    db.exec('ALTER TABLE workspaces ADD COLUMN coordinate_with_creator INTEGER');
+    if (relation === 'live coordinator') {
+      add(S);
+      db.prepare('UPDATE workspaces SET coordinate_with_creator=1, creator_session_id=?, coordinating_creator_session_id=?').run(GONE, S);
+    } else {
+      add(S, null, `Succeeds: ${P}`);
+      add(CHILD);
+      db.exec('UPDATE workspaces SET coordinate_with_creator=0, coordinating_creator_session_id=NULL');
+      db.prepare("UPDATE sessions SET session_type='project', is_running=1 WHERE id=?").run(CHILD);
+      db.prepare(`INSERT INTO workspaces(id, session_id, coordinate_with_creator, coordinating_creator_session_id, updated_at)
+        VALUES ('child', ?, 1, ?, ?)`).run(CHILD, P, day.updatedAt);
+    }
+    db.exec('ALTER TABLE workspaces RENAME COLUMN coordinating_creator_session_id TO unknown_coordinator');
+    for (const apply of [false, true]) {
+      const result = await watchRetire(d, { retire: true, apply });
+      assert.deepEqual(result.errors, []);
+      assert.deepEqual(result.retire.filter((e) => e.what === 'archive'), []);
+    }
+    assert.deepEqual(app.archived, []);
+  });
+});
+
+function linkedInventory(t, duringProbe = () => {}) {
+  const home = tmp('retire-linked-');
+  const db = nativeRetirementDb(t);
+  const app = fakeApp();
+  const add = (id, chat = false, running = false) => {
+    db.prepare(`INSERT INTO sessions(id,title,session_type,is_running,was_interrupted,execution_location,updated_at,lifecycle_generation)
+      VALUES (?,?,?,?,0,'local',?,1)`).run(id, id, chat ? 'general_chat' : 'project', Number(running), day.updatedAt);
+    if (!chat) {
+      db.prepare(`INSERT INTO workspaces(id,session_id,project_id,worktree_id,workspace_type,branch,name,host_id,
+        updated_at,agent_merge_enabled,lifecycle_generation,coordination_generation)
+        VALUES (?,?, 'project','tree','worktree','work',?,'local',?,0,1,1)`).run(`w-${id}`, id, id, day.updatedAt);
+      db.prepare("INSERT INTO workspace_repo_contexts(workspace_id,repo_full_name) VALUES (?, 'example/one')").run(`w-${id}`);
+    }
+    sessionHistory(home, id, 'Read the guide.', { turned: true, at: NOW - 2 * 86400_000 });
+  };
+  db.prepare('INSERT INTO sessions(id, archived_at) VALUES (?, ?)').run(GONE, day.updatedAt);
+  db.exec("INSERT INTO worktrees(id,path) VALUES ('tree','/work/tree')");
+  add(P);
+  db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(GONE, P);
+  const d = {
+    ...testDeps(home), checkLanded: undefined, ...scripted({ ...REPO, [AHEAD]: '0' }),
+    sql: async (query) => db.prepare(query).all(),
+    exchange: async (frames) => {
+      const replies = [];
+      for (const m of frames) {
+        if (m.type === 'probe_session_liveness' && m.session_id === P) duringProbe(db);
+        replies.push(...(m.type.startsWith('archive_') ? await app.exchange([m]) : activityReply(m)));
+      }
+      return replies;
+    },
+  };
+  return { home, db, d, app, add };
+}
+
+test('flat PR links on the workspace and every repository can veto retirement', async (t) => {
+  for (const table of ['workspaces', 'workspace_repo_contexts']) {
+    for (const role of ['created', 'source']) {
+      const { db, d, app } = linkedInventory(t);
+      db.prepare("INSERT INTO workspace_repo_contexts(workspace_id,repo_full_name) VALUES (?, 'example/two')").run(`w-${P}`);
+      const where = table === 'workspaces' ? '' : " WHERE repo_full_name='example/two'";
+      const set = (state, merged) => db.prepare(`UPDATE ${table} SET ${role}_pr_number=7, ${role}_pr_state=?, ${role}_pr_merged_at=?${where}`).run(state, merged);
+      for (const [state, merged] of [['OPEN', null], [null, null], ['open', day.updatedAt], ['closed', 'invalid']]) {
+        set(state, merged);
+        const result = await watchRetire(d, { retire: true, apply: true });
+        assert.deepEqual(result.errors, []);
+        assert.deepEqual(app.archived, [], `${table}.${role} ${state}`);
+      }
+      set('closed', day.updatedAt);
+      await watchRetire(d, { retire: true, apply: true });
+      assert.deepEqual(app.archived, [`w-${P}`]);
+    }
+  }
+});
+
+test('structural links protect busy children without making the child an orphan candidate', async (t) => {
+  for (const kind of ['chat', 'side chat', 'workspace']) {
+    const { db, d, app, add } = linkedInventory(t);
+    add(CHILD, kind !== 'workspace', true);
+    if (kind === 'chat') db.prepare('INSERT INTO chat_parent_links(session_id,parent_session_id) VALUES (?,?)').run(CHILD, P);
+    if (kind === 'side chat') db.prepare('INSERT INTO session_side_chats(session_id,parent_session_id) VALUES (?,?)').run(CHILD, P);
+    if (kind === 'workspace') db.prepare('INSERT INTO workspace_parent_links(child_workspace_id,parent_workspace_id) VALUES (?,?)').run(`w-${CHILD}`, `w-${P}`);
+    const r = await watchRetire(d, { retire: true, apply: true });
+    assert.deepEqual(r.errors, []);
+    assert.deepEqual(app.archived, [], kind);
+    db.prepare('UPDATE sessions SET is_running=0 WHERE id=?').run(CHILD);
+    db.prepare('UPDATE sessions SET archived_at=? WHERE id=?').run(day.updatedAt, P);
+    db.prepare('UPDATE workspaces SET archived_at=? WHERE session_id=?').run(day.updatedAt, P);
+    await watchRetire(d, { retire: true, apply: true });
+    assert.deepEqual(app.archived, [], `${kind} parentage alone is not coordination`);
+  }
+});
+
+test('native inventory keeps contradictory, incomplete and changed ownership or PR evidence', async (t) => {
+  for (const [name, setup, change] of [
+    ['new active PR', null, (db) => db.exec("UPDATE workspace_repo_contexts SET source_pr_id=5,source_pr_state='open'")],
+    ['new lifecycle', null, (db) => db.exec('UPDATE workspaces SET lifecycle_generation=2')],
+    ['new coordinator generation', null, (db) => db.exec('UPDATE workspaces SET coordination_generation=2')],
+    ['child linked during probe', ({ add }) => add(CHILD, true, true), (db) => db.prepare('INSERT OR REPLACE INTO session_side_chats(session_id,parent_session_id) VALUES (?,?)').run(CHILD, P)],
+    ['conflicting chat parent', ({ db, add }) => {
+      add(CHILD, true);
+      db.prepare('INSERT INTO chat_parent_links(session_id,parent_session_id,coordinating_creator_session_id) VALUES (?,?,?)').run(CHILD, P, GONE);
+    }],
+    ['conflicting workspace parent', ({ db, add }) => {
+      add(CHILD);
+      db.prepare('INSERT INTO workspace_parent_links(child_workspace_id,parent_workspace_id) VALUES (?,?)').run(`w-${P}`, `w-${CHILD}`);
+    }],
+    ['missing parent workspace', ({ db }) => db.prepare("INSERT INTO workspace_parent_links(child_workspace_id,parent_workspace_id) VALUES (?, 'missing')").run(`w-${P}`)],
+    ['partial context PR fields', ({ db }) => db.exec('ALTER TABLE workspace_repo_contexts DROP COLUMN created_pr_state')],
+    ['missing worktree table', ({ db }) => db.exec('DROP TABLE worktrees')],
+    ['missing PR metadata table', ({ db }) => db.exec('DROP TABLE workspace_repo_contexts')],
+    ['missing alias evidence', ({ db }) => db.exec('DROP TABLE workspace_session_aliases')],
+    ['missing chat coordination source', ({ db, add }) => { add(CHILD, true, true); db.exec('DROP TABLE chat_parent_links'); }],
+    ['dangling chat link', ({ db }) => db.prepare('INSERT INTO chat_parent_links(session_id,coordinating_creator_session_id) VALUES (?,?)').run(CHILD, P)],
+    ['dangling workspace link', ({ db }) => db.prepare('INSERT INTO workspace_parent_links(child_workspace_id,parent_workspace_id) VALUES (?,?)').run('missing', `w-${P}`)],
+  ]) await t.test(name, async (t) => {
+    const f = linkedInventory(t, change);
+    setup?.(f);
+    const result = await watchRetire(f.d, { retire: true, apply: true });
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(f.app.archived, []);
+  });
+});
+
+test('partial PR hints and incomplete context schemas keep the workspace even without a PR state or rows', async (t) => {
+  for (const [name, sql] of [
+    ['second repository', `INSERT INTO workspace_repo_contexts(workspace_id,repo_full_name,source_pr_head_ref,source_pr_title)
+      SELECT id,'example/two','feature','Review' FROM workspaces`],
+    ['workspace head', `UPDATE workspaces SET created_pr_repo_full_name='example/one', created_pr_head_sha='${LOCAL}'`],
+    ['source repository', "UPDATE workspaces SET source_pr_repo_full_name='example/one'"],
+    ['provider badge', "UPDATE workspaces SET provider_pr_badge_title='Review'"],
+    ['contradictory PR identity', "UPDATE workspaces SET created_pr_number=7,created_pr_state='closed',created_pr_html_url='https://github.com/example/one/pull/8'"],
+    ['empty partial contexts', 'DELETE FROM workspace_repo_contexts; ALTER TABLE workspace_repo_contexts DROP COLUMN created_pr_state'],
+    ['missing historical field', 'DELETE FROM workspace_repo_contexts; ALTER TABLE workspace_repo_contexts DROP COLUMN source_pr_title'],
+  ]) await t.test(name, async (t) => {
+    const { db, d, app } = linkedInventory(t);
+    db.exec(sql);
+    for (const apply of [false, true]) {
+      const result = await watchRetire(d, { retire: true, apply });
+      assert.deepEqual(result.errors, []);
+      assert.deepEqual(result.retire.filter((e) => e.what === 'archive'), []);
+    }
+    assert.deepEqual(app.archived, []);
+  });
+});
+
+test('mixed coordination metadata must agree and stay unchanged through dispatch', async (t) => {
+  for (const mode of ['disabled', 'disabled during probe', 'flag added during probe', 'enabled']) await t.test(mode, async (t) => {
+    let added = false;
+    const { db, d, app } = linkedInventory(t, (db) => {
+      if (mode === 'disabled during probe') db.exec('UPDATE workspaces SET coordinate_with_creator=0');
+      if (mode === 'flag added during probe' && !added) {
+        db.exec('ALTER TABLE workspaces ADD COLUMN coordinate_with_creator INTEGER; UPDATE workspaces SET coordinate_with_creator=0');
+        added = true;
+      }
+    });
+    if (mode !== 'flag added during probe') {
+      db.exec('ALTER TABLE workspaces ADD COLUMN coordinate_with_creator INTEGER');
+      db.prepare('UPDATE workspaces SET creator_session_id=?, coordinate_with_creator=?').run(GONE, mode === 'disabled' ? 0 : 1);
+    }
+    const result = await watchRetire(d, { retire: true, apply: true });
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(app.archived, mode === 'enabled' ? [`w-${P}`] : []);
+  });
+});
+
+test('missing authority fields cannot hide busy children or an owned timer', async (t) => {
+  for (const change of ['workspace coordinator', 'side chat', 'timer owner', 'structural tables']) await t.test(change, async (t) => {
+    const { home, db, d, app, add } = linkedInventory(t);
+    if (change === 'workspace coordinator') {
+      add(S, true);
+      sessionHistory(home, S, `Succeeds: ${P}`, { turned: true });
+      add(CHILD, false, true);
+      db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(P, CHILD);
+      db.exec('ALTER TABLE workspaces RENAME COLUMN coordinating_creator_session_id TO unknown_coordinator');
+    } else if (change === 'side chat') {
+      add(CHILD, true, true);
+      db.prepare('INSERT INTO session_side_chats(session_id,parent_session_id) VALUES (?,?)').run(CHILD, P);
+      db.exec('ALTER TABLE session_side_chats RENAME TO unknown_side_chats');
+    } else if (change === 'timer owner') {
+      add(CHILD, true);
+      db.prepare("INSERT INTO session_automations(id,session_id,owner_session_id) VALUES ('timer',?,?)").run(CHILD, P);
+      db.exec('ALTER TABLE session_automations RENAME COLUMN owner_session_id TO unknown_owner');
+    } else {
+      db.exec('DROP TABLE session_side_chats; DROP TABLE workspace_parent_links; DROP TABLE chat_parent_links');
+    }
+    const result = await watchRetire(d, { retire: true, apply: true });
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(app.archived, []);
+  });
+});
+
+test('a dangling child blocks only its parent and explains why no archive was sent', async (t) => {
+  const { db, d, app, add } = linkedInventory(t);
+  add(ORPHAN);
+  db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(GONE, ORPHAN);
+  db.prepare('INSERT INTO chat_parent_links(session_id,coordinating_creator_session_id) VALUES (?,?)').run(CHILD, P);
+  for (const apply of [false, true]) {
+    const result = await watchRetire(d, { retire: true, apply });
+    const held = result.retire.find((e) => e.id === P);
+    assert.equal(held.what, 'hold');
+    assert.match(held.why, /child link/);
+    assert.doesNotMatch(held.why, /did not confirm|unconfirmed/i);
+    assert.deepEqual(app.archived, apply ? [`w-${ORPHAN}`] : []);
+  }
 });
 
 test('retirement rechecks the app and checkout when a GitHub lookup returns', async (t) => {
