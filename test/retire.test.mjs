@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { archiveRow, statePath, writeJson } from '../src/store.mjs';
-import { FINISHED_IDLE_MS, HANDOFF_QUIET_MS, childrenNote, clearAutomationSupersession, drainTargets, readAutomationSupersessions, retireSessions, retireSupersessionsFile, supersedeAutomation, supersedeCurrentAutomation, watchRetire } from '../src/retire.mjs';
+import { FINISHED_IDLE_MS, HANDOFF_QUIET_MS, childrenNote, clearAutomationSupersession, drainTargets, readAutomationSupersessions, renderRetire, retireSessions, retireSupersessionsFile, supersedeAutomation, supersedeCurrentAutomation, watchRetire } from '../src/retire.mjs';
 import { fakeApp, iso, NOW, row, sessionHistory, sparseHistory, testDeps, working, writeHistory } from './fake-sidebar.mjs';
 import { activityReply, nativeRetirementDb, retirementDb } from './fake-retire.mjs';
 import { startFakeApp } from './fake-app.mjs';
@@ -410,6 +410,39 @@ test('the plan names early exclusions without creating extra retirement actions'
   assert.deepEqual(app.archived, []);
 });
 
+test('missing state or location does not prove interruption or remote execution', async (t) => {
+  const { db, d, add, app } = linkedInventory(t);
+  add('unknown-location');
+  db.prepare('UPDATE sessions SET was_interrupted=NULL WHERE id=?').run(P);
+  db.exec("UPDATE sessions SET execution_location=NULL WHERE id='unknown-location'");
+  const result = await watchRetire(d, { retire: true });
+  assert.deepEqual(result.report.counts.all.byReason, { 'unverified-state': 1, 'unverified-location': 1 });
+  assert.deepEqual(result.retire, []);
+  assert.deepEqual(app.archived, []);
+});
+
+test('only a running child is described as active in an orphan or hand-off hold', async (t) => {
+  for (const handoff of [false, true]) for (const state of ['running', 'stopped', 'idle cloud']) {
+    await t.test(`${handoff ? 'handoff' : 'orphan'}: ${state}`, async (t) => {
+      const { db, d, app, home, add } = linkedInventory(t);
+      add(CHILD, true, state === 'running');
+      if (state === 'stopped') db.prepare('UPDATE sessions SET was_interrupted=1 WHERE id=?').run(CHILD);
+      if (state === 'idle cloud') db.prepare("UPDATE sessions SET execution_location='cloud' WHERE id=?").run(CHILD);
+      db.prepare('INSERT INTO chat_parent_links(session_id,parent_session_id) VALUES (?,?)').run(CHILD, P);
+      if (handoff) {
+        add(S, true);
+        sessionHistory(home, S, `Succeeds: ${P}`, { turned: true });
+      }
+      const result = await watchRetire(d, { retire: true });
+      assert.deepEqual(result.errors, []);
+      assert.equal(result.report.workspaces[0].reason, state === 'running' ? 'active-child' : 'unverified-child');
+      assert.deepEqual(result.retire.map((e) => [e.id, e.what, e.reason]), handoff ? [[P, 'hold', 'handed-off']] : []);
+      if (state !== 'running') assert.doesNotMatch(renderRetire(result), /still work/);
+      assert.deepEqual(app.archived, []);
+    });
+  }
+});
+
 test('five two-row collisions and one fifteen-row collision keep six workspaces, not twenty-five', async (t) => {
   const { db, d, app, add } = linkedInventory(t);
   const aliasTime = iso(NOW - 3 * 86400_000);
@@ -442,6 +475,15 @@ test('five two-row collisions and one fifteen-row collision keep six workspaces,
   assert.equal(changed.collisions.find((c) => c.keys.includes('previous-2-0')).succession, 'contradictory');
   assert.equal(changed.chats.length, 1);
   assert.equal(changed.counts.all.eligible, 0);
+  for (const [first, second] of [[null, 'general_chat'], ['general_chat', null]]) {
+    db.prepare("UPDATE sessions SET session_type=? WHERE id='previous-5-0'").run(first);
+    db.prepare("UPDATE sessions SET session_type=? WHERE id='previous-5-9'").run(second);
+    const mixed = await watchRetire(d, { retire: true });
+    const large = mixed.report.collisions.find((c) => c.rowCount === 15);
+    assert.equal(large.succession, 'contradictory');
+    assert.equal(large.reason, 'chat-alias');
+    assert.deepEqual(mixed.retire, result.retire);
+  }
   assert.deepEqual(app.archived, []);
 });
 

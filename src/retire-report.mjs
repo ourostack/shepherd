@@ -15,9 +15,11 @@ function timestamp(value) {
 }
 
 export function excludedReason(row) {
-  if (row.wasInterrupted) return 'interrupted';
+  // Gate flags deliberately include unknowns; only positive evidence can
+  // justify a factual label in the report.
+  if (row.wasInterrupted) return row.inventory.was_interrupted === 1 ? 'interrupted' : 'unverified-state';
   if (row.isRunning) return 'running';
-  if (row.remote) return 'remote';
+  if (row.remote) return ['cloud', 'remote'].includes(row.inventory.execution_location) ? 'remote' : 'unverified-location';
   if (row.state !== 'idle') return 'unverified-state';
   if (row.openPullRequest) {
     // The gate also protects incomplete PR records. Do not call them open.
@@ -29,6 +31,10 @@ export function excludedReason(row) {
     return 'unverified-pr';
   }
   return row.automation ? 'automation' : 'unverified';
+}
+
+export function childReason(children) {
+  return children.some((child) => child.isRunning) ? 'active-child' : 'unverified-child';
 }
 
 function counts(decisions) {
@@ -56,20 +62,26 @@ function collisionGroup({ keys, rowCount, sources }, workspaces, unbound) {
   const current = workspaces.get(owner.workspaceId);
   if (!current || current.id !== owner.sessionId || !current.alias_links) return unknown('unverified-links');
   const aliases = JSON.parse(current.alias_links);
-  let missingTime = false, laterActivity = false;
+  let missingLink = false, unknownType = false, chatAlias = false, missingTime = false, laterActivity = false;
   for (const source of sources) {
     if (source === owner) continue;
     const prior = unbound.get(source.sessionId);
     const links = aliases.filter(([id]) => id?.toLowerCase() === source.sessionId.toLowerCase());
     const fields = owner.matches[source.sessionId];
     if (!prior || links.length !== 1 || links[0][0] !== source.sessionId || links[0][1] !== owner.workspaceId
-      || fields?.length !== 1 || fields[0] !== 'workspace_session_aliases.session_id') return unknown('unverified-links');
-    if (prior.session_type === 'general_chat' || current.session_type === 'general_chat') return contradictory('chat-alias');
-    if (prior.session_type !== 'project' || current.session_type !== 'project') return unknown('unknown-session-type');
+      || fields?.length !== 1 || fields[0] !== 'workspace_session_aliases.session_id') {
+      missingLink = true;
+      continue;
+    }
+    if (prior.session_type === 'general_chat' || current.session_type === 'general_chat') chatAlias = true;
+    if (prior.session_type !== 'project' || current.session_type !== 'project') unknownType = true;
     const created = timestamp(links[0][2]);
     if (!Number.isFinite(created)) missingTime = true;
-    if (prior.is_running || timestamp(prior.updated_at) > created) laterActivity = true;
+    if (prior.is_running === 1 || timestamp(prior.updated_at) > created) laterActivity = true;
   }
+  if (chatAlias) return contradictory('chat-alias');
+  if (missingLink) return unknown('unverified-links');
+  if (unknownType) return unknown('unknown-session-type');
   return { ...group, aliasLinks: 'confirmed', succession: 'unknown',
     reason: missingTime ? 'missing-alias-time' : laterActivity ? 'alias-activity' : 'alias-link-only' };
 }
@@ -95,7 +107,6 @@ export function planReport(plan, actions) {
     if (action?.what === 'archive') return { sessionId, decision: 'eligible', reason: action.reason };
     if (action?.reason === 'ambiguous-identity') return held(action.reason);
     if (plan.missingLinks) return held('unverified-links');
-    if (action?.reason === 'handed-off') return held('active-child');
     return held(plan.excluded.get(sessionId) ?? action?.reason ?? 'unverified');
   };
   const workspaces = [...bound.values()].map((r) => {

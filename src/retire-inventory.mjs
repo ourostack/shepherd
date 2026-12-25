@@ -113,11 +113,12 @@ function identityConflicts(rows, claims, timers) {
   return affected;
 }
 
-export function identityHold(id, identity) {
+export function identityHold(id, identity, chatIds = null) {
   const { keys, rowCount, sources } = identity;
   const evidence = sources.map((s) => {
     const fields = Object.entries(s.matches).map(([key, names]) => `${names.join(' and ')}${keys.length > 1 || keys[0] !== key ? ` = ${key}` : ''}`);
-    return `${s.kind} ${s.workspaceId ? `${s.workspaceId} (session ${s.sessionId})` : s.sessionId} via ${fields.join(', ')}`;
+    const kind = chatIds && !s.workspaceId && !chatIds.has(s.sessionId) ? 'unbound session' : s.kind;
+    return `${kind} ${s.workspaceId ? `${s.workspaceId} (session ${s.sessionId})` : s.sessionId} via ${fields.join(', ')}`;
   });
   const depends = sources.some((s) => s.sessionId === id) ? '' : 'depends on a disputed session: ';
   const why = `${depends}${keys.join(', ')} ${keys.length === 1 ? 'matches' : 'match'} ${rowCount} rows (${sources.length} distinct): ${evidence.join('; ')}. Check these links and retry shepherd retire plan`;
@@ -235,7 +236,9 @@ async function inventoryQuery(d) {
     FROM sessions s FULL JOIN workspaces w ON w.session_id = s.id
     ${joins.join('\n    ')}`;
   const timerLinks = `(SELECT json_group_array(json_array(a.session_id, ${owner})) FROM session_automations a)`;
-  const aliasLinks = hasAliases ? `(SELECT json_group_array(json_array(a.session_id, a.workspace_id, ${field('workspace_session_aliases', 'a', 'created_at')}))
+  const created = field('workspace_session_aliases', 'a', 'created_at');
+  const aliasLinks = hasAliases ? `(SELECT json_group_array(json_array(a.session_id, a.workspace_id,
+      CASE WHEN typeof(${created}) = 'text' THEN ${created} END))
     FROM workspace_session_aliases a WHERE a.workspace_id COLLATE NOCASE = w.id)` : 'NULL';
   const planQuery = `${select(`w.session_id AS binding, ${aliasLinks} AS alias_links, `)}
     WHERE w.archived_at IS NULL AND (w.id IS NOT NULL OR s.archived_at IS NULL)`;

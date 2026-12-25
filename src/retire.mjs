@@ -19,7 +19,7 @@ import { liveRivalClaimants, liveSuccessorOf, mergeSuccessions, readLineage, ref
 import { plain } from './notice.mjs';
 import { rowIds } from './rows.mjs';
 import { identityHold, retirementInventory, timerFingerprint } from './retire-inventory.mjs';
-import { excludedReason, failedPlan, planReport, reportLines } from './retire-report.mjs';
+import { childReason, excludedReason, failedPlan, planReport, reportLines } from './retire-report.mjs';
 import { DELIVER_MS, archiveRow, drainTargets, drainsDir, isDrainProtected, isOversizeSession, readJson, statePath, writeJson } from './store.mjs';
 import { deps } from './sessions.mjs';
 import { sendOnce } from './socket.mjs';
@@ -334,6 +334,7 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
 
     const busy = busyChildren(row.id, direct);
     if (busy.length) {
+      plan?.excluded.set(row.id, childReason(busy));
       gated.add(row.id);
       entries.push({ what: 'hold', id: row.id, name: row.name, reason: 'handed-off', done: false, why: `held while sessions it coordinates still work: ${busy.map((c) => short(c.id)).join(', ')}` });
       continue;
@@ -386,7 +387,8 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
       else if (verify) hold(row, `this session still reports to ${short(live.id)}`);
       continue;
     }
-    if (busyChildren(row.id, null).length) { plan?.excluded.set(row.id, 'active-child'); continue; }
+    const busy = busyChildren(row.id, null);
+    if (busy.length) { plan?.excluded.set(row.id, childReason(busy)); continue; }
     if (explicitStopReason(row, d)) { plan?.excluded.set(row.id, 'stopped'); continue; }
     const why = `${row.detail || 'idle'}; ${whereItLeftOff(row, d)}`;
     if (!await archiveIfSafe(row, 'finished', why)) continue;
@@ -431,16 +433,19 @@ export async function watchRetire(d, { apply = false, retire = false, autoHandof
       return false;
     });
     for (const entry of disputed.values()) {
-      if (entry.alsoHeldFor) {
-        const reasons = entry.alsoHeldFor.map((reason) => reason === 'drain-target' ? 'an issue drain sends wakes here' : reason);
-        entry.why += `. Also held because: ${reasons.join('; ')}`;
-      }
+      entry.why += otherReasons(entry);
       if (apply) entry.error = entry.why;
       (retire ? out.retire : out.size).push(entry);
     }
   }
   if (plan) out.report = planReport(plan, out.retire);
   return out;
+}
+
+function otherReasons(entry) {
+  if (!entry.alsoHeldFor) return '';
+  const reasons = entry.alsoHeldFor.map((reason) => reason === 'drain-target' ? 'an issue drain sends wakes here' : reason);
+  return `. Also held because: ${reasons.join('; ')}`;
 }
 
 // One line per action, for the CLI and the watch's log. A plan says what would happen; an applied one says what did.
@@ -452,7 +457,17 @@ export function actionLine(e) {
 }
 
 export function renderRetire(r) {
-  const lines = r.report ? reportLines(r.report, r.retire, r.size, actionLine) : [...r.retire, ...r.size].map(actionLine);
+  // The legacy action shape calls every workspace-less row a chat. Plans
+  // can use the actual session type without rewriting those records.
+  const chats = new Set(r.report?.chats?.map((chat) => chat.sessionId));
+  const planLine = (entry) => {
+    if (entry.identity) return actionLine({ ...entry, why: identityHold(entry.id, entry.identity, chats).why + otherReasons(entry) });
+    if (entry.what === 'hold' && entry.reason === 'handed-off') {
+      return actionLine({ ...entry, why: 'held: not all child sessions are confirmed idle' });
+    }
+    return actionLine(entry);
+  };
+  const lines = r.report ? reportLines(r.report, r.retire, r.size, planLine) : [...r.retire, ...r.size].map(actionLine);
   for (const err of r.errors) lines.push(`error: ${err}`);
   return lines.length ? lines.join('\n') : 'nothing to archive, flag or ask';
 }

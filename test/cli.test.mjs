@@ -435,6 +435,40 @@ test('retire isolates duplicate session rows and colliding aliases without losin
   assert.ok(app.received.every((m) => !m.type.startsWith('list_') && m.session_id === 'ready'));
 });
 
+test('plan describes an unbound project as a session and tolerates a non-text alias time', { skip: !haveSqlite }, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'retire-alias-'));
+  const db = nativeRetirementDb(t, path.join(home, 'data.db'));
+  const stamp = new Date(Date.now() - 2 * 86400_000).toISOString();
+  for (const id of ['current', 'prior']) {
+    db.prepare(`INSERT INTO sessions(id,session_type,is_running,was_interrupted,execution_location,updated_at)
+      VALUES (?,'project',0,0,'local',?)`).run(id, stamp);
+  }
+  db.prepare(`INSERT INTO workspaces(id,session_id,workspace_type,agent_merge_enabled,updated_at)
+    VALUES ('workspace','current','worktree',0,?)`).run(stamp);
+  db.prepare("INSERT INTO workspace_session_aliases(session_id,workspace_id,created_at) VALUES ('prior','workspace',?)").run(stamp);
+  const plan = (...args) => runAsync(['retire', 'plan', '--copilot-home', home, ...args], { HOME: home });
+  const original = JSON.parse((await plan('--json')).stdout);
+  await t.test('timestamp storage class', async () => {
+    db.exec("UPDATE workspace_session_aliases SET created_at=X'FF00'");
+    const result = await plan('--json');
+    assert.equal(result.status, 0, result.stdout);
+    const changed = JSON.parse(result.stdout);
+    assert.deepEqual(changed.retire, original.retire);
+    assert.deepEqual(changed.errors, []);
+    assert.equal(changed.report.collisions[0].reason, 'missing-alias-time');
+    assert.equal(changed.report.counts.all.held, 1);
+  });
+  await t.test('text uses the session type, not the absence of a workspace', async () => {
+    db.exec('UPDATE workspace_session_aliases SET created_at=NULL');
+    const result = await plan();
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /0 chats/);
+    assert.match(result.stdout, /unbound session prior/);
+    assert.doesNotMatch(result.stdout, /chat prior/);
+    assert.deepEqual(JSON.parse((await plan('--json')).stdout).retire, original.retire);
+  });
+});
+
 test('shepherd retire supersede, plan --json, and clear-supersede gate automated hand-offs end to end', { skip: !haveSqlite }, async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-retire-sup-cli-'));
   const appHome = path.join(home, '.copilot');
