@@ -692,7 +692,10 @@ for (const interrupted of [true, false]) {
     assert.match(result.lastError, /held:/);
   });
 
-  test(`structured history_preserved keeps the issue batch and blocks fallback (interrupted: ${interrupted})`, async (t) => {
+  for (const [field, code] of [
+    ['code', interrupted ? { code: 'history_preserved' } : { error: { code: 'history_preserved' } }],
+    ['data.error', { data: { error: 'history_preserved' } }],
+  ]) test(`structured history_preserved in ${field} keeps the issue batch and blocks fallback (interrupted: ${interrupted})`, async (t) => {
     const { go, d, runner, reports, workspaces, app } = issuePoll(t);
     workspaces[0].session.wasInterrupted = interrupted;
     runner.fallback = OWNER;
@@ -700,7 +703,6 @@ for (const interrupted of [true, false]) {
       const [m] = messages;
       const reply = await app.exchange(messages, opts);
       if (m.type !== 'send_message' || m.session_id !== DRAIN_1) return reply;
-      const code = interrupted ? { code: 'history_preserved' } : { error: { code: 'history_preserved' } };
       return [{ type: 'error', request_id: m.request_id, message: 'could not resume', ...code }];
     };
     assert.equal((await go()).lastDelivered, 0);
@@ -734,6 +736,46 @@ for (const interrupted of [true, false]) {
     assert.deepEqual(app.sent, []);
   });
 }
+
+for (const phase of ['before open', 'during check', 'after write']) test(`an issue socket timeout ${phase} releases only a proven unwritten batch`, async (t) => {
+  const { go, home, d, app, reports } = issuePoll(t);
+  const original = globalThis.WebSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  const pending = Promise.withResolvers();
+  let socket, writes = 0, checking = false;
+  globalThis.WebSocket = class extends EventTarget {
+    constructor() {
+      super();
+      socket = this;
+      if (phase !== 'before open') queueMicrotask(() => this.dispatchEvent(new Event('open')));
+    }
+    send() { writes++; }
+    close() {}
+  };
+  fs.mkdirSync(path.join(home, 'run'));
+  fs.writeFileSync(path.join(home, 'run', 'ws.port'), '1234');
+  fs.writeFileSync(path.join(home, 'run', 'ws.token'), 'test');
+  const local = realDeps({ copilotHome: home, state: d.state });
+  d.exchange = (messages, opts) => {
+    if (messages[0].type !== 'send_message') return app.exchange(messages, opts);
+    return local.exchange(messages, { ...opts, waitMs: 15, beforeSend: async () => {
+      checking = true;
+      if (phase === 'during check') await pending.promise;
+      return opts.beforeSend();
+    } });
+  };
+  d.exchange.supportsBeforeSend = true;
+  assert.equal((await go()).lastDelivered, 0);
+  assert.equal(reports[0].at(-2), '--error');
+  assert.equal(checking, phase !== 'before open');
+  if (phase === 'before open') socket.dispatchEvent(new Event('open'));
+  pending.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(writes, phase === 'after write' ? 1 : 0);
+  d.exchange = app.exchange;
+  assert.equal((await go()).lastDelivered, phase === 'after write' ? 0 : 1);
+  assert.equal(writes + app.sent.length, 1);
+});
 
 test('resolveRoleSession matches exact, case-insensitive, numbered generations, delimited suffixes, and Succeeds chains while rejecting missing and ambiguous roles', () => {
   const home = tmp('wake-role-resolve-');
