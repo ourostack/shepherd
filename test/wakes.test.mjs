@@ -427,7 +427,7 @@ const lane = (sessionId, name, { isRunning = false, wasInterrupted = false, arch
   session: { sessionId, isRunning, wasInterrupted, updatedAt: new Date(NOW - 60_000).toISOString(), executionLocation: 'local' },
 });
 
-function issuePoll(t) {
+function issuePoll(t, ack = () => printed({ ok: true, changed: true })) {
   const home = tmp('wake-issues-');
   const dir = drainsDir();
   fs.mkdirSync(dir, { recursive: true });
@@ -457,7 +457,7 @@ function issuePoll(t) {
   const run = async (argv) => {
     if (argv === runner.command) return printed({ wakes: [wake] });
     reports.push(argv);
-    return printed({ ok: true, changed: true });
+    return ack(argv);
   };
   const go = async () => (await runWakeRunners(d.state, [runner], runnerDeps(d, NOW, run))).issues;
   return { home, config, state, workspaces, wake, runner, app, d, reports, go };
@@ -573,8 +573,9 @@ test('a Desk issue wake still respects an interrupted session’s stop, stuck lo
   assert.deepEqual(app.sent, []);
 });
 
-test('uncertain issue wake delivery reports the error without a resume or a fallback send', async (t) => {
-  const { go, runner, wake, d, reports, app } = issuePoll(t);
+for (const interrupted of [true, false]) test(`uncertain issue wake delivery stays held on an interrupted drain (initial interruption: ${interrupted})`, async (t) => {
+  const { go, runner, wake, d, reports, app, workspaces } = issuePoll(t);
+  workspaces[0].session.wasInterrupted = interrupted;
   runner.delivery = 'enqueue';
   runner.fallback = OWNER;
   const sent = [];
@@ -589,9 +590,54 @@ test('uncertain issue wake delivery reports the error without a resume or a fall
   assert.deepEqual(reports, [[...wake.done, '--error', 'delivery is unknown']]);
   assert.equal(result.lastDelivered, 0);
   assert.equal(result.open, undefined);
+  workspaces[0].session.wasInterrupted = true;
   assert.match((await go()).lastError, /held:.*unknown/);
   assert.equal(sent.length, 1, 'a later poll cannot redispatch the same unconfirmed batch');
   assert.equal(reports[1].at(-2), '--error');
+});
+
+test('a failed issue ack cannot redispatch a batch, but a new multi-issue batch still goes', async (t) => {
+  const { go, wake, app, reports, d, state } = issuePoll(t, () => ({ ok: false, error: 'ack unavailable' }));
+  assert.match((await go()).lastError, /ack unavailable/);
+  fs.rmSync(path.join(d.state, 'wake-runners.json'));
+  assert.match((await go()).lastError, /held:/);
+  assert.equal(app.sent.length, 1);
+  assert.equal(reports[1].at(-2), '--error');
+
+  const first = wake.events[0];
+  wake.events = Array.from({ length: 21 }, (_, i) => ({
+    ...first, number: i + 1, title: i === 0 ? '  Fresh\n batch  ' : i === 1 ? 'x'.repeat(122) : 'Change',
+  }));
+  const rest = Array.from({ length: 18 }, (_, i) => `#${i + 3} Change (new issue)`).join(', ');
+  wake.message = `${wake.replaces} #1 Fresh batch (new issue), #2 ${'x'.repeat(119)}… (new issue), ${rest}, and 1 more. Drain them.`;
+  wake.id = 'f3b5dc83726078fc';
+  wake.done[6] = wake.id;
+  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events } }));
+  assert.equal((await go()).lastDelivered, 1);
+  assert.equal(app.sent.length, 2);
+  assert.equal(app.sent[1].text, wake.message);
+});
+
+test('overlapping Desk polls reserve one send before either gets a reply', async (t) => {
+  const { go, app, d, reports } = issuePoll(t);
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  d.exchange = async (messages, opts) => {
+    const reply = await app.exchange(messages, opts);
+    if (messages[0].type === 'send_message' && app.sent.length === 1) {
+      started.resolve();
+      await finish.promise;
+    }
+    return reply;
+  };
+  const first = go();
+  await started.promise;
+  const second = await go();
+  finish.resolve();
+  assert.equal((await first).lastDelivered, 1);
+  assert.equal(second.lastDelivered, 0);
+  assert.equal(app.sent.length, 1);
+  assert.equal(reports.filter((argv) => !argv.includes('--error')).length, 1);
 });
 
 test('resolveRoleSession matches exact, case-insensitive, numbered generations, delimited suffixes, and Succeeds chains while rejecting missing and ambiguous roles', () => {

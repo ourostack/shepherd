@@ -50,7 +50,7 @@ import { ShepherdError } from './error.mjs';
 import { allSuccessions, successorOf, verifySuccessionChain } from './handoff.mjs';
 import { loopState, readTail } from './history.mjs';
 import { sendOnce, sendTo } from './socket.mjs';
-import { issueWakeCheck } from './issue-wake.mjs';
+import { issueWakeCheck, reserveIssueBatch } from './issue-wake.mjs';
 import { followSession, resolveRoleSession, resolveSession } from './operate.mjs';
 import { listedForAttribution, lookupSessionIds, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
 import { isOversizeSession, readJson, writeJson } from './store.mjs';
@@ -1063,7 +1063,6 @@ async function reportWake(deps, problems, done, reason = null) {
 export async function runWakeRunner(runner, deps, previous = {}) {
   const nowIso = new Date(deps.now).toISOString();
   const state = { lastRunAt: nowIso };
-  if (previous.unconfirmedIssues) state.unconfirmedIssues = { ...previous.unconfirmedIssues };
   const unanswered = (Array.isArray(previous.unanswered) ? previous.unanswered : []).filter((at) => deps.now - Date.parse(at) < UNANSWERED_KEEP_MS);
   if (unanswered.length) state.unanswered = unanswered;
   const open = openWakes(previous, deps);
@@ -1153,11 +1152,14 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     }
 
     const issue = hasCutoverSpec(primarySpec) ? null : issueWakeCheck(runner, wake, deps.remote);
-    // Desk keeps a batch pending after an error. Its replaces prefix cannot prove an uncertain send was withdrawn.
-    const unconfirmed = issue && state.unconfirmedIssues?.[wake.repo];
-    const primary = unconfirmed && unconfirmed.id === wake.id
-      ? { ok: false, hold: true, target: wake.session, targetKind: 'session', reason: `delivery of this issue wake is unknown; check shepherd messages ${unconfirmed.session} before sending it again` }
-      : await resolveTarget(primarySpec, issue);
+    const sendLocal = async (session, message, options) => {
+      const claim = issue && reserveIssueBatch(deps.state ?? deps.remote?.state, wake.id, session);
+      if (claim?.held) return claim;
+      const sent = await remote.sendLocal(wake, session, message, options);
+      if (claim && (sent?.held || sent?.reply === 'model_fallback_failed' || isDefiniteSendRefusal(sent))) claim.release();
+      return sent;
+    };
+    const primary = await resolveTarget(primarySpec, issue);
     let fallbackReason = null;
     let primaryFailedId = null;
     let supersededIds = null;
@@ -1179,7 +1181,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
       const sendOpts = primary.cutover
         ? { resolved: true, ...(primary.withdrawFrom?.length ? { withdrawFrom: primary.withdrawFrom } : {}) }
         : primary.issue ? { issue: primary.issue } : null;
-      const sent = await remote.sendLocal(wake, primary.session, wake.message, sendOpts);
+      const sent = await sendLocal(primary.session, wake.message, sendOpts);
       if (!sent) continue;
       if (sent.ok) {
         if (primary.withdrawFrom?.length && state.open) {
@@ -1202,11 +1204,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
       }
 
       const sendErr = sent.error ?? 'the app refused the message';
-      const refused = isDefiniteSendRefusal(sent);
-      if (primary.issue && !refused && !sent.held && sent.reply !== 'model_fallback_failed') {
-        (state.unconfirmedIssues ??= {})[wake.repo] = { id: wake.id, session: primary.session };
-      }
-      if (fallbackSpec && refused) {
+      if (fallbackSpec && isDefiniteSendRefusal(sent)) {
         const label = primary.name ? `session "${primary.name}" (${shortId(primary.session)})` : `session ${shortId(primary.session)}`;
         fallbackReason = `${primary.targetKind === 'role' ? `role "${primary.target}" -> ` : ''}${label} refused the wake: ${sendErr}`;
         primaryFailedId = primary.session;
@@ -1279,7 +1277,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     }
 
     const fallbackMessage = formatFallbackMessage(fallbackReason, wake.message);
-    const sentFb = await remote.sendLocal(wake, fb.session, fallbackMessage);
+    const sentFb = await sendLocal(fb.session, fallbackMessage);
     if (!sentFb) continue;
     if (sentFb.ok) {
       (state.open ??= {})[fb.session] = { at: nowIso, message: fallbackMessage };

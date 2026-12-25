@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { drainsDir, readJson } from './store.mjs';
@@ -61,4 +62,23 @@ export function issueWakeCheck(runner, wake, remote) {
     return session === configured && state?.successor?.from !== configured && state?.successor?.to !== session &&
       !state?.targetGone?.candidate && JSON.stringify(state?.pending) === JSON.stringify(events);
   };
+}
+
+// The poll keeps offering the same batch until its ack succeeds. Claim it before any queue write,
+// independently of the runner snapshot, the target's interruption flag and concurrent polls.
+export function reserveIssueBatch(stateDir, id, session) {
+  try {
+    const dir = path.join(stateDir, 'issue-wakes');
+    const file = path.join(dir, id);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, session, { flag: 'wx', mode: 0o600, flush: true });
+    return { release: () => {
+      try { fs.unlinkSync(file); } catch { /* Keep the hold if we cannot release it. */ }
+    } };
+  } catch (error) {
+    const reason = error.code === 'EEXIST'
+      ? `this issue batch was already claimed; delivery may be unknown. Check shepherd messages ${session} before sending it again`
+      : `could not reserve this issue batch (${error.code ?? 'state unavailable'})`;
+    return { ok: false, held: true, error: `held: ${reason}` };
+  }
 }
