@@ -77,7 +77,23 @@ jobs:
           node-version: 22
       # send --via runs in the far account's login shell; the tests run it under each of these.
       - name: Install the login shells the tests use
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zsh ksh csh tcsh
+        timeout-minutes: 2
+        run: |
+          run_apt() {
+            local limit=50s
+            echo "Running apt-get $*"
+            # Let apt retry transient downloads, never the whole install.
+            sudo timeout --verbose --kill-after=5s "$limit" apt-get \
+              -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 "$@" || {
+              status=$?
+              reason="failed (exit $status)"
+              if (( status == 124 )); then reason="timed out after $limit"; fi
+              echo "::error::apt-get $1 $reason."
+              exit "$status"
+            }
+          }
+          run_apt update
+          run_apt install -y --no-install-recommends zsh ksh csh tcsh
       - name: Test
         run: npm test
       - name: Syntax check every module
