@@ -1319,11 +1319,11 @@ test('a bad agent verb is a usage error with the fix, and a missing socket does 
   }
 });
 
-test('an action refuses without --why before it looks for the id, and a missing id says where to get one', async () => {
+test('an action runs without --why, and a missing id says where to get one', async () => {
   await withApp(async ({ appHome, home }) => {
-    const noWhy = await cli(['send', '--json', '--copilot-home', appHome], { home, why: false });
-    assert.equal(noWhy.status, 2);
-    assert.match(noWhy.stderr, /needs --why/);
+    const noWhy = await cli(['create', '--name', 'Plans', '--json', '--copilot-home', appHome], { home, why: false });
+    assert.equal(noWhy.status, 0, noWhy.stderr);
+    assert.equal(json(noWhy).ok, true);
     const noId = await cli(['send', '--json', '--copilot-home', appHome], { home });
     assert.equal(noId.status, 2);
     assert.match(noId.stderr, /needs <id>.*Fix: shepherd sessions, then shepherd send <id>/);

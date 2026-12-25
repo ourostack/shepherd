@@ -197,7 +197,6 @@ export function agentCommands({ guard, copilotHome }) {
       summary: spec.summary,
       examples: spec.examples,
       effect: spec.read ? 'private' : 'others',
-      ...(spec.read ? {} : { why: 'required' }),
       args: spec.positional ? [{ name: 'id', source: spec.positional === 'session_id' ? 'sessions' : spec.summary.startsWith('Run') ? 'workflows' : 'sessions', description: spec.positional === 'session_id' || verb === 'open' ? 'The session: its whole Copilot session id or project-session id, or the first 8 or more characters of it.' : 'The id, as shepherd lists it.' }] : [],
       flags,
       output: verb === 'messages' ? '{ session_id, messages: [{ role, text, request_id?, message_id?, prompt_sha256? }], unlisted?, note?, … }; unlisted: true means the app did not return its session list, so Shepherd did not check for a successor and session state is unknown. Retry the same read later. --request-id: { ok, receipt_state: received|queued|not_observed|ambiguous|unavailable, sent_at?, checked_at?, ahead?, history_activity?, receipt_note?, error? }; --sent: { ok, evidence: recorded_intent|recorded_send|unverifiable, requested_session_id?, to?, followed_from?, via?, prompt_sha256?, delivery_state?, reply_state?, error? }'
@@ -221,7 +220,7 @@ export function agentCommands({ guard, copilotHome }) {
         if (verb === 'create' && args.add && !input.why?.trim()) {
           throw new AxError({ code: 'needs-why', exit: 2, thing: verb, problem: '--add needs a nonblank --why', fix: 'use --why to say who asked to register or clone this repository' });
         }
-        // Checked here, after --why, so a call without both is told about --why first.
+        // Checked here, since the id may come in --input instead.
         if (spec.positional && args[spec.positional] === undefined) {
           const source = spec.positional === 'session_id' ? 'sessions' : 'workflows';
           throw new AxError({ code: 'missing-arg', exit: 2, thing: verb, problem: `needs <id> (or --input with ${spec.positional})`, fix: `shepherd ${source}, then shepherd ${verb} <id>` });
