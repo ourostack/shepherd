@@ -233,7 +233,7 @@ An app whose protocol has no request for a project's sidebar visibility answers 
 `shepherd retire apply` archives one session at a time through the app, keeps the worktree and logs each confirmed archive in `<state>/retire-log.jsonl`. Two kinds of session qualify:
 
 - **Handed off.** A session whose job has a newer owner: a later session's first message says `Succeeds: <its id>`. It goes once that successor is live, healthy and has taken its first turn, and the predecessor has been idle for five minutes without an explicit person stop. A predecessor carrying an ongoing automation is held (`reason: automation`) because archiving irreversibly deletes its app-level automation and a successor turn does not prove transfer; clear its automation first, or record an explicit supersession for that exact verified `(predecessor, successor)` pair with `shepherd retire supersede <predecessor-id> --to <successor-id> --why "<how the automation moved or retired>"` (`clear-supersede <predecessor-id>` removes it).
-- **Finished.** An idle session with a confirmed archived coordinator, no live replacement coordinator, no open pull request or automation, and no turn for 24 hours. Shepherd follows first-message claims from live sessions through archived predecessors. If it cannot rule out a replacement because a first message is unavailable (including a cloud history missing locally), it keeps the orphans and identifies the missing evidence. Verified hand-offs and size notices can still proceed.
+- **Finished.** An idle session with a confirmed archived coordinator, no live replacement coordinator, no open pull request or automation, and no turn for 24 hours. A structural parent or creator alone does not establish coordination in the app’s link tables. A source or created pull request on the workspace or any repository context can keep the session. Shepherd follows first-message claims from live sessions through archived predecessors. If it cannot rule out a replacement because a first message is unavailable (including a cloud history missing locally), it keeps the orphans and identifies the missing evidence. Verified hand-offs and size notices can still proceed.
 
 **Nothing is archived while its work is not on main.** Shepherd checks the recorded branch against the checkout and reads current branch tips from origin without fetching. A detached or different branch, missing commit data, uncommitted or unpushed work, a stash on the branch or a detached HEAD, and an open or unmerged pull request all keep the session. A squash merge counts when the merged pull request matches the current commit. If Git or GitHub cannot confirm the work, the result says why (`reason: unlanded`, and `pr` when available). Shepherd never commits, pushes or opens a pull request for a session.
 
@@ -424,6 +424,12 @@ Repeat the plan and verify the original budget and unrelated entries before rest
 ## Develop
 
 `npm test` runs every test against fakes. Nothing touches a real app.
+
+### Refresh the retirement schema fixture
+
+When the app changes schema, a maintainer can export metadata from an approved offline schema copy. For the tables named in `scripts/retirement-schema.mjs`, export a JSON array with only `table_name`, `column_name`, `declared_type` and `key_position` (the table name plus SQLite `pragma_table_info` fields `name`, `type` and `pk`). Do not include rows, defaults, creation statements, triggers or local details.
+
+Run `node scripts/retirement-schema.mjs < reviewed-metadata.json > candidate.json`. The generator orders the selected fields deterministically and rejects unexpected metadata. Review the diff against `test/fixtures/retirement-schema.json`, update the reader and selection together if needed, then replace the fixture and run `npm test`. Commit only the reviewed projection. CI builds disposable databases from that file and inserts fake rows; it never exports a schema or opens an installed app database.
 
 ## Running agents on scratch work
 

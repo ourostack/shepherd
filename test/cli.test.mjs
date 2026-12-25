@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { stateDir } from '../src/index.mjs';
 import { startFakeApp } from './fake-app.mjs';
-import { activityReply, retirementDb } from './fake-retire.mjs';
+import { activityReply, nativeRetirementDb, retirementDb } from './fake-retire.mjs';
 import { sessionHistory } from './fake-sidebar.mjs';
 
 const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'shepherd.mjs');
@@ -295,6 +295,82 @@ test('retire plan and apply check candidates individually when the app never ret
     assert.equal(fs.existsSync(stateDir(home)), action === 'apply');
   }
   assert.deepEqual(app.received.filter((m) => m.type.startsWith('list_') || m.session_id === 'unowned'), []);
+});
+
+test('retire plan and apply read the app schema with separate chat links and flat PR metadata', { skip: !haveSqlite }, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'retire-links-'));
+  const db = nativeRetirementDb(t, path.join(home, 'data.db'));
+  const old = Date.now() - 2 * 86400_000, stamp = new Date(old).toISOString();
+  const add = db.prepare(`INSERT INTO sessions(id,title,session_type,is_running,was_interrupted,execution_location,updated_at,archived_at,lifecycle_generation)
+    VALUES (?, ?, ?, 0, 0, 'local', ?, ?, 1)`);
+  const workspace = db.prepare(`INSERT INTO workspaces(id,project_id,worktree_id,workspace_type,branch,name,host_id,updated_at,
+      creator_session_id,coordinating_creator_session_id,agent_merge_enabled,session_id,archived_at,lifecycle_generation,coordination_generation)
+    VALUES (?, 'project', 'tree', 'worktree', 'work', ?, 'local', ?, 'former', ?, 0, ?, ?, 1, 1)`);
+  const folder = path.join(home, 'checkout');
+  fs.mkdirSync(folder);
+  db.prepare("INSERT INTO worktrees(id,path) VALUES ('tree',?)").run(folder);
+  add.run('former', 'Former', 'project', stamp, stamp);
+  workspace.run('w-former', 'Former', stamp, null, 'former', stamp);
+  for (const id of ['ready-chat', 'parent-only', 'side-chat', 'running', 'timer']) {
+    add.run(id, id, 'general_chat', stamp, null);
+    if (id !== 'side-chat') db.prepare(`INSERT INTO chat_parent_links(session_id,parent_session_id,coordinating_creator_session_id,coordination_generation)
+      VALUES (?, 'former', ?, 1)`).run(id, id === 'parent-only' ? null : 'former');
+    sessionHistory(home, id, 'Review notes.', { turned: true, at: old });
+  }
+  db.exec(`INSERT INTO session_side_chats(session_id,parent_session_id) VALUES ('side-chat','former');
+    INSERT INTO session_automations(id,session_id,prompt,interval,every_minutes,execution,updated_at)
+      VALUES ('schedule','timer','Review notes','minutes',30,'session','2026-01-01T00:00:00Z')`);
+  for (const id of ['ready-work', 'tree-parent', 'workspace-pr', 'context-pr', 'incomplete-pr']) {
+    add.run(id, id, 'project', stamp, null);
+    workspace.run(`w-${id}`, id, stamp, id === 'tree-parent' ? null : 'former', id, null);
+    db.prepare(`INSERT INTO workspace_parent_links(child_workspace_id,parent_workspace_id,creator_session_id)
+      VALUES (?, 'w-former', 'former')`).run(`w-${id}`);
+    db.prepare(`INSERT INTO workspace_repo_contexts(workspace_id,repo_full_name) VALUES (?, 'example/one')`).run(`w-${id}`);
+    sessionHistory(home, id, 'Check changes.', { turned: true, at: old });
+  }
+  db.exec(`UPDATE workspaces SET source_pr_number=7,source_pr_state='OPEN' WHERE session_id='workspace-pr';
+    UPDATE workspaces SET created_pr_id=8 WHERE session_id='incomplete-pr';
+    INSERT INTO workspace_repo_contexts(workspace_id,repo_full_name,created_pr_number,created_pr_state)
+      VALUES ('w-context-pr','example/two',9,'open')`);
+  // Only the fixture tools can answer checkout and repository queries.
+  const bin = path.join(home, 'tools');
+  fs.mkdirSync(bin);
+  const sha = 'a'.repeat(40);
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
+case "$1 $2" in
+  "rev-parse --is-inside-work-tree") echo true ;;
+  "remote get-url") echo https://github.com/example/one.git ;;
+  "symbolic-ref --short") echo work ;;
+  "rev-parse HEAD") echo ${sha} ;;
+  "status --porcelain"|"stash list") exit 0 ;;
+  "ls-remote --symref") printf 'ref: refs/heads/main\\tHEAD\\n${sha}\\tHEAD\\n${sha}\\trefs/heads/work\\n' ;;
+  "rev-list --count") echo 0 ;;
+  *) exit 1 ;;
+esac\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'gh'), `#!/bin/sh\ntest "$1 $2" = 'pr list' || exit 1\necho '[]'\n`, { mode: 0o755 });
+  const app = await startFakeApp(home, { reply(m) {
+    if (m.type === 'archive_session' || m.type === 'archive_workspace') {
+      const id = m.session_id ?? m.workspace_id.slice(2);
+      db.prepare('UPDATE sessions SET archived_at=? WHERE id=?').run(stamp, id);
+      db.prepare('UPDATE workspaces SET archived_at=? WHERE session_id=?').run(stamp, id);
+      fs.renameSync(path.join(home, 'session-state', id), path.join(home, `archived-${id}`));
+      return null;
+    }
+    return activityReply(m, { is_running: m.session_id === 'running' });
+  } });
+  t.after(() => app.close());
+  for (const action of ['plan', 'apply']) {
+    const result = await runAsync(['retire', action, '--json', '--copilot-home', home], { HOME: home, PATH: bin });
+    assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
+    const { retire, errors } = JSON.parse(result.stdout);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(retire.filter((e) => e.what === 'archive').map((e) => [e.id, e.reason, e.done]).sort(),
+      ['ready-chat', 'ready-work'].map((id) => [id, 'finished', action === 'apply']));
+    assert.deepEqual(app.received.filter((m) => m.type.startsWith('archive_')).map((m) => m.workspace_id ?? m.session_id).sort(),
+      action === 'apply' ? ['ready-chat', 'w-ready-work'] : []);
+    assert.deepEqual(app.received.filter((m) => m.type.startsWith('list_')), []);
+  }
+  assert.equal(app.received.find((m) => m.type === 'archive_workspace').delete_worktree, false);
 });
 
 test('shepherd retire supersede, plan --json, and clear-supersede gate automated hand-offs end to end', { skip: !haveSqlite }, async (t) => {
