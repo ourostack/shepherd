@@ -637,6 +637,100 @@ test('preview guard reads stay local to the owner and target as the roster grows
   assert.ok(frames.every((m) => ['ready', 'timer'].includes(m.session_id)));
 });
 
+test('preview preserves positive claims in long kickoffs and refreshes a changed local claimant', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  for (const mode of ['large', 'new first message', 'archived behind alias']) await t.test(mode, async (t) => {
+    const { home, db, d, child } = previewFixture(t);
+    child(CHILD);
+    child(S);
+    db.prepare('UPDATE sessions SET is_running=1 WHERE id=?').run(S);
+    if (mode === 'large') sessionHistory(home, S, `Succeeds: ${P}\n${'x'.repeat(80000)}`, { turned: true });
+    if (mode === 'archived behind alias') {
+      child('separate', null);
+      db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
+      db.prepare("INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,'w-separate')").run(GONE);
+      sessionHistory(home, S, `Succeeds: ${GONE}`, { turned: true });
+      sessionHistory(home, GONE, `Succeeds: ${P}`, { turned: true });
+    }
+    if (mode === 'new first message') {
+      sessionHistory(home, S, null);
+      d.checkLanded = async () => {
+        sessionHistory(home, S, `Succeeds: ${P}`, { turned: true });
+        db.prepare('UPDATE sessions SET updated_at=? WHERE id=?').run(iso(NOW), S);
+        return { outcome: 'clean' };
+      };
+    }
+    await assert.rejects(coordinatorPreview(d, P), /coordinator/);
+  });
+});
+
+test('unrelated claims do not prevent a verified coordinator from reviewing its child', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  for (const mode of ['conflicting', 'conflicting unlisted', 'quoted example', 'quoted ID', 'remote lineage']) await t.test(mode, async (t) => {
+    const { home, db, d, child } = previewFixture(t);
+    child(CHILD);
+    child(S, null);
+    child(ORPHAN, null);
+    if (mode === 'quoted example') sessionHistory(home, S, 'Example:\n> Succeeds: <prior-session-id>', { turned: true });
+    if (mode === 'quoted ID') sessionHistory(home, S, 'Example:\n> Succeeds: ffffffff-0000-4000-8000-000000000006', { turned: true });
+    if (mode === 'conflicting unlisted') {
+      writeJson(statePath(d, 'lineage'), { sessions: { [S]: { predecessor: 'ffffffff-0000-4000-8000-000000000006' } } });
+      sessionHistory(home, S, `Succeeds: ${ORPHAN}`, { turned: true });
+    }
+    if (mode === 'conflicting') {
+      child('unrelated', null);
+      writeJson(statePath(d, 'lineage'), { sessions: { [S]: { predecessor: 'unrelated' } } });
+      sessionHistory(home, S, `Succeeds: ${ORPHAN}`, { turned: true });
+    }
+    if (mode === 'remote lineage') {
+      db.prepare("UPDATE sessions SET execution_location='cloud' WHERE id IN (?,?)").run(S, GONE);
+      writeJson(statePath(d, 'lineage'), { sessions: { [S]: { predecessor: GONE } } });
+    }
+    const result = await coordinatorPreview(d, P);
+    assert.deepEqual(result.digest.map((item) => [item.sessionId, item.status]), [[CHILD, 'review']]);
+  });
+});
+
+test('preview reads dangling links and ownership together before final local activity access', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  for (const mode of ['cloud', 'owner']) await t.test(mode, async (t) => {
+    const { db, d, child } = previewFixture(t);
+    child(CHILD);
+    const sql = d.sql, read = d.historyPath;
+    let snapshots = 0, moved = false, staleReads = 0;
+    d.sql = async (query) => {
+      if (query.includes("'alias' AS kind") && ++snapshots === 2) {
+        moved = true;
+        if (mode === 'cloud') db.prepare("UPDATE sessions SET execution_location='cloud' WHERE id=?").run(CHILD);
+        else db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(S, CHILD);
+      }
+      return sql(query);
+    };
+    d.historyPath = (id) => { if (moved && id === CHILD) staleReads++; return read(id); };
+    const result = await coordinatorPreview(d, P);
+    assert.ok(moved);
+    assert.equal(staleReads, 0);
+    assert.deepEqual(result.digest, []);
+    assert.deepEqual(result.unknownActivity, []);
+  });
+});
+
+test('the ordinary plan and preview keep an alias-only hand-off in the same primary no-coordinator group', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, d, home, child } = previewFixture(t);
+  child('missing', null);
+  child(S, P);
+  db.prepare("INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,'w-missing')").run(ORPHAN);
+  sessionHistory(home, S, `Succeeds: ${ORPHAN}`, { turned: true, at: NOW - 5 * 86400_000 });
+  const baseline = (await watchRetire(d, { retire: true })).report;
+  const expected = baseline.workspaces.filter((w) => w.olderThanThreeDays && w.reason === 'no-coordinator');
+  assert.deepEqual(expected.map((w) => w.sessionId), ['missing']);
+  const preview = await coordinatorPreview(d, P);
+  assert.deepEqual(preview.noCoordinator.map((w) => w.sessionId), ['missing']);
+  assert.equal(preview.noCoordinator[0].checks.aliasClaim, 'present');
+  assert.equal(preview.counts.review, 0);
+});
+
 test('flat PR links on the workspace and every repository can veto retirement', async (t) => {
   for (const table of ['workspaces', 'workspace_repo_contexts']) {
     for (const role of ['created', 'source']) {

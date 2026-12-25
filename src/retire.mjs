@@ -19,7 +19,7 @@ import { liveRivalClaimants, liveSuccessorOf, mergeSuccessions, readLineage, ref
 import { plain } from './notice.mjs';
 import { rowIds } from './rows.mjs';
 import { identityHold, retirementInventory, timerFingerprint } from './retire-inventory.mjs';
-import { childReason, excludedReason, failedPlan, planReport, reportLines } from './retire-report.mjs';
+import { childReason, failedPlan, planReport, primaryClassifier, reportLines } from './retire-report.mjs';
 import { DELIVER_MS, archiveRow, drainTargets, drainsDir, isDrainProtected, isOversizeSession, readJson, statePath, writeJson } from './store.mjs';
 import { deps } from './sessions.mjs';
 import { sendOnce } from './socket.mjs';
@@ -354,21 +354,20 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
   }
 
   if (oversize) return entries;
+  const classify = plan && primaryClassifier(fullSuccessions);
   for (const row of listed) {
     if (gone.has(row.id) || gated.has(row.id)) continue;
-    if (!(settled(row) || (!verify && settledRemote(row))) || row.wasInterrupted || row.openPullRequest || row.automation) {
-      if (plan && !plan.excluded.has(row.id)) plan.excluded.set(row.id, excludedReason(row));
-      continue;
+    if (plan && !plan.excluded.has(row.id)) {
+      const reason = classify(row);
+      if (reason) plan.excluded.set(row.id, reason);
     }
-    if (verify && (fullSuccessions[row.id]?.predecessor || Object.values(fullSuccessions).some((entry) => entry.predecessor === row.id))) {
-      plan?.excluded.set(row.id, 'handoff-linked');
-      continue;
-    }
+    if (!(settled(row) || (!verify && settledRemote(row))) || row.wasInterrupted || row.openPullRequest || row.automation) continue;
+    if (verify && (fullSuccessions[row.id]?.predecessor || Object.values(fullSuccessions).some((entry) => entry.predecessor === row.id))) continue;
     const coordinator = recordedCoordinator(row);
     // A coordinator archived in this pass may have a live successor. Resolve
     // newly orphaned children against the next inventory, never a half-updated one.
     if (!coordinator || byId.has(coordinator) || now - quietSince(row) < FINISHED_IDLE_MS) {
-      plan?.excluded.set(row.id, !coordinator ? 'no-coordinator' : byId.has(coordinator) ? 'live-coordinator' : 'recent-activity');
+      if (coordinator) plan?.excluded.set(row.id, byId.has(coordinator) ? 'live-coordinator' : 'recent-activity');
       continue;
     }
     if (liveRivalClaimants(coordinator, '', liveIds, fullSuccessions).length) {

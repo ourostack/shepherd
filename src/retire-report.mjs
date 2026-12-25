@@ -45,6 +45,23 @@ export function excludedReason(row) {
   return row.automation ? 'automation' : 'unverified';
 }
 
+// The ordinary plan classifies hand-offs by canonical session ID. Stronger
+// alias checks can protect a preview without changing this primary cohort.
+export function primaryClassifier(claims) {
+  const linked = new Set();
+  for (const [id, entry] of Object.entries(claims)) if (entry.predecessor) {
+    linked.add(id);
+    linked.add(entry.predecessor);
+  }
+  return (row) => {
+    if (row.isRunning || row.state !== 'idle' || row.awaiting || row.remote || row.wasInterrupted || row.openPullRequest || row.automation) {
+      return excludedReason(row);
+    }
+    if (linked.has(row.id)) return 'handoff-linked';
+    return row.coordinatingCreatorSessionId ? null : 'no-coordinator';
+  };
+}
+
 export function childReason(children) {
   return children.some((child) => child.isRunning) ? 'active-child' : 'unverified-child';
 }

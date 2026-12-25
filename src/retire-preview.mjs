@@ -1,10 +1,10 @@
 import { checkpoint, recentHistoryFacts, sessionActivity, stillIdle } from './delivery.mjs';
 import { ShepherdError } from './error.mjs';
-import { liveRivalClaimants, namedPredecessor, succeedsAny } from './handoff.mjs';
+import { FIRST_MESSAGE_SCAN_BYTES, mergeSuccessions, namedPredecessor, succeedsAny } from './handoff.mjs';
 import { landedGate } from './landed.mjs';
 import { plain } from './notice.mjs';
 import { finished, kickoffReader, retirementInventory, runtimeReady } from './retire-inventory.mjs';
-import { excludedReason, remoteLocation, THREE_DAYS, timestamp } from './retire-report.mjs';
+import { excludedReason, primaryClassifier, remoteLocation, THREE_DAYS, timestamp } from './retire-report.mjs';
 import { parseLines, rowIds } from './rows.mjs';
 import { drainTargets, isOversizeSession, readPending } from './store.mjs';
 import { explicitStopReason } from './wakes.mjs';
@@ -19,53 +19,75 @@ const keys = (row) => rowIds(row).map((id) => id.toLowerCase());
 
 // A cached negative does not exclude a hand-off. Read bounded first
 // messages for local sessions and follow only their reachable ancestors.
-async function freshClaims(d, rows, saved, kickoff, previous) {
+async function freshClaims(d, rows, [lineage, cached], evidence, previous) {
+  const { edges, kickoff } = evidence;
+  const live = new Set(rows.map((row) => row.id.toLowerCase()));
+  const known = new Set(rows.flatMap(keys));
+  const current = Object.create(null);
   const claims = Object.create(null);
-  const live = new Set(rows.flatMap(keys));
-  const known = new Set(live);
+  // Never replace a positive edge with a cached negative, or let one
+  // claimant's contradictory history erase another possible predecessor.
   const remember = (id, predecessor) => {
     if (!predecessor) return;
     const key = id.toLowerCase(), old = predecessor.toLowerCase();
-    if (claims[key] && claims[key].predecessor !== old) fail('conflicting coordinator hand-off evidence');
+    if (!edges.has(key)) edges.set(key, new Set());
+    edges.get(key).add(old);
     claims[key] = { predecessor: old };
     known.add(key);
     known.add(old);
   };
-  for (const [id, entry] of Object.entries(saved)) remember(id, entry.predecessor);
+  for (const table of [lineage, cached]) for (const [id, entry] of Object.entries(table)) remember(id, entry.predecessor);
+  for (const [id, entry] of Object.entries(cached)) {
+    if (live.has(id.toLowerCase()) || (entry.predecessor && live.has(entry.predecessor.toLowerCase()))) current[id] = entry;
+  }
   const resolve = (prefix) => {
     if (validCoordinatorId(prefix)) return prefix;
     const matches = [...known].filter((id) => id.startsWith(prefix));
-    if (matches.length !== 1) fail('ambiguous coordinator hand-off evidence');
-    return matches[0];
+    return matches.length === 1 ? matches[0] : null;
   };
   const read = (id, required) => {
     let head;
     try { head = kickoff(id); } catch {
-      if (required) fail('could not verify the coordinator hand-off chain');
-      return;
+      // Only extend a clipped first line. The ordinary plan's 64 KiB
+      // window and the shared 64 MiB read budget remain unchanged.
+      const clipped = d.historySize(id) > 64 * 1024;
+      if (clipped) {
+        try { head = kickoff(id, FIRST_MESSAGE_SCAN_BYTES); } catch { /* incomplete */ }
+      }
+      if (!head) {
+        if (required || clipped) fail('could not verify the coordinator hand-off chain');
+        return;
+      }
     }
     const claim = namedPredecessor(head, id.toLowerCase(), resolve);
-    const markers = head.match(/^[ \t>*_`]*Succeeds:/gim);
-    if (markers && (markers.length !== 1 || claim?.marker !== 'structured')) fail('unverified coordinator hand-off');
+    if (claim && (!current[id] || current[id].pending)) current[id] = claim;
     remember(id, claim?.predecessor);
+    // Quoted examples without an ID are not claims. Multiple actual IDs
+    // are all evidence against disclosing the jobs they name.
+    for (const marker of head.matchAll(/^[ \t>*_`]*Succeeds:[ \t*_`]*([a-f0-9-]{36})\b/gim)) {
+      if (validCoordinatorId(marker[1]) && !same(id, marker[1])) remember(id, marker[1]);
+    }
   };
   for (const row of rows) {
     if (row.remote) continue;
     const prior = previous?.children.get(row.id);
-    if (prior && JSON.stringify(prior.inventory) !== JSON.stringify(row.inventory)) continue;
+    if (prior && !same(direct(prior.inventory), direct(row.inventory))) continue;
     read(row.id, false);
   }
+  evidence.primary = mergeSuccessions(lineage, current);
+  const local = new Set(rows.filter((r) => !r.remote).map((r) => r.id.toLowerCase()));
+  const aliases = new Set(rows.flatMap(keys));
   const visited = new Set(live);
-  let frontier = [...live];
+  const uncertain = new Set();
+  let frontier = [...local];
   let depth = 0;
   while (frontier.length) {
     const missing = new Set();
-    for (const id of frontier) {
-      const predecessor = claims[id]?.predecessor;
-      if (predecessor && !visited.has(predecessor)) missing.add(predecessor);
+    for (const id of frontier) for (const predecessor of edges.get(id) ?? []) {
+      if (!visited.has(predecessor) && validCoordinatorId(predecessor)) missing.add(predecessor);
     }
     if (!missing.size) break;
-    if (++depth > 64 || missing.size > 1024 || [...missing].some((id) => !validCoordinatorId(id))) fail('unverified coordinator predecessor');
+    if (++depth > 64 || missing.size > 1024) fail('unverified coordinator predecessor');
     const ids = [...missing].map((id) => `'${id}'`).join(',');
     const records = await d.sql(`SELECT s.id, s.execution_location, w.host_id FROM sessions s
       LEFT JOIN workspaces w ON w.session_id = s.id WHERE s.id COLLATE NOCASE IN (${ids})`);
@@ -76,21 +98,53 @@ async function freshClaims(d, rows, saved, kickoff, previous) {
       read(r.id, true);
       visited.add(r.id.toLowerCase());
     }
-    if (missing.size) fail('missing coordinator hand-off evidence');
+    // A live alias need not have its own history. When a corresponding
+    // archived session exists, its actual claim was checked above.
+    for (const id of missing) {
+      if (!aliases.has(id) && !edges.has(id)) uncertain.add(id);
+      visited.add(id);
+    }
     frontier = records.map((r) => r.id.toLowerCase());
   }
+  // Remote roots contribute recorded evidence only. Never hydrate a remote
+  // chain just because some unrelated owner has a stored hand-off.
+  const reachable = new Set(aliases);
+  const superseded = new Set();
+  const linked = new Set();
+  const neighbours = new Map();
+  const join = (from, to) => {
+    if (!neighbours.has(from)) neighbours.set(from, new Set());
+    neighbours.get(from).add(to);
+  };
+  for (const [id, prior] of edges) {
+    if (prior.size > 1) uncertain.add(id);
+    linked.add(id);
+    for (const old of prior) {
+      linked.add(old);
+      join(old, id);
+      join(id, old);
+    }
+  }
+  // A missing or disputed edge is relevant only in its own component.
+  for (const id of uncertain) for (const other of neighbours.get(id) ?? []) uncertain.add(other);
+  for (const id of reachable) for (const old of edges.get(id) ?? []) {
+    reachable.add(old);
+    superseded.add(old);
+  }
+  evidence.superseded = superseded;
+  evidence.linked = linked;
+  evidence.uncertain = uncertain;
   return claims;
 }
 
 async function snapshot(d, requested, evidence, previous) {
-  const plan = { preview: { seen: evidence.seen, claims: (rows, saved) => freshClaims(d, rows, saved, evidence.kickoff, previous) }, excluded: new Map() };
+  const plan = { preview: { seen: evidence.seen, claims: (rows, saved) => freshClaims(d, rows, saved, evidence, previous) }, excluded: new Map() };
   const { listed } = await retirementInventory(d, plan);
   const active = plan.records.filter((r) => r.id && !r.archived);
   const matches = active.filter((r) => same(r.id, requested));
   if (matches.length !== 1 || plan.missingLinks) fail('the coordinator is missing, archived or not uniquely identified');
   const owner = matches[0];
   const rows = new Map(listed.map((row) => [row.id, row]));
-  const live = new Set(listed.flatMap(keys));
   const aliases = (r) => rowIds({ id: r.id, projectSessionId: r.binding, workspaceId: r.workspace_id, aliases: JSON.parse(r.aliases) });
   // A workspace without a current session can still claim an alias. It
   // cannot establish a unique owner, even though it is not a retiree.
@@ -103,30 +157,27 @@ async function snapshot(d, requested, evidence, previous) {
     || owner.was_interrupted !== 0 || ![0, 1].includes(owner.is_running)
     || (owner.workspace_id ? owner.session_type !== 'project' : owner.session_type !== 'general_chat')
     || disputed(owner) || !Number.isFinite(timestamp(owner.updated_at))
-    || aliases(owner).some((id) => liveRivalClaimants(id.toLowerCase(), '', live, plan.claims).length)) {
+    || aliases(owner).some((id) => evidence.superseded.has(id.toLowerCase()) || evidence.uncertain.has(id.toLowerCase()))) {
     fail('could not verify a unique current local coordinator');
   }
   const directRows = active.filter((r) => r !== owner && same(direct(r), owner.id));
   const children = new Map();
   for (const record of directRows) {
     const row = rows.get(record.id);
-    if (!row?.inventory || row.identityHold || disputed(record) || plan.excluded.has(record.id) || !same(record.coordinator, owner.id)
+    if (!row?.inventory || row.identityHold || disputed(record) || keys(row).some((id) => evidence.uncertain.has(id))
+      || plan.excluded.has(record.id) || !same(record.coordinator, owner.id)
       || row.coordinatingCreatorSessionId !== owner.id || (!record.workspace_id && record.session_type !== 'general_chat')) continue;
     children.set(row.id, row);
   }
   const drains = new Set([...(d.drainTargets ? d.drainTargets() : drainTargets())].map((id) => id.toLowerCase()));
-  const linked = new Set();
-  for (const [id, entry] of Object.entries(plan.claims)) {
-    linked.add(id);
-    linked.add(entry.predecessor);
-  }
+  const { linked, primary } = evidence;
   const unresolved = plan.dangling.child;
   for (const r of plan.records) if (!r.id && r.workspace_id) {
     for (const id of [r.workspace_coordinator, r.creator_session_id, r.link_creator, r.parent_workspace]) if (id) unresolved.add(id.toLowerCase());
   }
   const { binding, alias_links, repeated_location, ...inventory } = owner;
   const ownerRow = { id: owner.id, workspaceId: owner.workspace_id, aliases: JSON.parse(owner.aliases), inventory };
-  return { ...plan, owner, rows, listed, children, drains, linked, unresolved,
+  return { ...plan, owner, rows, listed, children, drains, linked, primary, unresolved,
     current: (row) => plan.current(ownerRow, row),
     recorded: new Set(directRows.map((r) => r.id)) };
 }
@@ -198,22 +249,26 @@ async function inspect(d, row, view, cutoff) {
 // digest. Age here is workspace age, not proof that its session is idle.
 function diagnostics(view, cutoff) {
   const noCoordinator = [], remote = [], unverifiedLocation = [];
+  const classify = primaryClassifier(view.primary);
   for (const r of view.records) {
     if (!r.workspace_id || !(timestamp(r.workspace_updated) < cutoff) || !r.id || r.archived) continue;
     const row = view.rows.get(r.id);
-    if (!row?.inventory || row.identityHold || view.excluded.has(r.id) || row.isRunning || row.wasInterrupted) continue;
+    if (!row?.inventory || row.identityHold || view.excluded.has(r.id)) continue;
+    const reason = classify(row);
     const item = { workspaceId: r.workspace_id, sessionId: r.binding, checks: {
       activity: 'unchecked', queue: 'unchecked', liveness: 'unchecked', stop: 'unchecked', children: 'unchecked',
       successor: 'unchecked', drain: 'unchecked', checkout: 'unchecked', quietPeriod: 'unchecked',
       archivedCoordinator: 'unchecked', completion: 'unchecked', automation: 'unchecked', pullRequest: 'unchecked',
     } };
-    if (row.remote) {
+    if (reason === 'location') {
       if (!r.repeated_location && remoteLocation(r.execution_location)) remote.push({ ...item, reason: 'remote' });
       else unverifiedLocation.push({ ...item, reason: 'unverified-location' });
-    } else if (r.workspace_coordinator === null && row.state === 'idle' && !row.automation && !row.openPullRequest
-      && !keys(row).some((id) => view.linked.has(id) || succeedsAny(id, view.drains, view.claims))) {
+    } else if (reason === 'no-coordinator' && !keys(row).some((id) => succeedsAny(id, view.drains, view.primary))) {
+      const aliasClaim = keys(row).some((id) => id !== row.id.toLowerCase() && view.linked.has(id));
       noCoordinator.push({ ...item, link: { field: 'workspaces.coordinating_creator_session_id', value: null },
-        checks: { ...item.checks, coordinator: 'missing', automation: 'none', pullRequest: 'none', drain: 'not-target', handoff: 'none-recorded' } });
+        checks: { ...item.checks, coordinator: 'missing', automation: 'none', pullRequest: 'none', drain: 'not-target',
+          handoff: view.linked.has(row.id.toLowerCase()) ? 'additional-evidence' : 'none-recorded',
+          aliasClaim: aliasClaim ? 'present' : 'none-recorded' } });
     }
   }
   return { noCoordinator, remote, unverifiedLocation };
@@ -222,7 +277,7 @@ function diagnostics(view, cutoff) {
 export async function coordinatorPreview(d, requested) {
   if (!validCoordinatorId(requested)) fail('a full coordinator session UUID is required');
   const now = d.now(), cutoff = now - THREE_DAYS;
-  const evidence = { kickoff: kickoffReader(d), seen: new Set() };
+  const evidence = { kickoff: kickoffReader(d), seen: new Set(), edges: new Map() };
   const before = await snapshot(d, requested, evidence);
   const observations = new Map();
   for (const row of before.children.values()) {
