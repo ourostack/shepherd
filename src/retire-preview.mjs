@@ -345,6 +345,7 @@ async function snapshot(d, requested, evidence, previous) {
       continue;
     }
     if (!evidence.archived.size || !evidence.readable.has(key) || !currentLocal(record)) continue;
+    if (recordNames(record).some((name) => plan.dangling.archive.has(name))) continue;
     // The ordinary inventory also holds ancestors of disputed children.
     // The owner itself was checked above; each child must pass independently.
     if (record !== owner && !rows.get(record.id)?.inventory) continue;
@@ -371,7 +372,7 @@ async function snapshot(d, requested, evidence, previous) {
   const { binding, alias_links, repeated_location, ...inventory } = owner;
   const ownerRow = { id: owner.id, workspaceId: owner.workspace_id, aliases: JSON.parse(owner.aliases), inventory };
   return { ...plan, owner, rows, listed, children, targets, drains, linked, primary, unresolved, ...comparison, verified, unchecked,
-    current: (row) => plan.current(ownerRow, row),
+    current: (row) => plan.current(ownerRow, row, comparison.baseline.has(row.id.toLowerCase())),
     recorded: new Set(directRows.map((r) => r.id)) };
 }
 

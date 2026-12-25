@@ -846,6 +846,43 @@ test('an unreachable archived workspace can still dispute the verified predecess
   });
 });
 
+test('archive relief checks successor and child names against unrelated archived bindings', async (t) => {
+  const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
+  for (const mode of ['owner', 'child', 'workspace', 'alias', 'archived session', 'during checkout', 'during probe', 'unrelated']) await t.test(mode, async (t) => {
+    const { db, home, d, child, frames, old } = previewFixture(t, (m) => {
+      if (mode === 'during probe' && m.session_id === CHILD && m.type === 'probe_session_liveness') compete();
+    });
+    child('ready');
+    child(CHILD);
+    db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
+    db.prepare("UPDATE sessions SET title='Private child' WHERE id=?").run(CHILD);
+    db.prepare("INSERT INTO workspaces(id,session_id,archived_at) VALUES ('other','old-one',?), ('another','old-two',?)").run(iso(old), iso(old));
+    sessionHistory(home, P, `Succeeds: ${GONE}`, { turned: true });
+    const target = mode === 'owner' ? P : mode === 'workspace' ? `w-${CHILD}` : ['alias', 'unrelated'].includes(mode) ? S : CHILD;
+    if (mode === 'alias') db.prepare('INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES (?,?)').run(`w-${CHILD}`, S);
+    const compete = () => {
+      db.prepare("INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES ('other',?)").run(target.toUpperCase());
+      if (mode !== 'alias') db.prepare("INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES ('another',?)").run(target);
+    };
+    if (mode === 'archived session') db.prepare('INSERT INTO sessions(id,archived_at) VALUES (?,?)').run(`W-${CHILD.toUpperCase()}`, iso(old));
+    else if (!mode.startsWith('during')) compete();
+    const checkouts = [];
+    d.checkLanded = async (row) => {
+      checkouts.push(row.id);
+      if (mode === 'during checkout' && row.id === 'ready') compete();
+      return { outcome: 'clean' };
+    };
+    const result = await coordinatorPreview(d, P);
+    const visible = mode === 'owner' ? [] : mode === 'unrelated' ? [CHILD, 'ready'] : ['ready'];
+    assert.deepEqual(result.digest.map((r) => r.sessionId).sort(), visible);
+    assert.equal(result.counts.handoffDependentsReleased, mode === 'owner' ? 0 : mode === 'unrelated' ? 3 : 2);
+    assert.deepEqual(result.handoffDependents.map((r) => r.sessionId), mode === 'owner' ? [P, CHILD, 'ready'] : mode === 'unrelated' ? [] : [CHILD]);
+    assert.deepEqual(checkouts.sort(), visible);
+    if (mode !== 'during probe') assert.ok(frames.every((m) => visible.includes(m.session_id)));
+    if (mode !== 'unrelated') assert.doesNotMatch(JSON.stringify(result) + renderCoordinatorPreview(result), /Private child/);
+  });
+});
+
 test('provisional archive relief is checked again after a change in ownership, host or archive evidence', async (t) => {
   const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
   for (const mode of ['restored', 'rebound', 'timestamp', 'claim lost', 'cached claim lost', 'alias', 'owner', 'host']) await t.test(mode, async (t) => {

@@ -488,9 +488,9 @@ export function kickoffReader(d, { preview = false } = {}) {
 // The preview can spend time checking an earlier checkout. Re-read just
 // the two bindings and their competing names before each local interaction.
 function previewGuard(d, query) {
-  return async (owner, row) => {
+  return async (owner, row, checkArchived = false) => {
     const names = ids([...rowIds(owner), ...rowIds(row)]);
-    const matches = await d.sql(`${query} WHERE w.archived_at IS NULL AND
+    const matches = await d.sql(`${query} WHERE ${checkArchived ? '' : 'w.archived_at IS NULL AND'}
       (s.id COLLATE NOCASE IN (${names}) OR w.id COLLATE NOCASE IN (${names})
        OR w.session_id COLLATE NOCASE IN (${names}) OR w.id COLLATE NOCASE IN
          (SELECT workspace_id FROM workspace_session_aliases WHERE session_id COLLATE NOCASE IN (${names})))
@@ -507,12 +507,23 @@ function previewQuery(planQuery, relations) {
       LEFT JOIN ${key === 'session_id' ? 'sessions' : 'workspaces'} c ON c.id = l.${key}
       WHERE c.id IS NULL AND l.${field} IS NOT NULL`));
   const evidence = [`SELECT 'alias' AS kind, a.session_id AS id FROM workspace_session_aliases a
-    LEFT JOIN workspaces w ON w.id = a.workspace_id WHERE w.id IS NULL`, ...dangling].join(' UNION ALL ');
+    LEFT JOIN workspaces w ON w.id = a.workspace_id WHERE w.id IS NULL`, ...dangling,
+    `SELECT 'archive', name FROM archived_names WHERE name IN (SELECT name FROM active_names)`].join(' UNION ALL ');
   // Return link evidence only once, in the same SQLite snapshot as the
-  // bindings. A second query could straddle a move to a different host.
-  return `SELECT roster.*, CASE WHEN row_number() OVER () = 1 THEN
+  // bindings. Return only archived names that also identify a live row.
+  return `WITH roster AS (${planQuery}), active_names(name) AS (
+      SELECT lower(id) FROM roster WHERE archived = 0
+      UNION SELECT lower(workspace_id) FROM roster WHERE archived = 0
+      UNION SELECT lower(a.value) FROM roster r, json_each(r.aliases) a WHERE r.archived = 0
+    ), archived_names(name) AS (
+      SELECT lower(id) FROM sessions WHERE archived_at IS NOT NULL
+      UNION SELECT lower(id) FROM workspaces WHERE archived_at IS NOT NULL
+      UNION SELECT lower(session_id) FROM workspaces WHERE archived_at IS NOT NULL
+      UNION SELECT lower(a.session_id) FROM workspace_session_aliases a JOIN workspaces w
+        ON w.id = a.workspace_id COLLATE NOCASE WHERE w.archived_at IS NOT NULL
+    ) SELECT roster.*, CASE WHEN row_number() OVER () = 1 THEN
     (SELECT json_group_array(json_array(kind,id)) FROM (${evidence})) END AS preview_links
-    FROM (${planQuery}) roster`;
+    FROM roster`;
 }
 
 export async function retirementInventory(d, plan = null) {
@@ -526,7 +537,7 @@ export async function retirementInventory(d, plan = null) {
     plan.records = snapshot;
     plan.missingLinks = Boolean(missingAuthority || !hasAliases);
     if (plan.preview && !plan.missingLinks) {
-      plan.dangling = { alias: new Set(), child: new Set() };
+      plan.dangling = { alias: new Set(), child: new Set(), archive: new Set() };
       for (const record of snapshot) {
         if (record.preview_links) for (const [kind, id] of JSON.parse(record.preview_links)) {
           if (validId(id)) plan.dangling[kind].add(identityKey(id));
