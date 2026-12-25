@@ -3,6 +3,7 @@
 import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,6 +19,42 @@ test('every test file imports the shared setup before anything else', () => {
   assert.ok(files.length > 30);
   const missing = files.filter((f) => !/^import '\.\/setup\.mjs';$/m.test(fs.readFileSync(path.join(here, f), 'utf8').split('\n').find((l) => l.startsWith('import ')) ?? ''));
   assert.deepEqual(missing, [], 'their first import must be ./setup.mjs');
+});
+
+test('a stalled cleanup names the test and pending child, fails the run and leaves no child behind', async (t) => {
+  const probe = path.join(os.tmpdir(), 'stall.mjs');
+  const marker = path.join(os.tmpdir(), 'child.pid');
+  fs.writeFileSync(probe, `
+    import ${JSON.stringify(new URL('./setup.mjs', import.meta.url))};
+    import { test, mock } from 'node:test';
+    import { spawn } from 'node:child_process';
+    import { once } from 'node:events';
+    import { writeFileSync } from 'node:fs';
+
+    mock.timers.enable({ apis: ['setTimeout'] });
+    test('healthy first case', () => mock.timers.tick(30_000));
+    test('stalled second case', (t) => {
+      t.after(async () => {
+        const child = spawn(process.execPath, ['-e',
+          'process.on("SIGTERM", () => {}); console.log("ready"); setTimeout(() => {}, 5000)', 'private-argument']);
+        await once(child.stdout, 'data');
+        writeFileSync(${JSON.stringify(marker)}, String(child.pid));
+        mock.timers.tick(60_000);
+        await once(child, 'close');
+      });
+    });
+  `);
+  const run = spawnSync(process.execPath, ['--test', '--test-reporter=tap', probe], {
+    encoding: 'utf8', timeout: 8000, killSignal: 'SIGKILL', env: { HOME: os.homedir(), TMPDIR: os.tmpdir() },
+  });
+  assert.ifError(run.error);
+  assert.equal(run.status, 1, run.stdout + run.stderr);
+  assert.match(run.stdout, /ok 1 - healthy first case/);
+  assert.match(run.stdout, /Test timed out after \d+ms: stalled second case/);
+  assert.match(run.stdout, /Pending: node child close/);
+  assert.doesNotMatch(run.stdout + run.stderr, /private-argument/);
+  const pid = Number(fs.readFileSync(marker, 'utf8'));
+  await t.waitFor(() => assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }));
 });
 
 test('home, temp folder, XDG folders and the Shepherd state folder all sit in a fresh sandbox; no SHEPHERD_ setting leaks in', () => {
