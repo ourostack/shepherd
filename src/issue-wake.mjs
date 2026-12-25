@@ -19,7 +19,7 @@ function pollFiles([node, script, ...args], ackScript) {
   try {
     const { values, positionals } = parseArgs({
       args, allowPositionals: true,
-      options: { config: { type: 'string' }, state: { type: 'string' }, json: { type: 'boolean' } },
+      options: { config: { type: 'string' }, state: { type: 'string' }, json: { type: 'boolean' }, 'pickup-receipts': { type: 'boolean' } },
     });
     if (positionals.length !== 1) return { reason: 'issue-poll-arity: the poll needs exactly one action' };
     if (positionals[0] !== 'poll') return { reason: 'issue-poll-action: the runner is not polling issues' };
