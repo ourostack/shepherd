@@ -237,7 +237,18 @@ In JSON, `preview.digest` contains the verified local children idle for **more t
 
 For hand-off checks, the preview reads each local log in 16 KiB chunks until the session’s first complete `user.message`, ignoring nested agents. Startup events do not count against the first message’s 1 MiB limit, and one session cannot use up another’s allowance. Each JSON line must fit within 8 MiB. A damaged, incomplete or oversized first message stays unverified; a later message cannot replace it. These preview reads do not expand the evidence accepted for archival.
 
-If Shepherd cannot verify a first message, the preview continues for independent sessions. `preview.handoffUnverified` lists the failed reads, including required local predecessors. `preview.handoffDependents` lists other sessions held through those hand-offs, aliases or parent links. Each session appears in only one of those lists, with just `sessionId` and `reason: "handoff-unverified"`. Neither list contributes titles to the digest or unknown activity. The matching counts cover the whole hand-off check; `directHeld` counts only the coordinator’s direct children among them. If the coordinator itself is held, all its children are withheld. A known replacement or disputed coordinator still stops the preview.
+If Shepherd cannot verify a first message, the preview continues for independent sessions. `preview.handoffUnverified` lists each failed session once, including required local predecessors, with `sessionId`, `reason: "handoff-unverified"` and the first `cause` observed across both checks. `preview.counts.handoffUnverifiedByCause` counts these sessions by cause, omitting zero counts. Its values sum to `preview.counts.handoffUnverified`. The text preview shows the same counts and causes.
+
+| Cause | What Shepherd observed |
+| --- | --- |
+| `no-log` | No local log existed at the first check. |
+| `no-user-message` | The log ended cleanly without a user message from this session. |
+| `first-event-oversize` | The first user event exceeded 1 MiB, or a line exceeded the 8 MiB safety limit while finding it. |
+| `parse-error` | Invalid UTF-8, malformed JSON, an incomplete line or an invalid message prevented verification. |
+| `not-session-owned` | The session identity was missing or mismatched, or the agent identifier was ambiguous. |
+| `read-error` | A log could not be read reliably, changed during a read, or disappeared after it was found. |
+
+`preview.handoffDependents` lists other sessions held through those hand-offs, aliases or parent links. They have only `sessionId` and `reason: "handoff-unverified"` and do not add to the cause counts. Neither list contributes titles to the digest or unknown activity. `directHeld` counts only the coordinator’s direct children among the holds. If the coordinator itself is held, all its children are withheld. A known replacement or disputed coordinator still stops the preview.
 
 Keep the following diagnostics separate from the digest. They use the ordinary plan’s primary hold reasons for workspaces last updated more than 72 hours ago. `preview.noCoordinator` lists the `no-coordinator` group, including both IDs and the missing `workspaces.coordinating_creator_session_id`. Earlier holds such as a running session, an automation or a drain target take precedence. `checks.aliasClaim` and `checks.aliasDrain` show extra alias evidence without changing the ordinary plan’s primary reason. `unchecked` means the check did not run, including the later quiet-period, archived-coordinator and completion checks. `preview.remote` and `preview.unverifiedLocation` classify the older `remote` and `unverified-location` groups from database evidence alone. Their age is based on `workspaces.updated_at`, not confirmed inactivity. The preview does not connect to those hosts.
 

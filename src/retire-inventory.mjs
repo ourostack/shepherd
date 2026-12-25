@@ -397,6 +397,13 @@ function claimRecords(d, seen, preview) {
   return mergeSuccessions(lineage, successions);
 }
 
+// Only our own classifications may leave the reader. A filesystem or
+// callback error can carry a path or part of the message, even in its code.
+class KickoffFailure extends Error {
+  constructor(cause) { super('cannot verify a session kickoff', { cause }); }
+}
+export const kickoffCause = (error) => error instanceof KickoffFailure ? error.cause : 'read-error';
+
 // Unlike readFrom, never skip an oversized line or replace invalid UTF-8:
 // either could hide the first claim. Keep only one event across chunks.
 function* kickoffLines(fd, length) {
@@ -409,7 +416,7 @@ function* kickoffLines(fd, length) {
       const end = chunk.indexOf(10, start);
       const part = chunk.subarray(start, end < 0 ? chunk.length : end);
       bytes += part.length;
-      if (bytes > MAX_LINE_BYTES) throw new Error('session event too large');
+      if (bytes > MAX_LINE_BYTES) throw new KickoffFailure('first-event-oversize');
       if (end < 0) { parts.push(part); break; }
       yield parts.length ? Buffer.concat([...parts, part], bytes) : part;
       parts = [];
@@ -417,6 +424,7 @@ function* kickoffLines(fd, length) {
       start = end + 1;
     }
   }
+  if (bytes) throw new KickoffFailure('parse-error');
 }
 
 const kickoffStamp = (stat) => `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
@@ -429,43 +437,51 @@ export function kickoffReader(d, { preview = false } = {}) {
   let remaining = 64 * 1024 * 1024;
   return (id) => {
     const file = d.historyPath(id);
-    const stat = fs.lstatSync(file);
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) throw new KickoffFailure(cache.has(id) ? 'read-error' : 'no-log');
     const stamp = kickoffStamp(stat);
     const hit = cache.get(id);
     if (hit?.stamp === stamp) return hit.head;
     const length = preview ? stat.size : Math.min(stat.size, 64 * 1024);
-    if (!stat.isFile() || !length || (!preview && length > remaining)) throw new Error('cannot verify a session kickoff');
+    if (!stat.isFile() || (!preview && length > remaining)) throw new KickoffFailure('read-error');
     if (!preview) remaining -= length;
     const fd = fs.openSync(file, 'r');
+    let head;
     try {
       let identified = false;
       for (const line of kickoffLines(fd, length)) {
-        const event = JSON.parse(decoder.decode(line));
-        if (typeof event?.type !== 'string' || !event.type) break;
+        let event;
+        try { event = JSON.parse(decoder.decode(line)); }
+        catch { throw new KickoffFailure('parse-error'); }
+        if (typeof event?.type !== 'string' || !event.type) throw new KickoffFailure('parse-error');
         const { agentId } = event;
         if (agentId !== undefined) {
-          if (typeof agentId !== 'string' || !agentId.trim() || !agentId.isWellFormed() || agentId.includes('\uFFFD')) break;
+          if (typeof agentId !== 'string' || !agentId.trim() || !agentId.isWellFormed() || agentId.includes('\uFFFD')) {
+            throw new KickoffFailure('not-session-owned');
+          }
           continue;
         }
         if (event.type === 'session.start' || event.type === 'session.resume') {
-          if (event.data?.sessionId !== id) break;
+          if (event.data?.sessionId !== id) throw new KickoffFailure('not-session-owned');
           identified = true;
           continue;
         }
-        if (!identified) break;
+        if (!identified) throw new KickoffFailure('not-session-owned');
         if (event.type !== 'user.message') continue;
+        if (line.length > FIRST_MESSAGE_SCAN_BYTES) throw new KickoffFailure('first-event-oversize');
         const text = event.data?.content;
-        if (line.length > FIRST_MESSAGE_SCAN_BYTES || typeof text !== 'string' || !text.trim() || !text.isWellFormed()
-          || text.includes('\uFFFD') || typeof event.timestamp !== 'string' || !Number.isFinite(Date.parse(event.timestamp))) break;
-        if (kickoffStamp(fs.fstatSync(fd)) !== stamp || kickoffStamp(fs.lstatSync(file)) !== stamp) throw new Error('session kickoff changed');
+        if (typeof text !== 'string' || !text.trim() || !text.isWellFormed() || text.includes('\uFFFD')
+          || typeof event.timestamp !== 'string' || !Number.isFinite(Date.parse(event.timestamp))) throw new KickoffFailure('parse-error');
         // A slice can pin the whole message. Copy just the UTF-16 units,
         // even if the prefix ends between the halves of a surrogate pair.
-        const head = Buffer.from(text.slice(0, MESSAGE_HEAD_CHARS), 'utf16le').toString('utf16le');
-        cache.set(id, { stamp, head });
-        return head;
+        head = Buffer.from(text.slice(0, MESSAGE_HEAD_CHARS), 'utf16le').toString('utf16le');
+        break;
       }
-      throw new Error('cannot identify the first message');
+      if (kickoffStamp(fs.fstatSync(fd)) !== stamp || kickoffStamp(fs.lstatSync(file)) !== stamp) throw new Error('session kickoff changed');
     } finally { fs.closeSync(fd); }
+    if (!head) throw new KickoffFailure('no-user-message');
+    cache.set(id, { stamp, head });
+    return head;
   };
 }
 
