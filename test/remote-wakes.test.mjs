@@ -604,7 +604,7 @@ test('an old schedule key cannot prove a late landing, even on its original rele
   assert.equal(w.calls.filter((c) => !c.check).length, 1);
 });
 
-async function legacyWorld(t, pending = false) {
+async function legacyWorld(t, pending = false, evidence = {}) {
   const home = process.env.HOME;
   process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-'));
   t.after(() => { process.env.HOME = home; });
@@ -624,6 +624,7 @@ async function legacyWorld(t, pending = false) {
   if (pending) await started.promise;
   else await sending;
   w.answer = () => 'present';
+  w.evidence = evidence;
   await w.go([copy('b')]);
   await w.go([copy('c')]);
   const slot = () => readRecord(w.state, occurrence);
@@ -635,6 +636,71 @@ async function legacyWorld(t, pending = false) {
   });
   return { w, slot, retire, copy, occurrence, offer, finish: () => { answer.resolve('present'); return sending; } };
 }
+
+test('contradictory legacy landing evidence survives later polls and cannot retire a debt', async (t) => {
+  for (const evidence of [{ ok: false }, { error: 'conflict' }, { journal: null }, { dispatched: true }]) {
+    await t.test(JSON.stringify(evidence), async (t) => {
+      const { slot, retire, w, copy } = await legacyWorld(t, false, evidence);
+      assert.equal(slot().pin.phase, 'pending');
+      assert.equal(slot().pin.landedAt, undefined);
+      assert.equal(slot().pin.conflictingLanding, true);
+      const before = slot();
+      w.evidence = {};
+      await w.go([]);
+      await w.go([copy('b')]);
+      assert.throws(() => retire(), /cannot verify/);
+      assert.deepEqual(slot(), before);
+      assert.deepEqual(w.reports, []);
+    });
+  }
+});
+
+test('a contradictory check after landing keeps the landing and prevents retirement', async (t) => {
+  const { slot, retire, w, copy } = await legacyWorld(t);
+  const landed = slot().pin.landedAt;
+  w.evidence = { ok: false, error: 'conflict', journal: null };
+  await w.go([copy('c')]);
+  assert.equal(slot().pin.landedAt, landed);
+  assert.equal(slot().pin.conflictingLanding, true);
+  assert.throws(() => retire(), /cannot verify/);
+});
+
+// Point LEGACY_SHEPHERD_ROOT at an offline copy of 0.22.50 to exercise its actual inventory and writer as well.
+test('prepared and retired records expose no mutable slot or work to a pre-retirement poll', async (t) => {
+  const { slot, retire, w, copy, occurrence } = await legacyWorld(t);
+  const dir = process.env.LEGACY_SHEPHERD_ROOT;
+  const old = dir && await import(path.join(dir, 'src', 'remote-wakes.mjs'));
+  const runner = dir && await import(path.join(dir, 'src', 'wakes.mjs'));
+  const file = path.join(w.state, 'remote-wakes', `${payloadDigest(occurrence).slice(0, 32)}.json`);
+  assert.throws(() => retire({ advance: () => { throw new Error('interrupted'); } }), /interrupted/);
+  for (const phase of ['prepared', 'retired']) {
+    if (phase === 'retired') retire();
+    const before = fs.readFileSync(file, 'utf8');
+    const guard = JSON.parse(before);
+    assert.equal(guard.version, 2);
+    assert.equal(guard.owner, undefined);
+    assert.equal(guard.pin, undefined);
+    assert.equal(guard.held, undefined);
+    assert.equal(slot().scheduleRetirement.phase, phase);
+    if (!old) continue;
+    assert.ok(old.readRecord(w.state, occurrence).unreadable);
+    assert.deepEqual(old.readRecords(w.state), []);
+    let effects = 0;
+    for (const wakes of [[], [copy('a')], [copy('d')]]) {
+      const ran = await runner.runWakeRunner(RUNNER, {
+        now: Date.now(), run: async (argv) => {
+          if (argv !== RUNNER.command) effects++;
+          return { ok: true, stdout: JSON.stringify({ wakes }) };
+        },
+        send: async () => { effects++; },
+        remote: { state: w.state, config: { sessions: w.sessions }, call: async () => { effects++; } },
+      });
+      assert.equal(ran.lastDelivered, 0);
+      assert.equal(fs.readFileSync(file, 'utf8'), before);
+    }
+    assert.equal(effects, 0);
+  }
+});
 
 test('a check that sees the landing before the original send returns cannot authorize retirement', async (t) => {
   const { slot, retire, finish, w } = await legacyWorld(t, true);
@@ -655,6 +721,9 @@ test('retiring one landed legacy schedule fences a running check, preserves the 
   assert.throws(() => retire({ advance: () => { throw new Error('interrupted'); } }), /interrupted/);
   assert.equal(slot().scheduleRetirement.phase, 'prepared');
   assert.equal(slot().observation, undefined);
+  const pending = JSON.parse(execFileSync(process.execPath, [BIN, 'wakes', 'status', '--json'], { encoding: 'utf8' }));
+  assert.equal(pending.retirements[0].retry, `node '/example/drains/run.mjs' schedule retire --occurrence ${occurrence} --offer ${offer} --config '/config' --state '/state'`);
+  assert.doesNotMatch(JSON.stringify(pending.retirements), /releases\/|schedule ack|nightly sweep/);
   answer.resolve('present');
   await checking;
   const calls = w.calls.length;

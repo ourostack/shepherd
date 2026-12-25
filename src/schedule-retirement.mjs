@@ -2,7 +2,7 @@
 // No command, path or executable is taken from a wake.
 import fs from 'node:fs';
 import path from 'node:path';
-import { payloadDigest, remoteConfig, remoteWakesDir, updateRecord } from './remote-wakes.mjs';
+import { payloadDigest, readRecord, remoteConfig, remoteWakesDir, updateRecord } from './remote-wakes.mjs';
 import { legacyLanding, retirementEvidence } from './schedule-receipt.mjs';
 import { stateDir } from './sessions.mjs';
 import { wakesConfig } from './wakes.mjs';
@@ -27,7 +27,8 @@ function exclusive(state, slot) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (!entry.name.endsWith('.json') || entry.name === `${payloadDigest(occurrence).slice(0, 32)}.json`) continue;
     if (!entry.isFile()) refuse();
-    const other = JSON.parse(fs.readFileSync(path.join(dir, entry.name), 'utf8'));
+    const raw = JSON.parse(fs.readFileSync(path.join(dir, entry.name), 'utf8'));
+    const other = raw?.scheduleGuard === undefined ? raw : readRecord(state, raw.occurrence);
     if (!other?.occurrence || entry.name !== `${payloadDigest(other.occurrence).slice(0, 32)}.json` ||
         (other.version !== undefined && other.version !== 2)) refuse();
     const offers = other.version === 2 ? [other.pin, ...other.held, ...(other.scheduleRetirement?.retired ?? []), ...(other.scheduleSettlement?.retired ?? [])] : [other];

@@ -306,10 +306,10 @@ export function judgeRemote(ran, record, { check = false } = {}) {
     if (ran.code !== 0 && ran.code !== 1) return transportError();
   }
   if (r.state === 'present' && ran.code !== 0) return transportError();
-  if (r.state === 'present' && scheduleReceipt(record) &&
+  if (r.state === 'present' && (scheduleReceipt(record) || oldSchedule(record)) &&
       (r.error || r.ok === false || Object.hasOwn(r, 'journal') ||
        (r.dispatched !== undefined && r.dispatched !== false && (check || r.dispatched !== true)))) {
-    return { state: 'uncertain', dispatched, reason: `${record.host} gave conflicting evidence for the original schedule` };
+    return { state: 'uncertain', dispatched, conflicting: true, reason: `${record.host} gave conflicting evidence for the original schedule` };
   }
   return { state: r.state, reason: r.error ? firstLine(r.error) : null, dispatched };
 }
@@ -327,10 +327,13 @@ export function readRecord(stateDir, occurrence) {
   try {
     const rec = JSON.parse(text);
     if (!isRecord(rec) || rec.occurrence !== occurrence) throw new Error('wrong occurrence');
-    const slot = rec.version === 2 ? rec : { version: 2, occurrence, owner: rec.runner, pin: rec, held: [] };
+    const slot = rec.version === 2 ? rec.scheduleGuard ?? rec : { version: 2, occurrence, owner: rec.runner, pin: rec, held: [] };
     if (!slot.owner || !Array.isArray(slot.held) || (!slot.pin && slot.pin !== null) ||
         (slot.highest !== undefined && !Number.isSafeInteger(slot.highest))) throw new Error('incomplete');
-    if (slot.scheduleRetirement !== undefined && !legacyLanding(slot, slot.pin?.offerId)) throw new Error('invalid retirement');
+    if (rec.scheduleGuard !== undefined || slot.scheduleRetirement !== undefined) {
+      if (rec.version !== 2 || Object.keys(rec).length !== 3 || slot !== rec.scheduleGuard || slot.occurrence !== occurrence ||
+          !slot.scheduleRetirement || !legacyLanding(slot, slot.pin?.offerId)) throw new Error('invalid retirement');
+    }
     for (const offer of [...(slot.pin ? [slot.pin] : []), ...slot.held, ...(slot.scheduleRetirement?.retired ?? [])]) {
       if (offer.occurrence !== occurrence || offer.runner !== slot.owner || typeof offer.message !== 'string' ||
           offer.digest !== payloadDigest(offer.message) || offer.wakeId !== wakeId(wireOccurrence(offer), offer.session, offer.digest) ||
@@ -344,7 +347,10 @@ export function readRecord(stateDir, occurrence) {
   }
 }
 
-export const saveRecord = (stateDir, rec) => writeJson(recordFile(stateDir, rec.occurrence), rec, { strict: true });
+// Older v2 inventory readers enumerate only pin and held. An envelope with neither and no owner gives
+// those readers nothing to check, and their occurrence writer refuses it before changing any observation.
+export const saveRecord = (stateDir, rec) => writeJson(recordFile(stateDir, rec.occurrence),
+  rec.scheduleRetirement ? { version: 2, occurrence: rec.occurrence, scheduleGuard: rec } : rec, { strict: true });
 
 // An explicit retry may recover its own abandoned lock. Never remove a live, anonymous or ambiguous lock.
 function retirementLock(lock) {
@@ -402,13 +408,15 @@ export function readRecords(stateDir, _now, retirements = null) {
     if (!isRecord(rec) || !rec.occurrence) continue;
     if (rec.version !== 2) out.push(rec);
     else {
-      if (rec.scheduleRetirement !== undefined) {
+      if (rec.scheduleGuard !== undefined && typeof rec.occurrence === 'string') {
         const slot = readRecord(stateDir, rec.occurrence);
         if (slot?.scheduleRetirement && path.basename(recordFile(stateDir, rec.occurrence)) === name) {
           const { phase, offerId, reason, at, nextAt } = slot.scheduleRetirement;
-          retirements?.push({ occurrence: rec.occurrence, offerId, name: slot.pin.name, phase, reason, landedAt: slot.pin.landedAt, at, nextAt });
+          retirements?.push({ occurrence: rec.occurrence, offerId, name: slot.pin.name, phase, reason, landedAt: slot.pin.landedAt, at, nextAt,
+            ...(phase === 'prepared' ? { retry: retirementRetry(slot.pin) } : {}) });
           continue;
         }
+        retirements?.push({ occurrence: rec.occurrence, phase: 'unreadable' });
       }
       if (rec.pin) out.push(rec.pin);
       if (Array.isArray(rec.held)) out.push(...rec.held);
@@ -417,12 +425,21 @@ export function readRecords(stateDir, _now, retirements = null) {
   return out.filter(isRecord).sort((a, b) => String(a.firstAt).localeCompare(String(b.firstAt)));
 }
 
+// Only validated schedule paths and identifiers belong in the retry command. Never print or run the callback.
+function retirementRetry({ done, occurrence, offerId }) {
+  const launcher = path.resolve(path.dirname(done[1]), '../../../../../../run.mjs');
+  const opts = done.at(-1) === '--json' ? done.slice(0, -1) : done;
+  return `node ${shQuote(launcher)} schedule retire --occurrence ${occurrence} --offer ${offerId}` +
+    (opts[4] === '--config' ? ` --config ${shQuote(opts[5])}` : '') +
+    (opts.at(-2) === '--state' ? ` --state ${shQuote(opts.at(-1))}` : '');
+}
+
 // Include the acknowledged original only while there is an unresolved copy to compare with it.
 export function remoteStatus(records, details) {
   if (!details) return records.filter((r) => r.phase !== 'acked').map(({ manifest, ...record }) => record);
   const open = new Set(records.filter((r) => r.phase !== 'acked').map((r) => r.occurrence));
   return records.filter((r) => open.has(r.occurrence)).map((offer) =>
-    offer.phase !== 'acked' && oldSchedule(offer) ? { ...offer, lastError: OLD_SCHEDULE } : offer);
+    offer.phase !== 'acked' && oldSchedule(offer) && !offer.conflictingLanding ? { ...offer, lastError: OLD_SCHEDULE } : offer);
 }
 
 const ago = (iso, now) => {
@@ -435,6 +452,7 @@ export function remoteWakeLines(records, now) {
   return records.filter((r) => r.phase !== 'acked').map((r) => {
     const what = `remote wake ${r.name ?? '(unnamed)'} [${r.runner}] occurrence ${short(r.occurrence)} -> ${short(r.session)}${r.host ? ` on ${r.host}` : ''}`;
     if (oldSchedule(r)) {
+      if (r.conflictingLanding) return `${what}: conflicting landing evidence; do not resend or retire it`;
       const phase = r.blocked ? 'held, not sent' : r.phase === 'landed' ? 'landed, receipt held' : 'receipt held';
       return `${what}: ${phase} (${OLD_SCHEDULE}); do not resend it`;
     }

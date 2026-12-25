@@ -1436,6 +1436,7 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
       const reserved = updateRecord(remote.state, occurrence, (prior) => {
         if (!prior && existing) throw new Error('the earlier reservation is missing');
         if (prior?.scheduleRetirement) return;
+        if (prior?.pin?.conflictingLanding) throw new Error('conflicting landing evidence prevents checking or retiring this schedule');
         const slot = prior ?? { version: 2, occurrence, owner: runner.name, held: [], pin: null };
         if (slot.owner !== runner.name) {
           if (scheduleReceipt(slot.pin)) return revoke(slot, 'another runner offered this schedule; its original receipt is held');
@@ -1554,6 +1555,16 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
       const observed = updateRecord(remote.state, occurrence, (slot) => {
         const pin = slot?.pin;
         if (!pin || pin.wakeId !== rec.wakeId || pin.offerId !== rec.offerId || slot.reporting || slot.scheduleRetirement) throw new Error(STALE_OFFER);
+        if (pin.conflictingLanding) throw new Error(STALE_OFFER);
+        if (verdict.conflicting && oldSchedule(pin)) {
+          // A contradictory answer about this pin survives later observations, including a concurrent clean check.
+          pin.conflictingLanding = true;
+          pin.lastError = rejection = verdict.reason;
+          if (verdict.dispatched) pin.dispatched = true;
+          pin.attempts++;
+          pin.lastTriedAt = nowIso;
+          return slot;
+        }
         const ownerAnswer = slot.sendOwner === token && (refused || verdict.state === 'present');
         if (scheduleChanged(slot, claimed ?? reserved, ownerAnswer)) throw new Error(STALE_OFFER);
         if (refused && (pin.dispatched || pin.phase !== 'pending')) throw new Error('the refusal conflicts with earlier dispatch evidence');

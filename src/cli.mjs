@@ -252,8 +252,9 @@ export const COMMANDS = [
       const retirements = [];
       const records = readRemoteWakes(d.state, now, retirements);
       const remote = remoteStatus(records, id === 'status' && ctx.json);
-      const retired = retirements.map(({ name, occurrence, offerId, phase }) =>
-        `schedule ${name} occurrence ${occurrence}: landing recorded without verified receipt or delivery credit; ${phase === 'retired' ? 'retired' : `finish with drains schedule retire --occurrence ${occurrence} --offer ${offerId}`}`);
+      const retired = retirements.map(({ name, occurrence, phase, retry }) => phase === 'unreadable'
+        ? `schedule occurrence ${occurrence}: unreadable retirement record; do not resend or acknowledge it`
+        : `schedule ${name} occurrence ${occurrence}: landing recorded without verified receipt or delivery credit; ${phase === 'retired' ? 'retired' : `finish with ${retry}`}`);
       return withText({ enabled: cfg.enabled, file, runners: cfg.runners.map((r) => ({ name: r.name, state: states[r.name] ?? null })), decisions, remote, ...(retirements.length ? { retirements } : {}) }, lines(!cfg.enabled ? `wakes are off: ${file} does not say "enabled": true` : null, !cfg.runners.length ? `no wake runners in ${file}` : null, wakeStatusLines(cfg.runners, states, now, decisions), remoteWakeLines(records, now), retired));
     },
   }),
