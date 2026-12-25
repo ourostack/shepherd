@@ -1435,6 +1435,7 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
     try {
       const reserved = updateRecord(remote.state, occurrence, (prior) => {
         if (!prior && existing) throw new Error('the earlier reservation is missing');
+        if (prior?.scheduleRetirement) return;
         const slot = prior ?? { version: 2, occurrence, owner: runner.name, held: [], pin: null };
         if (slot.owner !== runner.name) {
           if (scheduleReceipt(slot.pin)) return revoke(slot, 'another runner offered this schedule; its original receipt is held');
@@ -1464,7 +1465,7 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
         }
         if (collision) return revoke(slot, CONFLICTING_SCHEDULE);
         // An older runner may have recorded a failed callback only in the landing's diagnostic.
-        if (scheduleReceipt(slot.pin) && String(slot.pin.lastError).startsWith('could not report this offer:')) slot.pin.rejected = true;
+        if ((scheduleReceipt(slot.pin) || oldSchedule(slot.pin)) && String(slot.pin.lastError).startsWith('could not report this offer:')) slot.pin.rejected = true;
         if (batch && scheduleReceipt(slot.pin)) {
           rejection = scheduleHold(slot, batch, runner, host);
           if (slot.held.some((other) => legacyDispatch(other.lastError))) rejection = 'a held schedule has dispatch evidence';
@@ -1503,7 +1504,8 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
 
   const settleOne = async ({ occurrence, wake, rec, token, highest, rejection, scheduleReport, reserved }, resolveTarget) => {
     const where = rec.host ? `${shortId(rec.session)} on ${rec.host}` : shortId(rec.session);
-    const currentOffer = (slot) => slot?.observation === token && slot.highest === highest && slot.pin?.wakeId === rec.wakeId;
+    let legacySend = false;
+    const currentOffer = (slot) => !slot?.scheduleRetirement && slot?.observation === token && slot.highest === highest && slot.pin?.wakeId === rec.wakeId;
     const scheduleChanged = (slot, before, ownerAnswer = false) => scheduleReport && (!bindings.get(occurrence)?.() ||
       remote.configError || hostOf(rec.session) !== rec.host ||
       runner.name !== rec.runner || (runner.delivery ?? 'immediate') !== rec.delivery ||
@@ -1524,9 +1526,12 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
         if (rejection) throw new Error(rejection);
         slot.claimed = true;
         slot.sendOwner = token;
+        // A later check can see the landing and revoke sendOwner before the sender returns.
+        if (oldSchedule(rec)) slot.legacySending = token;
         check = false;
         return slot;
       });
+      legacySend = claimed?.legacySending === token;
       let verdict;
       if (rec.host !== null) {
         const ran = await (remote.call ?? callRemote)(remote.ssh, rec, remote.config?.hosts, { check, ...(remote.timeoutMs ? { timeoutMs: remote.timeoutMs } : {}) });
@@ -1548,7 +1553,7 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
       let report = false;
       const observed = updateRecord(remote.state, occurrence, (slot) => {
         const pin = slot?.pin;
-        if (!pin || pin.wakeId !== rec.wakeId || pin.offerId !== rec.offerId || slot.reporting) throw new Error(STALE_OFFER);
+        if (!pin || pin.wakeId !== rec.wakeId || pin.offerId !== rec.offerId || slot.reporting || slot.scheduleRetirement) throw new Error(STALE_OFFER);
         const ownerAnswer = slot.sendOwner === token && (refused || verdict.state === 'present');
         if (scheduleChanged(slot, claimed ?? reserved, ownerAnswer)) throw new Error(STALE_OFFER);
         if (refused && (pin.dispatched || pin.phase !== 'pending')) throw new Error('the refusal conflicts with earlier dispatch evidence');
@@ -1637,6 +1642,16 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
       }
     } catch (error) {
       hold(where, error.message, wake);
+    } finally {
+      if (legacySend) {
+        try {
+          updateRecord(remote.state, occurrence, (slot) => {
+            if (slot?.legacySending !== token) return;
+            delete slot.legacySending;
+            return slot;
+          });
+        } catch (error) { hold(where, error.message, wake, rec); }
+      }
     }
   };
 
@@ -1660,6 +1675,10 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
     for (const [occurrence, batch] of batches) {
       if (!occurrence || jobs.has(occurrence)) continue;
       const prior = stateDir && readRecord(stateDir, occurrence);
+      if (prior?.scheduleRetirement) {
+        jobs.set(occurrence, null);
+        continue;
+      }
       const schedules = batch.filter(scheduleReceipt);
       if (schedules.length) {
         try {

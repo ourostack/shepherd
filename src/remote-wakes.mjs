@@ -15,7 +15,7 @@
 // There, on the far Mac: `deliver-wake` reads the session's log first. If the id is there, it answers `present`. If a journal
 // in `<state>/wake-deliveries/` says it was dispatched before, it answers `uncertain` and never sends again. Only with neither
 // does it check that the exact id is a live session (never following a hand-off), write the journal, and send.
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,7 +23,7 @@ import { REMOTE_NODES, REMOTE_SHEPHERD } from './far.mjs';
 import { execFileGroup } from './group-exec.mjs';
 import { ShepherdError } from './error.mjs';
 import { rows } from './rows.mjs';
-import { OLD_SCHEDULE, oldSchedule, scheduleId, scheduleReceipt } from './schedule-receipt.mjs';
+import { OLD_SCHEDULE, legacyLanding, oldSchedule, scheduleId, scheduleReceipt } from './schedule-receipt.mjs';
 import { sendOnce } from './socket.mjs';
 import { readJson, writeJson } from './store.mjs';
 import { stoppedReason } from './wakes.mjs';
@@ -173,9 +173,12 @@ export function bindScheduleOccurrence(stateDir, wake) {
   if (!stateDir || !id || !occurrence) throw new Error('the schedule needs a state directory, an occurrence and a callback matching its receipt UUID');
   const file = scheduleFile(stateDir, id);
   if (!scheduleBound(stateDir, id)) {
-    try { reserveFile(file, { id, occurrence }); } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-    }
+    updateRecord(stateDir, occurrence, (slot) => {
+      if (slot?.scheduleRetirement) throw new Error('this occurrence was set aside without a receipt');
+      try { reserveFile(file, { id, occurrence }); } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+      }
+    });
   }
   const matches = () => {
     try { if (!fs.lstatSync(file).isFile()) return false; } catch { return false; }
@@ -327,7 +330,8 @@ export function readRecord(stateDir, occurrence) {
     const slot = rec.version === 2 ? rec : { version: 2, occurrence, owner: rec.runner, pin: rec, held: [] };
     if (!slot.owner || !Array.isArray(slot.held) || (!slot.pin && slot.pin !== null) ||
         (slot.highest !== undefined && !Number.isSafeInteger(slot.highest))) throw new Error('incomplete');
-    for (const offer of [...(slot.pin ? [slot.pin] : []), ...slot.held]) {
+    if (slot.scheduleRetirement !== undefined && !legacyLanding(slot, slot.pin?.offerId)) throw new Error('invalid retirement');
+    for (const offer of [...(slot.pin ? [slot.pin] : []), ...slot.held, ...(slot.scheduleRetirement?.retired ?? [])]) {
       if (offer.occurrence !== occurrence || offer.runner !== slot.owner || typeof offer.message !== 'string' ||
           offer.digest !== payloadDigest(offer.message) || offer.wakeId !== wakeId(wireOccurrence(offer), offer.session, offer.digest) ||
           (offer === slot.pin && (!FULL_ID.test(offer.session) || (!(offer.offerId && offer.host === null) && !HOST.test(offer.host ?? '')))) ||
@@ -342,14 +346,39 @@ export function readRecord(stateDir, occurrence) {
 
 export const saveRecord = (stateDir, rec) => writeJson(recordFile(stateDir, rec.occurrence), rec, { strict: true });
 
-// Only the read/modify/write is exclusive. Never wait for SSH or a callback under this lock, or a newer poll
-// could not withdraw authority in time. A stranded lock is a hold, not permission to steal the reservation.
-export function updateRecord(stateDir, occurrence, change) {
+// An explicit retry may recover its own abandoned lock. Never remove a live, anonymous or ambiguous lock.
+function retirementLock(lock) {
+  const marker = `retire-${process.pid}-${randomUUID()}`;
+  try {
+    fs.mkdirSync(lock, { mode: 0o700 });
+  } catch (error) {
+    if (error.code !== 'EEXIST' || !fs.lstatSync(lock).isDirectory()) throw error;
+    const entries = fs.readdirSync(lock);
+    const owner = entries.length === 1 && /^retire-([1-9]\d*)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.exec(entries[0]);
+    if (!owner || !fs.lstatSync(path.join(lock, entries[0])).isFile()) throw error;
+    try { process.kill(Number(owner[1]), 0); throw error; } catch (probe) {
+      if (probe.code !== 'ESRCH') throw error;
+    }
+    // Exactly one retry can unlink this unique name. A later writer's marker can never match.
+    fs.unlinkSync(path.join(lock, entries[0]));
+  }
+  const file = path.join(lock, marker);
+  try { fs.writeFileSync(file, '', { flag: 'wx' }); } catch (error) {
+    fs.rmdirSync(lock);
+    throw error;
+  }
+  return file;
+}
+
+// Only the read/modify/write is exclusive. Never wait for SSH or a wake callback under this lock.
+export function updateRecord(stateDir, occurrence, change, { retiring = false } = {}) {
   const file = recordFile(stateDir, occurrence);
   const lock = `${file}.lock`;
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.mkdirSync(lock, { mode: 0o700 });
+  if (!retiring) fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const marker = retiring && retirementLock(lock);
+  if (!retiring) fs.mkdirSync(lock, { mode: 0o700 });
   try {
+    if (retiring && !fs.lstatSync(file).isFile()) throw new Error('the original occurrence is not a regular file');
     const current = readRecord(stateDir, occurrence);
     if (current?.unreadable) throw new Error(current.unreadable);
     const next = change(current);
@@ -357,12 +386,13 @@ export function updateRecord(stateDir, occurrence, change) {
     else if (next) saveRecord(stateDir, next);
     return next;
   } finally {
+    if (marker) fs.unlinkSync(marker);
     fs.rmdirSync(lock);
   }
 }
 
 // Status is read-only. An old acknowledgement still guards against a second send for the same occurrence.
-export function readRecords(stateDir) {
+export function readRecords(stateDir, _now, retirements = null) {
   const dir = remoteWakesDir(stateDir);
   let names;
   try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')); } catch { return []; }
@@ -372,6 +402,14 @@ export function readRecords(stateDir) {
     if (!isRecord(rec) || !rec.occurrence) continue;
     if (rec.version !== 2) out.push(rec);
     else {
+      if (rec.scheduleRetirement !== undefined) {
+        const slot = readRecord(stateDir, rec.occurrence);
+        if (slot?.scheduleRetirement && path.basename(recordFile(stateDir, rec.occurrence)) === name) {
+          const { phase, offerId, reason, at, nextAt } = slot.scheduleRetirement;
+          retirements?.push({ occurrence: rec.occurrence, offerId, name: slot.pin.name, phase, reason, landedAt: slot.pin.landedAt, at, nextAt });
+          continue;
+        }
+      }
       if (rec.pin) out.push(rec.pin);
       if (Array.isArray(rec.held)) out.push(...rec.held);
     }
@@ -396,7 +434,10 @@ const ago = (iso, now) => {
 export function remoteWakeLines(records, now) {
   return records.filter((r) => r.phase !== 'acked').map((r) => {
     const what = `remote wake ${r.name ?? '(unnamed)'} [${r.runner}] occurrence ${short(r.occurrence)} -> ${short(r.session)}${r.host ? ` on ${r.host}` : ''}`;
-    if (oldSchedule(r)) return `${what}: ${r.blocked ? 'held, not sent' : 'receipt held'} (${OLD_SCHEDULE}); do not resend it`;
+    if (oldSchedule(r)) {
+      const phase = r.blocked ? 'held, not sent' : r.phase === 'landed' ? 'landed, receipt held' : 'receipt held';
+      return `${what}: ${phase} (${OLD_SCHEDULE}); do not resend it`;
+    }
     if (r.blocked) return `${what}: offer ${short(r.offerId)} held, not sent (${r.lastError}); check the original destination before retrying`;
     if (r.host === null) return `${what}: local replacement held${r.lastError ? ` (${r.lastError})` : ''}; check shepherd messages ${r.session} before retrying`;
     const phase = r.phase === 'landed' ? 'landed, receipt held' : `held since ${ago(r.firstAt, now)}`;
