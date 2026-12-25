@@ -469,6 +469,174 @@ test('coordinator preview never credits incomplete turns, stops, failed probes o
   assert.ok(frames.every((m) => ['delegate', 'unstable'].includes(m.session_id)));
 });
 
+test('preview follows fresh local claims through aliases and archived intermediaries despite negative caches', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  for (const mode of ['negative cache', 'uppercase', 'archived', 'unreadable intermediary', 'remote intermediary', 'child alias']) await t.test(mode, async (t) => {
+    const { home, db, d, child, frames } = previewFixture(t);
+    child(CHILD);
+    child(S, null);
+    let predecessor = P;
+    if (mode === 'negative cache') writeJson(statePath(d, 'successions'), { sessions: { [S]: { predecessor: null, offset: 100 } } });
+    if (mode === 'uppercase') {
+      db.prepare('UPDATE sessions SET id=? WHERE id=?').run(P.toUpperCase(), P);
+      db.prepare('UPDATE workspaces SET session_id=? WHERE session_id=?').run(P.toUpperCase(), P);
+      db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(P.toUpperCase(), CHILD);
+    }
+    if (mode === 'child alias') {
+      predecessor = ORPHAN;
+      db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(ORPHAN.toUpperCase(), `w-${CHILD}`);
+    }
+    if (mode === 'archived' || mode.endsWith('intermediary')) {
+      predecessor = GONE;
+      db.prepare('UPDATE sessions SET execution_location=? WHERE id=?').run(mode === 'remote intermediary' ? 'cloud' : 'local', GONE);
+      if (mode !== 'unreadable intermediary') sessionHistory(home, GONE, `Succeeds: ${P}`, { turned: true });
+    }
+    sessionHistory(home, S, `Succeeds: ${predecessor}`, { turned: true });
+    const read = d.historyPath;
+    let remoteReads = 0;
+    d.historyPath = (id) => { if (mode === 'remote intermediary' && id === GONE) remoteReads++; return read(id); };
+    if (mode === 'child alias') {
+      const result = await coordinatorPreview(d, P);
+      assert.equal(result.digest[0].reason, 'handoff-linked');
+      assert.equal(result.counts.review, 0);
+    } else {
+      await assert.rejects(coordinatorPreview(d, P), /coordinator/);
+      assert.deepEqual(frames, []);
+    }
+    assert.equal(remoteReads, 0);
+  });
+});
+
+test('preview rejects disconnected case-folded bindings and dangling aliases before disclosing titles', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  for (const target of [P, CHILD]) for (const source of ['binding', 'alias']) await t.test(`${source} ${target === P ? 'owner' : 'child'}`, async (t) => {
+    const { db, d, child, frames } = previewFixture(t);
+    child(CHILD);
+    if (source === 'binding') db.prepare("INSERT INTO workspaces(id,session_id) VALUES ('missing',?)").run(target.toUpperCase());
+    else db.prepare("INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,'missing')").run(target.toUpperCase());
+    if (target === P) await assert.rejects(coordinatorPreview(d, P), /coordinator/);
+    else {
+      const result = await coordinatorPreview(d, P);
+      assert.equal(result.counts.unverifiedOwnership, 1);
+      assert.equal(result.digest.length, 0);
+      assert.deepEqual(result.unknownActivity, []);
+    }
+    assert.deepEqual(frames, []);
+  });
+});
+
+test('preview stops all interactions with a child moved to cloud or another owner during a checkout', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  for (const mode of ['cloud', 'owner', 'same child', 'during probe']) await t.test(mode, async (t) => {
+    const changed = mode === 'same child' ? 'first' : 'second';
+    let moved = false;
+    const calls = [];
+    const move = (db) => {
+      if (moved) return;
+      moved = true;
+      if (mode === 'owner') db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(S, changed);
+      else db.prepare("UPDATE sessions SET execution_location='cloud' WHERE id=?").run(changed);
+    };
+    const { db, d, child } = previewFixture(t, (m, db) => {
+      if (moved && m.session_id === changed) calls.push(m.type);
+      if (mode === 'during probe' && m.session_id === changed && m.type === 'probe_session_liveness') move(db);
+    });
+    child('first');
+    child('second');
+    for (const key of ['history', 'historySize', 'historyPath']) {
+      const read = d[key];
+      d[key] = (id) => { if (moved && id === changed) calls.push(key); return read(id); };
+    }
+    d.checkLanded = async (row) => {
+      if (moved && row.id === changed) calls.push('checkout');
+      if (row.id === 'first' && mode !== 'during probe') move(db);
+      return { outcome: 'clean' };
+    };
+    const result = await coordinatorPreview(d, P);
+    assert.ok(moved);
+    assert.deepEqual(calls, []);
+    assert.ok(!result.digest.some((r) => r.sessionId === changed));
+  });
+});
+
+test('preview checks for a dangling child added to an earlier candidate during later checkout', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, d, child } = previewFixture(t);
+  child('first');
+  child('second');
+  d.checkLanded = async (row) => {
+    if (row.id === 'second') db.exec("INSERT INTO session_side_chats(session_id,parent_session_id) VALUES ('absent','first')");
+    return { outcome: 'clean' };
+  };
+  const result = await coordinatorPreview(d, P);
+  assert.deepEqual(result.digest.map((r) => [r.sessionId, r.reason]).sort(), [['first', 'unverified-child'], ['second', 'idle']]);
+});
+
+test('preview requires a valid user payload and complete permission evidence', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { d, child, frames } = previewFixture(t);
+  for (const id of ['null-message', 'no-request-id']) {
+    child(id);
+    const file = d.historyPath(id);
+    const events = fs.readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
+    if (id === 'null-message') events[1].data = null;
+    else events.splice(3, 0, { type: 'permission.requested', data: {}, timestamp: events[2].timestamp });
+    fs.writeFileSync(file, events.map((e) => JSON.stringify(e)).join('\n') + '\n');
+  }
+  const result = await coordinatorPreview(d, P);
+  assert.equal(result.counts.idle, 0);
+  assert.equal(result.counts.unknownActivity, 2);
+  assert.deepEqual(frames, []);
+});
+
+test('preview diagnostics match the older primary report cohorts and mark checks that did not run', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, d, child, frames } = previewFixture(t);
+  for (const id of ['missing', 'running', 'timer', 'drain', 'cloud', 'busy-cloud']) child(id, null);
+  db.exec(`UPDATE sessions SET is_running=1 WHERE id IN ('running','busy-cloud');
+    UPDATE sessions SET execution_location='cloud' WHERE id IN ('cloud','busy-cloud');
+    INSERT INTO session_automations(id,session_id) VALUES ('schedule','timer')`);
+  d.drainTargets = () => new Set(['w-drain']);
+  const prior = (await watchRetire(d, { retire: true })).report.workspaces;
+  const result = await coordinatorPreview(d, P);
+  for (const [reason, entries] of [['no-coordinator', result.noCoordinator], ['remote', result.remote]]) {
+    const expected = prior.filter((r) => r.reason === reason && r.olderThanThreeDays);
+    assert.equal(expected.length, 1);
+    assert.deepEqual(entries.map((r) => r.workspaceId), expected.map((r) => r.workspaceId));
+    for (const check of ['quietPeriod', 'archivedCoordinator', 'completion', 'liveness', 'checkout']) assert.equal(entries[0].checks[check], 'unchecked');
+  }
+  assert.deepEqual(frames, []);
+});
+
+test('preview guard reads stay local to the owner and target as the roster grows', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, d, child, frames } = previewFixture(t);
+  child('ready');
+  child('timer');
+  db.exec(`INSERT INTO session_automations(id,session_id) VALUES ('timer','timer');
+    WITH RECURSIVE batch(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM batch WHERE n < 611)
+    INSERT INTO sessions(id,session_type,execution_location,is_running,was_interrupted,updated_at,lifecycle_generation)
+      SELECT 'remote-' || n,'project','cloud',0,0,'2026-11-01T00:00:00Z',1 FROM batch;
+    INSERT INTO workspaces(id,session_id,workspace_type,agent_merge_enabled,updated_at,lifecycle_generation,coordination_generation)
+      SELECT 'w-' || id,id,'worktree',0,updated_at,1,1 FROM sessions WHERE execution_location='cloud'`);
+  const sql = d.sql, pathOf = d.historyPath;
+  const sizes = [], reads = [];
+  d.sql = async (q) => {
+    const rows = await sql(q);
+    if (rows[0]?.version && 'workspace_id' in rows[0]) sizes.push(rows.length);
+    return rows;
+  };
+  d.historyPath = (id) => { reads.push(id); return pathOf(id); };
+  const result = await coordinatorPreview(d, P);
+  assert.equal(result.counts.remote, 611);
+  assert.equal(result.counts.review, 1);
+  assert.equal(result.counts.protected, 1);
+  assert.deepEqual(sizes.filter((n) => n > 2), [614, 614]);
+  assert.ok(sizes.length <= 10);
+  assert.ok(reads.every((id) => !id.startsWith('remote-')));
+  assert.ok(frames.every((m) => ['ready', 'timer'].includes(m.session_id)));
+});
+
 test('flat PR links on the workspace and every repository can veto retirement', async (t) => {
   for (const table of ['workspaces', 'workspace_repo_contexts']) {
     for (const role of ['created', 'source']) {

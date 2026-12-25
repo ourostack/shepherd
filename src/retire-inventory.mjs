@@ -394,7 +394,7 @@ function claimRecords(d, seen) {
 // Read at most 64 KiB per kickoff and 64 MiB per pass. Reuse an answer only
 // while the same file is unchanged. A partial or absent first message cannot
 // rule out a replacement coordinator.
-function kickoffReader(d) {
+export function kickoffReader(d) {
   const cache = new Map();
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let remaining = 64 * 1024 * 1024;
@@ -440,6 +440,34 @@ function kickoffReader(d) {
   };
 }
 
+// The preview can spend time checking an earlier checkout. Re-read just
+// the two bindings and their competing names before each local interaction.
+function previewGuard(d, query) {
+  return async (owner, row) => {
+    const names = ids([...rowIds(owner), ...rowIds(row)]);
+    const matches = await d.sql(`${query} WHERE w.archived_at IS NULL AND
+      (s.id COLLATE NOCASE IN (${names}) OR w.id COLLATE NOCASE IN (${names})
+       OR w.session_id COLLATE NOCASE IN (${names}) OR w.id COLLATE NOCASE IN
+         (SELECT workspace_id FROM workspace_session_aliases WHERE session_id COLLATE NOCASE IN (${names})))
+      AND NOT EXISTS (SELECT 1 FROM workspace_session_aliases a LEFT JOIN workspaces b ON b.id = a.workspace_id
+        WHERE b.id IS NULL AND a.session_id COLLATE NOCASE IN (${names}))`);
+    return matches.length === 2 && [owner, row].every((expected) =>
+      JSON.stringify(matches.find((r) => r.id === expected.id)) === JSON.stringify(expected.inventory));
+  };
+}
+
+async function previewLinks(d, relations) {
+  const dangling = relations.flatMap(([table, , key, , ...fields]) => fields.map((field) =>
+    `SELECT 'child' AS kind, l.${field} AS id FROM ${table} l
+      LEFT JOIN ${key === 'session_id' ? 'sessions' : 'workspaces'} c ON c.id = l.${key}
+      WHERE c.id IS NULL AND l.${field} IS NOT NULL`));
+  const evidence = await d.sql([`SELECT 'alias' AS kind, a.session_id AS id FROM workspace_session_aliases a
+    LEFT JOIN workspaces w ON w.id = a.workspace_id WHERE w.id IS NULL`, ...dangling].join(' UNION ALL '));
+  const links = { alias: new Set(), child: new Set() };
+  for (const { kind, id } of evidence) if (validId(id)) links[kind].add(identityKey(id));
+  return links;
+}
+
 export async function retirementInventory(d, plan = null) {
   const { query, planQuery, timerLinks, hasAliases, hasFlag, missingAuthority, relations, version } = await inventoryQuery(d);
   const snapshot = await d.sql(plan ? planQuery : `${query} WHERE s.id IS NOT NULL AND s.archived_at IS NULL AND w.archived_at IS NULL`);
@@ -452,7 +480,7 @@ export async function retirementInventory(d, plan = null) {
   }
   const records = plan ? snapshot.filter((r) => r.id !== null && r.archived === 0)
     .map(({ binding, alias_links, repeated_location, ...record }) => record) : snapshot;
-  const seen = new Set();
+  const seen = plan?.preview?.seen ?? new Set();
   const saved = claimRecords(d, seen);
   const rows = records.map(fromDb);
   const missingAliases = !hasAliases && rows.some((row) => row.workspaceId);
@@ -463,10 +491,14 @@ export async function retirementInventory(d, plan = null) {
     row.parents = links.map((field) => row.inventory[field]);
   }
   let fresh;
-  const claims = () => fresh ??= refreshSuccessions(d, rows.filter((row) => !plan?.preview || !row.remote).map((row) => row.id), { write: false });
-  if (plan?.preview) plan.claims = mergeSuccessions(saved, claims());
+  const claims = () => fresh ??= refreshSuccessions(d, rows.map((row) => row.id), { write: false });
+  if (plan?.preview && !plan.missingLinks) {
+    plan.current = previewGuard(d, query);
+    plan.dangling = await previewLinks(d, relations);
+    plan.claims = await plan.preview.claims(rows, saved);
+  }
   const timers = rows.flatMap((row) => row.timers.map((timer) => [timer.session_id, timer.owner_session_id]));
-  const conflicts = identityConflicts(rows, () => mergeSuccessions(saved, claims()), timers);
+  const conflicts = identityConflicts(rows, () => plan?.preview ? plan.claims ?? saved : mergeSuccessions(saved, claims()), timers);
   const owners = new Map();
   const sessions = new Map();
   for (const row of rows) {
@@ -540,7 +572,7 @@ export async function retirementInventory(d, plan = null) {
     const names = ids(rowIds(row));
     const parent = orphan ? ids([row.inventory.coordinator]) : null;
     // A workspace whose session record is missing still counts as a possible child.
-    const checkChildren = orphan || successor || plan?.preview;
+    const checkChildren = orphan || successor;
     const childLinks = links.map((key) => `${key} COLLATE NOCASE IN (${names})`).join(' OR ');
     // A dangling link cannot prove its child idle. Use the same snapshot as
     // the final identity check, including links that appeared during Git I/O.
