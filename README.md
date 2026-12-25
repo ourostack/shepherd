@@ -237,21 +237,28 @@ In JSON, `preview.digest` contains the verified local children idle for **more t
 
 For hand-off checks, the preview reads each local log in 16 KiB chunks until the session’s first complete `user.message`, ignoring nested agents. Startup events do not count against the first message’s 1 MiB limit, and one session cannot use up another’s allowance. Each JSON line must fit within 8 MiB. A damaged, incomplete or oversized first message stays unverified; a later message cannot replace it. These preview reads do not expand the evidence accepted for archival.
 
-If Shepherd cannot verify a first message, the preview continues for independent sessions. `preview.handoffUnverified` lists each failed session once, including required local predecessors, with `sessionId`, `reason: "handoff-unverified"` and one `cause`. `preview.counts.handoffUnverifiedByCause` counts these sessions by cause, omitting zero counts. Its values sum to `preview.counts.handoffUnverified`. The text preview shows the same counts and causes.
+If Shepherd cannot verify a first message, the preview continues for independent sessions. `preview.handoffUnverified` lists each failed session once, including required local predecessors, with `sessionId`, `reason: "handoff-unverified"` and one `cause`. `preview.counts.handoffUnverifiedByCause` counts these sessions by cause. Its values sum to `preview.counts.handoffUnverified`. Both missing-log counts appear even at zero; the other causes appear only when observed.
 
-The preview reads the log for `sessions.id`, which a workspace binds through `workspaces.session_id`. It does not try the workspace ID or an old alias as a substitute. The first failure determines the cause, except when both checks confirm an archived predecessor with no log. That session counts under `archived` instead of `no-log` and stays on hold.
+The preview reads the log for `sessions.id`, which a workspace binds through `workspaces.session_id`. It does not try the workspace ID or an old alias as a substitute. The first failure determines the cause, except when both checks confirm an archived predecessor with no log. That session counts under `archived` instead of `no-log-local-missing` and stays on hold.
 
 | Cause | What Shepherd observed |
 | --- | --- |
 | `archived` | Both checks found the same archived session or directly bound archived workspace and no local log. |
-| `no-log` | No local log existed at the first check and the archive condition above was not confirmed. |
+| `no-log-local-missing` | No local log existed at the first check and the archive condition above was not confirmed. |
+| `no-log-remote-cloud` | Confirmed missing remote or cloud logs. This is zero because the preview does not read remote logs. |
 | `no-user-message` | The log ended cleanly without a user message from this session. |
 | `first-event-oversize` | The first user event exceeded 1 MiB, or a line exceeded the 8 MiB safety limit while finding it. |
 | `parse-error` | Invalid UTF-8, malformed JSON, an incomplete line or an invalid message prevented verification. |
 | `not-session-owned` | The session identity was missing or mismatched, or the agent identifier was ambiguous. |
 | `read-error` | A log could not be read reliably, changed during a read, or disappeared after it was found. |
 
-`preview.handoffDependents` lists other sessions held through those hand-offs, aliases or parent links. They have only `sessionId` and `reason: "handoff-unverified"` and do not add to the cause counts. Neither list contributes titles to the digest or unknown activity. `directHeld` counts only the coordinator’s direct children among the holds. If the coordinator itself is held, all its children are withheld. A known replacement or disputed coordinator still stops the preview.
+`preview.counts.handoffLogsUnchecked` counts distinct active session IDs in the final inventory whose logs the preview skipped because they were remote or cloud (`remoteCloud`) or their location could not be verified (`unverifiedLocation`). These counts cover all ages. An unchecked log is never evidence that a log is missing.
+
+`preview.handoffDependents` lists other sessions held through hand-offs, aliases or parent links. They have only `sessionId` and `reason: "handoff-unverified"` and do not add to the cause counts. Neither list contributes titles to the digest or unknown activity. `directHeld` counts only the coordinator’s direct children among the holds. If the coordinator itself is held, all its children are withheld. A known replacement or disputed coordinator still stops the preview.
+
+An archived predecessor’s missing log no longer holds a verified local successor or the successor’s own recorded children by itself. Both checks must agree on the archive, succession and current bindings. A shared alias, a competing claim or another failed read can still keep them held. Children of the old coordinator never move to the successor by inference. Only the requested coordinator’s direct children go through the activity and checkout checks for the digest.
+
+`preview.counts.handoffDependentsReleased` counts distinct session IDs that would have been dependent holds under the previous rule but are no longer dependent holds on the same evidence. It excludes failed reads and includes verified successors and descendants, including those that other safety checks still protect. It does not count archive decisions or compare separate runs.
 
 Keep the following diagnostics separate from the digest. They use the ordinary plan’s primary hold reasons for workspaces last updated more than 72 hours ago. `preview.noCoordinator` lists the `no-coordinator` group, including both IDs and the missing `workspaces.coordinating_creator_session_id`. Earlier holds such as a running session, an automation or a drain target take precedence. `checks.aliasClaim` and `checks.aliasDrain` show extra alias evidence without changing the ordinary plan’s primary reason. `unchecked` means the check did not run, including the later quiet-period, archived-coordinator and completion checks. `preview.remote` and `preview.unverifiedLocation` classify the older `remote` and `unverified-location` groups from database evidence alone. Their age is based on `workspaces.updated_at`, not confirmed inactivity. The preview does not connect to those hosts.
 

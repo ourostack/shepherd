@@ -56,7 +56,8 @@ function handoffGraph(d) {
   return {
     kickoff: kickoffReader(d, { preview: true }), seen: new Set(), edges: new Map(),
     archives, failed: new Map(), sessions: new Map(), dependencies: new Map(),
-    // An alias connects dependencies but cannot prove an archived binding.
+    // The first match only permits guarded inspection. The second must
+    // confirm the same binding before we disclose a child or count relief.
     archivedWithoutLog({ id, workspaceId, binding, sessionArchivedAt, workspaceArchivedAt }) {
       const archivedWorkspace = workspaceId && binding === id && Number.isFinite(timestamp(workspaceArchivedAt));
       if (!archivedWorkspace && !Number.isFinite(timestamp(sessionArchivedAt))) return false;
@@ -260,7 +261,8 @@ function dependentHolds(evidence, plan, verified, previous) {
 
   const occupied = new Set(plan.dangling.alias);
   for (const record of plan.records) {
-    if (!record.archived || !archives.has(record.id?.toLowerCase())) for (const name of recordNames(record)) occupied.add(name);
+    if (record.archived && archives.has(record.id?.toLowerCase())) continue;
+    for (const name of recordNames(record)) occupied.add(name);
   }
   const archiveNames = new Set();
   for (const row of archives.values()) for (const name of new Set(keys(row))) {
@@ -280,6 +282,7 @@ function dependentHolds(evidence, plan, verified, previous) {
     if (keys(archives.get(old)).some((name) => occupied.has(name) || (name !== old && neighbours.has(name)))) continue;
     boundaries.set(old, key);
   }
+  if (!boundaries.size) return { baseline, held, boundaries };
   // Only the archived root loses its own hand-off path. Independent failures
   // still traverse every edge, including the very same hand-off and aliases.
   const independent = walk([...failed.keys()].filter((key) => !boundaries.has(key)));
@@ -321,7 +324,8 @@ async function snapshot(d, requested, evidence, previous) {
   for (const record of active) {
     const key = record.id.toLowerCase();
     if (record.execution_location !== 'local' || (record.host_id ?? 'local') !== 'local') {
-      unchecked.set(key, !record.repeated_location && remoteLocation(record.execution_location) ? 'remoteCloud' : 'unverifiedLocation');
+      const remote = !record.repeated_location && remoteLocation(record.execution_location);
+      unchecked.set(key, remote && unchecked.get(key) !== 'unverifiedLocation' ? 'remoteCloud' : 'unverifiedLocation');
       continue;
     }
     if (!evidence.archived.size || !evidence.readable.has(key) || !currentLocal(record)) continue;

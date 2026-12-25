@@ -751,7 +751,7 @@ test('a disputed child does not spread its archive-only hold to a separately ver
 test('an archived predecessor never erases another failure reaching the same successor', async (t) => {
   const { coordinatorPreview } = await import('../src/retire-preview.mjs');
   for (const mode of ['local missing', 'not owned', 'malformed', 'overlap', 'rival', 'remote successor', 'alias conflict',
-    'archived alias rival', 'quoted claim', 'malformed claim', 'pending claim', 'shared parent']) await t.test(mode, async (t) => {
+    'archived alias rival', 'quoted claim', 'malformed claim', 'pending claim', 'shared parent', 'independent parent']) await t.test(mode, async (t) => {
     const { db, d, home, child, frames } = previewFixture(t);
     child('work');
     db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
@@ -766,6 +766,11 @@ test('an archived predecessor never erases another failure reaching the same suc
       writeJson(statePath(d, 'successions'), { sessions: { [P]: { predecessor: GONE, pending: true } } });
     }
     if (mode === 'shared parent') db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(GONE, P);
+    if (mode === 'independent parent') {
+      child(S, null);
+      fs.unlinkSync(d.historyPath(S));
+      db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(S, P);
+    }
     if (mode === 'alias conflict') {
       child(S, null);
       db.prepare('INSERT INTO workspace_session_aliases(workspace_id,session_id) VALUES (?,?)').run(`w-${P}`, ORPHAN);
