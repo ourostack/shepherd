@@ -1,6 +1,6 @@
 import { checkpoint, recentHistoryFacts, sessionActivity, stillIdle } from './delivery.mjs';
 import { ShepherdError } from './error.mjs';
-import { FIRST_MESSAGE_SCAN_BYTES, mergeSuccessions, namedPredecessor, succeedsAny } from './handoff.mjs';
+import { mergeSuccessions, namedPredecessor, succeedsAny } from './handoff.mjs';
 import { landedGate } from './landed.mjs';
 import { plain } from './notice.mjs';
 import { finished, kickoffReader, retirementInventory, runtimeReady } from './retire-inventory.mjs';
@@ -50,7 +50,7 @@ function handoffGraph(d) {
     if (archives.size > 1024) fail('too many possible coordinator predecessors');
   };
   return {
-    kickoff: kickoffReader(d), seen: new Set(), edges: new Map(),
+    kickoff: kickoffReader(d, { preview: true }), seen: new Set(), edges: new Map(),
     archives, failed: new Map(), sessions: new Map(), dependencies: new Map(),
     async lookup(missing, prefixes) {
       const uncovered = [...prefixes.keys(), ...missing].filter((id) => !requested.has(id) && !requested.has(id.slice(0, 8)));
@@ -95,13 +95,8 @@ async function freshClaims(rows, [lineage, cached], evidence, previous, d) {
   const read = (id) => {
     let head;
     try { head = kickoff(id); } catch {
-      try {
-        if (d.historySize(id) > 64 * 1024) head = kickoff(id, FIRST_MESSAGE_SCAN_BYTES);
-      } catch { /* Neither the file nor the exception is safe to show. */ }
-      if (!head) {
-        evidence.failed.set(id.toLowerCase(), id);
-        return;
-      }
+      evidence.failed.set(id.toLowerCase(), id);
+      return;
     }
     const claim = namedPredecessor(head, id.toLowerCase(), (prefix) => {
       if (validCoordinatorId(prefix)) return prefix;
