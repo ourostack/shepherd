@@ -10,7 +10,8 @@ import path from 'node:path';
 import { UNANSWERED, UNANSWERED_KEEP_MS, WAKE_HOLD_MS, explicitStopReason, formatWakeDecision, parseWakeOutput, planWakes, readWakeDecisions, readWakeStates, recordWakeDecisions, resolveWakeTarget, runCommand, runDueWakes, runWakeRunner, runWakeRunners, runnerDeps, stoppedReason, unansweredWakes, wakeDelivered, wakeSender, wakeStatusLines, wakesConfig, withdrawQueued } from '../src/wakes.mjs';
 import { resolveRoleSession, send as operateSend } from '../src/operate.mjs';
 import { deps as realDeps } from '../src/sessions.mjs';
-import { drainTargets } from '../src/store.mjs';
+import { drainsDir, drainTargets } from '../src/store.mjs';
+import { remoteFile } from '../src/remote-wakes.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { fakeApp, NOW, row, sessionHistory, sparseHistory, testDeps, writeHistory } from './fake-sidebar.mjs';
 
@@ -424,6 +425,356 @@ const lane = (sessionId, name, { isRunning = false, wasInterrupted = false, arch
   id: `w-${sessionId.slice(0, 4)}`, name, branch: 'work', workspaceType: 'worktree', checkoutBindings: [{ repoFullName: 'example/widget' }],
   ...(archivedAt ? { archivedAt } : {}),
   session: { sessionId, isRunning, wasInterrupted, updatedAt: new Date(NOW - 60_000).toISOString(), executionLocation: 'local' },
+});
+
+function issuePoll(t, ack = () => printed({ ok: true, changed: true })) {
+  const home = tmp('wake-issues-');
+  const dir = drainsDir();
+  fs.mkdirSync(dir, { recursive: true });
+  t.after(() => {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const repo = 'example/widget';
+  const config = path.join(dir, 'config.json');
+  const state = path.join(dir, 'state.json');
+  const events = [{ number: 42, title: 'Repair build', updatedAt: '2026-11-16T15:58:00Z', seenAt: '2026-11-16T16:00:00.000Z', why: 'new issue' }];
+  fs.writeFileSync(config, JSON.stringify({ drains: [{ repo, session: DRAIN_1 }] }));
+  fs.writeFileSync(state, JSON.stringify({ [repo]: { pending: events } }));
+  const id = 'ed9064a9b15a41b9';
+  const script = path.join(dir, 'releases', 'a'.repeat(40), 'plugins/desk/mcp/scripts/drains.js');
+  const replaces = `New or changed issues in ${repo}:`;
+  const wake = {
+    id, repo, session: DRAIN_1, message: `${replaces} #42 Repair build (new issue). Drain them.`, replaces, events,
+    done: [process.execPath, script, 'ack', '--repo', repo, '--wake', id, `--session=${DRAIN_1}`, '--config', config, '--state', state],
+  };
+  const runner = { name: 'issues', command: ['node', path.join(dir, 'run.mjs'), 'poll'], everySeconds: 60, delivery: 'immediate' };
+  const workspaces = [lane(DRAIN_1, 'Worker', { wasInterrupted: true }), lane(OWNER, 'Owner')];
+  sessionHistory(home, DRAIN_1, 'First turn.', { turned: true });
+  const app = fakeApp({ workspaces });
+  const d = testDeps(home, { app });
+  const reports = [];
+  const run = async (argv) => {
+    if (argv === runner.command) return printed({ wakes: [wake] });
+    reports.push(argv);
+    return ack(argv);
+  };
+  const go = async () => (await runWakeRunners(d.state, [runner], runnerDeps(d, NOW, run))).issues;
+  return { home, config, state, workspaces, wake, runner, app, d, reports, go };
+}
+
+test('an interrupted idle issue drain gets the actual Desk wake in one ordinary send', async (t) => {
+  const { go, wake, app, d, reports } = issuePoll(t);
+  const result = await go();
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+  assert.deepEqual(reports, [wake.done]);
+  assert.equal(result.lastDelivered, 1);
+  assert.equal(result.open[DRAIN_1].message, wake.message);
+  assert.equal(readWakeDecisions(d.state)[0].decision, 'delivered');
+});
+
+test('a direct Desk poll can name its current drain by full project-session id', async (t) => {
+  const { go, runner, wake, workspaces, app, config, state } = issuePoll(t);
+  const project = '88888888-0000-4000-8000-000000000008';
+  workspaces[0].id = project;
+  wake.session = project;
+  wake.done[7] = `--session=${project}`;
+  runner.command = [...wake.done.slice(0, 2), '--json', 'poll', '--config', config, `--state=${state}`];
+  fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: project }] }));
+  assert.equal((await go()).lastDelivered, 1);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+});
+
+test('an interrupted drain accepts only its own current issue poll, never a role, schedule or redirected wake', async (t) => {
+  const { go, wake, runner, config, app } = issuePoll(t);
+  const done = wake.done;
+  const command = runner.command;
+  const cases = [
+    ['unrelated poll', {}, ['node', '/other/run.mjs', 'poll']],
+    ['schedule poll', {}, [...command.slice(0, 2), 'schedule', 'poll']],
+    ['role', { role: 'Worker' }],
+    ['missing batch', { events: [] }],
+    ['different callback', { done: done.map((s) => s === wake.id ? 'other' : s) }],
+    ['different session', { done: done.map((s) => s.startsWith('--session=') ? `--session=${OWNER}` : s) }],
+    ['unrelated message', { message: 'Check the build' }],
+    ['forged message', { message: `${wake.replaces} #42 Unrelated task. Drain them.` }],
+    ['wrong batch id', { id: 'feedfeedfeedfeed', done: done.map((s) => s === wake.id ? 'feedfeedfeedfeed' : s) }],
+    ['different config', { done: done.map((s) => s === config ? `${s}.old` : s) }],
+  ];
+  const original = { ...wake, role: undefined };
+  for (const [label, changes, argv = command] of cases) {
+    runner.command = argv;
+    Object.assign(wake, original, changes);
+    assert.match((await go()).lastError, /interrupted/, label);
+  }
+  Object.assign(wake, original);
+  fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: 'example/other', session: DRAIN_1 }] }));
+  assert.match((await go()).lastError, /interrupted/);
+  assert.deepEqual(app.sent, []);
+});
+
+test('an interrupted successor stays stopped even when Desk names it directly in the poll and ack', async (t) => {
+  const { go, wake, state, workspaces, home, app } = issuePoll(t);
+  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events, successor: { from: DRAIN_1, to: DRAIN_2 } } }));
+  assert.match((await go()).lastError, /interrupted/);
+  workspaces.push(lane(DRAIN_2, 'Next worker', { wasInterrupted: true }));
+  sessionHistory(home, DRAIN_2, `Succeeds: ${DRAIN_1}`, { turned: true });
+  assert.match((await go()).lastError, /Next worker.*interrupted/);
+  wake.session = DRAIN_2;
+  wake.done[7] = `--session=${DRAIN_2}`;
+  assert.match((await go()).lastError, /Next worker.*interrupted/);
+  assert.deepEqual(app.sent, []);
+});
+
+test('a Desk successor warning cannot bypass the previous issue batch reservation', async (t) => {
+  const { go, wake, state, workspaces, app } = issuePoll(t, () => ({ ok: false, error: 'ack unavailable' }));
+  assert.equal((await go()).lastDelivered, 1);
+  workspaces.push(lane(DRAIN_2, 'Next worker'));
+  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: {
+    pending: wake.events, successor: { from: DRAIN_1, to: DRAIN_2, predecessor: DRAIN_1, unconfirmed: DRAIN_1 },
+  } }));
+  wake.session = DRAIN_2;
+  wake.done[7] = `--session=${DRAIN_2}`;
+  wake.message += ` Session ${DRAIN_1} may already have seen some of these: the app would not resume it to confirm delivery (history_preserved), so check each issue's latest comments and labels before acting on it.`;
+  assert.match((await go()).lastError, /held:/);
+  assert.match((await go()).lastError, /held:/);
+  workspaces.at(-1).session.wasInterrupted = true;
+  assert.match((await go()).lastError, /interrupted/);
+  assert.deepEqual(app.sent.map((send) => send.id), [DRAIN_1]);
+});
+
+test('a changed issue drain cannot redirect the send or withdraw another target’s queue', async (t) => {
+  const { go, app, workspaces, d, config, wake } = issuePoll(t);
+  const remote = remoteFile();
+  fs.mkdirSync(path.dirname(remote), { recursive: true });
+  t.after(() => fs.rmSync(remote, { force: true }));
+  const writes = [];
+  let change;
+  d.exchange = async (messages, opts) => {
+    const [m] = messages;
+    if (m.type === 'get_session_queue') {
+      change();
+      return [{ request_id: m.request_id, data: { items: [{ id: 'old', kind: 'message', source: 'user', display_text: wake.message }] } }];
+    }
+    if (m.type === 'remove_session_queue_item' || m.type === 'send_message') writes.push(m.type);
+    return app.exchange(messages, opts);
+  };
+  for (change of [
+    () => { workspaces[0].hostId = 'elsewhere'; },
+    () => { workspaces[0].session.hostId = 'elsewhere'; },
+    () => { workspaces[0].executionLocation = 'cloud'; },
+    () => { workspaces[0].session.archivedAt = new Date(NOW).toISOString(); },
+    () => { workspaces[0].id = 'different-workspace'; },
+    () => { workspaces[0].session.sessionId = DRAIN_2; },
+    () => { fs.writeFileSync(remote, JSON.stringify({ sessions: { [DRAIN_1]: { host: 'elsewhere' } } })); },
+    () => { fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: DRAIN_2 }] })); },
+  ]) {
+    fs.rmSync(remote, { force: true });
+    workspaces[0] = lane(DRAIN_1, 'Worker', { wasInterrupted: true });
+    assert.match((await go()).lastError, /held:/);
+    assert.deepEqual(writes, []);
+  }
+});
+
+test('a Desk issue wake still respects an interrupted session’s stop, stuck loop, archive and resume cap', async (t) => {
+  const { go, home, workspaces, d, app } = issuePoll(t);
+  d.historySize = () => 501 * 1024 * 1024;
+  assert.match((await go()).lastError, /500 MB resume cap/);
+  d.historySize = () => 0;
+  writeHistory(home, DRAIN_1, [{ type: 'abort', data: { reason: 'user_initiated' }, at: NOW - 300_000 }]);
+  assert.match((await go()).lastError, /stopped by the person/);
+  writeHistory(home, DRAIN_1, [{ type: 'assistant.turn_start', at: NOW - 600_000 }]);
+  assert.match((await go()).lastError, /loop stopped/);
+  workspaces[0].archivedAt = new Date(NOW).toISOString();
+  assert.match((await go()).lastError, /archived/);
+  assert.deepEqual(app.sent, []);
+});
+
+for (const interrupted of [true, false]) test(`uncertain issue wake delivery stays held on an interrupted drain (initial interruption: ${interrupted})`, async (t) => {
+  const { go, runner, wake, d, reports, app, workspaces } = issuePoll(t);
+  workspaces[0].session.wasInterrupted = interrupted;
+  runner.delivery = 'enqueue';
+  runner.fallback = OWNER;
+  const sent = [];
+  d.exchange = async (messages, opts) => {
+    const [m] = messages;
+    if (m.type !== 'send_message') return app.exchange(messages, opts);
+    sent.push(m);
+    return [{ type: 'session_message_delivery_unknown', request_id: m.request_id, message: 'delivery is unknown' }];
+  };
+  const result = await go();
+  assert.deepEqual(sent, [{ type: 'send_message', session_id: DRAIN_1, prompt: wake.message, delivery_mode: 'enqueue', request_id: sent[0]?.request_id }]);
+  assert.deepEqual(reports, [[...wake.done, '--error', 'delivery is unknown']]);
+  assert.equal(result.lastDelivered, 0);
+  assert.equal(result.open, undefined);
+  workspaces[0].session.wasInterrupted = true;
+  assert.match((await go()).lastError, /held:.*unknown/);
+  assert.equal(sent.length, 1, 'a later poll cannot redispatch the same unconfirmed batch');
+  assert.equal(reports[1].at(-2), '--error');
+});
+
+test('a failed issue ack cannot redispatch a batch, but a new multi-issue batch still goes', async (t) => {
+  const { go, wake, app, reports, d, state } = issuePoll(t, () => ({ ok: false, error: 'ack unavailable' }));
+  assert.match((await go()).lastError, /ack unavailable/);
+  fs.rmSync(path.join(d.state, 'wake-runners.json'));
+  assert.match((await go()).lastError, /held:/);
+  assert.equal(app.sent.length, 1);
+  assert.equal(reports[1].at(-2), '--error');
+
+  const first = wake.events[0];
+  wake.events = Array.from({ length: 21 }, (_, i) => ({
+    ...first, number: i + 1, title: i === 0 ? '  Fresh\n batch  ' : i === 1 ? 'x'.repeat(122) : 'Change',
+  }));
+  const rest = Array.from({ length: 18 }, (_, i) => `#${i + 3} Change (new issue)`).join(', ');
+  wake.message = `${wake.replaces} #1 Fresh batch (new issue), #2 ${'x'.repeat(119)}… (new issue), ${rest}, and 1 more. Drain them.`;
+  wake.id = 'f3b5dc83726078fc';
+  wake.done[6] = wake.id;
+  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events } }));
+  assert.equal((await go()).lastDelivered, 1);
+  assert.equal(app.sent.length, 2);
+  assert.equal(app.sent[1].text, wake.message);
+});
+
+test('overlapping Desk polls reserve one send before either gets a reply', async (t) => {
+  const { go, app, d, reports } = issuePoll(t);
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  d.exchange = async (messages, opts) => {
+    const reply = await app.exchange(messages, opts);
+    if (messages[0].type === 'send_message' && app.sent.length === 1) {
+      started.resolve();
+      await finish.promise;
+    }
+    return reply;
+  };
+  const first = go();
+  await started.promise;
+  const second = await go();
+  finish.resolve();
+  assert.equal((await first).lastDelivered, 1);
+  assert.equal(second.lastDelivered, 0);
+  assert.equal(app.sent.length, 1);
+  assert.equal(reports.filter((argv) => !argv.includes('--error')).length, 1);
+});
+
+test('an issue send that throws after dispatch cannot release its batch or trigger fallback', async (t) => {
+  const { go, app, runner, d } = issuePoll(t);
+  runner.fallback = OWNER;
+  d.exchange = async (messages, opts) => {
+    const reply = await app.exchange(messages, opts);
+    if (messages[0].type === 'send_message') throw new Error('socket closed');
+    return reply;
+  };
+  assert.match((await go()).lastError, /socket closed/);
+  assert.match((await go()).lastError, /held:/);
+  assert.deepEqual(app.sent.map((send) => send.id), [DRAIN_1]);
+});
+
+for (const interrupted of [true, false]) {
+  test(`an issue drain that moves during model lookup cannot change settings (interrupted: ${interrupted})`, async (t) => {
+    const { go, d, workspaces, app, home } = issuePoll(t);
+    workspaces[0].session.wasInterrupted = interrupted;
+    d.sql = async () => [{ id: DRAIN_1, model: 'retired' }];
+    d.createConfigFile = path.join(home, 'create.json');
+    fs.writeFileSync(d.createConfigFile, JSON.stringify({ model_fallback: 'available' }));
+    const writes = [];
+    d.exchange = async (messages, opts) => {
+      const [m] = messages;
+      if (m.type === 'list_models') {
+        workspaces[0].session.hostId = 'elsewhere';
+        return [{ type: 'models', request_id: m.request_id, models: ['available'] }];
+      }
+      if (!m.type.startsWith('list_') && m.type !== 'get_session_queue') writes.push(m.type);
+      return app.exchange(messages, opts);
+    };
+    const result = await go();
+    assert.deepEqual(writes, []);
+    assert.match(result.lastError, /held:/);
+  });
+
+  for (const [field, code] of [
+    ['code', interrupted ? { code: 'history_preserved' } : { error: { code: 'history_preserved' } }],
+    ['data.error', { data: { error: 'history_preserved' } }],
+  ]) test(`structured history_preserved in ${field} keeps the issue batch and blocks fallback (interrupted: ${interrupted})`, async (t) => {
+    const { go, d, runner, reports, workspaces, app } = issuePoll(t);
+    workspaces[0].session.wasInterrupted = interrupted;
+    runner.fallback = OWNER;
+    d.exchange = async (messages, opts) => {
+      const [m] = messages;
+      const reply = await app.exchange(messages, opts);
+      if (m.type !== 'send_message' || m.session_id !== DRAIN_1) return reply;
+      return [{ type: 'error', request_id: m.request_id, message: 'could not resume', ...code }];
+    };
+    assert.equal((await go()).lastDelivered, 0);
+    assert.match(reports[0].at(-1), /history_preserved/);
+    assert.match((await go()).lastError, /held:/);
+    assert.deepEqual(app.sent.map((send) => send.id), [DRAIN_1]);
+  });
+
+  test(`a missing socket before issue dispatch lets the next poll send (interrupted: ${interrupted})`, async (t) => {
+    const { go, d, workspaces, app, home, reports, wake } = issuePoll(t);
+    workspaces[0].session.wasInterrupted = interrupted;
+    const offline = realDeps({ copilotHome: home, state: d.state });
+    d.exchange = (messages, opts) => messages[0].type === 'send_message'
+      ? offline.exchange(messages, opts) : app.exchange(messages, opts);
+    d.exchange.supportsBeforeSend = true;
+    assert.match((await go()).lastError, /no ws.port/);
+    assert.equal(reports[0].at(-2), '--error');
+    d.exchange = app.exchange;
+    assert.equal((await go()).lastDelivered, 1);
+    assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+  });
+
+  test(`a ${interrupted ? 'timeout' : 'socket error without dispatch evidence'} keeps the issue batch reserved`, async (t) => {
+    const { go, d, workspaces, app } = issuePoll(t);
+    workspaces[0].session.wasInterrupted = interrupted;
+    d.exchange = async (messages, opts) => messages[0].type === 'send_message'
+      ? (interrupted ? [] : [{ type: 'socket_error' }]) : app.exchange(messages, opts);
+    assert.equal((await go()).lastDelivered, 0);
+    d.exchange = app.exchange;
+    assert.match((await go()).lastError, /held:/);
+    assert.deepEqual(app.sent, []);
+  });
+}
+
+for (const phase of ['before open', 'during check', 'after write']) test(`an issue socket timeout ${phase} releases only a proven unwritten batch`, async (t) => {
+  const { go, home, d, app, reports } = issuePoll(t);
+  const original = globalThis.WebSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  const pending = Promise.withResolvers();
+  let socket, writes = 0, checking = false;
+  globalThis.WebSocket = class extends EventTarget {
+    constructor() {
+      super();
+      socket = this;
+      if (phase !== 'before open') queueMicrotask(() => this.dispatchEvent(new Event('open')));
+    }
+    send() { writes++; }
+    close() {}
+  };
+  fs.mkdirSync(path.join(home, 'run'));
+  fs.writeFileSync(path.join(home, 'run', 'ws.port'), '1234');
+  fs.writeFileSync(path.join(home, 'run', 'ws.token'), 'test');
+  const local = realDeps({ copilotHome: home, state: d.state });
+  d.exchange = (messages, opts) => {
+    if (messages[0].type !== 'send_message') return app.exchange(messages, opts);
+    return local.exchange(messages, { ...opts, waitMs: 15, beforeSend: async () => {
+      checking = true;
+      if (phase === 'during check') await pending.promise;
+      return opts.beforeSend();
+    } });
+  };
+  d.exchange.supportsBeforeSend = true;
+  assert.equal((await go()).lastDelivered, 0);
+  assert.equal(reports[0].at(-2), '--error');
+  assert.equal(checking, phase !== 'before open');
+  if (phase === 'before open') socket.dispatchEvent(new Event('open'));
+  pending.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(writes, phase === 'after write' ? 1 : 0);
+  d.exchange = app.exchange;
+  assert.equal((await go()).lastDelivered, phase === 'after write' ? 0 : 1);
+  assert.equal(writes + app.sent.length, 1);
 });
 
 test('resolveRoleSession matches exact, case-insensitive, numbered generations, delimited suffixes, and Succeeds chains while rejecting missing and ambiguous roles', () => {
