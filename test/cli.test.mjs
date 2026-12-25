@@ -487,6 +487,12 @@ test('retire plan --coordinator previews only explicitly owned idle work and can
   add('protected', 'Scheduled job', owner);
   add('unreadable', 'Private missing history', owner);
   fs.unlinkSync(path.join(home, 'session-state', 'unreadable', 'events.jsonl'));
+  const prior = 'dddddddd-0000-4000-8000-000000000004';
+  db.prepare("INSERT INTO sessions(id,session_type,execution_location) VALUES (?,'project','local')").run(prior);
+  db.prepare('INSERT INTO workspaces(id,session_id,archived_at) VALUES (?,?,?)').run(prior, prior, new Date(stamp).toISOString());
+  db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(prior, prior);
+  add('successor', 'Private successor');
+  sessionHistory(home, 'successor', `Succeeds: ${prior}`, { turned: true, at: stamp });
   add('large', 'Private large history', owner);
   fs.writeFileSync(path.join(home, 'session-state', 'large', 'events.jsonl'), 'Private invalid first event\n'.padEnd(65537, 'x'));
   add('dependent', 'Private descendant', 'large');
@@ -510,23 +516,25 @@ test('retire plan --coordinator previews only explicitly owned idle work and can
       assert.equal(preview.digest.find((item) => item.sessionId === 'child').idleSince, new Date(stamp + 3000).toISOString());
       assert.deepEqual(preview.unknownActivity, []);
       assert.deepEqual(preview.handoffUnverified, [
+        { sessionId: prior, reason: 'handoff-unverified', cause: 'archived' },
         { sessionId: 'large', reason: 'handoff-unverified', cause: 'parse-error' },
         { sessionId: 'unreadable', reason: 'handoff-unverified', cause: 'no-log' },
       ]);
-      assert.deepEqual(preview.handoffDependents, [{ sessionId: 'dependent', reason: 'handoff-unverified' }]);
+      assert.deepEqual(preview.handoffDependents, ['dependent', 'successor'].map((sessionId) => ({ sessionId, reason: 'handoff-unverified' })));
       assert.deepEqual(preview.counts, {
         direct: 4, directHeld: 2, idle: 2, review: 1, protected: 1, unknownActivity: 0, recentOrRunning: 0,
         notLocal: 0, unverifiedOwnership: 1, noCoordinator: 0, remote: 0, unverifiedLocation: 0,
-        handoffUnverified: 2, handoffUnverifiedByCause: { 'parse-error': 1, 'no-log': 1 }, handoffDependents: 1,
+        handoffUnverified: 3, handoffUnverifiedByCause: { archived: 1, 'parse-error': 1, 'no-log': 1 }, handoffDependents: 2,
       });
     } else {
       assert.match(result.stdout, /Review notes.*child.*idle/i);
       assert.match(result.stdout, /Scheduled job.*automation/i);
       assert.match(result.stdout, /preview.*nothing sent or archived/i);
-      assert.match(result.stdout, /2 unverified first messages:\nCauses: no-log 1, parse-error 1\./);
+      assert.match(result.stdout, /3 unverified first messages:\nCauses: archived 1, no-log 1, parse-error 1\./);
+      assert.ok(result.stdout.includes(`${prior} — handoff-unverified (archived)`));
       assert.match(result.stdout, /large — handoff-unverified \(parse-error\)\nunreadable — handoff-unverified \(no-log\)/);
-      assert.match(result.stdout, /1 dependent session held:\ndependent — handoff-unverified/);
-      assert.equal(result.stdout.match(/handoff-unverified/g)?.length, 3);
+      assert.match(result.stdout, /2 dependent sessions held:\ndependent — handoff-unverified\nsuccessor — handoff-unverified/);
+      assert.equal(result.stdout.match(/handoff-unverified/g)?.length, 5);
     }
     assert.equal(fs.existsSync(stateDir(home)), false);
   }

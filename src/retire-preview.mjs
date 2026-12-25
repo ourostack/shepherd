@@ -109,7 +109,10 @@ async function freshClaims(rows, [lineage, cached], evidence, previous, d) {
       const key = id.toLowerCase();
       const cause = kickoffCause(error);
       if (!evidence.failed.has(key)) evidence.failed.set(key, { sessionId: id, reason: 'handoff-unverified', cause });
-      if (predecessor && cause === 'no-log' && evidence.archivedWithoutLog(predecessor)) evidence.failed.get(key).archived = true;
+      const failure = evidence.failed.get(key);
+      if (predecessor && cause === 'no-log' && failure.cause === 'no-log' && evidence.archivedWithoutLog(predecessor)) {
+        failure.cause = 'archived';
+      }
       return;
     }
     const claim = namedPredecessor(head, id.toLowerCase(), (prefix) => {
@@ -440,10 +443,7 @@ export function renderCoordinatorPreview(preview) {
   const causes = Object.keys(byCause).sort().map((key) => `${key} ${byCause[key]}`).join(', ');
   const held = (items, label, summary = []) => items.length ? [
     `${items.length} ${label}:`, ...summary,
-    ...items.map(({ sessionId, reason, cause, archived }) => {
-      const detail = archived ? `${cause}, archived` : cause;
-      return `${sessionId} — ${reason}${detail ? ` (${detail})` : ''}`;
-    }),
+    ...items.map(({ sessionId, reason, cause }) => `${sessionId} — ${reason}${cause ? ` (${cause})` : ''}`),
   ] : [];
   const ownerHeld = [...handoffUnverified, ...handoffDependents].some((item) => same(item.sessionId, coordinatorId));
   return [

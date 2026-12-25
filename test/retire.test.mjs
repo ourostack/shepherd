@@ -493,7 +493,7 @@ test('preview reads only the bound CLI session, never the workspace or a prior a
   assert.ok(frames.every((m) => m.session_id === CHILD));
 });
 
-test('only a stable archived predecessor with no log gets an archive marker', async (t) => {
+test('only a stable archived predecessor with no log counts under archived', async (t) => {
   const { coordinatorPreview, renderCoordinatorPreview } = await import('../src/retire-preview.mjs');
   for (const mode of ['equal IDs', 'distinct IDs', 'session only', 'readable', 'damaged', 'wrong owner', 'read error', 'log returns',
     'restored', 'changed timestamp', 'rebound', 'invalid timestamp']) await t.test(mode, async (t) => {
@@ -527,17 +527,19 @@ test('only a stable archived predecessor with no log gets an archive marker', as
       return { outcome: 'clean' };
     };
     const result = await coordinatorPreview(d, P);
-    const marked = ['equal IDs', 'distinct IDs', 'session only'].includes(mode);
-    const cause = { damaged: 'parse-error', 'wrong owner': 'not-session-owned', 'read error': 'read-error' }[mode] ?? 'no-log';
+    const cause = {
+      'equal IDs': 'archived', 'distinct IDs': 'archived', 'session only': 'archived',
+      damaged: 'parse-error', 'wrong owner': 'not-session-owned', 'read error': 'read-error',
+    }[mode] ?? 'no-log';
     const readable = mode === 'readable';
     assert.deepEqual(result.handoffUnverified, readable ? [] : [
-      { sessionId: GONE, reason: 'handoff-unverified', cause, ...(marked ? { archived: true } : {}) },
+      { sessionId: GONE, reason: 'handoff-unverified', cause },
     ]);
     assert.deepEqual(result.counts.handoffUnverifiedByCause, readable ? {} : { [cause]: 1 });
     assert.deepEqual(result.handoffDependents, readable ? [] : [{ sessionId: S, reason: 'handoff-unverified' }]);
     assert.deepEqual(result.digest.map((r) => [r.sessionId, r.status]), [['ready', 'review']]);
     const text = renderCoordinatorPreview(result);
-    assert.equal(text.includes(`${GONE} — handoff-unverified (no-log, archived)`), marked);
+    assert.equal(text.includes(`${GONE} — handoff-unverified (${cause})`), !readable);
     assert.doesNotMatch(text + JSON.stringify(result), /Private|events\.jsonl/);
     assert.ok(reads.includes(GONE) && reads.every((id) => [P, GONE, S, 'ready'].includes(id)));
   });
@@ -575,7 +577,7 @@ test('preview follows fresh local claims through aliases and archived intermedia
       assert.equal(result.counts.review, 0);
     } else if (mode === 'unreadable intermediary') {
       const result = await coordinatorPreview(d, P);
-      assert.deepEqual(result.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified', cause: 'no-log', archived: true }]);
+      assert.deepEqual(result.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified', cause: 'archived' }]);
       assert.deepEqual(result.handoffDependents, [{ sessionId: S, reason: 'handoff-unverified' }]);
       assert.deepEqual(result.digest.map((r) => [r.sessionId, r.status]), [[CHILD, 'review']]);
     } else {
@@ -600,8 +602,8 @@ test('preview holds an unreadable predecessor through alias claims and descendan
   db.prepare("UPDATE sessions SET title='Private details' WHERE id IN (?,?)").run(CHILD, S);
   writeJson(statePath(d, 'lineage'), { sessions: { [ORPHAN]: { predecessor: GONE }, [CHILD]: { predecessor: S } } });
   const preview = await coordinatorPreview(d, P);
-  assert.deepEqual(preview.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified', cause: 'no-log', archived: true }]);
-  assert.deepEqual(preview.counts.handoffUnverifiedByCause, { 'no-log': 1 });
+  assert.deepEqual(preview.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified', cause: 'archived' }]);
+  assert.deepEqual(preview.counts.handoffUnverifiedByCause, { archived: 1 });
   assert.deepEqual(preview.handoffDependents, [S, CHILD, 'nested', 'worker'].sort().map((sessionId) => ({ sessionId, reason: 'handoff-unverified' })));
   assert.deepEqual(preview.digest.map((r) => [r.sessionId, r.status]), [['healthy', 'review']]);
   assert.deepEqual(preview.noCoordinator.map((r) => r.sessionId), ['independent']);
@@ -645,8 +647,8 @@ test('preview keeps the workspace and aliases of an unreadable archived predeces
     };
     const result = await coordinatorPreview(d, P);
     assert.equal(queries, 2);
-    assert.deepEqual(result.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified', cause: 'no-log',
-      ...(mode === 'shared alias' ? { archived: true } : {}) }]);
+    const cause = mode === 'shared alias' ? 'archived' : 'no-log';
+    assert.deepEqual(result.handoffUnverified, [{ sessionId: GONE, reason: 'handoff-unverified', cause }]);
     assert.deepEqual(result.handoffDependents.map((r) => r.sessionId), mode === 'shared alias' ? [S, CHILD] : [P, S, CHILD]);
     assert.equal(result.counts.directHeld, 1);
     assert.deepEqual(result.digest.map((r) => [r.sessionId, r.status]), mode === 'shared alias' ? [['healthy', 'review']] : []);
