@@ -12,3 +12,6 @@ const argv = process.argv.slice(2);
 const [first, ...rest] = argv;
 const words = first === undefined ? ['help'] : first === '--version' || first === '-v' ? ['version', ...rest] : argv;
 process.exitCode = await main(words, process);
+// The command is finished and its output written. All that can keep it running now is an app that never answers a WebSocket
+// close, which Node waits on forever. A second is ample for a local app; the timer never delays a command that exits by itself.
+setTimeout(() => process.exit(), 1000).unref();

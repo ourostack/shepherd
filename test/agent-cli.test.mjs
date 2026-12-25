@@ -969,6 +969,18 @@ test('messages prints local history and exits within five seconds when the app i
   }, { reply: () => [], ignoreClose: true });
 });
 
+test('a one-shot command exits when the app answers but ignores the close', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const flags = ['--json', '--copilot-home', appHome];
+    const read = await cli(['session', IDLE, ...flags], { home, timeout: 20_000 });
+    assert.equal(read.signal, null, 'session was still running at the deadline');
+    assert.equal(json(read).id, IDLE);
+    const sent = await cli(['send', IDLE, '--message', 'hello', ...flags], { home, timeout: 20_000 });
+    assert.equal(sent.signal, null, 'send was still running at the deadline');
+    assert.equal(json(sent).ok, true, sent.stdout);
+  }, { ignoreClose: true });
+});
+
 test('messages warns about unchecked successors in text, without substituting history for a receipt', async () => {
   await withApp(async ({ appHome, home }) => {
     const args = ['messages', IDLE, '--copilot-home', appHome];
