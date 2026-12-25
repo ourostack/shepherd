@@ -13,6 +13,7 @@ const frame = (text) => {
   return Buffer.concat([head, b]);
 };
 
+// The text of each frame in the chunk, and null for a close, which can share a chunk with the message before it.
 function* frames(buf) {
   let i = 0;
   while (i + 2 <= buf.length) {
@@ -24,7 +25,9 @@ function* frames(buf) {
     if (o + len > buf.length) return;
     const p = Buffer.from(buf.subarray(o, o + len));
     if (mask) for (let k = 0; k < p.length; k++) p[k] ^= mask[k % 4];
-    if ((buf[i] & 15) === 1) yield p.toString('utf8');
+    const op = buf[i] & 15;
+    if (op === 8) { yield null; return; }
+    if (op === 1) yield p.toString('utf8');
     i = o + len;
   }
 }
@@ -52,8 +55,8 @@ export async function startFakeApp(home, { token = 'tok', refuse = [], silent = 
     socket.write(frame(JSON.stringify({ type: 'server_hello' })));
     const say = (o) => socket.write(frame(JSON.stringify(o)));
     socket.on('data', (buf) => {
-      if ((buf[0] & 15) === 8) { if (!ignoreClose) socket.destroy(); return; }
       for (const text of frames(buf)) {
+        if (text === null) { if (!ignoreClose) socket.destroy(); return; }
         const m = JSON.parse(text);
         received.push(m);
         const own = reply?.(m, say);
