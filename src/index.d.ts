@@ -499,6 +499,38 @@ export function stuckPlan(listed: AppSessionRow[], deps: Deps, now?: number): { 
 /** Sends one resume message to each stuck session whose loop stopped since it was last resumed. Returns how many the app took. */
 export function resumeStuck(listed: AppSessionRow[], deps: Deps, now?: number, opts?: { send?: (id: string, text: string) => Promise<{ ok: boolean; error: string | null }> }): Promise<number>;
 
+export interface RetainedDeliveries {
+  scope: 'retained-only';
+  complete: false;
+  outstandingTotal: null;
+  queue: 'unavailable';
+  /** Coverage of the retained records and their local history windows only. */
+  scan: 'complete' | 'partial' | 'unavailable';
+  reasons: string[];
+  setStamp: string;
+  elapsedMs: number;
+  /** Null when the reader could not return a final count. */
+  bytesRead: number | null;
+  rows: Array<{
+    session_id: string;
+    request_id: string;
+    stamp: string;
+    sent_at?: string;
+    status?: 'accepted' | 'queued' | 'failed';
+    delivery_state?: 'accepted' | 'unknown';
+    history: 'received' | 'not_observed' | 'ambiguous' | 'unavailable';
+    previouslyReceived?: true;
+    reason?: string;
+  }>;
+}
+/** Read the retained destination checks or recheck only a previous result. Neither observation authorizes a resend. */
+export function inspectRetainedDeliveries(options: {
+  copilotHome: string;
+  state: string;
+  timeoutMs?: number;
+  previous?: RetainedDeliveries;
+}): Promise<RetainedDeliveries>;
+
 // Agent operations over the app's socket (src/operate.mjs). Each resolves to a plain result object, or rejects with ShepherdError.
 export interface AgentOperation {
   ok?: boolean;
