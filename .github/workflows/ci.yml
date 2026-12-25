@@ -106,9 +106,21 @@ jobs:
               if (error.status !== 409 && error.status !== 422) throw error;
               conflict = `GitHub returned ${error.status} on create: ${error.message}. `;
             }
-            const { data } = await github.rest.git.getRef({ ...context.repo, ref }).catch(error => {
-              throw new Error(`${conflict}Could not verify ${ref} at ${context.sha}: ${error.message}`, { cause: error });
-            });
+            const delays = conflict ? [] : [1000, 2000, 4000, 8000];
+            let data;
+            for (;;) {
+              try {
+                data = (await github.rest.git.getRef({ ...context.repo, ref })).data;
+                break;
+              } catch (error) {
+                if (error.status !== 404 || !delays.length) {
+                  throw new Error(`${conflict}Could not verify ${ref} at ${context.sha}: ${error.message}`, { cause: error });
+                }
+                const delay = delays.shift();
+                core.info(`${ref} is not visible yet. Retrying verification in ${delay / 1000}s.`);
+                await new Promise(resolve => setTimeout(resolve, delay));
+              }
+            }
             let target = data.object;
             if (target.type === 'tag') {
               const { data } = await github.rest.git.getTag({ ...context.repo, tag_sha: target.sha });

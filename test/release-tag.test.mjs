@@ -23,7 +23,7 @@ function jobBody(job) {
 }
 
 // Exercise the workflow's actual conditions and first step, before any checkout.
-async function run(job, event, needs, git, repos, env = {}) {
+async function run(job, event, needs, git, repos, env = {}, calls = []) {
   const body = jobBody(job);
   const step = body.split('\n      - ')[1];
   const condition = body.match(/^    if: (.+)$/m)?.[1] ?? step.match(/^        if: (.+)$/m)?.[1];
@@ -34,6 +34,7 @@ async function run(job, event, needs, git, repos, env = {}) {
   const outputs = {};
   await runInNewContext(`(async () => {${script}})()`, {
     Buffer, process: { env },
+    setTimeout(resolve, ms) { calls.push(ms); resolve(); },
     context: { repo: { owner: 'org', repo: 'tool' }, sha: event.sha, eventName: event.event_name, payload: event.event },
     github: { rest: { git, repos } },
     core: { info() {}, setOutput(key, value) { outputs[key] = value; } },
@@ -41,7 +42,7 @@ async function run(job, event, needs, git, repos, env = {}) {
   return outputs;
 }
 
-async function release({ version = '1.2.3', refs = new Map(), event = {}, result = 'success', create, read, changed, getTree, getTag } = {}) {
+async function release({ version = '1.2.3', refs = new Map(), event = {}, result = 'success', create, read, changed, getTree, getTag, calls } = {}) {
   const trigger = { event_name: 'push', ref: 'refs/heads/main', sha, event: { deleted: false, before: base }, ...event };
   const repos = {
     async getContent(request) {
@@ -77,7 +78,7 @@ async function release({ version = '1.2.3', refs = new Map(), event = {}, result
     assert.equal(refs.has(request.ref), false, 'attempted to create an existing tag');
     refs.set(request.ref, request.sha);
   });
-  return run('tag', trigger, needs, { ...git, createRef }, {}, { TAG: outputs?.tag });
+  return run('tag', trigger, needs, { ...git, createRef }, {}, { TAG: outputs?.tag }, calls);
 }
 
 test('the required test job runs the guard itself and cannot skip or ignore a failure', async () => {
@@ -197,4 +198,46 @@ test('an unreadable ref, denied create or missing tag after a write fails CI', a
   await assert.rejects(release({ create: async () => {} }), /v1\.2\.3.*missing/);
   const refused = () => { throw Object.assign(new Error('validation failed'), { status: 422 }); };
   await assert.rejects(release({ create: refused }), /validation failed.*missing/);
+});
+
+function verifyAfterCreate(responses, conflict) {
+  const calls = [];
+  const reads = [404, ...responses]; // The release guard sees an available version.
+  const result = release({
+    calls,
+    async create() {
+      calls.push('create');
+      if (conflict) throw Object.assign(new Error('conflict'), { status: conflict });
+    },
+    read(name) {
+      assert.equal(name, ref);
+      calls.push('read');
+      const response = reads.shift();
+      if (typeof response === 'number') throw Object.assign(new Error(`HTTP ${response}`), { status: response });
+      return { data: { ref, object: { type: 'commit', sha: response } } };
+    },
+  });
+  return { result, calls };
+}
+
+test('a new tag missing on the first verification read can become visible without another write', async () => {
+  const { result, calls } = verifyAfterCreate([404, sha]);
+  await result;
+  assert.deepEqual(calls, ['read', 'create', 'read', 1000, 'read']);
+});
+
+test('a new tag still missing after four retries fails verification', async () => {
+  const { result, calls } = verifyAfterCreate([404, 404, 404, 404, 404]);
+  await assert.rejects(result, /Could not verify tags\/v1\.2\.3.*HTTP 404/);
+  assert.deepEqual(calls, ['read', 'create', 'read', 1000, 'read', 2000, 'read', 4000, 'read', 8000, 'read']);
+});
+
+test('verification stops immediately on a wrong commit, a denied read or a missing ref after a conflict', async () => {
+  for (const [response, error, conflict] of [
+    [other, /bump/i], [403, /HTTP 403/], [404, /409.*HTTP 404/, 409], [404, /422.*HTTP 404/, 422],
+  ]) {
+    const { result, calls } = verifyAfterCreate([response, sha], conflict);
+    await assert.rejects(result, error);
+    assert.deepEqual(calls, ['read', 'create', 'read']);
+  }
 });
