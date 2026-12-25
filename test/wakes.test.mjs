@@ -640,6 +640,19 @@ test('overlapping Desk polls reserve one send before either gets a reply', async
   assert.equal(reports.filter((argv) => !argv.includes('--error')).length, 1);
 });
 
+test('an issue send that throws after dispatch cannot release its batch or trigger fallback', async (t) => {
+  const { go, app, runner, d } = issuePoll(t);
+  runner.fallback = OWNER;
+  d.exchange = async (messages, opts) => {
+    const reply = await app.exchange(messages, opts);
+    if (messages[0].type === 'send_message') throw new Error('socket closed');
+    return reply;
+  };
+  assert.match((await go()).lastError, /socket closed/);
+  assert.match((await go()).lastError, /held:/);
+  assert.deepEqual(app.sent.map((send) => send.id), [DRAIN_1]);
+});
+
 test('resolveRoleSession matches exact, case-insensitive, numbered generations, delimited suffixes, and Succeeds chains while rejecting missing and ambiguous roles', () => {
   const home = tmp('wake-role-resolve-');
   try {

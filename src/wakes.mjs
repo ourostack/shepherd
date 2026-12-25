@@ -1152,11 +1152,13 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     }
 
     const issue = hasCutoverSpec(primarySpec) ? null : issueWakeCheck(runner, wake, deps.remote);
+    // A thrown transport error can say "closed" without proving the app refused this batch.
+    const refused = (sent) => (!issue || sent?.reply === 'error' || sent?.refused === true) && isDefiniteSendRefusal(sent);
     const sendLocal = async (session, message, options) => {
       const claim = issue && reserveIssueBatch(deps.state ?? deps.remote?.state, wake.id, session);
       if (claim?.held) return claim;
       const sent = await remote.sendLocal(wake, session, message, options);
-      if (claim && (sent?.held || sent?.reply === 'model_fallback_failed' || isDefiniteSendRefusal(sent))) claim.release();
+      if (claim && (sent?.held || sent?.reply === 'model_fallback_failed' || refused(sent))) claim.release();
       return sent;
     };
     const primary = await resolveTarget(primarySpec, issue);
@@ -1204,7 +1206,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
       }
 
       const sendErr = sent.error ?? 'the app refused the message';
-      if (fallbackSpec && isDefiniteSendRefusal(sent)) {
+      if (fallbackSpec && refused(sent)) {
         const label = primary.name ? `session "${primary.name}" (${shortId(primary.session)})` : `session ${shortId(primary.session)}`;
         fallbackReason = `${primary.targetKind === 'role' ? `role "${primary.target}" -> ` : ''}${label} refused the wake: ${sendErr}`;
         primaryFailedId = primary.session;
