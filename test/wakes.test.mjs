@@ -454,14 +454,83 @@ function issuePoll(t, ack = () => printed({ ok: true, changed: true })) {
   const app = fakeApp({ workspaces });
   const d = testDeps(home, { app });
   const reports = [];
+  const poll = { wakes: [wake] };
   const run = async (argv) => {
-    if (argv === runner.command) return printed({ wakes: [wake] });
+    if (argv === runner.command) return printed(poll);
     reports.push(argv);
     return ack(argv);
   };
   const go = async () => (await runWakeRunners(d.state, [runner], runnerDeps(d, NOW, run))).issues;
-  return { home, config, state, workspaces, wake, runner, app, d, reports, go };
+  return { home, config, state, workspaces, wake, runner, app, d, reports, poll, go };
 }
+
+test('wakes status shows the shared pickup Shepherd did not send alongside the ordinary Desk wake it delivered', async (t) => {
+  const repo = 'example/widgets';
+  const at = new Date(NOW).toISOString();
+  const updatedAt = '2026-11-16T15:58:00Z';
+  const marker = '<!-- ouro-drain-status -->\n<!-- ouro-pickup 00000000-0000-4000-8000-000000000007';
+  const pickup = {
+    repo, number: 7, title: 'Repair a widget', updatedAt, seenAt: at, why: 'new issue',
+    claimMarker: `${marker} claim -->`, answerMarker: `${marker} answer -->`, code: 'drains_pickup_unconfirmed',
+    message: `Read ${repo}#7 and check who is working on it. Use the draining-issues skill. End your visible claim or answer with claimMarker or answerMarker, then check pickupState for the comment ID.`,
+  };
+  const status = [`issue drain ${repo} -> shared pickup (1 unconfirmed): last ok poll ${at} (lag 0s), 1 open`];
+  const pickupState = { [repo]: [{ number: 7, updatedAt, offeredAt: at, status: 'unconfirmed', resume: ['poll', '--resume', `${repo}#7`] }] };
+  const { go, runner, app, d, wake, reports, poll } = issuePoll(t);
+  Object.assign(poll, { at, calls: 3, errors: [], status, pickupState, pickups: [pickup] });
+  await go();
+  const states = readWakeStates(d.state);
+  assert.match(states.issues.lastError, /cannot deliver 1 shared pickup: example\/widgets#7.*drains status/);
+  assert.deepEqual(states.issues.status, status);
+  assert.deepEqual([states.issues.lastDelivered, states.issues.lastWakes], [1, 1]);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+  assert.deepEqual(reports, [wake.done]);
+
+  poll.wakes = [];
+  poll.pickups = [];
+  const next = await go();
+  assert.equal(next.lastError, undefined);
+  const logged = readWakeDecisions(d.state, { limit: 20 });
+  const lines = wakeStatusLines([runner], readWakeStates(d.state), NOW, logged);
+  assert.deepEqual(logged.map((entry) => entry.decision), ['undeliverable', 'delivered']);
+  assert.ok(lines.some((line) => /undeliverable.*shared pickup.*example\/widgets#7.*drains status.*--config.*--state/.test(line)));
+  assert.doesNotMatch(JSON.stringify([states, logged]), /ouro-pickup|Repair a widget|draining-issues/);
+
+  poll.resumed = pickup;
+  assert.match((await go()).lastError, /shared pickup.*example\/widgets#7/);
+  poll.pickups = [{ ...pickup, number: 8 }];
+  assert.match((await go()).lastError, /2 shared pickups: example\/widgets#8 and 1 more/);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+  assert.deepEqual(reports, [wake.done]);
+});
+
+test('a shared pickup leaves an ordinary wake held with only its own reason in the callback', async () => {
+  const w = world({ wakes: [{ message: 'earlier' }] });
+  const previous = await w.go();
+  w.output = printed({ pickups: [{ repo: 'example/widgets', number: 7 }], wakes: [{ message: 'waiting', done: ['ack'] }] });
+  const held = await w.go(previous, NOW + 60_000);
+  assert.match(held.lastError, /shared pickup.*could not deliver a wake: held:/);
+  assert.deepEqual(held.open, previous.open);
+  assert.deepEqual(w.sent, [[SESSION, 'earlier']]);
+  assert.deepEqual(w.reports, [['ack', '--error', 'held: the wake sent 1 min ago has not reached the session yet']]);
+});
+
+test('malformed pickups cannot hide a wake failure, run a callback or leak private fields', async () => {
+  for (const fields of [
+    { pickups: null }, { pickups: { message: 'private' } }, { pickups: [null] },
+    { pickups: [{ repo: 'private\ntext', number: 7, done: ['private'] }] },
+    { pickups: [], resumed: { repo: '/private/path', number: 7, message: 'private' } },
+  ]) {
+    const w = world({ wakes: [{ message: 'ordinary', done: ['ack'] }], ...fields, status: ['poll complete'] },
+      async () => ({ ok: false, error: 'socket closed' }));
+    const state = await w.go();
+    assert.match(state.lastError, /pickup.*socket closed/);
+    assert.doesNotMatch(state.lastError, /private/);
+    assert.deepEqual(state.status, ['poll complete']);
+    assert.deepEqual(w.sent, [[SESSION, 'ordinary']]);
+    assert.deepEqual(w.reports, [['ack', '--error', 'socket closed']]);
+  }
+});
 
 test('an interrupted idle issue drain gets the actual Desk wake in one ordinary send', async (t) => {
   const { go, wake, app, d, reports } = issuePoll(t);

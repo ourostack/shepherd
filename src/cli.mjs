@@ -245,7 +245,13 @@ export const COMMANDS = [
           const cut = w.cutover?.to ?? w.cutovers?.at(-1)?.to;
           return cut ? `${base} -> cutover ${cut.slice(0, 8)}` : base;
         };
-        return withText({ enabled: false, file, plans }, lines(`wakes are off (${file} does not say "enabled": true): nothing was sent`, plans.map((p) => (p.error ? `wake runner ${p.name}: ${p.error}` : lines(`wake runner ${p.name}: would send ${p.wakes.length} wake(s)`, p.wakes.map((w) => `  ${targetOf(w)}: ${w.message.slice(0, 80)}`))))));
+        const preview = (p) => lines(
+          p.error ? `wake runner ${p.name}: ${p.error}` : null,
+          p.error ? p.status : [],
+          !p.error || p.wakes.length ? `wake runner ${p.name}: would send ${p.wakes.length} wake(s)` : null,
+          p.wakes.map((w) => `  ${targetOf(w)}: ${w.message.slice(0, 80)}`),
+        );
+        return withText({ enabled: false, file, plans }, lines(`wakes are off (${file} does not say "enabled": true): nothing was sent`, plans.map(preview)));
       }
       const states = id === 'poll' ? await runWakeRunners(d.state, cfg.runners, runnerDeps(d, now)) : readWakeStates(d.state);
       const decisions = readWakeDecisions(d.state, { limit: 20 });
