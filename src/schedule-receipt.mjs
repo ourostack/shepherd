@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -52,8 +53,8 @@ export function sameScheduleSend(slot, claim) {
   return isDeepStrictEqual(withoutCheck(slot), withoutCheck(claim));
 }
 
-function scheduleAck({ done, manifest: { id, name } }) {
-  if (typeof id !== 'string' || !UUID.test(id) || !name || !Array.isArray(done) || done.length < 8 ||
+function scheduleAck({ done, manifest: { id, name } }, key = UUID) {
+  if (typeof id !== 'string' || !key.test(id) || !name || !Array.isArray(done) || done.length < 8 ||
       !done.every((part) => typeof part === 'string' && part && !part.includes('\0'))) return false;
   const [node, script, command, action, ...args] = done;
   if ((node !== 'node' && (!path.isAbsolute(node) || path.basename(node) !== 'node')) ||
@@ -63,6 +64,60 @@ function scheduleAck({ done, manifest: { id, name } }) {
   if (args[0] === '--config' && args[1] && !args[1].startsWith('-')) args.splice(0, 2);
   if (args.at(-2) === '--state' && !args.at(-1).startsWith('-')) args.splice(-2);
   return isDeepStrictEqual(args, ['--name', name, '--wake', id]);
+}
+
+const LEGACY_KEY = /^[0-9a-f]{16}$/;
+const BLOCKED = 'another offer for this occurrence may already have arrived; checking the original only';
+const legacyHolds = new Set([BLOCKED, OLD_SCHEDULE, 'no current offer authorizes this receipt', 'stale offer generation; the receipt was not accepted']);
+const only = (record, keys) => Object.keys(record).every((key) => keys.includes(key));
+const stamp = (at) => typeof at === 'string' && Number.isFinite(Date.parse(at)) && new Date(at).toISOString() === at;
+const fields = ['occurrence', 'runner', 'name', 'offerId', 'generation', 'manifest', 'session', 'host', 'delivery', 'message', 'digest', 'done',
+  'firstAt', 'phase', 'attempts', 'wakeId', 'dispatched', 'lastError'];
+
+// A legacy producer cannot authorize a receipt. The only operation allowed here is giving up this exact debt.
+// Reject unknown fields too: a newer producer may use one of them to record an attempt or a settlement.
+export function legacyLanding(slot, offerId) {
+  const { pin, scheduleRetirement: disposition } = slot;
+  const done = disposition?.phase === 'retired';
+  const copies = done ? disposition.retired : slot.held;
+  if (!only(slot, ['version', 'occurrence', 'owner', 'pin', 'claimed', 'observation', 'held', 'scheduleRetirement']) ||
+      slot.version !== 2 || slot.claimed !== true || !LEGACY_KEY.test(slot.occurrence) ||
+      (disposition ? Object.hasOwn(slot, 'observation') : !UUID.test(slot.observation)) ||
+      !Array.isArray(copies) || !copies.length || (done && slot.held.length) ||
+      !pin?.manifest || !UUID.test(offerId) || pin.offerId !== offerId || !pin.host || pin.generation !== 1 ||
+      !only(pin, [...fields, 'lastTriedAt', 'landedAt']) || !only(pin.manifest, ['id', 'name', 'session', 'nextAt', 'occurrence', 'seenAt', 'message', 'replaces', 'alertOnly']) ||
+      !scheduleAck(pin, LEGACY_KEY) || !RELEASE.test(pin.done[1]) ||
+      pin.name !== pin.manifest.name || pin.session !== pin.manifest.session || pin.message !== pin.manifest.message ||
+      typeof pin.manifest.replaces !== 'string' || !pin.manifest.replaces.trim() || !pin.message.trim() ||
+      (pin.manifest.alertOnly !== undefined && pin.manifest.alertOnly !== true) ||
+      slot.occurrence !== pin.manifest.occurrence || !stamp(pin.manifest.nextAt) || !stamp(pin.manifest.seenAt) ||
+      pin.manifest.nextAt > pin.manifest.seenAt || !['immediate', 'enqueue'].includes(pin.delivery) ||
+      pin.phase !== 'landed' || !Number.isSafeInteger(pin.attempts) || pin.attempts < 1 ||
+      ![pin.firstAt, pin.landedAt, pin.lastTriedAt].every(stamp) || pin.firstAt > pin.landedAt || pin.landedAt > pin.lastTriedAt ||
+      (pin.dispatched !== undefined && pin.dispatched !== true) || !legacyHolds.has(pin.lastError)) return false;
+  const due = createHash('sha1').update(JSON.stringify([pin.name, pin.manifest.nextAt])).digest('hex').slice(0, 16);
+  if (slot.occurrence !== due) return false;
+  const ids = new Set([offerId]);
+  const scripts = new Set([pin.done[1]]);
+  for (const [i, copy] of copies.entries()) {
+    if (!only(copy, [...fields, 'blocked']) || !UUID.test(copy.offerId) || ids.has(copy.offerId) || copy.generation !== i + 2 ||
+        copy.name !== pin.name || copy.session !== pin.session || copy.host !== pin.host || copy.delivery !== pin.delivery ||
+        !stamp(copy.firstAt) || copy.firstAt < pin.firstAt || copy.message !== pin.message || copy.blocked !== true ||
+        copy.lastError !== BLOCKED || !unattempted(copy) || JSON.stringify(pin.manifest) !== JSON.stringify(copy.manifest) ||
+        !matches(pin, copy) || scripts.has(copy.done[1])) return false;
+    ids.add(copy.offerId);
+    scripts.add(copy.done[1]);
+  }
+  if (disposition === undefined) return true;
+  if (!disposition || !['prepared', 'retired'].includes(disposition.phase) || disposition.offerId !== offerId ||
+      disposition.reason !== 'missing-legacy-proof' || !/^[0-9a-f]{64}$/.test(disposition.proof) ||
+      !only(disposition, ['phase', 'offerId', 'reason', 'proof', 'evidence', ...(done ? ['at', 'nextAt', 'retired'] : [])]) ||
+      (done && (!stamp(disposition.at) || !stamp(disposition.nextAt) || disposition.at < pin.manifest.seenAt || disposition.nextAt <= disposition.at))) return false;
+  return disposition.evidence === retirementEvidence(slot);
+}
+
+export function retirementEvidence({ pin, held, scheduleRetirement: { phase, offerId, reason, proof, at, nextAt, retired } }) {
+  return createHash('sha256').update(JSON.stringify([phase, offerId, reason, proof, at, nextAt, pin, retired ?? held])).digest('hex');
 }
 
 // Only the pinned release SHA at argv[1] may differ.

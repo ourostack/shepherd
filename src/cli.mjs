@@ -228,7 +228,7 @@ export const COMMANDS = [
   command({
     name: 'wakes', summary: 'each wake runner\'s last run, wakes delivered, open wakes, recent decisions and status lines (status); poll runs each now and sends only when wakes.json says "enabled": true', effect: 'private',
     args: [sub('wakes', ['status', 'poll'], 'status')],
-    output: '{ enabled, file, runners: [{ name, state }], decisions, remote: [held remote wakes] }; status --json includes full offer manifests, which may contain private data. Poll while off: { enabled, file, plans }',
+    output: '{ enabled, file, runners: [{ name, state }], decisions, remote: [held remote wakes], retirements?: [legacy schedules without delivery credit] }; status --json includes full offer manifests, which may contain private data. Poll while off: { enabled, file, plans }',
     exit: () => 'ok',
     text: (r) => textOf(r),
     async run(input, ctx) {
@@ -249,9 +249,13 @@ export const COMMANDS = [
       }
       const states = id === 'poll' ? await runWakeRunners(d.state, cfg.runners, runnerDeps(d, now)) : readWakeStates(d.state);
       const decisions = readWakeDecisions(d.state, { limit: 20 });
-      const records = readRemoteWakes(d.state, now);
+      const retirements = [];
+      const records = readRemoteWakes(d.state, now, retirements);
       const remote = remoteStatus(records, id === 'status' && ctx.json);
-      return withText({ enabled: cfg.enabled, file, runners: cfg.runners.map((r) => ({ name: r.name, state: states[r.name] ?? null })), decisions, remote }, lines(!cfg.enabled ? `wakes are off: ${file} does not say "enabled": true` : null, !cfg.runners.length ? `no wake runners in ${file}` : null, wakeStatusLines(cfg.runners, states, now, decisions), remoteWakeLines(records, now)));
+      const retired = retirements.map(({ name, occurrence, phase, retry }) => phase === 'unreadable'
+        ? `schedule occurrence ${occurrence}: unreadable retirement record; do not resend or acknowledge it`
+        : `schedule ${name} occurrence ${occurrence}: landing recorded without verified receipt or delivery credit; ${phase === 'retired' ? 'retired' : `finish with ${retry}`}`);
+      return withText({ enabled: cfg.enabled, file, runners: cfg.runners.map((r) => ({ name: r.name, state: states[r.name] ?? null })), decisions, remote, ...(retirements.length ? { retirements } : {}) }, lines(!cfg.enabled ? `wakes are off: ${file} does not say "enabled": true` : null, !cfg.runners.length ? `no wake runners in ${file}` : null, wakeStatusLines(cfg.runners, states, now, decisions), remoteWakeLines(records, now), retired));
     },
   }),
   command({

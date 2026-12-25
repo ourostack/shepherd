@@ -6,6 +6,7 @@ import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { REMOTE_NODES, REMOTE_SHEPHERD, deliveriesDir, findWake, judgeRemote, markedText, markerLine, payloadDigest, readRecord, readRecords, remoteCommand, remoteConfig, remoteWakeLines, saveRecord, wakeId, wireOccurrence } from '../src/remote-wakes.mjs';
 import { parseWakeOutput, runDueWakes, runWakeRunner, runWakeRunners, wakeSender } from '../src/wakes.mjs';
 import { historyFile, stateDir } from '../src/sessions.mjs';
+import { retireLegacySchedule } from '../src/schedule-retirement.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { copilotReplies } from './fake-copilot.mjs';
 
@@ -116,7 +118,7 @@ function runnerWorld(state = fs.mkdtempSync(path.join(os.tmpdir(), 'offers-'))) 
         call: async (_ssh, record, _hosts, { check }) => {
           calls.push({ check, record });
           const result = await w.answer(record, check);
-          return { code: 0, stdout: JSON.stringify({
+          return { code: w.remoteCode ?? 0, stdout: JSON.stringify({
             contract: 1, state: result, session_id: record.session, occurrence: wireOccurrence(record),
             wake_id: record.wakeId, payload_digest: record.digest, ...(result === 'refused' ? { error: 'not live' } : {}), ...w.evidence,
           }) };
@@ -600,6 +602,225 @@ test('an old schedule key cannot prove a late landing, even on its original rele
   assert.deepEqual(w.reports, []);
   assert.match(w.records()[0].lastError, /original.*receipt|receipt.*original/i);
   assert.equal(w.calls.filter((c) => !c.check).length, 1);
+});
+
+async function legacyWorld(t, pending = false, evidence = {}, code = 0) {
+  const home = process.env.HOME;
+  process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-'));
+  t.after(() => { process.env.HOME = home; });
+  const config = path.join(os.homedir(), '.config', 'shepherd');
+  fs.mkdirSync(config, { recursive: true });
+  fs.writeFileSync(path.join(config, 'remote.json'), JSON.stringify({ sessions: { [FAR]: { host: 'far' } } }));
+  fs.writeFileSync(path.join(config, 'wakes.json'), JSON.stringify({ runners: [RUNNER] }));
+  const w = runnerWorld(stateDir());
+  const key = (values) => createHash('sha1').update(JSON.stringify(values)).digest('hex').slice(0, 16);
+  const { name, nextAt, message } = wake('legacy');
+  const occurrence = key([name, nextAt]);
+  const id = key([name, FAR, message, nextAt]);
+  const copy = (release) => wake(occurrence, message, { id, done: schedule(release, id).done });
+  const started = Promise.withResolvers(), answer = Promise.withResolvers();
+  w.answer = () => { started.resolve(); return pending ? answer.promise : 'uncertain'; };
+  const sending = w.go([copy('a')]);
+  if (pending) await started.promise;
+  else await sending;
+  w.answer = () => 'present';
+  w.evidence = evidence;
+  w.remoteCode = code;
+  await w.go([copy('b')]);
+  w.evidence = {};
+  w.remoteCode = 0;
+  await w.go([copy('c')]);
+  const slot = () => readRecord(w.state, occurrence);
+  const offer = slot().pin.offerId;
+  const retire = (change = {}) => retireLegacySchedule({
+    occurrence, offer, inspect: () => payloadDigest('debt'),
+    advance: (_pin, _proof, finished) => ({ changed: !finished, at: '2026-12-25T00:00:00.000Z', nextAt: '2026-12-25T01:00:00.000Z' }),
+    ...change,
+  });
+  return { w, slot, retire, copy, occurrence, offer, finish: () => { answer.resolve('present'); return sending; } };
+}
+
+test('contradictory legacy landing evidence survives later polls and cannot retire a debt', async (t) => {
+  for (const evidence of [{ ok: false }, { error: 'conflict' }, { journal: null }, { dispatched: true }]) {
+    await t.test(JSON.stringify(evidence), async (t) => {
+      const { slot, retire, w, copy } = await legacyWorld(t, false, evidence);
+      assert.equal(slot().pin.phase, 'pending');
+      assert.equal(slot().pin.landedAt, undefined);
+      assert.equal(slot().pin.conflictingLanding, true);
+      const before = slot();
+      w.evidence = {};
+      await w.go([]);
+      await w.go([copy('b')]);
+      assert.throws(() => retire(), /cannot verify/);
+      assert.deepEqual(slot(), before);
+      assert.deepEqual(w.reports, []);
+    });
+  }
+});
+
+test('a contradictory check after landing keeps the landing and prevents retirement', async (t) => {
+  const { slot, retire, w, copy } = await legacyWorld(t);
+  const landed = slot().pin.landedAt;
+  w.evidence = { ok: false, error: 'conflict', journal: null };
+  await w.go([copy('c')]);
+  assert.equal(slot().pin.landedAt, landed);
+  assert.equal(slot().pin.conflictingLanding, true);
+  assert.throws(() => retire(), /cannot verify/);
+});
+
+test('a matching contradictory check at exit 1 blocks legacy retirement even after a clean poll', async (t) => {
+  const evidence = { ok: false, error: 'private diagnostic', journal: null };
+  const { slot, retire, w } = await legacyWorld(t, false, evidence, 1);
+  assert.throws(() => retire(), /cannot verify/);
+  assert.equal(slot().pin.phase, 'pending');
+  assert.equal(slot().pin.conflictingLanding, true);
+  assert.doesNotMatch(JSON.stringify(slot()), /private diagnostic/);
+  assert.deepEqual(w.reports, []);
+});
+
+test('a nonzero check alone or a contradiction for another wake cannot poison a legacy landing', async (t) => {
+  for (const evidence of [{}, { ok: false, wake_id: randomUUID() }]) {
+    await t.test(JSON.stringify(evidence), async (t) => {
+      const { slot, retire } = await legacyWorld(t, false, evidence, 1);
+      assert.equal(slot().pin.phase, 'landed');
+      assert.equal(retire().changed, true);
+    });
+  }
+});
+
+// Point LEGACY_SHEPHERD_ROOT at an offline copy of 0.22.50 to exercise its actual inventory and writer as well.
+test('prepared and retired records expose no mutable slot or work to a pre-retirement poll', async (t) => {
+  const { slot, retire, w, copy, occurrence } = await legacyWorld(t);
+  const dir = process.env.LEGACY_SHEPHERD_ROOT;
+  const old = dir && await import(path.join(dir, 'src', 'remote-wakes.mjs'));
+  const runner = dir && await import(path.join(dir, 'src', 'wakes.mjs'));
+  const file = path.join(w.state, 'remote-wakes', `${payloadDigest(occurrence).slice(0, 32)}.json`);
+  assert.throws(() => retire({ advance: () => { throw new Error('interrupted'); } }), /interrupted/);
+  for (const phase of ['prepared', 'retired']) {
+    if (phase === 'retired') retire();
+    const before = fs.readFileSync(file, 'utf8');
+    const guard = JSON.parse(before);
+    assert.equal(guard.version, 2);
+    assert.equal(guard.owner, undefined);
+    assert.equal(guard.pin, undefined);
+    assert.equal(guard.held, undefined);
+    assert.equal(slot().scheduleRetirement.phase, phase);
+    if (!old) continue;
+    assert.ok(old.readRecord(w.state, occurrence).unreadable);
+    assert.deepEqual(old.readRecords(w.state), []);
+    let effects = 0;
+    for (const wakes of [[], [copy('a')], [copy('d')]]) {
+      const ran = await runner.runWakeRunner(RUNNER, {
+        now: Date.now(), run: async (argv) => {
+          if (argv !== RUNNER.command) effects++;
+          return { ok: true, stdout: JSON.stringify({ wakes }) };
+        },
+        send: async () => { effects++; },
+        remote: { state: w.state, config: { sessions: w.sessions }, call: async () => { effects++; } },
+      });
+      assert.equal(ran.lastDelivered, 0);
+      assert.equal(fs.readFileSync(file, 'utf8'), before);
+    }
+    assert.equal(effects, 0);
+  }
+});
+
+test('a check that sees the landing before the original send returns cannot authorize retirement', async (t) => {
+  const { slot, retire, finish, w } = await legacyWorld(t, true);
+  assert.equal(slot().pin.phase, 'landed');
+  assert.throws(() => retire(), /cannot verify/);
+  await finish();
+  assert.deepEqual(w.reports, []);
+  assert.equal(retire().changed, true);
+});
+
+test('retiring one landed legacy schedule fences a running check, preserves the entire audit and never records delivery', async (t) => {
+  const { w, slot, retire, copy, occurrence, offer } = await legacyWorld(t);
+  const running = Promise.withResolvers(), answer = Promise.withResolvers();
+  w.answer = () => { running.resolve(); return answer.promise; };
+  const checking = w.go([copy('b')]);
+  await running.promise;
+  const before = slot();
+  assert.throws(() => retire({ advance: () => { throw new Error('interrupted'); } }), /interrupted/);
+  assert.equal(slot().scheduleRetirement.phase, 'prepared');
+  assert.equal(slot().observation, undefined);
+  const pending = JSON.parse(execFileSync(process.execPath, [BIN, 'wakes', 'status', '--json'], { encoding: 'utf8' }));
+  assert.equal(pending.retirements[0].retry, `node '/example/drains/run.mjs' schedule retire --occurrence ${occurrence} --offer ${offer} --config '/config' --state '/state'`);
+  assert.doesNotMatch(JSON.stringify(pending.retirements), /releases\/|schedule ack|nightly sweep/);
+  answer.resolve('present');
+  await checking;
+  const calls = w.calls.length;
+  await w.go([copy('d')]);
+  assert.equal(retire().changed, true);
+  const closed = slot();
+  assert.deepEqual(closed.pin, before.pin);
+  assert.deepEqual(closed.scheduleRetirement.retired, before.held);
+  assert.equal(closed.scheduleRetirement.reason, 'missing-legacy-proof');
+  assert.deepEqual(closed.held, []);
+  assert.deepEqual(w.records(), []);
+  assert.equal(retire().changed, false);
+  assert.throws(() => retire({ offer: before.held[0].offerId }));
+  await w.go([copy('a'), copy('c')]);
+  await w.go([{ ...schedule('d'), occurrence }]);
+  await w.go([]);
+  assert.deepEqual(slot(), closed);
+  assert.equal(w.calls.length, calls);
+  assert.deepEqual(w.reports, []);
+  const status = JSON.parse(execFileSync(process.execPath, [BIN, 'wakes', 'status', '--json'], { encoding: 'utf8' }));
+  assert.deepEqual(status.remote, []);
+  assert.equal(status.retirements[0].offerId, offer);
+  assert.equal(status.retirements[0].phase, 'retired');
+});
+
+test('a receipt, a claimed or inconsistent copy, another binding or an ambiguous lock prevents retirement before Desk advances', async (t) => {
+  const { w, slot, retire, occurrence } = await legacyWorld(t);
+  const original = slot();
+  let inspected = 0;
+  const refused = () => {
+    assert.throws(() => retire({ inspect: () => { inspected++; return payloadDigest('debt'); } }));
+    assert.equal(inspected, 0);
+  };
+  for (const edit of [
+    s => { s.pin.phase = 'acked'; s.pin.ackedAt = s.pin.landedAt; },
+    s => { s.pin.lastError = 'could not report this offer: timeout'; }, s => { s.pin.rejected = true; },
+    s => { s.reporting = s.observation; }, s => { s.sendOwner = s.observation; },
+    s => { s.scheduleReport = payloadDigest('sent'); }, s => { s.scheduleSettlement = { id: token, retired: [] }; },
+    s => { s.held[1].attempts++; }, s => { s.held[0].journal = null; }, s => { s.held[1].blocked = false; },
+    s => { s.held[0].lastError = 'the app took it (session_message_queued)'; },
+    s => { s.held[1].manifest.receipt = 'desk-schedule-v1'; },
+    s => { s.held[1].generation = 2; }, s => { s.held[0].done[5] = '/different'; },
+    s => { s.held[1].host = 'different'; }, s => { s.pin.manifest.seenAt = s.pin.firstAt; },
+    s => { s.pin.manifest.receipt = 'desk-schedule-v1'; },
+  ]) {
+    const candidate = structuredClone(original);
+    edit(candidate);
+    for (const o of [candidate.pin, ...candidate.held]) o.wakeId = wakeId(wireOccurrence(o), o.session, o.digest);
+    saveRecord(w.state, candidate);
+    refused();
+    assert.deepEqual(slot(), candidate);
+  }
+  saveRecord(w.state, original);
+  const index = path.join(w.state, 'schedule-occurrences');
+  fs.mkdirSync(index);
+  const binding = path.join(index, `${token}.json`);
+  fs.writeFileSync(binding, JSON.stringify({ id: token, occurrence }));
+  refused();
+  fs.unlinkSync(binding);
+  const lock = path.join(w.state, 'remote-wakes', `${payloadDigest(occurrence).slice(0, 32)}.json.lock`);
+  fs.mkdirSync(lock);
+  refused();
+  const marker = path.join(lock, `retire-${process.pid}-${randomUUID()}`);
+  fs.writeFileSync(marker, '');
+  refused();
+  fs.unlinkSync(marker);
+  fs.writeFileSync(path.join(lock, `retire-100000000-${randomUUID()}`), '');
+  t.mock.method(process, 'kill', (pid, signal) => {
+    assert.equal(pid, 100000000);
+    assert.equal(signal, 0);
+    throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+  });
+  assert.equal(retire().changed, true);
+  assert.equal(fs.existsSync(lock), false);
 });
 
 test('a previous failed report remains ambiguous, even if the receipt marker is missing', async () => {
