@@ -1,5 +1,5 @@
-// On Node 22 --test-timeout bounds the entire file. Name the individual test before that
-// backstop, even if a child or an after hook would keep the worker alive indefinitely.
+// On Node 22 --test-timeout bounds the entire file, so it can kill a healthy file or
+// beat the diagnostic for a late stall. Give each test its own clock instead.
 import { subscribe } from 'node:diagnostics_channel';
 import { writeSync } from 'node:fs';
 import path from 'node:path';
@@ -22,24 +22,46 @@ function childWait(child) {
 }
 
 export function watchTests(cleanup) {
-  const children = new Set();
+  let current, drain;
+  const children = new Map();
   subscribe('child_process', ({ process: child }) => {
-    child.once('spawn', () => children.add(child));
+    const owner = current?.fullName;
+    child.once('spawn', () => children.set(child, owner));
     child.once('close', () => children.delete(child));
+  });
+  process.once('exit', (code) => {
+    for (const [child, owner] of children) {
+      if (child.kill('SIGKILL') && !code) {
+        writeSync(2, `Test worker exited with ${childWait(child)} pending from ${owner ?? 'setup'}\n`);
+        process.exitCode = 1;
+      }
+    }
   });
 
   beforeEach((t) => {
-    const timer = setTimeout(() => {
-      const pending = [...waits.values(), ...Array.from(children, childWait)];
+    clearTimeout(drain);
+    const parent = current;
+    current = t;
+    const timeout = () => {
+      const pending = [...waits.values()];
+      for (const [child, owner] of children) {
+        pending.push(childWait(child) + (owner && owner !== t.fullName ? ` from ${owner}` : ''));
+      }
       const active = [...new Set(process.getActiveResourcesInfo())];
       const rerun = process.argv[1] ? `node --test ${path.relative(process.cwd(), process.argv[1])}` : 'npm test';
-      writeSync(2, `Test timed out after ${limit}ms: ${t.fullName}\n` +
+      const reason = t.signal.aborted ? `Test worker still running ${limit}ms after` : `Test timed out after ${limit}ms:`;
+      writeSync(2, `${reason} ${t.fullName}\n` +
         `Pending: ${pending.join(', ') || (t.passed ? 'test cleanup' : 'test body')}\n` +
         `Active: ${active.join(', ')}\nRun: ${rerun}\n`);
-      for (const child of children) child.kill('SIGKILL');
       process.once('exit', cleanup);
       process.exit(1);
-    }, limit).unref();
-    t.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+    };
+    const timer = setTimeout(timeout, limit).unref();
+    t.signal.addEventListener('abort', () => {
+      clearTimeout(timer);
+      current = parent;
+      // A passing last result doesn't mean the worker drained. Don't keep it alive ourselves.
+      if (!parent) drain = setTimeout(timeout, limit).unref();
+    }, { once: true });
   });
 }

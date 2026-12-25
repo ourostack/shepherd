@@ -21,7 +21,7 @@ test('every test file imports the shared setup before anything else', () => {
   assert.deepEqual(missing, [], 'their first import must be ./setup.mjs');
 });
 
-test('a stalled cleanup names the test and pending child, fails the run and leaves no child behind', async (t) => {
+for (const phase of ['cleanup', 'worker']) test(`a stalled ${phase} names the late test and leaves no child behind`, async (t) => {
   const probe = path.join(os.tmpdir(), 'stall.mjs');
   const marker = path.join(os.tmpdir(), 'child.pid');
   fs.writeFileSync(probe, `
@@ -32,25 +32,28 @@ test('a stalled cleanup names the test and pending child, fails the run and leav
     import { writeFileSync } from 'node:fs';
 
     mock.timers.enable({ apis: ['setTimeout'] });
-    test('healthy first case', () => mock.timers.tick(30_000));
-    test('stalled second case', (t) => {
-      t.after(async () => {
-        const child = spawn(process.execPath, ['-e',
-          'process.on("SIGTERM", () => {}); console.log("ready"); setTimeout(() => {}, 5000)', 'private-argument']);
-        await once(child.stdout, 'data');
-        writeFileSync(${JSON.stringify(marker)}, String(child.pid));
-        mock.timers.tick(60_000);
-        await once(child, 'close');
-      });
+    for (let i = 1; i <= 5; i++) test('healthy ' + i, () => mock.timers.tick(30_000));
+    test('late case', async (t) => {
+      const child = spawn(process.execPath, ['-e',
+        'process.on("SIGTERM", () => {}); console.log("ready"); setTimeout(() => {}, 5000)', 'private-argument']);
+      await once(child.stdout, 'data');
+      writeFileSync(${JSON.stringify(marker)}, String(child.pid));
+      const expire = () => mock.timers.tick(60_000);
+      if (process.env.PHASE === 'cleanup') t.after(async () => { expire(); await once(child, 'close'); });
+      else setImmediate(expire);
     });
   `);
   const run = spawnSync(process.execPath, ['--test', '--test-reporter=tap', probe], {
-    encoding: 'utf8', timeout: 8000, killSignal: 'SIGKILL', env: { HOME: os.homedir(), TMPDIR: os.tmpdir() },
+    encoding: 'utf8', timeout: 8000, killSignal: 'SIGKILL', env: { HOME: os.homedir(), TMPDIR: os.tmpdir(), PHASE: phase },
   });
   assert.ifError(run.error);
   assert.equal(run.status, 1, run.stdout + run.stderr);
-  assert.match(run.stdout, /ok 1 - healthy first case/);
-  assert.match(run.stdout, /Test timed out after \d+ms: stalled second case/);
+  assert.match(run.stdout, /ok 5 - healthy 5/);
+  if (phase === 'cleanup') assert.match(run.stdout, /Test timed out after \d+ms: late case/);
+  else {
+    assert.match(run.stdout, /ok 6 - late case/);
+    assert.match(run.stdout, /Test worker still running \d+ms after late case/);
+  }
   assert.match(run.stdout, /Pending: node child close/);
   assert.doesNotMatch(run.stdout + run.stderr, /private-argument/);
   const pid = Number(fs.readFileSync(marker, 'utf8'));
