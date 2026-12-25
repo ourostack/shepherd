@@ -209,6 +209,12 @@ const doSend = async (d, id, text) => (d.send ? d.send(id, text) : sendOnce(d, i
 const stillAuthorized = (d, authorization) => !authorization ||
   JSON.stringify(findSupersession(readAutomationSupersessions(d), authorization.predecessor)) === JSON.stringify(authorization);
 
+export function retirementTargets(d, listed) {
+  const targets = new Set(d.drainTargets ? d.drainTargets() : drainTargets());
+  for (const row of listed) if (rowIds(row).some((id) => targets.has(id))) targets.add(row.id);
+  return targets;
+}
+
 // Archives the handed-off and the finished sessions among `listed`. Returns one entry per decision: { what: 'archive' |
 // 'hold', id, name, reason, why, done }. apply: false decides the same and changes nothing.
 export async function retireSessions(listed, d, { apply = false, superseded = null, verify = null, orphanBlocker, oversize = null, attempted = new Set(), plan = null } = {}) {
@@ -222,8 +228,7 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
   const entries = [];
   const gone = new Set();
   const gated = new Set(listed.filter((row) => row.identityHold).map((row) => row.id));
-  const targets = new Set(d.drainTargets ? d.drainTargets() : drainTargets());
-  for (const row of listed) if (rowIds(row).some((id) => targets.has(id))) targets.add(row.id);
+  const targets = retirementTargets(d, listed);
   const fullSuccessions = mergeSuccessions(d?.state ? readLineage(d) : {}, successions);
   const liveIds = new Set(listed.map((row) => row.id));
   const candidates = oversize ? listed.filter((row) => oversize.has(row.id) && !attempted.has(row.id)) : listed;

@@ -6,7 +6,8 @@ import { plain } from './notice.mjs';
 import { finished, kickoffReader, retirementInventory, runtimeReady } from './retire-inventory.mjs';
 import { excludedReason, primaryClassifier, remoteLocation, THREE_DAYS, timestamp } from './retire-report.mjs';
 import { parseLines, rowIds } from './rows.mjs';
-import { drainTargets, isOversizeSession, readPending } from './store.mjs';
+import { retirementTargets } from './retire.mjs';
+import { isOversizeSession, readPending } from './store.mjs';
 import { explicitStopReason } from './wakes.mjs';
 
 export const validCoordinatorId = (id) => typeof id === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id);
@@ -17,12 +18,57 @@ const direct = (record) => record.workspace_id ? record.workspace_coordinator : 
 const same = (a, b) => a?.toLowerCase() === b?.toLowerCase();
 const keys = (row) => rowIds(row).map((id) => id.toLowerCase());
 
-// A cached negative does not exclude a hand-off. Read bounded first
-// messages for local sessions and follow only their reachable ancestors.
-async function freshClaims(d, rows, [lineage, cached], evidence, previous) {
+// Discover the bounded set of archived identities while building the graph.
+// Refresh that set *before* the last roster read. A new branch that would
+// need more SQL after that point requires a retry, never a stale disclosure.
+function handoffGraph(d) {
+  const requested = new Set();
+  const archives = new Map();
+  let sealed = false;
+  const load = async (tokens) => {
+    if (!tokens.length) return;
+    if (sealed || requested.size > 1024) fail('the coordinator hand-off chain changed during the preview');
+    const where = [];
+    const exact = tokens.filter(validCoordinatorId), short = tokens.filter((id) => /^[a-f0-9]{8}$/.test(id));
+    const quoted = (ids) => ids.map((id) => `'${id}'`).join(',');
+    if (exact.length) where.push(`s.id COLLATE NOCASE IN (${quoted(exact)})`);
+    if (short.length) where.push(`substr(s.id,1,8) COLLATE NOCASE IN (${quoted(short)})`);
+    const records = await d.sql(`SELECT s.id, s.execution_location, w.host_id FROM sessions s
+      LEFT JOIN workspaces w ON w.session_id = s.id WHERE ${where.join(' OR ')} LIMIT 1025`);
+    const seen = new Set();
+    for (const row of records) {
+      const key = row.id.toLowerCase();
+      if (seen.has(key) || !validCoordinatorId(key)) fail('ambiguous coordinator predecessor');
+      seen.add(key);
+      archives.set(key, row);
+    }
+    if (archives.size > 1024) fail('too many possible coordinator predecessors');
+  };
+  return {
+    kickoff: kickoffReader(d), seen: new Set(), edges: new Map(),
+    async lookup(missing, prefixes) {
+      const uncovered = [...prefixes.keys(), ...missing].filter((id) => !requested.has(id) && !requested.has(id.slice(0, 8)));
+      for (const id of uncovered) requested.add(id);
+      if (uncovered.length) await load(uncovered);
+      return [...archives.values()].filter((r) => missing.has(r.id.toLowerCase()) || prefixes.has(r.id.slice(0, 8).toLowerCase()));
+    },
+    async refresh() {
+      archives.clear();
+      await load([...requested]);
+      sealed = true;
+    },
+  };
+}
+
+// A cached negative does not exclude a hand-off. Follow the same edges
+// from every name of a live local session, including its workspace aliases.
+async function freshClaims(rows, [lineage, cached], evidence, previous, d) {
   const { edges, kickoff } = evidence;
   const live = new Set(rows.map((row) => row.id.toLowerCase()));
-  const known = new Set(rows.flatMap(keys));
+  const aliases = new Set(rows.flatMap(keys));
+  const known = new Set(aliases);
+  const uncertain = new Set();
+  const prefixes = new Map();
   const current = Object.create(null);
   const claims = Object.create(null);
   // Never replace a positive edge with a cached negative, or let one
@@ -40,11 +86,6 @@ async function freshClaims(d, rows, [lineage, cached], evidence, previous) {
   for (const [id, entry] of Object.entries(cached)) {
     if (live.has(id.toLowerCase()) || (entry.predecessor && live.has(entry.predecessor.toLowerCase()))) current[id] = entry;
   }
-  const resolve = (prefix) => {
-    if (validCoordinatorId(prefix)) return prefix;
-    const matches = [...known].filter((id) => id.startsWith(prefix));
-    return matches.length === 1 ? matches[0] : null;
-  };
   const read = (id, required) => {
     let head;
     try { head = kickoff(id); } catch {
@@ -59,7 +100,14 @@ async function freshClaims(d, rows, [lineage, cached], evidence, previous) {
         return;
       }
     }
-    const claim = namedPredecessor(head, id.toLowerCase(), resolve);
+    const claim = namedPredecessor(head, id.toLowerCase(), (prefix) => {
+      if (validCoordinatorId(prefix)) return prefix;
+      if (/^[a-f0-9]{8}$/.test(prefix)) {
+        if (!prefixes.has(prefix)) prefixes.set(prefix, new Set());
+        prefixes.get(prefix).add(id);
+      }
+      return null;
+    });
     if (claim && (!current[id] || current[id].pending)) current[id] = claim;
     remember(id, claim?.predecessor);
     // Quoted examples without an ID are not claims. Multiple actual IDs
@@ -74,38 +122,51 @@ async function freshClaims(d, rows, [lineage, cached], evidence, previous) {
     if (prior && !same(direct(prior.inventory), direct(row.inventory))) continue;
     read(row.id, false);
   }
-  evidence.primary = mergeSuccessions(lineage, current);
-  const local = new Set(rows.filter((r) => !r.remote).map((r) => r.id.toLowerCase()));
-  const aliases = new Set(rows.flatMap(keys));
+  const local = new Set(rows.filter((r) => !r.remote).flatMap(keys));
   const visited = new Set(live);
-  const uncertain = new Set();
   let frontier = [...local];
   let depth = 0;
-  while (frontier.length) {
+  while (frontier.length || prefixes.size) {
     const missing = new Set();
     for (const id of frontier) for (const predecessor of edges.get(id) ?? []) {
       if (!visited.has(predecessor) && validCoordinatorId(predecessor)) missing.add(predecessor);
     }
-    if (!missing.size) break;
-    if (++depth > 64 || missing.size > 1024) fail('unverified coordinator predecessor');
-    const ids = [...missing].map((id) => `'${id}'`).join(',');
-    const records = await d.sql(`SELECT s.id, s.execution_location, w.host_id FROM sessions s
-      LEFT JOIN workspaces w ON w.session_id = s.id WHERE s.id COLLATE NOCASE IN (${ids})`);
+    if (!missing.size && !prefixes.size) break;
+    if (++depth > 64 || missing.size + prefixes.size > 1024) fail('unverified coordinator predecessor');
+    const records = await evidence.lookup(missing, prefixes);
+    for (const r of records) if (validCoordinatorId(r.id)) known.add(r.id.toLowerCase());
+    for (const [prefix, sources] of prefixes) {
+      const matches = [...known].filter((id) => validCoordinatorId(id) && id.startsWith(prefix));
+      for (const source of sources) {
+        if (matches.length !== 1) uncertain.add(source.toLowerCase());
+        for (const id of matches) {
+          if (same(source, id)) continue;
+          remember(source, id);
+          if (!visited.has(id)) missing.add(id);
+          if (matches.length === 1 && (!current[source] || current[source].pending)) current[source] = { predecessor: id };
+        }
+      }
+    }
+    prefixes.clear();
+    frontier = [];
     for (const r of records) {
+      if (visited.has(r.id.toLowerCase())) continue;
       if (!missing.delete(r.id.toLowerCase()) || r.execution_location !== 'local' || (r.host_id ?? 'local') !== 'local') {
         fail('could not verify a unique local coordinator predecessor');
       }
       read(r.id, true);
       visited.add(r.id.toLowerCase());
+      frontier.push(r.id.toLowerCase());
     }
     // A live alias need not have its own history. When a corresponding
     // archived session exists, its actual claim was checked above.
     for (const id of missing) {
       if (!aliases.has(id) && !edges.has(id)) uncertain.add(id);
       visited.add(id);
+      if (edges.has(id)) frontier.push(id);
     }
-    frontier = records.map((r) => r.id.toLowerCase());
   }
+  evidence.primary = mergeSuccessions(lineage, current);
   // Remote roots contribute recorded evidence only. Never hydrate a remote
   // chain just because some unrelated owner has a stored hand-off.
   const reachable = new Set(aliases);
@@ -138,7 +199,7 @@ async function freshClaims(d, rows, [lineage, cached], evidence, previous) {
 }
 
 async function snapshot(d, requested, evidence, previous) {
-  const plan = { preview: { seen: evidence.seen, claims: (rows, saved) => freshClaims(d, rows, saved, evidence, previous) }, excluded: new Map() };
+  const plan = { preview: { seen: evidence.seen, claims: (rows, saved) => freshClaims(rows, saved, evidence, previous, d) }, excluded: new Map() };
   const { listed } = await retirementInventory(d, plan);
   const active = plan.records.filter((r) => r.id && !r.archived);
   const matches = active.filter((r) => same(r.id, requested));
@@ -169,7 +230,8 @@ async function snapshot(d, requested, evidence, previous) {
       || row.coordinatingCreatorSessionId !== owner.id || (!record.workspace_id && record.session_type !== 'general_chat')) continue;
     children.set(row.id, row);
   }
-  const drains = new Set([...(d.drainTargets ? d.drainTargets() : drainTargets())].map((id) => id.toLowerCase()));
+  const targets = retirementTargets(d, listed);
+  const drains = new Set([...targets].map((id) => id.toLowerCase()));
   const { linked, primary } = evidence;
   const unresolved = plan.dangling.child;
   for (const r of plan.records) if (!r.id && r.workspace_id) {
@@ -177,7 +239,7 @@ async function snapshot(d, requested, evidence, previous) {
   }
   const { binding, alias_links, repeated_location, ...inventory } = owner;
   const ownerRow = { id: owner.id, workspaceId: owner.workspace_id, aliases: JSON.parse(owner.aliases), inventory };
-  return { ...plan, owner, rows, listed, children, drains, linked, primary, unresolved,
+  return { ...plan, owner, rows, listed, children, targets, drains, linked, primary, unresolved,
     current: (row) => plan.current(ownerRow, row),
     recorded: new Set(directRows.map((r) => r.id)) };
 }
@@ -263,12 +325,13 @@ function diagnostics(view, cutoff) {
     if (reason === 'location') {
       if (!r.repeated_location && remoteLocation(r.execution_location)) remote.push({ ...item, reason: 'remote' });
       else unverifiedLocation.push({ ...item, reason: 'unverified-location' });
-    } else if (reason === 'no-coordinator' && !keys(row).some((id) => succeedsAny(id, view.drains, view.primary))) {
+    } else if (reason === 'no-coordinator' && !succeedsAny(row.id, view.targets, view.primary)) {
       const aliasClaim = keys(row).some((id) => id !== row.id.toLowerCase() && view.linked.has(id));
+      const aliasDrain = keys(row).some((id) => succeedsAny(id, view.drains, view.claims));
       noCoordinator.push({ ...item, link: { field: 'workspaces.coordinating_creator_session_id', value: null },
         checks: { ...item.checks, coordinator: 'missing', automation: 'none', pullRequest: 'none', drain: 'not-target',
           handoff: view.linked.has(row.id.toLowerCase()) ? 'additional-evidence' : 'none-recorded',
-          aliasClaim: aliasClaim ? 'present' : 'none-recorded' } });
+          aliasClaim: aliasClaim ? 'present' : 'none-recorded', aliasDrain: aliasDrain ? 'protected' : 'not-target' } });
     }
   }
   return { noCoordinator, remote, unverifiedLocation };
@@ -277,7 +340,7 @@ function diagnostics(view, cutoff) {
 export async function coordinatorPreview(d, requested) {
   if (!validCoordinatorId(requested)) fail('a full coordinator session UUID is required');
   const now = d.now(), cutoff = now - THREE_DAYS;
-  const evidence = { kickoff: kickoffReader(d), seen: new Set(), edges: new Map() };
+  const evidence = handoffGraph(d);
   const before = await snapshot(d, requested, evidence);
   const observations = new Map();
   for (const row of before.children.values()) {
@@ -298,6 +361,7 @@ export async function coordinatorPreview(d, requested) {
     if (!await before.current(row)) observations.set(id, { changed: true });
     else if (!await runtimeReady(d, row)) observations.set(id, { reason: 'unverified-activity' });
   }
+  await evidence.refresh();
   const after = await snapshot(d, requested, evidence, before);
   if (JSON.stringify(before.owner) !== JSON.stringify(after.owner)) fail('the coordinator changed during the preview');
   const digest = [], unknownActivity = [];

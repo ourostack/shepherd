@@ -731,6 +731,77 @@ test('the ordinary plan and preview keep an alias-only hand-off in the same prim
   assert.equal(preview.counts.review, 0);
 });
 
+test('preview follows alias lineage and legacy prefixes to the same archived coordinator claim', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  for (const mode of ['alias lineage', 'legacy prefix', 'unrelated legacy prefix']) await t.test(mode, async (t) => {
+    const { home, db, d, child, frames } = previewFixture(t);
+    child(CHILD);
+    child(S, null);
+    db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
+    sessionHistory(home, GONE, mode === 'unrelated legacy prefix' ? 'Unrelated work.' : `Succeeds: ${P}`, { turned: true });
+    if (mode === 'alias lineage') {
+      db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(ORPHAN, `w-${S}`);
+      writeJson(statePath(d, 'lineage'), { sessions: { [ORPHAN]: { predecessor: GONE } } });
+    } else sessionHistory(home, S, `successor to ${GONE.slice(0, 8)}`, { turned: true });
+    if (mode === 'unrelated legacy prefix') {
+      const preview = await coordinatorPreview(d, P);
+      assert.deepEqual(preview.digest.map((item) => [item.sessionId, item.status]), [[CHILD, 'review']]);
+    } else {
+      await assert.rejects(coordinatorPreview(d, P), /coordinator/);
+      assert.deepEqual(frames, []);
+    }
+  });
+});
+
+test('preview revalidates location after asynchronous archived-claim reads before revealing titles', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { home, db, d, child } = previewFixture(t);
+  child(CHILD);
+  child(S, null);
+  child('alias-owner', null);
+  db.prepare("UPDATE sessions SET execution_location='local' WHERE id=?").run(GONE);
+  db.prepare("INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,'w-alias-owner')").run(GONE);
+  sessionHistory(home, S, `Succeeds: ${GONE}`, { turned: true });
+  sessionHistory(home, GONE, 'Separate work.', { turned: true });
+  const sql = d.sql;
+  let lookups = 0, moved = false, staleReads = 0;
+  d.sql = async (q) => {
+    if (q.includes('SELECT s.id, s.execution_location, w.host_id') && ++lookups === 2) {
+      db.prepare("UPDATE sessions SET execution_location='cloud' WHERE id=?").run(CHILD);
+      moved = true;
+    }
+    return sql(q);
+  };
+  for (const key of ['historySize', 'historyPath', 'history']) {
+    const read = d[key];
+    d[key] = (id) => { if (moved && id === CHILD) staleReads++; return read(id); };
+  }
+  const preview = await coordinatorPreview(d, P);
+  assert.ok(moved);
+  assert.equal(staleReads, 0);
+  assert.equal(preview.counts.unverifiedOwnership, 1);
+  assert.deepEqual(preview.digest, []);
+  assert.deepEqual(preview.unknownActivity, []);
+});
+
+test('an alias succeeding a drain preserves the primary missing-link cohort and independently protects a direct child', async (t) => {
+  const { coordinatorPreview } = await import('../src/retire-preview.mjs');
+  const { db, d, child } = previewFixture(t);
+  child('missing', null);
+  child(CHILD);
+  child('bound', null);
+  db.prepare("INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,'w-missing'), (?,?), ('target','w-bound')").run(ORPHAN, S, `w-${CHILD}`);
+  writeJson(statePath(d, 'lineage'), { sessions: { [ORPHAN]: { predecessor: 'drain' }, [S]: { predecessor: 'drain' } } });
+  d.drainTargets = () => new Set(['drain', 'target']);
+  const prior = await watchRetire(d, { retire: true });
+  const baseline = prior.report.workspaces.filter((w) => w.olderThanThreeDays && w.reason === 'no-coordinator');
+  assert.deepEqual(baseline.map((w) => w.sessionId), ['missing']);
+  const preview = await coordinatorPreview(d, P);
+  assert.deepEqual(preview.noCoordinator.map((w) => w.sessionId), ['missing']);
+  assert.equal(preview.noCoordinator[0].checks.aliasDrain, 'protected');
+  assert.deepEqual(preview.digest.map((r) => [r.status, r.reason]), [['protected', 'drain-target']]);
+});
+
 test('flat PR links on the workspace and every repository can veto retirement', async (t) => {
   for (const table of ['workspaces', 'workspace_repo_contexts']) {
     for (const role of ['created', 'source']) {
