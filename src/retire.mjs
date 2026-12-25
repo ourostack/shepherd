@@ -19,7 +19,7 @@ import { liveRivalClaimants, liveSuccessorOf, mergeSuccessions, readLineage, ref
 import { plain } from './notice.mjs';
 import { rowIds } from './rows.mjs';
 import { identityHold, retirementInventory, timerFingerprint } from './retire-inventory.mjs';
-import { childReason, excludedReason, failedPlan, planReport, reportLines } from './retire-report.mjs';
+import { childReason, failedPlan, planReport, primaryClassifier, reportLines } from './retire-report.mjs';
 import { DELIVER_MS, archiveRow, drainTargets, drainsDir, isDrainProtected, isOversizeSession, readJson, statePath, writeJson } from './store.mjs';
 import { deps } from './sessions.mjs';
 import { sendOnce } from './socket.mjs';
@@ -209,6 +209,12 @@ const doSend = async (d, id, text) => (d.send ? d.send(id, text) : sendOnce(d, i
 const stillAuthorized = (d, authorization) => !authorization ||
   JSON.stringify(findSupersession(readAutomationSupersessions(d), authorization.predecessor)) === JSON.stringify(authorization);
 
+export function retirementTargets(d, listed) {
+  const targets = new Set(d.drainTargets ? d.drainTargets() : drainTargets());
+  for (const row of listed) if (rowIds(row).some((id) => targets.has(id))) targets.add(row.id);
+  return targets;
+}
+
 // Archives the handed-off and the finished sessions among `listed`. Returns one entry per decision: { what: 'archive' |
 // 'hold', id, name, reason, why, done }. apply: false decides the same and changes nothing.
 export async function retireSessions(listed, d, { apply = false, superseded = null, verify = null, orphanBlocker, oversize = null, attempted = new Set(), plan = null } = {}) {
@@ -222,8 +228,7 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
   const entries = [];
   const gone = new Set();
   const gated = new Set(listed.filter((row) => row.identityHold).map((row) => row.id));
-  const targets = new Set(d.drainTargets ? d.drainTargets() : drainTargets());
-  for (const row of listed) if (rowIds(row).some((id) => targets.has(id))) targets.add(row.id);
+  const targets = retirementTargets(d, listed);
   const fullSuccessions = mergeSuccessions(d?.state ? readLineage(d) : {}, successions);
   const liveIds = new Set(listed.map((row) => row.id));
   const candidates = oversize ? listed.filter((row) => oversize.has(row.id) && !attempted.has(row.id)) : listed;
@@ -354,21 +359,20 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
   }
 
   if (oversize) return entries;
+  const classify = plan && primaryClassifier(fullSuccessions);
   for (const row of listed) {
     if (gone.has(row.id) || gated.has(row.id)) continue;
-    if (!(settled(row) || (!verify && settledRemote(row))) || row.wasInterrupted || row.openPullRequest || row.automation) {
-      if (plan && !plan.excluded.has(row.id)) plan.excluded.set(row.id, excludedReason(row));
-      continue;
+    if (plan && !plan.excluded.has(row.id)) {
+      const reason = classify(row);
+      if (reason) plan.excluded.set(row.id, reason);
     }
-    if (verify && (fullSuccessions[row.id]?.predecessor || Object.values(fullSuccessions).some((entry) => entry.predecessor === row.id))) {
-      plan?.excluded.set(row.id, 'handoff-linked');
-      continue;
-    }
+    if (!(settled(row) || (!verify && settledRemote(row))) || row.wasInterrupted || row.openPullRequest || row.automation) continue;
+    if (verify && (fullSuccessions[row.id]?.predecessor || Object.values(fullSuccessions).some((entry) => entry.predecessor === row.id))) continue;
     const coordinator = recordedCoordinator(row);
     // A coordinator archived in this pass may have a live successor. Resolve
     // newly orphaned children against the next inventory, never a half-updated one.
     if (!coordinator || byId.has(coordinator) || now - quietSince(row) < FINISHED_IDLE_MS) {
-      plan?.excluded.set(row.id, !coordinator ? 'no-coordinator' : byId.has(coordinator) ? 'live-coordinator' : 'recent-activity');
+      if (coordinator) plan?.excluded.set(row.id, byId.has(coordinator) ? 'live-coordinator' : 'recent-activity');
       continue;
     }
     if (liveRivalClaimants(coordinator, '', liveIds, fullSuccessions).length) {

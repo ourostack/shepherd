@@ -321,7 +321,7 @@ function fromDb(r) {
 
 // A previous interaction can finish after a new prompt has been queued. A
 // completed turn must have started after that prompt, for the same interaction.
-function finished(lines, id, size, quietBefore) {
+export function finished(lines, id, size, quietBefore) {
   const facts = recentHistoryFacts(lines, id, size);
   if (!facts?.turnEnded || facts.turnActive || facts.loopCut || !(Date.parse(facts.lastActivity) <= quietBefore)
     || loopState(lines).working) return false;
@@ -359,9 +359,9 @@ function completedHandoff(d, id, predecessor) {
   return end >= 0 && finished([...lines.slice(0, end + 1), ''], id, offset, d.now());
 }
 
-async function runtimeReady(d, row) {
+export async function runtimeReady(d, row, observed) {
   if (row.remote || row.state === 'stopped' || readPending(d)[row.id]) return false;
-  const { live, items } = await sessionActivity(d, row.id, 1000, true);
+  const { live, items } = observed ?? await sessionActivity(d, row.id, 1000, true);
   if (items?.length !== 0 || live?.type !== 'session_liveness_result' || live.was_interrupted || live.awaiting_input || live.awaiting_user_input
     || live.awaiting_plan_approval || live.awaiting_permission || live.stopped || live.archived) return false;
   if (row.isRunning) return live.status === 'responsive' && live.is_running === true;
@@ -371,7 +371,7 @@ async function runtimeReady(d, row) {
 
 // A missing cache is normal on first run. A damaged or disappearing cache is
 // not evidence that a coordinator has no successors.
-function claimRecords(d, seen) {
+function claimRecords(d, seen, preview) {
   const read = (key) => {
     const file = statePath(d, key);
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
@@ -385,26 +385,32 @@ function claimRecords(d, seen) {
     return sessions;
   };
   const lineage = read('lineage'), successions = read('successions');
+  // The preview must retain both sides of a conflict and resolve them
+  // against the requested owner, rather than fail unrelated coordinators.
+  if (preview) {
+    preview.saved = [lineage, successions];
+    return mergeSuccessions(lineage, successions);
+  }
   for (const [id, entry] of Object.entries(successions)) {
     if (entry.predecessor && lineage[id]?.predecessor && entry.predecessor !== lineage[id].predecessor) throw new Error('conflicting succession records');
   }
   return mergeSuccessions(lineage, successions);
 }
 
-// Read at most 64 KiB per kickoff and 64 MiB per pass. Reuse an answer only
+// Normally read at most 64 KiB per kickoff and 64 MiB per pass. Reuse an answer only
 // while the same file is unchanged. A partial or absent first message cannot
 // rule out a replacement coordinator.
-function kickoffReader(d) {
+export function kickoffReader(d) {
   const cache = new Map();
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let remaining = 64 * 1024 * 1024;
-  return (id) => {
+  return (id, limit = 64 * 1024) => {
     const file = d.historyPath(id);
     const stat = fs.lstatSync(file);
     const stamp = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
     const hit = cache.get(id);
     if (hit?.stamp === stamp) return hit.head;
-    const length = Math.min(stat.size, 64 * 1024);
+    const length = Math.min(stat.size, limit);
     if (!stat.isFile() || !length || length > remaining) throw new Error('cannot verify a session kickoff');
     remaining -= length;
     const buf = Buffer.alloc(length);
@@ -440,20 +446,60 @@ function kickoffReader(d) {
   };
 }
 
+// The preview can spend time checking an earlier checkout. Re-read just
+// the two bindings and their competing names before each local interaction.
+function previewGuard(d, query) {
+  return async (owner, row) => {
+    const names = ids([...rowIds(owner), ...rowIds(row)]);
+    const matches = await d.sql(`${query} WHERE w.archived_at IS NULL AND
+      (s.id COLLATE NOCASE IN (${names}) OR w.id COLLATE NOCASE IN (${names})
+       OR w.session_id COLLATE NOCASE IN (${names}) OR w.id COLLATE NOCASE IN
+         (SELECT workspace_id FROM workspace_session_aliases WHERE session_id COLLATE NOCASE IN (${names})))
+      AND NOT EXISTS (SELECT 1 FROM workspace_session_aliases a LEFT JOIN workspaces b ON b.id = a.workspace_id
+        WHERE b.id IS NULL AND a.session_id COLLATE NOCASE IN (${names}))`);
+    return matches.length === 2 && [owner, row].every((expected) =>
+      JSON.stringify(matches.find((r) => r.id === expected.id)) === JSON.stringify(expected.inventory));
+  };
+}
+
+function previewQuery(planQuery, relations) {
+  const dangling = relations.flatMap(([table, , key, , ...fields]) => fields.map((field) =>
+    `SELECT 'child' AS kind, l.${field} AS id FROM ${table} l
+      LEFT JOIN ${key === 'session_id' ? 'sessions' : 'workspaces'} c ON c.id = l.${key}
+      WHERE c.id IS NULL AND l.${field} IS NOT NULL`));
+  const evidence = [`SELECT 'alias' AS kind, a.session_id AS id FROM workspace_session_aliases a
+    LEFT JOIN workspaces w ON w.id = a.workspace_id WHERE w.id IS NULL`, ...dangling].join(' UNION ALL ');
+  // Return link evidence only once, in the same SQLite snapshot as the
+  // bindings. A second query could straddle a move to a different host.
+  return `SELECT roster.*, CASE WHEN row_number() OVER () = 1 THEN
+    (SELECT json_group_array(json_array(kind,id)) FROM (${evidence})) END AS preview_links
+    FROM (${planQuery}) roster`;
+}
+
 export async function retirementInventory(d, plan = null) {
   const { query, planQuery, timerLinks, hasAliases, hasFlag, missingAuthority, relations, version } = await inventoryQuery(d);
-  const snapshot = await d.sql(plan ? planQuery : `${query} WHERE s.id IS NOT NULL AND s.archived_at IS NULL AND w.archived_at IS NULL`);
+  const read = plan?.preview && hasAliases ? previewQuery(planQuery, relations) : planQuery;
+  const snapshot = await d.sql(plan ? read : `${query} WHERE s.id IS NOT NULL AND s.archived_at IS NULL AND w.archived_at IS NULL`);
   if (snapshot.some((r) => r.version !== version)) throw new Error('data.db schema changed; retry shepherd retire plan');
   // A plan needs the missing and archived bindings too. Keep that evidence
   // out of candidate selection and out of the dispatch-time comparison.
   if (plan) {
     plan.records = snapshot;
     plan.missingLinks = Boolean(missingAuthority || !hasAliases);
+    if (plan.preview && !plan.missingLinks) {
+      plan.dangling = { alias: new Set(), child: new Set() };
+      for (const record of snapshot) {
+        if (record.preview_links) for (const [kind, id] of JSON.parse(record.preview_links)) {
+          if (validId(id)) plan.dangling[kind].add(identityKey(id));
+        }
+        delete record.preview_links;
+      }
+    }
   }
   const records = plan ? snapshot.filter((r) => r.id !== null && r.archived === 0)
     .map(({ binding, alias_links, repeated_location, ...record }) => record) : snapshot;
-  const seen = new Set();
-  const saved = claimRecords(d, seen);
+  const seen = plan?.preview?.seen ?? new Set();
+  const saved = claimRecords(d, seen, plan?.preview);
   const rows = records.map(fromDb);
   const missingAliases = !hasAliases && rows.some((row) => row.workspaceId);
   const signatures = new Map();
@@ -464,8 +510,12 @@ export async function retirementInventory(d, plan = null) {
   }
   let fresh;
   const claims = () => fresh ??= refreshSuccessions(d, rows.map((row) => row.id), { write: false });
+  if (plan?.preview && !plan.missingLinks) {
+    plan.current = previewGuard(d, query);
+    plan.claims = await plan.preview.claims(rows, plan.preview.saved);
+  }
   const timers = rows.flatMap((row) => row.timers.map((timer) => [timer.session_id, timer.owner_session_id]));
-  const conflicts = identityConflicts(rows, () => mergeSuccessions(saved, claims()), timers);
+  const conflicts = identityConflicts(rows, () => plan?.preview ? plan.claims ?? saved : mergeSuccessions(saved, claims()), timers);
   const owners = new Map();
   const sessions = new Map();
   for (const row of rows) {

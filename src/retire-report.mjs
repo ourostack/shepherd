@@ -1,10 +1,10 @@
 // Reporting is downstream of retirement. Only a proposed archive can count
 // as eligible; a size action or a workspace's age never confers permission.
-const THREE_DAYS = 3 * 24 * 60 * 60 * 1000;
+export const THREE_DAYS = 3 * 24 * 60 * 60 * 1000;
 
 // SQLite's unzoned timestamps are UTC. Date.parse alone uses the host's
 // zone for them and silently rolls invalid dates into the following month.
-function timestamp(value) {
+export function timestamp(value) {
   if (typeof value !== 'string') return NaN;
   const match = /^(\d{4}-\d\d-\d\d)(?:[T ]([0-2]\d:\d\d:\d\d(?:\.\d+)?)(Z|[+-]\d\d:\d\d)?)?$/.exec(value);
   if (!match) return NaN;
@@ -14,7 +14,7 @@ function timestamp(value) {
   return Date.parse(`${date}T${time}${zone}`);
 }
 
-function remoteLocation(value) {
+export function remoteLocation(value) {
   if (value === 'cloud' || value === 'remote') return true;
   if (typeof value !== 'string') return false;
   try {
@@ -43,6 +43,23 @@ export function excludedReason(row) {
     return 'unverified-pr';
   }
   return row.automation ? 'automation' : 'unverified';
+}
+
+// The ordinary plan classifies hand-offs by canonical session ID. Stronger
+// alias checks can protect a preview without changing this primary cohort.
+export function primaryClassifier(claims) {
+  const linked = new Set();
+  for (const [id, entry] of Object.entries(claims)) if (entry.predecessor) {
+    linked.add(id);
+    linked.add(entry.predecessor);
+  }
+  return (row) => {
+    if (row.isRunning || row.state !== 'idle' || row.awaiting || row.remote || row.wasInterrupted || row.openPullRequest || row.automation) {
+      return excludedReason(row);
+    }
+    if (linked.has(row.id)) return 'handoff-linked';
+    return row.coordinatingCreatorSessionId ? null : 'no-coordinator';
+  };
 }
 
 export function childReason(children) {
