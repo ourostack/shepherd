@@ -510,20 +510,21 @@ test('retire plan --coordinator previews only explicitly owned idle work and can
       assert.equal(preview.digest.find((item) => item.sessionId === 'child').idleSince, new Date(stamp + 3000).toISOString());
       assert.deepEqual(preview.unknownActivity, []);
       assert.deepEqual(preview.handoffUnverified, [
-        { sessionId: 'large', reason: 'handoff-unverified' },
-        { sessionId: 'unreadable', reason: 'handoff-unverified' },
+        { sessionId: 'large', reason: 'handoff-unverified', cause: 'parse-error' },
+        { sessionId: 'unreadable', reason: 'handoff-unverified', cause: 'no-log' },
       ]);
       assert.deepEqual(preview.handoffDependents, [{ sessionId: 'dependent', reason: 'handoff-unverified' }]);
       assert.deepEqual(preview.counts, {
         direct: 4, directHeld: 2, idle: 2, review: 1, protected: 1, unknownActivity: 0, recentOrRunning: 0,
         notLocal: 0, unverifiedOwnership: 1, noCoordinator: 0, remote: 0, unverifiedLocation: 0,
-        handoffUnverified: 2, handoffDependents: 1,
+        handoffUnverified: 2, handoffUnverifiedByCause: { 'parse-error': 1, 'no-log': 1 }, handoffDependents: 1,
       });
     } else {
       assert.match(result.stdout, /Review notes.*child.*idle/i);
       assert.match(result.stdout, /Scheduled job.*automation/i);
       assert.match(result.stdout, /preview.*nothing sent or archived/i);
-      assert.match(result.stdout, /2 unverified first messages:\nlarge — handoff-unverified\nunreadable — handoff-unverified/);
+      assert.match(result.stdout, /2 unverified first messages:\nCauses: no-log 1, parse-error 1\./);
+      assert.match(result.stdout, /large — handoff-unverified \(parse-error\)\nunreadable — handoff-unverified \(no-log\)/);
       assert.match(result.stdout, /1 dependent session held:\ndependent — handoff-unverified/);
       assert.equal(result.stdout.match(/handoff-unverified/g)?.length, 3);
     }
