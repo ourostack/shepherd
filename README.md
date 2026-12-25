@@ -47,7 +47,7 @@ flowchart LR
 
 ## Installing the `shepherd` CLI on an agent host
 
-- **Managed Macs:** run `housesitter deploy shepherd`. Housesitter installs the newest version tag and manages launch agents. For changes to `bin/`, `src/` or `lib/`, bump the version in `package.json` to an unused version. The required [CI](.github/workflows/ci.yml) job `test` checks for tag reuse on pull requests and again on `main`. A lockfile-only change needs no bump. After tests and syntax checks pass on `main`, the `tag` job creates the missing tag (for example, `v1.2.3`) at the tested commit. It never moves an existing tag.
+- **Managed Macs:** run `housesitter deploy shepherd`. Housesitter installs the highest stable version tag and manages launch agents.
 - **Any other agent host (macOS or Linux, Node 22.18+):** Shepherd's CLI imports vendored TypeScript (`lib/ouro-ui`), which Node runs only from a checkout or unpacked release folder and refuses from under `node_modules` (so `npx` and `npm install -g` fail). Install from a checkout or release folder instead; neither Housesitter nor the GitHub Copilot app is needed to run `shepherd place`.
 
 On a fresh agent host, clone and install the CLI shim onto `~/.local/bin` in one step:
@@ -69,6 +69,12 @@ git -C ~/.local/share/shepherd pull --ff-only && node ~/.local/share/shepherd/bi
 ```
 
 `install --cli` writes an executable `shepherd` shim pinned to the Node 22.18+ binary that installed it, defaults to `~/.local/bin` (`--bin-dir <dir>` overrides it), accepts `--dry-run` and `--json`, refuses to overwrite an unrelated file at the target path, and prints the `export PATH=...` line if `<bin-dir>` is not on `PATH`. Verify the install with `shepherd place` (answers `cloud`, `mini`, or `laptop`).
+
+### Releasing a change
+
+Leave the versions in `package.json` and `package-lock.json` unchanged. When `bin/`, `src/` or `lib/` changes, [CI](.github/workflows/ci.yml) waits for tests and syntax checks on `main`, then takes the next patch above the highest stable tag. The `tag` job commits just the three version fields on top of the tested commit and tags that child. It never moves `main` or an existing tag. Use the tag for an exact `shepherd --version`; `main` can trail it.
+
+Older PRs with matching version edits can still merge. Those edits reserve no number and trigger no release on their own. Docs and `upstream-sources.lock.json` alone also skip release. If a newer release already covers the change, the job names it. After a failed publication, rerun the `tag` job on the same push.
 
 ## CLI
 

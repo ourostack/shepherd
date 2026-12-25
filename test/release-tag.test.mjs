@@ -1,20 +1,15 @@
 import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { cpSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { runInNewContext } from 'node:vm';
+import { sandbox } from './setup.mjs';
 
 const ci = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
-const sha = 'a'.repeat(40);
-const other = 'b'.repeat(40);
-const base = 'c'.repeat(40);
-const baseTree = 'd'.repeat(40);
-const testedTree = 'e'.repeat(40);
-const pr = {
-  event_name: 'pull_request', ref: 'refs/pull/1/merge',
-  event: { pull_request: { base: { sha: base }, head: { sha: 'f'.repeat(40) } } },
-};
-const ref = 'refs/tags/v1.2.3';
+const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url)));
+const pr = { event_name: 'pull_request', ref: 'refs/pull/1/merge' };
+const error = status => Object.assign(new Error(`HTTP ${status}`), { status });
 
 function jobBody(job) {
   const body = ci.split(`\n  ${job}:\n`)[1]?.split(/\n  \w+:\n/)[0];
@@ -22,8 +17,8 @@ function jobBody(job) {
   return body;
 }
 
-// Exercise the workflow's actual conditions and first step, before any checkout.
-async function run(job, event, needs, git, repos, env = {}, calls = []) {
+// Exercise the actual job conditions and github-script steps, including the read-only preflight.
+async function run(job, event, needs, github, log) {
   const body = jobBody(job);
   const step = body.split('\n      - ')[1];
   const condition = body.match(/^    if: (.+)$/m)?.[1] ?? step.match(/^        if: (.+)$/m)?.[1];
@@ -33,211 +28,316 @@ async function run(job, event, needs, git, repos, env = {}, calls = []) {
   assert.ok(script, `${job} must run the release check before checkout`);
   const outputs = {};
   await runInNewContext(`(async () => {${script}})()`, {
-    Buffer, process: { env },
-    setTimeout(resolve, ms) { calls.push(ms); resolve(); },
+    Buffer, github,
+    setTimeout(resolve, ms) { log.push(ms); resolve(); },
     context: { repo: { owner: 'org', repo: 'tool' }, sha: event.sha, eventName: event.event_name, payload: event.event },
-    github: { rest: { git, repos } },
-    core: { info() {}, setOutput(key, value) { outputs[key] = value; } },
+    core: { info(message) { log.push(message); }, setOutput(key, value) { outputs[key] = String(value); } },
   });
   return outputs;
 }
 
-async function release({ version = '1.2.3', refs = new Map(), event = {}, result = 'success', create, read, changed, getTree, getTag, calls } = {}) {
-  const trigger = { event_name: 'push', ref: 'refs/heads/main', sha, event: { deleted: false, before: base }, ...event };
+// A linear main, immutable Git objects, and create-only refs. No allocation logic in the fake.
+function fixture() {
+  let id = 0;
+  const oid = () => (++id).toString(16).padStart(40, '0');
+  const refs = new Map(), commits = new Map(), trees = new Map(), blobs = new Map(), tags = new Map();
+  const log = [];
+  function blob(path, content) {
+    const sha = oid();
+    blobs.set(sha, content);
+    return { path, sha, type: 'blob', mode: '100644' };
+  }
+  function tree(entries) {
+    const sha = oid();
+    trees.set(sha, { sha, tree: entries, truncated: false });
+    return sha;
+  }
+  function commit(root, parent, message) {
+    const sha = oid();
+    commits.set(sha, { sha, tree: { sha: root }, parents: parent ? [{ sha: parent }] : [], message });
+    return sha;
+  }
+  const files = sha => trees.get(commits.get(sha).tree.sha).tree;
+  const content = (sha, path) => blobs.get(files(sha).find(entry => entry.path === path).sha);
+  const dir = path => ({ path, sha: oid(), type: 'tree', mode: '040000' });
+  const json = value => JSON.stringify(value, null, 2) + '\n';
+  function manifests(version, lockVersion = version) {
+    return [
+      blob('package.json', json({ ...pkg, version })),
+      blob('package-lock.json', json({ version, packages: { '': { version: lockVersion }, dep: { version: '1.2.9' } } })),
+    ];
+  }
+  let main;
+  function merge(...changes) {
+    const prior = main ? files(main) : [];
+    const updated = new Map([...prior, ...changes].map(entry => [entry.path, entry]));
+    main = commit(tree([...updated.values()]), main, 'Merge change');
+    return main;
+  }
+  const base = merge(dir('bin'), dir('src'), dir('lib'), ...manifests('1.2.9'));
+  refs.set('v1.2.9', base);
+  function annotate(name, sha) {
+    const tag = oid();
+    tags.set(tag, { sha: tag, tag: name, object: { type: 'commit', sha } });
+    refs.set(name, tag);
+  }
+  function ancestors(sha) {
+    const result = [];
+    for (; sha; sha = commits.get(sha).parents[0]?.sha) result.push(sha);
+    return result;
+  }
   const repos = {
-    async getContent(request) {
-      assert.equal(request.ref, trigger.sha);
-      assert.equal(request.path, 'package.json');
-      return { data: { type: 'file', encoding: 'base64', content: Buffer.from(JSON.stringify({ version })).toString('base64') } };
+    async compareCommitsWithBasehead({ basehead }) {
+      const [base, head] = basehead.split('...');
+      const left = ancestors(base), right = ancestors(head === 'main' ? main : head);
+      const common = left.find(sha => right.includes(sha));
+      const status = left[0] === right[0] ? 'identical' : common === left[0] ? 'ahead' : common === right[0] ? 'behind' : 'diverged';
+      return { data: { status, base_commit: { sha: base }, merge_base_commit: { sha: common } } };
     },
   };
   const git = {
-    getTag,
-    async getRef(request) {
-      const name = `refs/${request.ref}`;
-      if (read) return read(name);
-      if (!refs.has(name)) throw Object.assign(new Error('missing'), { status: 404 });
-      const target = refs.get(name);
-      return { data: { ref: name, object: typeof target === 'string' ? { type: 'commit', sha: target } : target } };
+    async getCommit({ commit_sha }) { return { data: commits.get(commit_sha) }; },
+    async getTree({ tree_sha }) { return { data: trees.get(tree_sha) }; },
+    async getBlob({ file_sha }) {
+      const bytes = Buffer.from(blobs.get(file_sha));
+      return { data: { sha: file_sha, size: bytes.length, encoding: 'base64', content: bytes.toString('base64') } };
     },
-    async getCommit({ commit_sha }) {
-      assert.ok([base, trigger.sha].includes(commit_sha), 'compare the event base with the tested commit');
-      return { data: { sha: commit_sha, tree: { sha: commit_sha === base ? baseTree : testedTree } } };
+    async createTree({ base_tree, tree: edits }) {
+      const byPath = new Map(trees.get(base_tree).tree.map(entry => [entry.path, entry]));
+      for (const { path, content, mode, type } of edits) byPath.set(path, { ...blob(path, content), mode, type });
+      return { data: trees.get(tree([...byPath.values()])) };
     },
-    getTree: getTree ?? (async ({ tree_sha }) => {
-      assert.ok([baseTree, testedTree].includes(tree_sha));
-      const tree = ['bin', 'src', 'lib', 'upstream-sources.lock.json'].map((path, i) => ({
-        path, sha: (path === changed && tree_sha === testedTree ? '9' : String(i + 1)).repeat(40),
-      }));
-      return { data: { sha: tree_sha, truncated: false, tree } };
-    }),
+    async createCommit({ tree, parents, message }) {
+      assert.equal(parents.length, 1);
+      return { data: commits.get(commit(tree, parents[0], message)) };
+    },
+    async getTag({ tag_sha }) { return { data: tags.get(tag_sha) }; },
+    async getRef({ ref }) {
+      const sha = refs.get(ref.slice('tags/'.length));
+      if (!sha) throw error(404);
+      return { data: { ref: `refs/${ref}`, object: { type: tags.has(sha) ? 'tag' : 'commit', sha } } };
+    },
+    async createRef({ ref, sha }) {
+      assert.match(ref, /^refs\/tags\/v/);
+      const name = ref.slice('refs/tags/'.length);
+      if (refs.has(name)) throw error(422);
+      refs.set(name, sha);
+      return { data: { ref, object: { type: 'commit', sha } } };
+    },
   };
-  const outputs = await run('test', trigger, {}, git, repos);
-  const needs = { test: { result, outputs: outputs ?? {} } };
-  const createRef = create ?? (async (request) => {
-    assert.equal(refs.has(request.ref), false, 'attempted to create an existing tag');
-    refs.set(request.ref, request.sha);
-  });
-  return run('tag', trigger, needs, { ...git, createRef }, {}, { TAG: outputs?.tag }, calls);
+  const github = {
+    rest: { git, repos },
+    async graphql(query, { after }) {
+      const all = [...refs].map(([name, oid]) => ({ name, target: { oid } }));
+      const start = Number(after ?? 0), nodes = all.slice(start, start + 2);
+      const pageInfo = { hasNextPage: start + 2 < all.length, endCursor: String(start + 2) };
+      return { repository: { refs: { nodes, pageInfo, totalCount: all.length } } };
+    },
+  };
+  async function release(sha, event = {}, result = 'success') {
+    const before = commits.get(sha).parents[0]?.sha;
+    const trigger = { event_name: 'push', ref: 'refs/heads/main', sha,
+      event: { deleted: false, before, pull_request: { base: { sha: before } } }, ...event };
+    const outputs = await run('test', trigger, {}, github, log);
+    return run('tag', trigger, { test: { result, outputs: outputs ?? {} } }, github, log);
+  }
+  return { base, refs, git, github, log, commits, merge, dir, blob, manifests, files, content, annotate, release };
 }
 
-test('the required test job runs the guard itself and cannot skip or ignore a failure', async () => {
-  const required = jobBody('test');
+test('two PRs can ship back to back without reserving a version', async () => {
+  const f = fixture();
+  const first = f.merge(f.dir('src')), second = f.merge(f.dir('lib'));
+  await f.release(first, pr);
+  await f.release(second, pr);
+  assert.deepEqual([...f.refs], [['v1.2.9', f.base]]);
+  for (const [tested, version] of [[first, '1.2.10'], [second, '1.2.11']]) {
+    await f.release(tested);
+    const tagged = f.refs.get(`v${version}`);
+    assert.deepEqual(f.commits.get(tagged).parents, [{ sha: tested }]);
+    assert.deepEqual(f.files(tagged).filter(e => e.type === 'tree'), f.files(tested).filter(e => e.type === 'tree'));
+    assert.deepEqual(JSON.parse(f.content(tagged, 'package.json')), { ...pkg, version });
+    assert.deepEqual(JSON.parse(f.content(tagged, 'package-lock.json')), {
+      version, packages: { '': { version }, dep: { version: '1.2.9' } },
+    });
+    assert.equal(JSON.parse(f.content(tested, 'package.json')).version, '1.2.9');
+  }
+  const published = [...f.refs];
+  await f.release(first);
+  await f.release(second);
+  assert.deepEqual([...f.refs], published);
+  for (const dir of ['bin', 'src', 'lib']) cpSync(new URL(`../${dir}`, import.meta.url), `${sandbox}/${dir}`, { recursive: true });
+  writeFileSync(`${sandbox}/package.json`, f.content(f.refs.get('v1.2.11'), 'package.json'));
+  const cli = spawnSync(process.execPath, ['bin/shepherd.mjs', '--version'], { cwd: sandbox, encoding: 'utf8' });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.equal(cli.stdout.trim(), '1.2.11');
+});
+
+test('a late run reports the verified newer release that already covers it', async () => {
+  const f = fixture();
+  const first = f.merge(f.dir('src')), second = f.merge(f.dir('bin'));
+  await f.release(second);
+  f.annotate('v1.2.10', f.refs.get('v1.2.10'));
+  const published = [...f.refs];
+  await f.release(first);
+  assert.deepEqual([...f.refs], published);
+  assert.match(f.log.at(-1), /v1\.2\.10.*covers/i);
+});
+
+test('a legacy bump cannot reserve a patch, skip a release or fill a lower hole', async () => {
+  const f = fixture();
+  f.refs.set('v9.0.0-rc.1', f.base);
+  const legacy = f.merge(f.dir('lib'), ...f.manifests('1.2.15'));
+  f.annotate('v1.2.15', legacy);
+  await f.release(legacy);
+  const next = f.merge(f.dir('src'), ...f.manifests('1.2.10'));
+  await f.release(next);
+  assert.deepEqual([...f.refs.keys()], ['v1.2.9', 'v9.0.0-rc.1', 'v1.2.15', 'v1.2.16']);
+  assert.equal(f.commits.get(f.refs.get('v1.2.16')).parents[0].sha, next);
+});
+
+test('a real ref race publishes each tested source at most once, in source order', async () => {
+  for (const order of ['older first', 'newer first', 'same source']) {
+    const f = fixture();
+    const first = f.merge(f.dir('src')), second = f.merge(f.dir('bin'));
+    const create = f.git.createRef;
+    f.git.createRef = async request => {
+      f.git.createRef = create;
+      await f.release(order === 'older first' ? first : second);
+      return create(request);
+    };
+    await f.release(order === 'newer first' ? first : second);
+    const parents = [...f.refs.values()].slice(1).map(sha => f.commits.get(sha).parents[0].sha);
+    assert.deepEqual(parents, order === 'older first' ? [first, second] : [second], order);
+  }
+});
+
+test('a concurrent legacy tag is immutable, and its successor still ships', async () => {
+  const f = fixture();
+  const legacy = f.merge(f.dir('src'), ...f.manifests('1.2.10'));
+  const next = f.merge(f.dir('bin'));
+  const create = f.git.createRef;
+  f.git.createRef = async () => {
+    f.git.createRef = create;
+    f.annotate('v1.2.10', legacy);
+    throw error(409);
+  };
+  await f.release(next);
+  assert.deepEqual([...f.refs.keys()], ['v1.2.9', 'v1.2.10', 'v1.2.11']);
+  assert.equal(f.commits.get(f.refs.get('v1.2.11')).parents[0].sha, next);
+});
+
+test('a conflict with the wrong version fails without moving the winner or skipping ahead', async () => {
+  const f = fixture(), sha = f.merge(f.dir('lib'));
+  f.git.createRef = async () => {
+    f.refs.set('v1.2.10', f.base);
+    throw error(422);
+  };
+  await assert.rejects(f.release(sha), /v1\.2\.10/);
+  assert.deepEqual([...f.refs], [['v1.2.9', f.base], ['v1.2.10', f.base]]);
+});
+
+test('a patch at the safe integer limit cannot roll over', async () => {
+  const f = fixture(), last = f.merge(...f.manifests('1.2.9007199254740991'));
+  f.refs.set('v1.2.9007199254740991', last);
+  await assert.rejects(f.release(f.merge(f.dir('src'))), /overflow/);
+  assert.equal(f.refs.size, 2);
+});
+
+test('docs, upstream pins and version-only edits do not publish', async () => {
+  const f = fixture();
+  for (const path of ['README.md', 'upstream-sources.lock.json']) {
+    assert.equal(await f.release(f.merge(f.blob(path, 'changed'))), undefined);
+  }
+  assert.equal(await f.release(f.merge(...f.manifests('1.2.10'))), undefined);
+  assert.deepEqual([...f.refs], [['v1.2.9', f.base]]);
+});
+
+test('the required test job runs the guard and only the isolated tag job can write', () => {
   assert.match(ci, /^  pull_request:$/m);
-  assert.doesNotMatch(required, /^    (?:name|needs|if):|^ +continue-on-error:/m);
-  const repos = { async getContent() { throw new Error('cannot read package.json'); } };
-  await assert.rejects(run('test', { ...pr, sha }, {}, {}, repos), /cannot read package\.json/);
-});
-
-for (const [name, event] of [['pull request', pr], ['main push', {}]]) {
-  test(`${name}: shipped changes need a bump when the version is already tagged`, async () => {
-    const refs = new Map([[ref, other]]);
-    for (const changed of ['src', 'bin', 'lib']) {
-      await assert.rejects(release({ refs, event, changed }), /v1\.2\.3.*bump.*package\.json/i);
-    }
-    await release({ refs, event, changed: 'upstream-sources.lock.json' });
-    assert.deepEqual([...refs], [[ref, other]]);
-  });
-}
-
-test('a fresh version passes on the pull request but another merge can take its tag before the push', async () => {
-  const refs = new Map();
-  await release({ refs, event: pr, changed: 'src' });
-  assert.equal(refs.size, 0);
-  refs.set(ref, other);
-  await assert.rejects(release({ refs, changed: 'src' }), /v1\.2\.3.*bump.*package\.json/i);
-  assert.equal(refs.get(ref), other);
-});
-
-test('incomplete change evidence cannot turn a tagged version green', async () => {
-  const refs = new Map([[ref, other]]);
-  const getTree = async ({ tree_sha }) => ({ data: { sha: tree_sha, truncated: true, tree: [] } });
-  await assert.rejects(release({ refs, getTree }), /tree/i);
-  const missing = () => { throw Object.assign(new Error('missing tree'), { status: 404 }); };
-  await assert.rejects(release({ refs, event: pr, getTree: missing }), /missing tree/);
-  await assert.rejects(release({ refs, event: { event: { before: '0'.repeat(40) } } }), /base|before/i);
-});
-
-test('a rerun can keep an annotated tag only at the same tested commit when code changed', async () => {
-  const read = async () => ({ data: { ref, object: { type: 'tag', sha: other } } });
-  const getTag = async ({ tag_sha }) => {
-    assert.equal(tag_sha, other);
-    return { data: { object: { type: 'commit', sha } } };
-  };
-  await release({ read, getTag, changed: 'src' });
-  await assert.rejects(release({ read, getTag, event: { sha: other }, changed: 'src' }), /bump/i);
-});
-
-test('a green main push adds the new version to the tags deploy sees, once and at the tested commit', async () => {
   assert.match(ci, /^  push:\n    branches: \[main\]$/m);
-  const previous = ['refs/tags/v1.2.2', other];
-  const refs = new Map([previous]);
-  await release({ refs, changed: 'src' });
-  assert.deepEqual([...refs], [previous, [ref, sha]]);
-  await release({ refs, changed: 'src' });
-  await release({ refs, event: { sha: other } });
-  assert.deepEqual([...refs], [previous, [ref, sha]]);
-});
-
-test('a late run uses its own version and commit without touching the newer release', async () => {
-  const newer = [`${ref}0`, other];
-  const refs = new Map([newer]);
-  await release({ refs });
-  assert.deepEqual([...refs], [newer, [ref, sha]]);
-});
-
-test('only the isolated tag job can write, after the required test job passes', () => {
+  assert.doesNotMatch(ci, /concurrency:/);
+  assert.doesNotMatch(jobBody('test'), /^    (?:name|needs|if):|^ +continue-on-error:/m);
   const [checks, writer] = ci.split('\n  tag:\n');
   assert.match(checks, /^permissions:\n  contents: read$/m);
   assert.doesNotMatch(checks, /: write\b/);
-  assert.match(checks, /tag: \${{ steps\.release\.outputs\.tag }}/);
+  assert.match(checks, /shipped: \${{ steps\.release\.outputs\.shipped }}/);
   assert.match(checks, /id: release\b/);
   assert.match(writer, /^    needs: test$/m);
   assert.match(writer, /permissions:\n      contents: write/);
-  assert.match(writer, /TAG: \${{ needs\.test\.outputs\.tag }}/);
   assert.doesNotMatch(writer, /checkout|run:|uses: (?!actions\/github-script@[a-f0-9]{40})/);
 });
 
 test('pull requests, other branches, deletions and unsuccessful tests never start the writer', async () => {
+  const f = fixture(), sha = f.merge(f.dir('src'));
   for (const event of [pr, { ref: 'refs/heads/topic' }, { event: { deleted: true } }]) {
-    assert.equal(await release({ event }), undefined);
+    assert.equal(await f.release(sha, event), undefined);
   }
-  for (const result of ['failure', 'cancelled', 'skipped']) {
-    assert.equal(await release({ result }), undefined);
-  }
+  for (const result of ['failure', 'cancelled', 'skipped']) assert.equal(await f.release(sha, {}, result), undefined);
+  assert.deepEqual([...f.refs], [['v1.2.9', f.base]]);
 });
 
-test('only stable, canonical, numeric package versions can become deployable', async () => {
+test('preflight rejects malformed versions, mismatched lockfiles and incomplete change evidence', async () => {
+  const f = fixture();
   for (const version of [null, 123, ['1.2.3'], 'v1.2.3', '1.2', '1.02.3', '1.2.3-rc.1', '1.2.3+build', '1.2.3\n', '1.2.9007199254740992']) {
-    await assert.rejects(release({ version }), /package\.json/);
+    await assert.rejects(f.release(f.merge(...f.manifests(version)), pr), /package\.json/);
   }
+  await assert.rejects(f.release(f.merge(...f.manifests('1.2.9', '1.2.8')), pr), /package-lock/);
+  const sha = f.merge(f.dir('lib'), ...f.manifests('1.2.9'));
+  await assert.rejects(f.release(sha, { event: { before: '0'.repeat(40) } }), /base|before/i);
+  f.git.getTree = async ({ tree_sha }) => ({ data: { sha: tree_sha, truncated: true, tree: [] } });
+  await assert.rejects(f.release(sha), /tree/i);
+  f.git.getTree = async () => { throw error(404); };
+  await assert.rejects(f.release(sha, pr), /HTTP 404/);
 });
 
-test('a concurrent create counts only when the remote tag resolves to this commit', async () => {
-  for (const [status, winner, annotated] of [[409, sha], [422, sha], [422, other], [409, sha, true], [422, other, true]]) {
-    const refs = new Map();
-    const target = annotated ? { type: 'tag', sha: base } : winner;
-    const create = async () => {
-      refs.set(ref, target);
-      throw Object.assign(new Error('conflict'), { status });
-    };
-    const getTag = async ({ tag_sha }) => {
-      assert.equal(tag_sha, base);
-      return { data: { object: { type: 'commit', sha: winner } } };
-    };
-    if (winner === sha) await release({ refs, create, getTag });
-    else await assert.rejects(release({ refs, create, getTag }), /v1\.2\.3.*bump.*package\.json/i);
-    assert.equal(refs.get(ref), target);
-  }
-});
-
-test('an unreadable ref, denied create or missing tag after a write fails CI', async () => {
-  const denied = () => { throw Object.assign(new Error('denied'), { status: 403 }); };
-  await assert.rejects(release({ read: denied }), /denied/);
-  await assert.rejects(release({ create: denied }), /denied/);
-  await assert.rejects(release({ create: async () => {} }), /v1\.2\.3.*missing/);
-  const refused = () => { throw Object.assign(new Error('validation failed'), { status: 422 }); };
-  await assert.rejects(release({ create: refused }), /validation failed.*missing/);
-});
-
-function verifyAfterCreate(responses, conflict) {
-  const calls = [];
-  const reads = [404, ...responses]; // The release guard sees an available version.
-  const result = release({
-    calls,
-    async create() {
-      calls.push('create');
-      if (conflict) throw Object.assign(new Error('conflict'), { status: conflict });
-    },
-    read(name) {
-      assert.equal(name, ref);
-      calls.push('read');
-      const response = reads.shift();
-      if (typeof response === 'number') throw Object.assign(new Error(`HTTP ${response}`), { status: response });
-      return { data: { ref, object: { type: 'commit', sha: response } } };
-    },
-  });
-  return { result, calls };
-}
-
-test('a new tag missing on the first verification read can become visible without another write', async () => {
-  const { result, calls } = verifyAfterCreate([404, sha]);
-  await result;
-  assert.deepEqual(calls, ['read', 'create', 'read', 1000, 'read']);
-});
-
-test('a new tag still missing after four retries fails verification', async () => {
-  const { result, calls } = verifyAfterCreate([404, 404, 404, 404, 404]);
-  await assert.rejects(result, /Could not verify tags\/v1\.2\.3.*HTTP 404/);
-  assert.deepEqual(calls, ['read', 'create', 'read', 1000, 'read', 2000, 'read', 4000, 'read', 8000, 'read']);
-});
-
-test('verification stops immediately on a wrong commit, a denied read or a missing ref after a conflict', async () => {
-  for (const [response, error, conflict] of [
-    [other, /bump/i], [403, /HTTP 403/], [404, /409.*HTTP 404/, 409], [404, /422.*HTTP 404/, 422],
+test('partial tag pages, invalid refs, unverified trees and denied writes fail closed', async () => {
+  for (const corrupt of [
+    f => { f.github.graphql = async () => ({ repository: { refs: {
+      nodes: [{ name: 'v1.2.9', target: { oid: f.base } }], totalCount: 2, pageInfo: { hasNextPage: false },
+    } } }); },
+    f => { f.git.getRef = async () => ({ data: { ref: 'refs/tags/v1.2.9', object: { type: 'commit' } } }); },
+    f => { f.refs.set('v1.2.10', f.base); },
+    f => { f.refs.set('v1.2.9007199254740992', f.base); },
+    f => { f.github.rest.repos.compareCommitsWithBasehead = async () => ({ data: { base_commit: { sha: f.base }, merge_base_commit: { sha: f.base } } }); },
+    f => { f.git.getRef = async () => { throw error(403); }; },
+    f => { f.git.createRef = async () => { throw error(403); }; },
+    f => { f.git.createRef = async () => { throw error(422); }; },
+    f => { f.git.createTree = async () => ({ data: { sha: f.commits.get(f.base).tree.sha } }); },
   ]) {
-    const { result, calls } = verifyAfterCreate([response, sha], conflict);
-    await assert.rejects(result, error);
-    assert.deepEqual(calls, ['read', 'create', 'read']);
+    const f = fixture(), sha = f.merge(f.dir('src'));
+    corrupt(f);
+    const before = [...f.refs];
+    await assert.rejects(f.release(sha), /tag|version|tree|commit|HTTP|v1\.2|ancestry/i);
+    assert.deepEqual([...f.refs], before);
+  }
+});
+
+test('a purported release with edits beyond the versions cannot stand in for tested code', async () => {
+  const f = fixture();
+  const first = f.merge(f.dir('src')), second = f.merge(f.dir('lib'));
+  await f.release(second);
+  const tagged = f.refs.get('v1.2.10');
+  f.files(tagged).push(f.blob('extra', 'unverified'));
+  await assert.rejects(f.release(first), /release|tree|commit/i);
+  assert.equal(f.refs.get('v1.2.10'), tagged);
+});
+
+test('only a missing ref after creation retries verification, without another write', async () => {
+  for (const [responses, delays, failure] of [
+    [[404], [1000]], [[404, 404, 404, 404, 404], [1000, 2000, 4000, 8000], /404/],
+    [[403], [], /403/], [['wrong'], [], /v1\.2\.10/],
+  ]) {
+    const f = fixture(), sha = f.merge(f.dir('src'));
+    const get = f.git.getRef;
+    f.git.getRef = async request => {
+      if (request.ref !== 'tags/v1.2.10' || !responses.length) return get(request);
+      const status = responses.shift();
+      if (status === 'wrong') return { data: { ref: `refs/${request.ref}`, object: { type: 'commit', sha: f.base } } };
+      throw error(status);
+    };
+    if (failure) await assert.rejects(f.release(sha), failure);
+    else await f.release(sha);
+    assert.deepEqual(f.log.filter(value => typeof value === 'number'), delays);
+    assert.equal(f.refs.size, 2);
   }
 });
