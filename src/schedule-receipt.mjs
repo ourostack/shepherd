@@ -6,13 +6,14 @@ const SCRIPT = '/plugins/desk/mcp/scripts/drains.js';
 const RELEASE = /^(.*\/drains\/releases\/)[0-9a-f]{40}\/plugins\/desk\/mcp\/scripts\/drains\.js$/;
 
 export const scheduleReceipt = (pin) => pin?.manifest?.receipt === 'desk-schedule-v1';
+export const scheduleId = (offer) => scheduleAck(offer) ? offer.manifest.id : null;
 export const OLD_SCHEDULE = 'the original schedule predates verified receipts; its wake key cannot prove delivery';
 export const oldSchedule = (pin) => !scheduleReceipt(pin) && pin?.manifest?.generation === undefined &&
   typeof pin?.done?.[1] === 'string' && pin.done[1].endsWith(SCRIPT) && pin.done[2] === 'schedule' && pin.done[3] === 'ack' &&
   !String(pin.manifest?.id).startsWith('alert-');
 
 // Check identities before routing. A missing occurrence must not route a second copy locally.
-export function conflictingSchedules(wakes, records) {
+export function conflictingSchedules(wakes, records, bound) {
   const byId = new Map();
   const keysOf = (offer) => {
     const keys = [offer.manifest?.id ?? offer.id];
@@ -32,8 +33,10 @@ export function conflictingSchedules(wakes, records) {
     for (const id of keysOf(record)) byId.get(id)?.push(record);
   }
   const conflicts = new Set(wakes.filter((wake) => scheduleReceipt(wake) && !wake.occurrence));
-  for (const group of byId.values()) {
-    if (!group.some(scheduleReceipt) || group.every((offer) => offer.occurrence === group[0].occurrence)) continue;
+  for (const [id, group] of byId) {
+    if (group.some(scheduleReceipt)) {
+      if (group.every((offer) => offer.occurrence === group[0].occurrence)) continue;
+    } else if (!bound(id)) continue;
     for (const offer of group) conflicts.add(offer);
   }
   return conflicts;

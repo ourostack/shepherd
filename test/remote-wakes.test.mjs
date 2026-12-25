@@ -91,8 +91,7 @@ const wake = (occurrence, message = 'Run the nightly sweep.', extra = {}) => ({
 const idOf = (occurrence, message) => wakeId(occurrence, FAR, payloadDigest(message));
 
 // Pause either side of an await while a second runner uses the same files.
-function runnerWorld() {
-  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'offers-'));
+function runnerWorld(state = fs.mkdtempSync(path.join(os.tmpdir(), 'offers-'))) {
   const calls = [];
   const reports = [];
   const decisions = [];
@@ -204,6 +203,109 @@ test('a local-only runner rejects conflicting schedule UUIDs before routing', as
   });
   assert.deepEqual(sent, []);
   assert.equal(result.lastDelivered, 0);
+});
+
+for (const overlap of [true, false]) {
+  test(`a local schedule binds its UUID before ${overlap ? 'a concurrent remote poll during listing' : 'a later remote poll after restart'}`, async () => {
+    const local = runnerWorld();
+    const remote = runnerWorld(local.state);
+    const a = { ...schedule('a'), session: LOCAL };
+    const b = { ...schedule('b'), occurrence: 'different', message: 'Changed.' };
+    const listing = Promise.withResolvers();
+    const released = Promise.withResolvers();
+    const sent = [];
+    local.send = async (session) => { sent.push(session); return { ok: true }; };
+    local.receipt = remote.receipt = () => accepted;
+    if (overlap) {
+      local.listSessions = () => { listing.resolve(); return released.promise; };
+    }
+    const original = local.go([a]);
+    if (overlap) await listing.promise;
+    else await original;
+    const second = await remote.go([b]);
+    released.resolve([{ id: LOCAL, name: 'target', state: 'idle' }]);
+    assert.equal((await original).lastDelivered, 1);
+    assert.equal(second.lastDelivered, 0);
+    assert.match(second.lastError, /occurrence/);
+    assert.deepEqual(sent, [LOCAL]);
+    assert.deepEqual(remote.calls, []);
+    assert.deepEqual([...local.reports, ...remote.reports], [a.done]);
+    assert.deepEqual(remote.records(), []);
+    const independent = runnerWorld();
+    independent.receipt = () => accepted;
+    assert.equal((await independent.go([b])).lastDelivered, 1, 'the same fixture UUID in separate state is independent');
+  });
+}
+
+test('unchanged local work can retry after a refusal, but damaged UUID evidence stops both routes', async () => {
+  const w = runnerWorld();
+  const a = { ...schedule('a'), session: LOCAL };
+  let sends = 0;
+  w.send = async () => ++sends === 1 ? { ok: false, error: 'refused', refused: true } : { ok: true };
+  assert.equal((await w.go([a])).lastDelivered, 0);
+  assert.equal((await w.go([a])).lastDelivered, 1);
+  const file = path.join(w.state, 'schedule-occurrences', `${token}.json`);
+  assert.equal(fs.existsSync(file), true);
+  fs.writeFileSync(file, '{');
+  for (const offer of [a, { ...schedule('b'), occurrence: 'other' }]) {
+    assert.equal((await w.go([offer])).lastDelivered, 0);
+  }
+  assert.equal(sends, 2);
+  assert.deepEqual(w.calls, []);
+  assert.equal(w.reports.length, 2);
+  assert.equal(fs.readFileSync(file, 'utf8'), '{');
+});
+
+test('removing the protocol marker cannot reuse a local receipt UUID for another occurrence', async () => {
+  const w = runnerWorld();
+  const a = { ...schedule('a'), session: LOCAL };
+  const sent = [];
+  w.send = async (session) => { sent.push(session); return { ok: true }; };
+  await w.go([a]);
+  await w.go([{ ...a, id: GONE, occurrence: 'changed-id' }]);
+  await w.go([{ ...a, receipt: undefined, occurrence: undefined }]);
+  await w.go([{ ...schedule('b'), receipt: undefined, occurrence: 'other' }]);
+  assert.deepEqual(sent, [LOCAL]);
+  assert.deepEqual(w.calls, []);
+  assert.deepEqual(w.reports, [a.done]);
+});
+
+test('a runner without remote routing cannot send a previously pinned schedule locally', async () => {
+  const w = await waitingSchedule();
+  const sent = [];
+  await runWakeRunners(w.state, [RUNNER], {
+    now: Date.now(),
+    run: async () => ({ ok: true, stdout: JSON.stringify({ wakes: [schedule('a')] }) }),
+    send: async (session) => { sent.push(session); return { ok: true }; },
+  });
+  assert.deepEqual(sent, []);
+});
+
+test('losing the binding during session listing stops the local schedule before sending', async () => {
+  const w = runnerWorld();
+  const sent = [];
+  w.send = async (session) => { sent.push(session); return { ok: true }; };
+  w.listSessions = async () => {
+    fs.rmSync(path.join(w.state, 'schedule-occurrences', `${token}.json`));
+    return [{ id: LOCAL, name: 'target', state: 'idle' }];
+  };
+  const result = await w.go([{ ...schedule('a'), session: LOCAL }]);
+  assert.match(result.lastError, /binding/);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(w.reports, []);
+});
+
+test('a missing state directory or unavailable binding prevents only the schedule from routing', async () => {
+  const w = runnerWorld();
+  const sent = [];
+  const a = { ...schedule('a'), session: LOCAL };
+  const ordinary = { session: LOCAL, message: 'Ordinary.' };
+  w.send = async (_, message) => { sent.push(message); return { ok: true }; };
+  fs.writeFileSync(path.join(w.state, 'schedule-occurrences'), 'not a directory');
+  await w.go([a, ordinary]);
+  await runWakeRunner(RUNNER, { now: Date.now(), send: w.send, run: async () => ({ ok: true, stdout: JSON.stringify({ wakes: [a, ordinary] }) }) });
+  assert.deepEqual(sent, [ordinary.message, ordinary.message]);
+  assert.deepEqual(w.reports, []);
 });
 
 test('another runner revokes outstanding schedule authority without taking ownership', async () => {

@@ -23,7 +23,7 @@ import { REMOTE_NODES, REMOTE_SHEPHERD } from './far.mjs';
 import { execFileGroup } from './group-exec.mjs';
 import { ShepherdError } from './error.mjs';
 import { rows } from './rows.mjs';
-import { OLD_SCHEDULE, oldSchedule, scheduleReceipt } from './schedule-receipt.mjs';
+import { OLD_SCHEDULE, oldSchedule, scheduleId, scheduleReceipt } from './schedule-receipt.mjs';
 import { sendOnce } from './socket.mjs';
 import { readJson, writeJson } from './store.mjs';
 import { stoppedReason } from './wakes.mjs';
@@ -160,6 +160,30 @@ function reserveFile(file, data) {
   } finally {
     fs.rmSync(staged, { force: true });
   }
+}
+
+const scheduleFile = (stateDir, id) => path.join(stateDir, 'schedule-occurrences', `${id}.json`);
+export const scheduleBound = (stateDir, id) => stateDir && fs.existsSync(scheduleFile(stateDir, id));
+
+// No-replace publication arbitrates concurrent polls, including a local offer with no remote pin.
+// Keep this index separate from the offer files consumed by the Desk launcher.
+export function bindScheduleOccurrence(stateDir, wake) {
+  const id = scheduleId(wake);
+  const { occurrence } = wake;
+  if (!stateDir || !id || !occurrence) throw new Error('the schedule needs a state directory, an occurrence and a callback matching its receipt UUID');
+  const file = scheduleFile(stateDir, id);
+  if (!scheduleBound(stateDir, id)) {
+    try { reserveFile(file, { id, occurrence }); } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+  }
+  const matches = () => {
+    try { if (!fs.lstatSync(file).isFile()) return false; } catch { return false; }
+    const saved = readJson(file, null);
+    return saved?.id === id && saved.occurrence === occurrence;
+  };
+  if (!matches()) throw new Error('the schedule receipt belongs to a different occurrence or its binding is unreadable');
+  return matches;
 }
 
 // The far side of a remote wake: `shepherd deliver-wake`. input: { session_id, message, delivery_mode, occurrence, wake_id,

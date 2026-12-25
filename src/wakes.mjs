@@ -53,7 +53,7 @@ import { sendTo } from './socket.mjs';
 import { followSession, resolveRoleSession, resolveSession } from './operate.mjs';
 import { lookupSessionIds, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
 import { isOversizeSession, readJson, writeJson } from './store.mjs';
-import { callRemote, judgeRemote, payloadDigest, readRecord, readRecords, remoteConfig, updateRecord, wakeId, wireOccurrence } from './remote-wakes.mjs';
+import { bindScheduleOccurrence, callRemote, judgeRemote, payloadDigest, readRecord, readRecords, remoteConfig, scheduleBound, updateRecord, wakeId, wireOccurrence } from './remote-wakes.mjs';
 import { OLD_SCHEDULE, conflictingSchedules, oldSchedule, sameScheduleSend, scheduleHold, scheduleReceipt } from './schedule-receipt.mjs';
 
 export const WAKE_DEFAULT_SECONDS = 300;
@@ -1381,7 +1381,9 @@ function receiptError(reported, rec, refused) {
 // A stable occurrence guards one possible effect. A different offer can be recorded behind it, never substituted for it.
 function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
   const remote = deps.remote;
+  const stateDir = remote?.state ?? deps.state;
   const jobs = new Map();
+  const bindings = new Map();
   const unroutable = new Set();
   const checks = [];
   const decide = (rec, decision, reason, wake) => decisions.push(makeDecision({
@@ -1495,7 +1497,8 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
   const settleOne = async ({ occurrence, wake, rec, token, highest, rejection, scheduleReport, reserved }, resolveTarget) => {
     const where = rec.host ? `${shortId(rec.session)} on ${rec.host}` : shortId(rec.session);
     const currentOffer = (slot) => slot?.observation === token && slot.highest === highest && slot.pin?.wakeId === rec.wakeId;
-    const scheduleChanged = (slot, before, ownerAnswer = false) => scheduleReport && (remote.configError || hostOf(rec.session) !== rec.host ||
+    const scheduleChanged = (slot, before, ownerAnswer = false) => scheduleReport && (!bindings.get(occurrence)?.() ||
+      remote.configError || hostOf(rec.session) !== rec.host ||
       runner.name !== rec.runner || (runner.delivery ?? 'immediate') !== rec.delivery ||
       (!isDeepStrictEqual(slot, before) && !(ownerAnswer && sameScheduleSend(slot, before))));
     try {
@@ -1634,8 +1637,8 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
   // the authority of an earlier poll whose SSH or callback is still in flight.
   const prepare = (wakes) => {
     const batches = Map.groupBy(wakes, (wake) => wake.occurrence);
-    const records = remote?.state ? readRecords(remote.state) : [];
-    for (const offer of conflictingSchedules(wakes, records)) {
+    const records = stateDir ? readRecords(stateDir) : [];
+    for (const offer of conflictingSchedules(wakes, records, (id) => scheduleBound(stateDir, id))) {
       const { occurrence } = offer;
       if (!remote?.state || !occurrence) {
         unroutable.add(offer);
@@ -1645,10 +1648,23 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
         jobs.set(occurrence, null);
       }
     }
-    if (!remote?.state) return;
     for (const [occurrence, batch] of batches) {
       if (!occurrence || jobs.has(occurrence)) continue;
-      const prior = readRecord(remote.state, occurrence);
+      const prior = stateDir && readRecord(stateDir, occurrence);
+      const schedules = batch.filter(scheduleReceipt);
+      if (schedules.length) {
+        try {
+          if (prior && !remote?.state) throw new Error('the original remote record cannot be checked by this runner');
+          const claims = schedules.map((wake) => bindScheduleOccurrence(stateDir, wake));
+          bindings.set(occurrence, () => claims.every((matches) => matches()));
+        } catch (error) {
+          hold(`occurrence ${shortId(occurrence)}`, `cannot verify the schedule receipt: ${error.message}`, schedules[0]);
+          if (prior && remote?.state) reserve(occurrence, batch, true, true);
+          jobs.set(occurrence, null);
+          continue;
+        }
+      }
+      if (!remote?.state) continue;
       if (!prior && remote.configError) {
         hold(`occurrence ${shortId(occurrence)}`, `${remote.configError}; fix remote.json, and the next pass delivers it`, batch[0]);
         jobs.set(occurrence, null);
@@ -1656,6 +1672,7 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
         jobs.set(occurrence, reserve(occurrence, batch, !!prior));
       }
     }
+    if (!remote?.state) return;
     for (const rec of records) {
       if (rec.runner !== runner.name || rec.phase === 'acked' || rec.blocked || jobs.has(rec.occurrence)) continue;
       const job = reserve(rec.occurrence, null, true);
@@ -1664,7 +1681,12 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
   };
 
   const deliver = async (wake, resolveTarget) => {
-    if (unroutable.has(wake)) return true;
+    if (unroutable.has(wake) || jobs.get(wake.occurrence) === null) return true;
+    const matches = bindings.get(wake.occurrence);
+    if (matches && !matches()) {
+      hold('a schedule', 'the schedule receipt lost its occurrence binding; nothing was sent', wake);
+      return true;
+    }
     if (!remote?.state) return false;
     if (!wake.occurrence) {
       const session = sessionOf(wake);
@@ -1699,6 +1721,7 @@ export async function runWakeRunners(stateDir, runners, deps, only) {
   await Promise.all(chosen.map(async (runner) => {
     let recorded = [];
     const runnerSpecificDeps = {
+      state: stateDir,
       ...deps,
       onDecisions: (entries) => {
         recorded = entries;
