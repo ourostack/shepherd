@@ -49,7 +49,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { ShepherdError } from './error.mjs';
 import { allSuccessions, successorOf, verifySuccessionChain } from './handoff.mjs';
 import { loopState, readTail } from './history.mjs';
-import { sendTo } from './socket.mjs';
+import { sendOnce, sendTo } from './socket.mjs';
+import { issueWakeCheck } from './issue-wake.mjs';
 import { followSession, resolveRoleSession, resolveSession } from './operate.mjs';
 import { lookupSessionIds, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
 import { isOversizeSession, readJson, writeJson } from './store.mjs';
@@ -241,6 +242,7 @@ export function parseWakeOutput(stdout) {
     return {
       message: wake.message,
       ...(wake.id !== undefined ? { id: wake.id } : {}),
+      ...(Array.isArray(wake.events) ? { events: wake.events } : {}),
       ...(wake.name !== undefined ? { name: wake.name.trim() } : {}),
       ...(wake.session !== undefined ? { session: wake.session } : {}),
       ...(wake.role !== undefined ? { role: wake.role.trim() } : {}),
@@ -741,7 +743,11 @@ function resolveCutoverTarget(d, all, live, spec, { write = false, now = d?.now?
 // Resolves a wake target spec ({ role?, session?, stringTarget?, name?, cutover?, cutovers? }) against the sidebar rows,
 // verifying confirmed scoped cutovers when declared, otherwise following hand-off chains for archived/oversize/drain targets
 // and flagging archived or stopped sessions so non-cutover wakes can fall through immediately to an owner fallback.
-export function resolveWakeTarget(d, listed, spec, { write = false, now = d?.now?.() ?? Date.now() } = {}) {
+export function resolveWakeTarget(d, listed, spec, options) {
+  return resolveListedWake(d, listed, spec, options);
+}
+
+function resolveListedWake(d, listed, spec, { write = false, now = d?.now?.() ?? Date.now() } = {}, issue = null) {
   const all = Array.isArray(listed) ? listed : [];
   const live = all.filter((r) => !r.archived);
 
@@ -751,12 +757,13 @@ export function resolveWakeTarget(d, listed, spec, { write = false, now = d?.now
   }
 
   const checkLiveRow = (row, target, targetKind, extra = {}) => {
-    const why = stoppedReason(d, row);
+    const interruptedDrain = issue && !extra.from && row.wasInterrupted && issue(row);
+    const why = stoppedReason(d, interruptedDrain ? { ...row, wasInterrupted: false } : row);
     if (why) {
       const prefix = targetKind === 'role' ? `role "${target}" -> ` : '';
       return { ok: false, code: 'stopped', row, session: row.id, name: row.name, target, targetKind, reason: `${prefix}session "${row.name}" (${shortId(row.id)}) ${why}` };
     }
-    return { ok: true, row, session: row.id, name: row.name, target, targetKind, ...extra };
+    return { ok: true, row, session: row.id, name: row.name, target, targetKind, ...extra, ...(interruptedDrain ? { issue } : {}) };
   };
 
   if (spec.role) {
@@ -832,12 +839,20 @@ export const wakeSender = (d) => async (session, message, delivery, replaces, op
   } catch (error) {
     if (error instanceof ShepherdError && error.code === 'no-session') lookupError = error;
   }
+  const issue = opts?.issue;
+  if (issue && (found?.row.id !== session || found.from || !issue(found.row))) {
+    return { ok: false, held: true, error: 'held: the issue drain target changed or could not be verified' };
+  }
   if (!found && lookupError && /project-session id of|is archived/.test(lookupError.problem)) {
     return { ok: false, error: lookupError.problem, refused: true };
   }
   const target = found?.row?.id ?? session;
   // Looking up a queue and opening the socket both wait. Recheck at each write, even after a session redirect.
-  const beforeSend = opts?.beforeSend;
+  let blocked;
+  const beforeSend = issue ? () => {
+    blocked ??= !issue(found.row) ? 'the issue drain target changed' : stoppedReason(d, { ...found.row, wasInterrupted: false });
+    return !blocked;
+  } : opts?.beforeSend;
   const guarded = !beforeSend ? d : { ...d, exchange: (messages, options) => {
     if (!messages.some((m) => m.type === 'send_message' || m.type === 'remove_session_queue_item')) return d.exchange(messages, options);
     if (d.exchange.supportsBeforeSend) return d.exchange(messages, { ...options, beforeSend });
@@ -847,7 +862,9 @@ export const wakeSender = (d) => async (session, message, delivery, replaces, op
     const withdrawIds = new Set([target, ...(Array.isArray(opts?.withdrawFrom) ? opts.withdrawFrom : [])]);
     for (const wid of withdrawIds) await withdrawQueued(guarded, wid, replaces).catch(() => 0);
   }
-  const sent = await sendTo(guarded, target, message, WAKE_SEND_MS, delivery);
+  // A verified drain already names one Copilot session. A not-found reply cannot authorize an alias retry.
+  const sent = await (issue ? sendOnce : sendTo)(guarded, target, message, WAKE_SEND_MS, delivery);
+  if (blocked) return { ok: false, held: true, error: `held: ${blocked}` };
   if (sent.ok) return { ok: true, error: null, ...(found?.from ? { note: found.note } : {}) };
   return {
     ok: false,
@@ -866,7 +883,7 @@ async function enrichIdFromDb(d, listed, raw) {
 }
 
 // Resolves a wake target with a data.db fallback for aliases or project-session ids not present in the sidebar.
-async function resolveWakeTargetWithDb(d, listed, spec, { write = false, now = d?.now?.() ?? Date.now() } = {}) {
+async function resolveWakeTargetWithDb(d, listed, spec, { write = false, now = d?.now?.() ?? Date.now(), issue } = {}) {
   if (hasCutoverSpec(spec)) {
     const enriched = { ...spec };
     if (spec.session) enriched.session = await enrichIdFromDb(d, listed, spec.session);
@@ -887,7 +904,7 @@ async function resolveWakeTargetWithDb(d, listed, spec, { write = false, now = d
     const res = resolveWakeTarget(d, listed, enriched, { write, now });
     return spec.session ? { ...res, target: spec.session } : res;
   }
-  const first = resolveWakeTarget(d, listed, spec, { write, now });
+  const first = resolveListedWake(d, listed, spec, { write, now }, issue);
   if (first.ok || (first.code !== 'no-session' && first.code !== 'no-role')) return first;
   const rawId = spec.session ?? (!spec.role ? spec.stringTarget : null);
   if (!rawId) return first;
@@ -919,7 +936,7 @@ export const runnerDeps = (d, now, run = runCommand, { remote, ssh = ['ssh'], re
   send: wakeSender(d),
   delivered: (session, message, sinceMs) => wakeDelivered(d, session, message, sinceMs),
   listSessions: () => rowsWithArchivedMeta(d, now).then(({ live, archived }) => [...live, ...archived]),
-  resolveTarget: (listed, spec) => resolveWakeTargetWithDb(d, listed, spec, { write: true, now }),
+  resolveTarget: (listed, spec, issue) => resolveWakeTargetWithDb(d, listed, spec, { write: true, now, issue }),
   now,
 });
 
@@ -1084,17 +1101,18 @@ export async function runWakeRunner(runner, deps, previous = {}) {
       listError = error instanceof Error ? error.message : String(error);
     }
   }
-  const resolveTarget = (spec) => {
+  const resolveTarget = (spec, issue = null) => {
     const cutoverRequired = hasCutoverSpec(spec);
     if (typeof deps.listSessions === 'function') {
       if (listError) {
+        if (issue) return { ok: false, hold: true, target: spec.session, targetKind: 'session', reason: `cannot verify issue drain: ${listError}` };
         if (cutoverRequired) {
           return { ok: false, hold: true, code: 'cutover-unverified', target: spec.session ?? spec.role ?? spec.stringTarget, targetKind: spec.session ? 'session' : 'role', reason: `cannot verify cutover because session listing failed: ${listError}` };
         }
         if (!spec.role && spec.session) return { ok: true, session: spec.session, target: spec.session, targetKind: 'session' };
         return { ok: false, code: 'sidebar-unlisted', target: spec.role ?? spec.stringTarget ?? spec.session, targetKind: spec.role ? 'role' : 'session', reason: `could not list sessions: ${listError}` };
       }
-      return typeof deps.resolveTarget === 'function' ? deps.resolveTarget(listed, spec) : resolveWakeTarget(null, listed, spec, { now: deps.now });
+      return typeof deps.resolveTarget === 'function' ? deps.resolveTarget(listed, spec, issue) : resolveWakeTarget(null, listed, spec, { now: deps.now });
     }
     if (cutoverRequired) {
       return { ok: false, hold: true, code: 'cutover-unverified', target: spec.session ?? spec.role ?? spec.stringTarget, targetKind: spec.session ? 'session' : 'role', reason: 'cannot verify cutover: session listing is unavailable' };
@@ -1124,7 +1142,8 @@ export async function runWakeRunner(runner, deps, previous = {}) {
       continue;
     }
 
-    const primary = await resolveTarget(primarySpec);
+    const issue = hasCutoverSpec(primarySpec) ? null : issueWakeCheck(runner, wake, deps.remote);
+    const primary = await resolveTarget(primarySpec, issue);
     let fallbackReason = null;
     let primaryFailedId = null;
     let supersededIds = null;
@@ -1145,7 +1164,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
 
       const sendOpts = primary.cutover
         ? { resolved: true, ...(primary.withdrawFrom?.length ? { withdrawFrom: primary.withdrawFrom } : {}) }
-        : null;
+        : primary.issue ? { issue: primary.issue } : null;
       const sent = await remote.sendLocal(wake, primary.session, wake.message, sendOpts);
       if (!sent) continue;
       if (sent.ok) {

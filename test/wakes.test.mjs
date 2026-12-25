@@ -472,6 +472,70 @@ test('an interrupted idle issue drain gets the actual Desk wake in one ordinary 
   assert.equal(readWakeDecisions(d.state)[0].decision, 'delivered');
 });
 
+test('an interrupted drain accepts only its own current issue poll, never a role, schedule or redirected wake', async (t) => {
+  const { go, wake, runner, config, state, workspaces, home, app } = issuePoll(t);
+  const done = wake.done;
+  const command = runner.command;
+  const cases = [
+    ['unrelated poll', {}, ['node', '/other/run.mjs', 'poll']],
+    ['schedule poll', {}, [...command.slice(0, 2), 'schedule', 'poll']],
+    ['role', { role: 'Worker' }],
+    ['missing batch', { events: [] }],
+    ['different callback', { done: done.map((s) => s === wake.id ? 'other' : s) }],
+    ['different session', { done: done.map((s) => s.startsWith('--session=') ? `--session=${OWNER}` : s) }],
+    ['unrelated message', { message: 'Check the build' }],
+    ['different config', { done: done.map((s) => s === config ? `${s}.old` : s) }],
+  ];
+  const original = { ...wake };
+  for (const [label, changes, argv = command] of cases) {
+    runner.command = argv;
+    Object.assign(wake, original, changes);
+    assert.match((await go()).lastError, /interrupted/, label);
+  }
+  Object.assign(wake, original);
+  fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: 'example/other', session: DRAIN_1 }] }));
+  assert.match((await go()).lastError, /interrupted/);
+  fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: DRAIN_1 }] }));
+  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events, successor: { from: DRAIN_1, to: DRAIN_2 } } }));
+  assert.match((await go()).lastError, /interrupted/);
+  workspaces.push(lane(DRAIN_2, 'Next worker', { wasInterrupted: true }));
+  sessionHistory(home, DRAIN_2, `Succeeds: ${DRAIN_1}`, { turned: true });
+  assert.match((await go()).lastError, /Next worker.*interrupted/);
+  assert.deepEqual(app.sent, []);
+});
+
+test('a Desk issue wake still respects an interrupted session’s stop, stuck loop, archive and resume cap', async (t) => {
+  const { go, home, workspaces, d, app } = issuePoll(t);
+  d.historySize = () => 501 * 1024 * 1024;
+  assert.match((await go()).lastError, /500 MB resume cap/);
+  d.historySize = () => 0;
+  writeHistory(home, DRAIN_1, [{ type: 'abort', data: { reason: 'user_initiated' }, at: NOW - 300_000 }]);
+  assert.match((await go()).lastError, /stopped by the person/);
+  writeHistory(home, DRAIN_1, [{ type: 'assistant.turn_start', at: NOW - 600_000 }]);
+  assert.match((await go()).lastError, /loop stopped/);
+  workspaces[0].archivedAt = new Date(NOW).toISOString();
+  assert.match((await go()).lastError, /archived/);
+  assert.deepEqual(app.sent, []);
+});
+
+test('uncertain issue wake delivery reports the error without a resume or a fallback send', async (t) => {
+  const { go, runner, wake, d, reports, app } = issuePoll(t);
+  runner.delivery = 'enqueue';
+  runner.fallback = OWNER;
+  const sent = [];
+  d.exchange = async (messages, opts) => {
+    const [m] = messages;
+    if (m.type !== 'send_message') return app.exchange(messages, opts);
+    sent.push(m);
+    return [{ type: 'session_message_delivery_unknown', request_id: m.request_id, message: 'delivery is unknown' }];
+  };
+  const result = await go();
+  assert.deepEqual(sent, [{ type: 'send_message', session_id: DRAIN_1, prompt: wake.message, delivery_mode: 'enqueue', request_id: sent[0]?.request_id }]);
+  assert.deepEqual(reports, [[...wake.done, '--error', 'delivery is unknown']]);
+  assert.equal(result.lastDelivered, 0);
+  assert.equal(result.open, undefined);
+});
+
 test('resolveRoleSession matches exact, case-insensitive, numbered generations, delimited suffixes, and Succeeds chains while rejecting missing and ambiguous roles', () => {
   const home = tmp('wake-role-resolve-');
   try {
