@@ -239,6 +239,8 @@ For hand-off checks, the preview reads each local log in 16 KiB chunks until the
 
 If Shepherd cannot verify a first message, the preview continues for independent sessions. `preview.handoffUnverified` lists each failed session once, including required local predecessors, with `sessionId`, `reason: "handoff-unverified"` and the first `cause` observed across both checks. `preview.counts.handoffUnverifiedByCause` counts these sessions by cause, omitting zero counts. Its values sum to `preview.counts.handoffUnverified`. The text preview shows the same counts and causes.
 
+The preview reads the log for `sessions.id`, which a workspace binds through `workspaces.session_id`. It does not try the workspace ID or an old alias as a substitute. If both checks find the same archived predecessor or its directly bound archived workspace and no log, the entry adds `archived: true` and the text says `no-log, archived`. This still counts once under `no-log` and keeps the same hold.
+
 | Cause | What Shepherd observed |
 | --- | --- |
 | `no-log` | No local log existed at the first check. |
