@@ -229,7 +229,7 @@ export const COMMANDS = [
   command({
     name: 'wakes', summary: 'status shows each runner’s last run, deliveries, open wakes, decisions and status lines; poll runs each command now and sends only when wakes.json says "enabled": true. When off, it previews quiet claims and can consume a one-time offer', effect: 'private',
     args: [sub('wakes', ['status', 'poll'], 'status')],
-    output: '{ enabled, file, runners: [{ name, state }], decisions, remote: [held remote wakes], retirements?: [legacy schedules without delivery credit] }; status --json includes full offer manifests, which may contain private data. Poll while off: { enabled, file, plans }. With deliveryBlocked: true, the runner’s error prevents delivery of all previewed wakes. Each wake can include claims [{ number, seenAt, quietSeconds, hasHandoff, url }] and an invalidClaims count. Quiet time measures the age of the status comment at observation. It never authorizes release.',
+    output: '{ enabled, file, runners: [{ name, state }], decisions, remote: [held remote wakes], retirements?: [legacy schedules without delivery credit] }; failed Desk issue polls include lastErrorCode (poll-timeout or poll-failed), lastErrorAt and lastErrorAgeSeconds in state. Status --json includes full offer manifests, which may contain private data. Poll while off: { enabled, file, plans }. With deliveryBlocked: true, the runner’s error prevents delivery of all previewed wakes. Each wake can include claims [{ number, seenAt, quietSeconds, hasHandoff, url }] and an invalidClaims count. Quiet time measures the age of the status comment at observation. It never authorizes release.',
     exit: () => 'ok',
     text: (r) => textOf(r),
     async run(input, ctx) {
@@ -256,6 +256,13 @@ export const COMMANDS = [
         return withText({ enabled: false, file, plans }, lines(`wakes are off (${file} does not say "enabled": true): nothing was sent`, plans.map(preview), note));
       }
       const states = id === 'poll' ? await runWakeRunners(d.state, cfg.runners, runnerDeps(d, now)) : readWakeStates(d.state);
+      const asOf = d.now();
+      const runners = cfg.runners.map(({ name }) => {
+        const state = states[name] ?? null;
+        const failedAt = Date.parse(state?.lastErrorAt);
+        if (!Number.isFinite(failedAt)) return { name, state };
+        return { name, state: { ...state, lastErrorAgeSeconds: Math.max(0, Math.floor((asOf - failedAt) / 1000)) } };
+      });
       const decisions = readWakeDecisions(d.state, { limit: 20 });
       const retirements = [];
       const records = readRemoteWakes(d.state, now, retirements);
@@ -263,7 +270,7 @@ export const COMMANDS = [
       const retired = retirements.map(({ name, occurrence, phase, retry }) => phase === 'unreadable'
         ? `schedule occurrence ${occurrence}: unreadable retirement record; do not resend or acknowledge it`
         : `schedule ${name} occurrence ${occurrence}: landing recorded without verified receipt or delivery credit; ${phase === 'retired' ? 'retired' : `finish with ${retry}`}`);
-      return withText({ enabled: cfg.enabled, file, runners: cfg.runners.map((r) => ({ name: r.name, state: states[r.name] ?? null })), decisions, remote, ...(retirements.length ? { retirements } : {}) }, lines(!cfg.enabled ? `wakes are off: ${file} does not say "enabled": true` : null, !cfg.runners.length ? `no wake runners in ${file}` : null, wakeStatusLines(cfg.runners, states, now, decisions), remoteWakeLines(records, now), retired));
+      return withText({ enabled: cfg.enabled, file, runners, decisions, remote, ...(retirements.length ? { retirements } : {}) }, lines(!cfg.enabled ? `wakes are off: ${file} does not say "enabled": true` : null, !cfg.runners.length ? `no wake runners in ${file}` : null, wakeStatusLines(cfg.runners, states, asOf, decisions), remoteWakeLines(records, now), retired));
     },
   }),
   command({

@@ -431,6 +431,10 @@ export interface WakeState {
   lastWakes?: number;
   lastDelivered?: number;
   lastError?: string;
+  lastErrorCode?: 'poll-timeout' | 'poll-failed';
+  /** When the issue poll command failed. The CLI calculates the age when showing status. */
+  lastErrorAt?: string;
+  lastErrorAgeSeconds?: number;
   status?: string[];
   /** By session: the last wake sent that has not reached the session yet. */
   open?: Record<string, { at: string; message: string }>;
