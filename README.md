@@ -340,6 +340,10 @@ Write `~/.config/shepherd/wakes.json`:
 
 Run `drains status` on the original machine with the same `--config` and `--state`. Check `pickupState`, the issue and existing workers. Ordinary polls do not repeat the offer. Only after confirming nobody is working on it, use Desk's listed `resume` arguments directly with a pickup-capable operator, not this runner. Only Desk can confirm a claim or answer from the marked issue comment.
 
+**To check a quiet claim**, look below the message excerpt in the disabled `shepherd wakes poll` preview. It lists every Desk issue event with `carryOn`, including replies. Follow the link to the commit in that repository or, if there is no commit, the status comment. “Handoff ready for review” means Desk reported a handoff. “Check claim” means it did not. Neither the handoff nor a quiet comment proves the worker stopped or authorizes releasing the claim.
+
+`shepherd wakes poll --json` adds `claims` to the previewed wake when available. Each entry has the issue `number`, the event’s `seenAt`, `quietSeconds` from the status comment’s last update to `seenAt`, `hasHandoff` and `url`. The preview counts malformed entries in `invalidClaims` and still shows the other claims and wakes.
+
 ### Wakes for sessions on another Mac
 
 Some wakes are for a session that lives on another Mac, reached over non-interactive SSH, where Shepherd is also installed. `~/.config/shepherd/remote.json` (`SHEPHERD_REMOTE_CONFIG` overrides it) says which sessions those are. Generate it from source, like the rest of this config, rather than writing it by hand on one Mac:

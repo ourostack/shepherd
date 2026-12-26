@@ -331,6 +331,62 @@ test('planWakes shows what each runner would send and sends nothing', async () =
   ]);
 });
 
+test('planWakes previews each named claim at observation, including claims on replies, without reporting delivery', async () => {
+  const repo = 'example/widgets';
+  const seenAt = '2026-11-16T16:00:00.000Z';
+  const commit = 'a'.repeat(40), handoff = 'b'.repeat(64);
+  const event = { number: 1, title: 'A widget', seenAt, why: 'carry on' };
+  const carryOn = { id: 101, at: '2026-11-16T13:30:00Z' };
+  const w = world({
+    wakes: [
+      { message: 'ordinary', events: [{ ...event, priorClaim: carryOn }] },
+      { repo, seenAt: '2026-11-16T12:00:00Z', message: 'Issue updates', done: ['report', 'ack'], events: [
+        { ...event, carryOn },
+        { ...event, number: 2, why: 'reply', carryOn: { ...carryOn, commit } },
+        { ...event, number: 3, carryOn: { ...carryOn, id: 103, handoff } },
+        { ...event, number: 4, seenAt: '2026-11-16T13:30:01Z', carryOn: { ...carryOn, commit, handoff } },
+      ] },
+    ],
+    pickups: [{ repo, number: 5, priorClaim: carryOn }],
+  });
+  const [plan] = await planWakes([RUNNER], w.run);
+  assert.match(plan.error, /shared pickup/);
+  assert.deepEqual(plan.wakes[0], { session: SESSION, message: 'ordinary', replaces: null });
+  assert.deepEqual(plan.wakes[1].claims, [
+    { number: 1, seenAt, quietSeconds: 9000, hasHandoff: false, url: 'https://github.com/example/widgets/issues/1#issuecomment-101' },
+    { number: 2, seenAt, quietSeconds: 9000, hasHandoff: false, url: `https://github.com/example/widgets/commit/${commit}` },
+    { number: 3, seenAt, quietSeconds: 9000, hasHandoff: true, url: 'https://github.com/example/widgets/issues/3#issuecomment-103' },
+    { number: 4, seenAt: '2026-11-16T13:30:01Z', quietSeconds: 1, hasHandoff: true, url: `https://github.com/example/widgets/commit/${commit}` },
+  ]);
+  assert.doesNotMatch(JSON.stringify(plan), /b{64}|priorClaim|carryOn|A widget|report/);
+  assert.deepEqual(w.reports, []);
+});
+
+test('planWakes flags malformed claims without losing valid claims or ordinary wakes or echoing unsafe fields', async () => {
+  const carryOn = { id: 4, at: '2026-02-01T06:00:00Z' };
+  const event = { number: 2, title: 'A widget', why: 'reply', seenAt: '2026-02-01T07:00:00Z', carryOn };
+  const bad = [
+    { carryOn: null }, { number: -1 }, { seenAt: '2026-02-30T08:00:00Z' }, { seenAt: '2026-02-01T05:00:00Z' },
+    ...[{ id: 0 }, { id: 'unsafe' }, { id: 1e20 }, { at: '2025' }, { commit: '../unsafe' },
+      { commit: 'A'.repeat(40) }, { handoff: ['b'.repeat(64)] }, { handoff: 'unsafe' }]
+      .map((fields) => ({ carryOn: { ...carryOn, ...fields } })),
+  ];
+  const badRepos = ['example/..', 'unsafe/path?query', 'example/widgets.git', undefined, null, 'example/widgets\n'];
+  const output = printed({ wakes: [
+    { repo: 'example/widgets', message: 'mixed', events: [...bad.map((fields) => ({ ...event, ...fields })), event] },
+    { message: 'ordinary' },
+    ...badRepos.map((repo) => ({ repo, message: 'bad repo', events: [event] })),
+  ] });
+  assert.throws(() => parseWakeOutput(output.stdout), /repo is not a repository name/, 'delivery still rejects a null repository');
+  const [plan] = await planWakes([RUNNER], async () => output);
+  assert.equal(plan.error, null);
+  assert.equal(plan.wakes[0].invalidClaims, bad.length);
+  assert.equal(plan.wakes[0].claims.length, 1);
+  assert.equal(plan.wakes[1].message, 'ordinary');
+  assert.deepEqual(plan.wakes.slice(2).map((wake) => wake.invalidClaims), badRepos.map(() => 1));
+  assert.doesNotMatch(JSON.stringify(plan), /unsafe|b{64}|example\/\.\./);
+});
+
 test('the status line shows last run, wakes delivered, open wakes and last error per runner, then the command\'s own lines', () => {
   const states = {
     issues: { lastRunAt: new Date(NOW - 20_000).toISOString(), lastWakes: 1, lastDelivered: 1, status: ['polled just now, 7 open'] },
