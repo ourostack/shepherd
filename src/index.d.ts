@@ -496,7 +496,7 @@ export interface WakeClaimPreview {
   url: string;
 }
 /** Runs each producer, which can consume a one-time offer. Sends no wakes and runs no delivery callbacks. */
-export function planWakes(runners: WakeRunner[]): Promise<{ name: string; error: string | null; status: string[]; decisions?: Omit<WakeDecision, 'at' | 'runner'>[]; wakes: { session: string | null; name?: string; role?: string; fallback?: WakeFallback; fallbackRole?: string; cutover?: WakeCutover; cutovers?: WakeCutover[]; repo?: string; seenAt?: string; claims?: WakeClaimPreview[]; invalidClaims?: number; message: string; replaces: string | null }[] }[]>;
+export function planWakes(runners: WakeRunner[]): Promise<{ name: string; error: string | null; deliveryBlocked?: true; status: string[]; decisions?: Omit<WakeDecision, 'at' | 'runner'>[]; wakes: { session: string | null; name?: string; role?: string; fallback?: WakeFallback; fallbackRole?: string; cutover?: WakeCutover; cutovers?: WakeCutover[]; repo?: string; seenAt?: string; claims?: WakeClaimPreview[]; invalidClaims?: number; message: string; replaces: string | null }[] }[]>;
 export function readWakeStates(stateDir: string): Record<string, WakeState>;
 export function wakeStatusLines(runners: WakeRunner[], states: Record<string, WakeState>, now: number, decisions?: WakeDecision[]): string[];
 

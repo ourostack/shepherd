@@ -242,6 +242,7 @@ export function parseWakeOutput(stdout, { preview = false } = {}) {
   const err = (msg) => new Error(msg);
   const record = isRecord(parsed) ? parsed : {};
   if (!Array.isArray(record.wakes)) throw new Error('the command printed no "wakes" array');
+  let deliveryError;
   const wakes = record.wakes.map((entry, index) => {
     const wake = isRecord(entry) ? entry : {};
     if (typeof wake.message !== 'string' || !wake.message.trim()) throw new Error(`wakes[${index}] has no message`);
@@ -251,8 +252,14 @@ export function parseWakeOutput(stdout, { preview = false } = {}) {
     const fallback = validateFallback(wake.fallback, `wakes[${index}]`, err);
     if (wake.fallbackRole !== undefined && (typeof wake.fallbackRole !== 'string' || !wake.fallbackRole.trim())) throw new Error(`wakes[${index}].fallbackRole is not a role name`);
     const cutover = validateCutover(wake.cutover, `wakes[${index}].cutover`, err);
-    const repo = preview ? previewRepo(wake) : wake.repo;
-    if (repo !== undefined && (typeof repo !== 'string' || !repo.trim())) throw new Error(`wakes[${index}].repo is not a repository name`);
+    const previewingClaims = preview && Array.isArray(wake.events) && wake.events.some((event) => event?.carryOn !== undefined);
+    if (wake.repo !== undefined && (typeof wake.repo !== 'string' || !wake.repo.trim())) {
+      const problem = `wakes[${index}].repo is not a repository name`;
+      if (!previewingClaims) throw new Error(problem);
+      // Keep the rest of the preview, but report the first error that would stop the whole runner.
+      deliveryError ??= problem;
+    }
+    const repo = previewingClaims ? previewRepo(wake.repo) : wake.repo;
     const seenAt = validateTimestamp(wake.seenAt, `wakes[${index}].seenAt`, err);
     if (wake.done !== undefined && (!Array.isArray(wake.done) || wake.done.length === 0 || wake.done.some((part) => typeof part !== 'string'))) throw new Error(`wakes[${index}].done is not an argv`);
     if (wake.replaces !== undefined && (typeof wake.replaces !== 'string' || !wake.replaces.trim())) throw new Error(`wakes[${index}].replaces is not a message prefix`);
@@ -310,7 +317,7 @@ export function parseWakeOutput(stdout, { preview = false } = {}) {
     ? record.status.filter((line) => typeof line === 'string').map(cleanLine).filter(Boolean).slice(0, MAX_STATUS_LINES)
     : [];
   const pickupProblem = sharedPickupProblem(record);
-  return { wakes, status, decisions, ...(pickupProblem && { pickupProblem }) };
+  return { wakes, status, decisions, ...(pickupProblem && { pickupProblem }), ...(deliveryError && { deliveryError }) };
 }
 
 // Runs an argv with no shell, returning what it printed. A non-zero exit, a timeout or a missing program is a failure with its reason.
@@ -2017,8 +2024,7 @@ export async function runDueWakes(d, runners, due, now = d.now(), waitMs = WAKE_
 }
 
 // Validate link components before cleanLine can turn a malformed repository into a plausible one.
-function previewRepo({ repo, events }) {
-  if (!Array.isArray(events) || !events.some((event) => event?.carryOn !== undefined)) return repo;
+function previewRepo(repo) {
   const match = typeof repo === 'string' && /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\/([\w.-]{1,100})$/i.exec(repo);
   if (match && !/^\.{1,2}$|\.git$/i.test(match[1])) return repo;
 }
@@ -2072,7 +2078,8 @@ export async function planWakes(runners, run = runCommand) {
       const out = parseWakeOutput(ran.stdout, { preview: true });
       plans.push({
         name: runner.name,
-        error: out.pickupProblem?.error ?? null,
+        error: [out.deliveryError, out.pickupProblem?.error].filter(Boolean).join('. ') || null,
+        ...(out.deliveryError && { deliveryBlocked: true }),
         status: out.status,
         ...(out.decisions.length ? { decisions: out.decisions } : {}),
         wakes: out.wakes.map((wake) => {

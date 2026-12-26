@@ -371,20 +371,40 @@ test('planWakes flags malformed claims without losing valid claims or ordinary w
       { commit: 'A'.repeat(40) }, { handoff: ['b'.repeat(64)] }, { handoff: 'unsafe' }]
       .map((fields) => ({ carryOn: { ...carryOn, ...fields } })),
   ];
-  const badRepos = ['example/..', 'unsafe/path?query', 'example/widgets.git', undefined, null, 'example/widgets\n'];
+  const badRepos = ['example/..', 'unsafe/path?query', 'example/widgets.git', undefined, 'example/widgets\n'];
   const output = printed({ wakes: [
     { repo: 'example/widgets', message: 'mixed', events: [...bad.map((fields) => ({ ...event, ...fields })), event] },
     { message: 'ordinary' },
     ...badRepos.map((repo) => ({ repo, message: 'bad repo', events: [event] })),
   ] });
-  assert.throws(() => parseWakeOutput(output.stdout), /repo is not a repository name/, 'delivery still rejects a null repository');
   const [plan] = await planWakes([RUNNER], async () => output);
   assert.equal(plan.error, null);
+  assert.equal(plan.deliveryBlocked, undefined);
   assert.equal(plan.wakes[0].invalidClaims, bad.length);
   assert.equal(plan.wakes[0].claims.length, 1);
   assert.equal(plan.wakes[1].message, 'ordinary');
   assert.deepEqual(plan.wakes.slice(2).map((wake) => wake.invalidClaims), badRepos.map(() => 1));
   assert.doesNotMatch(JSON.stringify(plan), /unsafe|b{64}|example\/\.\./);
+});
+
+test('planWakes retains claim previews and the delivery error when one repository blocks the whole runner', async () => {
+  const event = { number: 2, title: 'A widget', why: 'reply', seenAt: '2026-02-01T07:00:00Z', carryOn: { id: 4, at: '2026-02-01T06:00:00Z' } };
+  for (const repo of [null, '  ', 42]) {
+    const output = printed({ wakes: [
+      { message: 'ordinary' },
+      { repo, message: 'invalid', events: [event] },
+      { repo: 'example/widgets', message: 'valid', events: [event] },
+    ], pickups: [{ repo: 'example/widgets', number: 8 }] });
+    const reason = /wakes\[1\]\.repo is not a repository name/;
+    assert.throws(() => parseWakeOutput(output.stdout), reason);
+    const [plan] = await planWakes([RUNNER], async () => output);
+    assert.match(plan.error, reason);
+    assert.match(plan.error, /shared pickup/);
+    assert.equal(plan.deliveryBlocked, true);
+    assert.equal(plan.wakes[0].message, 'ordinary');
+    assert.equal(plan.wakes[1].invalidClaims, 1);
+    assert.equal(plan.wakes[2].claims[0].quietSeconds, 3600);
+  }
 });
 
 test('the status line shows last run, wakes delivered, open wakes and last error per runner, then the command\'s own lines', () => {

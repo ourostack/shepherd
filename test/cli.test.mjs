@@ -687,6 +687,7 @@ test('shepherd wakes shows recent decisions from wake-decisions.jsonl in text an
     const preview = run(['wakes', 'poll', '--copilot-home', home], env);
     assert.equal(preview.status, 0, preview.stderr);
     assert.match(preview.stdout, /wake runner issues: .*pickup/);
+    assert.match(preview.stdout, /wake runner issues: would send 1 wake/);
     assert.match(preview.stdout, /Desk status/);
     assert.match(preview.stdout, /no session: ordinary/);
     const previewJson = run(['wakes', 'poll', '--json', '--copilot-home', home], env);
@@ -730,8 +731,11 @@ test('shepherd wakes poll while off previews claims beyond the message excerpt a
     { ...event, number: 18, why: 'reply', carryOn: { ...carryOn, commit, handoff: 'b'.repeat(64) } },
     { ...event, number: 19, carryOn: { ...carryOn, commit: 'unsafe' } },
   ] }] };
-  const command = [process.execPath, '-e', 'console.log(process.argv[1])', JSON.stringify(output)];
-  fs.writeFileSync(file, JSON.stringify({ enabled: false, runners: [{ name: 'issues', session: 'drain', command }] }));
+  const configure = () => {
+    const command = [process.execPath, '-e', 'console.log(process.argv[1])', JSON.stringify(output)];
+    fs.writeFileSync(file, JSON.stringify({ enabled: false, runners: [{ name: 'issues', session: 'drain', command }] }));
+  };
+  configure();
   const env = { HOME: home, SHEPHERD_WAKES_CONFIG: file };
   const args = ['wakes', 'poll', '--copilot-home', home];
   const help = run(['wakes', '--help'], env);
@@ -740,6 +744,7 @@ test('shepherd wakes poll while off previews claims beyond the message excerpt a
   const text = run(args, env);
   assert.equal(text.status, 0, text.stderr);
   assert.match(text.stdout, /nothing was sent/);
+  assert.match(text.stdout, /would send 2 wake/);
   assert.match(text.stdout, /drain: ordinary/);
   assert.match(text.stdout, /example\/widgets#17.*check claim.*quiet 2h.*https:\/\/github\.com\/example\/widgets\/issues\/17#issuecomment-31/);
   assert.match(text.stdout, /example\/widgets#18.*handoff ready for review.*quiet 2h.*https:\/\/github\.com\/example\/widgets\/commit\/a{40}/);
@@ -752,6 +757,17 @@ test('shepherd wakes poll while off previews claims beyond the message excerpt a
   assert.deepEqual(wake.claims.map((claim) => claim.number), [17, 18]);
   assert.equal(wake.invalidClaims, 1);
   assert.doesNotMatch(text.stdout + json.stdout, /unsafe|b{64}|carryOn|writeFileSync/);
+
+  output.wakes.push({ repo: null, message: 'bad repository', events: [{ ...event, number: 20, carryOn }] });
+  configure();
+  const blocked = run(args, env);
+  assert.match(blocked.stdout, /delivery blocked.*wakes\[2\]\.repo is not a repository name/);
+  assert.doesNotMatch(blocked.stdout, /would send/);
+  assert.match(blocked.stdout, /example\/widgets#18.*handoff ready for review/);
+  const [plan] = JSON.parse(run([...args, '--json'], env).stdout).plans;
+  assert.match(plan.error, /wakes\[2\]\.repo is not a repository name/);
+  assert.equal(plan.deliveryBlocked, true);
+  assert.deepEqual(plan.wakes[1].claims, wake.claims);
   assert.deepEqual(fs.readdirSync(home), ['wakes.json']);
 });
 

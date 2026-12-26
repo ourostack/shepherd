@@ -342,7 +342,7 @@ Run `drains status` on the original machine with the same `--config` and `--stat
 
 **To check a quiet claim**, look below the message excerpt in the disabled `shepherd wakes poll` preview. It lists every Desk issue event with `carryOn`, including replies. Follow the link to the commit in that repository or, if there is no commit, the status comment. “Handoff ready for review” means Desk reported a handoff. “Check claim” means it did not. Neither the handoff nor a quiet comment proves the worker stopped or authorizes releasing the claim.
 
-`shepherd wakes poll --json` adds `claims` to the previewed wake when available. Each entry has the issue `number`, the event’s `seenAt`, `quietSeconds` from the status comment’s last update to `seenAt`, `hasHandoff` and `url`. The preview counts malformed entries in `invalidClaims` and still shows the other claims and wakes.
+`shepherd wakes poll --json` adds `claims` to the previewed wake when available. Each entry has the issue `number`, the event’s `seenAt`, `quietSeconds` from the status comment’s last update to `seenAt`, `hasHandoff` and `url`. The preview counts malformed entries in `invalidClaims` and still shows the other claims and wakes. If a repository field blocks delivery, the runner’s plan shows `deliveryBlocked: true` and the `error`. Fix that field before expecting any wake from that batch to arrive.
 
 ### Wakes for sessions on another Mac
 
