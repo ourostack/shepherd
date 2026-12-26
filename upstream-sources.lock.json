@@ -4,7 +4,7 @@
     {
       "id": "ourostack-ouro-ui-ax",
       "repository": "ourostack/ouro-ui",
-      "commit": "43269bb9bd9aa0633f2d7191327a0382561b1e87",
+      "commit": "7424e1747190aa4796f1c12e2a8e8c6fc6f05196",
       "license": "MIT",
       "files": [
         {
@@ -65,7 +65,7 @@
         {
           "sourcePath": "registry/ouro/ax/feedback-command.ts",
           "generatedPath": "lib/ouro-ui/registry/ouro/ax/feedback-command.ts",
-          "sha256": "0e094a7b9c06a77cc0b8396868ab7b15caf6bbe6d1726e328e6ff08bdfba145b"
+          "sha256": "7028790c599643080b53ecab34ea1b3d12967eeab11ff2f261dfaed6019e0de4"
         },
         {
           "sourcePath": "registry/ouro/ax/flows.kit.mts",
@@ -115,7 +115,7 @@
         {
           "sourcePath": "registry/ouro/ax/redact.ts",
           "generatedPath": "lib/ouro-ui/registry/ouro/ax/redact.ts",
-          "sha256": "8d820b61a9090de97fbfc39170a0a8a33ba5439512edf3e598aa56f1e389db71"
+          "sha256": "68a357fdf03aba85e1a56c0ed7deac9172c271e1f7af0995ad6b6f4101272f7d"
         },
         {
           "sourcePath": "registry/ouro/ax/surfaces.kit.mts",
