@@ -478,17 +478,17 @@ export const COMMANDS = [
     },
   }),
   command({
-    name: 'place', summary: 'where a lane should run: cloud or the mini, with a live laptop as the fallback, and a one-line reason; report counts where the last days\' lanes ran; cloud-blocked and cloud-open record a cloud 403 window', effect: 'private',
+    name: 'place', summary: 'where to run a lane: cloud first, otherwise the mini, then the laptop. Each local host needs a fresh health check and 20 GiB free. Wait (exit 3) if none qualify. Report counts where lanes ran; cloud-blocked and cloud-open record a cloud 403 window', effect: 'private',
     args: [sub('place', ['ask', 'report', 'cloud-blocked', 'cloud-open'], 'ask')],
     flags: {
       repo: { type: 'string', placeholder: '<owner/name>', description: 'the lane\'s repository (for a repository\'s cloud 403 window)' },
       local: { type: 'boolean', description: 'the lane needs local tools or state, so cloud is not an answer' },
-      'mini-only': { type: 'boolean', description: 'the lane needs state only the mini has: the answer is the mini' },
+      'mini-only': { type: 'boolean', description: 'the lane needs state only the mini has: recommend the mini or wait' },
       minutes: { type: 'number', min: 1, placeholder: '<minutes>', description: 'cloud-blocked: how long the 403 window lasts (60 by default)' },
       days: { type: 'number', min: 1, placeholder: '<days>', description: 'report: how many days back (7 by default)' },
     },
-    output: 'ask: { place: "cloud"|"mini", why, fallback?: "laptop", repo, local, miniOnly, laptop: { alive, why, ageMin? }, cloud, start (with fallback: { route, hub, command }) }; report: { days, lanes, cloud, mini, remote, neededLocal, couldCloud, noHistory, byCoordinator, placements }; cloud-blocked: { until, repo }',
-    exit: () => 'ok',
+    output: 'ask: { place: "cloud"|"mini"|"laptop"|"wait", reason?: "no-eligible-host" (wait, exit 3), why, fallback?: "laptop", repo, local, miniOnly, mini?: { open, why }, laptop: { alive, eligible, why, ageMin? }, cloud, start?: { route, hub, command } (laptop or fallback) }; report: { days, lanes, cloud, mini, remote, neededLocal, couldCloud, noHistory, byCoordinator, placements }; cloud-blocked: { until, repo }',
+    exit: (r) => (r.place === 'wait' ? 'waited' : 'ok'),
     text: (r) => textOf(r),
     async run(input) {
       takes('place', ['ask', 'report', 'cloud-blocked', 'cloud-open'], input.action, 'shepherd place --local');
@@ -658,7 +658,7 @@ export const cli = defineCli({
   name: 'shepherd',
   about: ['keeps the flock: the GitHub Copilot app\'s sessions, as work.', 'The agent verbs (sessions … open) take flags, or one JSON object on stdin with --input -.'],
   waitExits: WAIT_EXIT_NAMES,
-  exits: defineExitCodes([...BASE_EXIT_CODES, { code: 3, name: 'waited', short: 'waited', meaning: 'waited: nothing happened before --timeout; the output has the command that resumes' }].map((e) => (e.name === 'error' ? { ...e, meaning: 'error: the app\'s data is unreadable, a history did not restore, the agent did not load, the app refused a sidebar change, or an agent verb was refused; the message says what to do' } : e))),
+  exits: defineExitCodes([...BASE_EXIT_CODES, { code: 3, name: 'waited', short: 'waited', meaning: 'waited: nothing happened before --timeout (the output has the command that resumes), or place found no eligible host' }].map((e) => (e.name === 'error' ? { ...e, meaning: 'error: the app\'s data is unreadable, a history did not restore, the agent did not load, the app refused a sidebar change, or an agent verb was refused; the message says what to do' } : e))),
   globalFlags: { 'copilot-home': { type: 'string', placeholder: '<dir>', description: 'the Copilot app\'s data folder (default ~/.copilot)' } },
   commands: COMMANDS,
 });

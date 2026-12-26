@@ -1,15 +1,16 @@
-// Where a lane should run, by where its work belongs: a lane that needs nothing local goes to the cloud, and one that needs local
-// tools or state goes to the mini (this Mac). A host is judged by whether it answers, never by a memory, swap or load reading:
-// the mini is the one answering now, and the laptop is alive while its heartbeat is fresh and its hub is connected. A live
-// laptop is named as where to go if a lane cannot start on the mini. Cloud 403 windows are recorded with `shepherd place
-// cloud-blocked`. `report` counts where the last days' lanes ran and whether the local ones needed to.
+// Recommend a home for a new lane. Placement reads existing health records; it never starts or stops work.
 import { execFileGroup as execFile } from './group-exec.mjs';
+import { FILE as READINGS, LIST_EVERY_MS, TARGETS } from './responsiveness.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const LIMITS = { staleIntervals: 2, defaultIntervalSec: 600, blockMinutes: 60 };
-export const PLACES = ['cloud', 'mini', 'laptop'];
+export const LIMITS = {
+  staleIntervals: 2, defaultIntervalSec: 600, blockMinutes: 60,
+  readingMs: 2 * 60000, minFreeGiB: 20, load1PerCore: 3, load5PerCore: 2,
+  busySwapIns: 200, busyLoadPerCore: 1.5, swapOutsPerSec: 100,
+};
+export const PLACES = ['cloud', 'mini', 'laptop', 'wait'];
 const BLOCKS = 'cloud-blocks.json';
 const LOG = 'place-log.jsonl';
 const CONFIG = 'place.json';
@@ -25,7 +26,7 @@ const at = (d, name) => path.join(d.state, name);
 const laptopConfig = (d) => (readJson(placeConfigFile(), null) ?? readJson(at(d, CONFIG), {}))?.laptop;
 const mins = (ms) => Math.round(ms / 60000);
 const nonNegMins = (ms) => Math.max(0, mins(ms));
-const posNum = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null);
+const nonnegative = (v) => Number.isFinite(v) && v >= 0;
 
 // The 403 windows still open at `now`: { until, repo } where repo is null for a block on all repositories.
 export function cloudBlocks(d, now = d.now()) {
@@ -54,27 +55,115 @@ export function cloudState(d, repo, now = d.now()) {
   return hit ? { blocked: true, until: hit.until, minutesLeft: mins(hit.until - now) } : { blocked: false };
 }
 
-// Whether the laptop answers: its heartbeat is fresh, its collection did not fail and its hub is connected. Nothing it reports
-// about its memory, swap, load or disk is read.
-export function laptopState(beat, now) {
-  if (!beat || typeof beat !== 'object') return { alive: false, why: 'no laptop heartbeat' };
-  const written = Date.parse(beat.at);
-  if (!Number.isFinite(written)) return { alive: false, why: 'the laptop heartbeat has no time' };
-  const ageMin = nonNegMins(now - written);
-  if (now - written > (posNum(beat.interval_sec) ?? LIMITS.defaultIntervalSec) * LIMITS.staleIntervals * 1000) return { alive: false, why: `the laptop heartbeat is ${ageMin} min old`, ageMin };
-  if (typeof beat.error === 'string' && beat.error.trim()) return { alive: false, why: `the laptop heartbeat collection failed: ${beat.error.trim()}`, ageMin };
-  if (beat.hub?.connected === false) return { alive: false, why: 'the laptop is up but its hub is not connected', ageMin };
-  return { alive: true, why: `laptop heartbeat ${ageMin} min old`, ageMin };
+function diskIssue(bytes) {
+  if (!nonnegative(bytes)) return 'free disk space is unknown';
+  if (bytes < LIMITS.minFreeGiB * 1024 ** 3) return `less than ${LIMITS.minFreeGiB} GiB of disk space is free`;
 }
 
-// The answer: one place and a one-line reason, and a live laptop as `fallback` for a lane that may run there. `local` is a lane
-// that needs local tools or state; `miniOnly` needs state only the mini has.
-export function decide({ local = false, miniOnly = false, laptop, cloud }) {
-  if (miniOnly) return { place: 'mini', why: 'it needs state only the mini has' };
-  if (!local && !cloud.blocked) return { place: 'cloud', why: 'it needs nothing local, and cloud is the default' };
-  const why = [...(local ? ['it needs local tools'] : [`cloud is blocked for ${cloud.minutesLeft} more min (403)`]), 'the mini is answering'];
-  if (laptop?.alive) why.push(`if it cannot start there, the laptop is alive (${laptop.why})`);
-  return { place: 'mini', why: why.join('; '), ...(laptop?.alive ? { fallback: 'laptop' } : {}) };
+// A heartbeat can supply five-minute load or swap-outs in place of the watch's load and swap-ins.
+const measured = (...values) => values.some(nonnegative) && values.every((v) => v === undefined || nonnegative(v));
+function capacityIssue({ load1, load5, cores, pressure, swapInsPerSec: ins, swapout_per_s: outs }) {
+  if (!Number.isSafeInteger(cores) || cores <= 0) return 'the core count is unknown';
+  if (!measured(load1, load5)) return 'the load is unknown';
+  if (load1 / cores >= LIMITS.load1PerCore || load5 / cores > LIMITS.load5PerCore) return 'load per core is too high';
+  if (pressure === 2) return 'memory pressure warning';
+  if (pressure === 4) return 'memory pressure is critical';
+  if (pressure !== 1) return 'memory pressure is unknown';
+  if (!measured(ins, outs)) return 'the swap rate is unknown';
+  if (outs > LIMITS.swapOutsPerSec) return 'the swap-out rate is too high';
+  const busy = (load1 ?? load5) / cores >= LIMITS.busyLoadPerCore;
+  if (ins >= TARGETS.swapInsPerSec || (ins >= LIMITS.busySwapIns && busy)) return 'the swap-in rate is too high';
+}
+
+const hasListing = (r) => 'list' in r || 'listMs' in r;
+function listingIssue(r, now) {
+  if (!r || now - r.at > LIST_EVERY_MS + LIMITS.readingMs) return 'no recent app listing';
+  if (r.list === 'timed_out') return 'the app listing timed out';
+  if (r.list !== 'completed' || !nonnegative(r.listMs)) return 'the app listing is unavailable';
+  if (r.listMs >= TARGETS.listMs) return 'the app listing took too long';
+}
+
+// A listing runs every ten minutes. Keep its timestamp and the latest load timestamp independently.
+// An undated row needs a newer sample; it must not let a delayed write erase a more recent failure.
+function miniState(d, freeBytes) {
+  const now = d.now();
+  let latest, listing;
+  let invalidTail = false;
+  for (const line of fs.readFileSync(at(d, READINGS), 'utf8').split('\n')) {
+    if (!line) continue;
+    let r;
+    try { r = JSON.parse(line); } catch { /* invalid sample */ }
+    if (!Number.isSafeInteger(r?.at) || r.at > now) {
+      invalidTail = true;
+      continue;
+    }
+    if (!latest || r.at > latest.at) invalidTail = false;
+    if (!latest || r.at >= latest.at) latest = r;
+    if (hasListing(r) && (!listing || r.at >= listing.at)) listing = r;
+  }
+  if (!latest || invalidTail) return { open: false, why: 'missing or invalid reading time' };
+  if (now - latest.at > LIMITS.readingMs) return { open: false, why: 'the responsiveness reading is stale' };
+  if ('appMs' in latest && !nonnegative(latest.appMs)) return { open: false, why: 'the app did not answer its latest hello' };
+  const { load1, cores, pressure, swapInsPerSec } = latest;
+  let bytes;
+  try { bytes = freeBytes(); } catch { /* disk space unknown */ }
+  const issue = capacityIssue({ load1, cores, pressure, swapInsPerSec }) || listingIssue(listing, now) || diskIssue(bytes);
+  return issue ? { open: false, why: issue } : { open: true, why: 'within limits' };
+}
+
+const timestamp = (value) => typeof value === 'string' ? Date.parse(value) : NaN;
+
+// The normal heartbeat reports overall health. If it also carries capacity data, that evidence must
+// stand on its own: a new heartbeat cannot refresh an older collection.
+function laptopIssue(beat, now) {
+  const disk = beat.disk;
+  // free_gb is rounded in decimal GB. Only the lower bound is safe when the exact byte count is absent.
+  const bytes = disk?.free_bytes === undefined && nonnegative(disk?.free_gb) ? (disk.free_gb - 0.5) * 1e9 : disk?.free_bytes;
+  const diskProblem = diskIssue(bytes);
+  if (diskProblem) return diskProblem;
+  if (beat.healthy !== true) return beat.healthy === false ? 'the heartbeat reports unhealthy' : 'the heartbeat does not confirm health';
+  for (const r of [beat, beat.admission, beat.admit === true ? undefined : beat.admit]) {
+    if (r === undefined) continue;
+    if (!r || typeof r !== 'object' || r.error) return 'the health check failed';
+    if (r !== beat && (('exit' in r && r.exit !== 0) || ('healthy' in r && r.healthy !== true))) return 'the laptop health check did not pass';
+    if (('hold' in r && r.hold !== false) || ('ok' in r && r.ok !== true) || r.admit === false) return 'the health check did not pass';
+    const at = timestamp(r.at);
+    const { load1, load5, cores, pressure = r.memory_pressure, swapInsPerSec = r.swap_ins_per_s, swapout_per_s = r.swapoutPerSec } = r;
+    if (r !== beat || [load1, load5, pressure, swapInsPerSec, swapout_per_s].some((v) => v !== undefined)) {
+      if (!Number.isFinite(at) || at > now || now - at > LIMITS.readingMs) return 'no fresh capacity reading';
+      const issue = capacityIssue({ load1, load5, cores, pressure, swapInsPerSec, swapout_per_s });
+      if (issue) return issue;
+    }
+    if (hasListing(r)) {
+      const issue = listingIssue({ at, list: r.list, listMs: r.listMs }, now);
+      if (issue) return issue;
+    }
+  }
+}
+
+export function laptopState(beat, now) {
+  const offline = (why) => ({ alive: false, eligible: false, why });
+  if (!beat || typeof beat !== 'object') return offline('no laptop heartbeat');
+  const written = timestamp(beat.at);
+  if (!Number.isFinite(written) || written > now) return offline('invalid laptop heartbeat time');
+  const { interval_sec: interval = LIMITS.defaultIntervalSec } = beat;
+  if (!Number.isSafeInteger(interval) || interval < 1) return offline('invalid laptop heartbeat interval');
+  const ageMin = nonNegMins(now - written);
+  if (now - written > interval * LIMITS.staleIntervals * 1000) return { ...offline(`the laptop heartbeat is ${ageMin} min old`), ageMin };
+  if (beat.error) return { ...offline('the laptop heartbeat collection failed'), ageMin };
+  if (beat.hub?.connected !== true || beat.hub.error || beat.hub.unknown) return { ...offline('no confirmed hub connection'), ageMin };
+  const issue = laptopIssue(beat, now);
+  return { alive: true, eligible: !issue, why: issue || `healthy heartbeat ${ageMin} min old`, ageMin };
+}
+
+export function decide({ local = false, miniOnly = false, mini, laptop, cloud }) {
+  if (!miniOnly && !local && !cloud.blocked) return { place: 'cloud', why: 'it needs nothing local, and cloud is the default' };
+  const need = miniOnly ? 'it needs state only the mini has' : local ? 'it needs local tools' : `cloud is blocked for ${cloud.minutesLeft} more min (403)`;
+  const canUseLaptop = !miniOnly && laptop?.alive === true && laptop.eligible === true;
+  const why = `${need}; mini: ${mini?.why || 'health unknown'}`;
+  if (mini?.open === true) return { place: 'mini', why, ...(canUseLaptop ? { fallback: 'laptop' } : {}) };
+  if (canUseLaptop) return { place: 'laptop', why: `${why}; laptop: ${laptop.why}` };
+  return { place: 'wait', reason: 'no-eligible-host', why: miniOnly ? why : `${why}; laptop: ${laptop?.why || 'health unknown'}` };
 }
 
 // The laptop heartbeat the config names: { laptop: { gist, file, gh } }, read through the gh CLI. Null when unset or unreadable.
@@ -92,17 +181,32 @@ export function laptopStart(d) {
   return { route: 'hub', hub: cfg.hub ?? null, command: `${cfg.mac || './mac'} session laptop open ${cfg.cwd || '~/personal-desk'} '<prompt>' --agent desk:worker` };
 }
 
-export const liveProbes = (d) => ({ laptop: () => laptopBeat(d) });
+export const liveProbes = (d, freeBytes = () => {
+  const { bavail, bsize } = fs.statfsSync(d.state);
+  return bavail * bsize;
+}) => ({ mini: () => miniState(d, freeBytes), laptop: () => laptopBeat(d) });
 
 export async function place(d, { repo = null, local = false, miniOnly = false } = {}, probes = liveProbes(d)) {
-  const now = d.now();
-  const laptop = laptopState(await probes.laptop(), now);
-  const cloud = cloudState(d, repo, now);
-  const answer = decide({ local, miniOnly, laptop, cloud });
-  const result = { ...answer, repo, local, miniOnly, laptop, cloud, ...(answer.fallback ? { start: laptopStart(d) } : {}) };
+  let cloud = cloudState(d, repo);
+  let mini;
+  let laptop = { alive: false, eligible: false, why: 'not checked' };
+  if (miniOnly || local || cloud.blocked) {
+    let beat, state;
+    if (!miniOnly) {
+      try { beat = await probes.laptop?.(); } catch { /* no heartbeat */ }
+    }
+    try { state = await probes.mini?.(); } catch { /* no reading */ }
+    if (!miniOnly) laptop = laptopState(beat, d.now());
+    mini = typeof state?.open === 'boolean' && typeof state.why === 'string'
+      ? { open: state.open, why: state.why } : { open: false, why: 'no responsiveness reading' };
+    if (!local && !miniOnly) cloud = cloudState(d, repo);
+  }
+  const answer = decide({ local, miniOnly, mini, laptop, cloud });
+  const start = answer.place === 'laptop' || answer.fallback ? { start: laptopStart(d) } : {};
+  const result = { ...answer, repo, local, miniOnly, mini, laptop, cloud, ...start };
   try {
     fs.mkdirSync(d.state, { recursive: true });
-    fs.appendFileSync(at(d, LOG), `${JSON.stringify({ at: now, repo, local, miniOnly, place: answer.place, why: answer.why })}\n`);
+    fs.appendFileSync(at(d, LOG), `${JSON.stringify({ at: d.now(), repo, local, miniOnly, place: answer.place, reason: answer.reason, why: answer.why })}\n`);
   } catch { /* a record, not a gate */ }
   return result;
 }
@@ -154,8 +258,10 @@ export async function report(d, { days = 7 } = {}) {
 }
 
 export function renderPlace(r) {
-  const start = r.start ? `\n  laptop start: ${r.start.command}${r.start.hub ? ` (hub device ${r.start.hub})` : ''}` : '';
-  return `${r.place}: ${r.why}\n  laptop: ${r.laptop.alive ? 'alive' : 'not answering'} (${r.laptop.why}); cloud: ${r.cloud.blocked ? `blocked ${r.cloud.minutesLeft} more min` : 'open'}${start}`;
+  const result = `${r.place}: ${r.why}`;
+  if (r.place === 'wait') return `${result}\n  Try shepherd place again with the same flags after the next health check.`;
+  if (!r.start) return result;
+  return `${result}${r.fallback ? '; fallback: laptop' : ''}\n  laptop start: ${r.start.command}${r.start.hub ? ` (hub device ${r.start.hub})` : ''}`;
 }
 
 export function renderReport(r) {

@@ -650,17 +650,26 @@ export function spend(deps: Deps, opts?: { days?: number; now?: number }): Promi
 export function renderSpend(report: Record<string, any>): string;
 export function tierOf(model: string): 'cheap' | 'expensive' | 'other';
 
-export const PLACE_LIMITS: { staleIntervals: number; defaultIntervalSec: number; blockMinutes: number };
-/** Whether the laptop answers, from its heartbeat alone. */
-export interface LaptopState { alive: boolean; why: string; ageMin?: number }
+export const PLACE_LIMITS: {
+  staleIntervals: number; defaultIntervalSec: number; blockMinutes: number;
+  readingMs: number; minFreeGiB: number; load1PerCore: number; load5PerCore: number;
+  busySwapIns: number; busyLoadPerCore: number; swapOutsPerSec: number;
+};
+export interface MiniState { open: boolean; why: string }
+/** A connected laptop can still be ineligible for a new lane. */
+export interface LaptopState { alive: boolean; eligible: boolean; why: string; ageMin?: number }
 export interface CloudState { blocked: boolean; until?: number; minutesLeft?: number }
-export interface PlaceResult { place: 'cloud' | 'mini'; why: string; fallback?: 'laptop'; repo: string | null; local: boolean; miniOnly: boolean; laptop: LaptopState; cloud: CloudState; start?: { route: string; hub: string | null; command: string } }
+export type PlaceDecision =
+  | { place: 'cloud' | 'laptop'; why: string; reason?: never; fallback?: never }
+  | { place: 'mini'; why: string; reason?: never; fallback?: 'laptop' }
+  | { place: 'wait'; why: string; reason: 'no-eligible-host'; fallback?: never };
+export type PlaceResult = PlaceDecision & { repo: string | null; local: boolean; miniOnly: boolean; mini?: MiniState; laptop: LaptopState; cloud: CloudState; start?: { route: string; hub: string | null; command: string } };
 export function laptopState(beat: Record<string, any> | null | undefined, now: number): LaptopState;
-export function decidePlace(input: { local?: boolean; miniOnly?: boolean; laptop?: LaptopState; cloud: CloudState }): { place: 'cloud' | 'mini'; why: string; fallback?: 'laptop' };
+export function decidePlace(input: { local?: boolean; miniOnly?: boolean; mini?: MiniState; laptop?: LaptopState; cloud: CloudState }): PlaceDecision;
 export function cloudBlocks(deps: Pick<Deps, 'state' | 'now'>, now?: number): { until: number; repo: string | null }[];
 export function blockCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null; minutes?: number }): { until: number; repo: string | null };
 export function clearCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null }): { until: number; repo: string | null }[];
-export function place(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null; local?: boolean; miniOnly?: boolean }, probes?: { laptop: () => Promise<Record<string, any> | null> }): Promise<PlaceResult>;
+export function place(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null; local?: boolean; miniOnly?: boolean }, probes?: { mini?: () => MiniState | Promise<MiniState>; laptop?: () => Promise<Record<string, any> | null> }): Promise<PlaceResult>;
 export function placeReport(deps: Pick<Deps, 'sql' | 'historyPath' | 'state' | 'now'>, opts?: { days?: number }): Promise<Record<string, any>>;
 
 export type HostReleaseState = 'released' | 'incomplete' | 'unknown';

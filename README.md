@@ -68,7 +68,7 @@ To update an existing clone:
 git -C ~/.local/share/shepherd pull --ff-only && node ~/.local/share/shepherd/bin/shepherd.mjs install --cli
 ```
 
-`install --cli` writes an executable `shepherd` shim pinned to the Node 22.18+ binary that installed it, defaults to `~/.local/bin` (`--bin-dir <dir>` overrides it), accepts `--dry-run` and `--json`, refuses to overwrite an unrelated file at the target path, and prints the `export PATH=...` line if `<bin-dir>` is not on `PATH`. Verify the install with `shepherd place` (answers `cloud`, `mini`, or `laptop`).
+`install --cli` writes an executable `shepherd` shim pinned to the Node 22.18+ binary that installed it, defaults to `~/.local/bin` (`--bin-dir <dir>` overrides it), accepts `--dry-run` and `--json`, refuses to overwrite an unrelated file at the target path, and prints the `export PATH=...` line if `<bin-dir>` is not on `PATH`. Verify the install with `shepherd place` (answers `cloud`, `mini`, `laptop` or `wait`).
 
 ### Releasing a change
 
@@ -79,7 +79,7 @@ Older PRs with matching version edits can still merge. Those edits reserve no nu
 ## CLI
 
 ```sh
-shepherd place [--repo <owner/name>] [--local]   # where a lane should run: cloud, mini, or laptop
+shepherd place [--repo <owner/name>] [--local]   # cloud, mini, laptop or wait (exit 3)
 shepherd status                                  # one line per local session
 shepherd status --json                           # the same as data
 shepherd restore-history <id>                    # put back an archived session's compressed history
@@ -402,9 +402,16 @@ The GitHub Copilot app holds every session in a repository project at "Ask every
 
 ## Where a lane runs
 
-`shepherd place [--repo <owner/name>] [--local] [--mini-only]` answers `cloud` or `mini` with a one-line reason, for a lane about to start, by where its work belongs. Cloud is the default; `--local` says the lane needs local tools or state, so it goes to this Mac, and `--mini-only` says only this Mac has what it needs. A host is judged by whether it answers, never by a memory, swap, load or disk reading: this Mac is the one answering, and the laptop is alive while its heartbeat is fresh (two of its intervals) with no collection error and a connected hub. A lane that may run on the laptop names it as `fallback: "laptop"`, with the `start` command, for when it cannot start here. `shepherd place cloud-blocked [--minutes N]` records a cloud 403 so lanes stay local for that window, and `shepherd place cloud-open` clears it. `shepherd place report [--days N]` counts where the app's lanes ran, by coordinator, and how many local ones touched mini-only state. Each answer is logged to `~/Library/Caches/shepherd/place-log.jsonl`.
+`shepherd place [--repo <owner/name>] [--local] [--mini-only]` recommends where to start a new lane. It answers `cloud` without checking either host when cloud is available and the work needs nothing local. With `--local` or a recorded cloud block, it prefers the mini (this Mac), then the laptop. `--mini-only` allows only the mini. If no allowed host qualifies, the command answers `wait` and exits 3. `--json` gives `place: "wait"`, `reason: "no-eligible-host"` and a human explanation in `why`. Retry with the same flags after the next health check. Placement never starts or stops a lane.
 
-The laptop is known by its heartbeat, a gist file read through the gh CLI. Write `~/.config/shepherd/place.json` (`SHEPHERD_PLACE_CONFIG` overrides it): `{ "laptop": { "gist": "<gist id>", "file": "laptop.json", "gh": "gh" } }`. With no file the laptop is never offered. When the laptop is the fallback, `start` gives the Agency Hub command to run the lane there (`mac session laptop open <cwd> '<prompt>'`), because the app's `create_session` `remote_host_id` cannot target a Mac that is not on a reachable network. Add `"hub"` (the laptop's Hub device id), `"cwd"` and `"mac"` to the `laptop` entry to fill it in.
+Both hosts need at least 20 GiB free to leave room for a checkout and build output. Missing, invalid or stale evidence rules a host out.
+
+- **Mini:** `mini.open` uses the latest watch reading, at most two minutes old (two normal passes), and the free space on the state folder's volume. Memory pressure must be normal. One-minute load must stay below 3 per core, allowing short spikes. Swap-ins must stay below 1,000 pages/s, or below 200 when load reaches 1.5 per core. Swap fullness alone says little about activity. The latest sampled app listing must have completed in under 30 seconds within the last 12 minutes (the ten-minute cadence plus two passes). A pass without a listing leaves the last result in force. A good listing replaces a failed one immediately. If the latest watch reading reports a failed or invalid app hello, the mini is unavailable even after a good listing.
+- **Laptop:** `laptop.alive` requires a heartbeat within two of its intervals, no collection error and a connected hub. `laptop.eligible` also requires `healthy: true` and enough free space. Exact `disk.free_bytes` takes precedence over rounded decimal `disk.free_gb`. The heartbeat's health report suffices without separate capacity readings. If supplied, capacity readings must be at most two minutes old and within the same limits. Five-minute load may be at most 2 per core and swap-outs at most 100 pages/s. A reported failed listing or explicit hold also rules the laptop out.
+
+To use a laptop, point `~/.config/shepherd/place.json` (`SHEPHERD_PLACE_CONFIG` overrides it) at the heartbeat gist read by the gh CLI: `{ "laptop": { "gist": "<gist id>", "file": "laptop.json", "gh": "gh" } }`. Only an eligible laptop can be the recommendation or `fallback: "laptop"`. In either case `start` gives the Agency Hub command to run the lane there (`mac session laptop open <cwd> '<prompt>'`). Add `"hub"` (the laptop's Hub device id), `"cwd"` and `"mac"` to the `laptop` entry to fill it in.
+
+`shepherd place cloud-blocked [--minutes N]` records a cloud 403 so lanes stay local for that window, and `shepherd place cloud-open` clears it. `shepherd place report [--days N]` counts where the app's lanes ran, by coordinator, and how many local ones touched mini-only state. Each answer is logged to `~/Library/Caches/shepherd/place-log.jsonl`.
 
 ## Responsiveness
 
