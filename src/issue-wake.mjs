@@ -18,6 +18,19 @@ function pollFiles([node, script, ...args], ackScript) {
   if (path.resolve(script) !== path.resolve(dir, 'run.mjs') && path.resolve(script) !== ackScript) {
     return { reason: 'issue-poll-script: the poll uses neither the Desk launcher nor the callback script' };
   }
+  return pollArguments(args, dir);
+}
+
+// Identify the configured poll before it has printed a batch. This grants no delivery or callback authority.
+export function isIssuePoll([node, script, ...args] = []) {
+  if (!node || !script || path.basename(node) !== 'node') return false;
+  const dir = drainsDir();
+  const launcher = path.resolve(script) === path.resolve(dir, 'run.mjs');
+  const direct = path.isAbsolute(script) && script.endsWith('/mcp/scripts/drains.js');
+  return (launcher || direct) && !pollArguments(args, dir).reason;
+}
+
+function pollArguments(args, dir) {
   try {
     const { values, positionals } = parseArgs({
       args, allowPositionals: true,

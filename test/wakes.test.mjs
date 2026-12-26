@@ -4,12 +4,13 @@
 import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { UNANSWERED, UNANSWERED_KEEP_MS, WAKE_HOLD_MS, explicitStopReason, formatWakeDecision, parseWakeOutput, planWakes, readWakeDecisions, readWakeStates, recordWakeDecisions, resolveWakeTarget, runCommand, runDueWakes, runWakeRunner, runWakeRunners, runnerDeps, stoppedReason, unansweredWakes, wakeDelivered, wakeSender, wakeStatusLines, wakesConfig, withdrawQueued } from '../src/wakes.mjs';
 import { resolveRoleSession, send as operateSend } from '../src/operate.mjs';
-import { deps as realDeps } from '../src/sessions.mjs';
+import { deps as realDeps, stateDir } from '../src/sessions.mjs';
 import { drainsDir, drainTargets } from '../src/store.mjs';
 import { remoteFile } from '../src/remote-wakes.mjs';
 import { startFakeApp } from './fake-app.mjs';
@@ -75,6 +76,173 @@ test('a command runs with no shell and returns what it printed; a failure is nam
   assert.match(failed.error, /^node failed: first$/);
   assert.match((await runCommand(['/nonexistent/program'], 10_000)).error, /^program failed: .*ENOENT/);
   assert.equal((await runCommand([process.execPath, '-e', 'setTimeout(() => {}, 5000)'], 100)).ok, false);
+});
+
+const deskPoll = () => ({ ...RUNNER, name: 'drain', command: ['node', path.join(drainsDir(), 'run.mjs'), 'poll'] });
+const hostReading = (state, over = {}) => fs.writeFileSync(path.join(state, 'responsiveness.jsonl'), JSON.stringify({
+  at: NOW, pressure: 1, load1: 4, cores: 12, swapInsPerSec: 0, swapPct: 96, ...over,
+}));
+
+test('Desk issue polls get more time only for a fresh, measured overload, and callbacks keep their limit', async () => {
+  const state = tmp('wake-budget-');
+  const runner = deskPoll();
+  const runOnce = async (command, callback = false) => {
+    const budget = [];
+    const run = async (argv, ms) => {
+      budget.push(ms);
+      return printed({ wakes: callback && argv === command ? [{ message: 'Update', done: ['report'] }] : [] });
+    };
+    await runWakeRunner({ ...runner, command }, { ...world().deps(), state, run });
+    return budget;
+  };
+  assert.deepEqual(await runOnce(runner.command), [120000]);
+  for (const over of [
+    {}, { at: NOW - 120001, pressure: 2 }, { at: NOW + 1, pressure: 4 }, { pressure: null },
+    { swapInsPerSec: null }, { cores: 0, load1: 99 }, { appMs: null, list: 'unavailable' },
+  ]) {
+    hostReading(state, over);
+    assert.deepEqual(await runOnce(runner.command), [120000], JSON.stringify(over));
+  }
+  for (const over of [
+    { pressure: 2, appMs: null, list: 'unavailable' }, { load1: 76 }, { swapInsPerSec: 1000 },
+    { load1: 18, swapInsPerSec: 200 },
+  ]) {
+    hostReading(state, over);
+    assert.deepEqual(await runOnce(runner.command, true), [240000, 120000], JSON.stringify(over));
+  }
+  const script = path.join(drainsDir(), 'releases', 'v1', 'plugins/desk/mcp/scripts/drains.js');
+  assert.deepEqual(await runOnce([process.execPath, script, 'poll', '--json']), [240000]);
+  for (const command of [
+    RUNNER.command, ['node', '/other/run.mjs', 'poll'], ['node', runner.command[1], 'schedule', 'poll'],
+    ['node', script, 'ack'], ['other', runner.command[1], 'poll'], [...runner.command, '--bad-flag'],
+  ]) assert.deepEqual(await runOnce(command), [120000], JSON.stringify(command));
+  assert.equal(fs.existsSync(path.join(state, 'place-log.jsonl')), false);
+});
+
+test('Desk issue poll timeout wins over stderr, is dated at finish, and ages in both status formats', async () => {
+  const home = tmp('wake-status-');
+  const d = { state: stateDir(home), now: () => now };
+  let now = NOW;
+  fs.mkdirSync(d.state, { recursive: true });
+  hostReading(d.state, { pressure: 2 });
+  const runner = deskPoll();
+  const run = async (_argv, ms) => {
+    now += ms + 1000;
+    hostReading(d.state, { at: now, pressure: 2, swapInsPerSec: 1200, list: 'unavailable' });
+    return { ok: false, timedOut: true, error: 'private stderr: quota', stdout: 'private output' };
+  };
+  await runDueWakes(d, [runner], new Map(), NOW, 1000, run);
+  const saved = readWakeStates(d.state).drain;
+  assert.equal(saved.lastErrorCode, 'poll-timeout');
+  assert.match(saved.lastError, /^poll-timeout: host overloaded/);
+  assert.equal(saved.lastRunAt, new Date(NOW).toISOString());
+  assert.equal(saved.lastErrorAt, new Date(NOW + 241000).toISOString());
+  assert.equal(saved.lastErrorAgeSeconds, undefined);
+  assert.doesNotMatch(JSON.stringify(saved), /private|quota/);
+  const config = path.join(home, 'wakes.json');
+  fs.writeFileSync(config, JSON.stringify({ enabled: false, runners: [runner] }));
+  const status = (...flags) => {
+    const clock = `Date.now = () => ${now}`;
+    const bin = path.resolve(import.meta.dirname, '../bin/shepherd.mjs');
+    const result = spawnSync(process.execPath, [`--import=data:text/javascript,${encodeURIComponent(clock)}`, bin, 'wakes', 'status', ...flags], {
+      encoding: 'utf8', env: { HOME: home, SHEPHERD_HOME: home, SHEPHERD_WAKES_CONFIG: config, TMPDIR: os.tmpdir() },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stdout, /private stderr|private output|quota/);
+    return result.stdout;
+  };
+  now += 3 * 60000;
+  assert.match(status(), /poll-timeout: host overloaded.*3m ago/);
+  now += 10000;
+  assert.deepEqual(JSON.parse(status('--json')).runners[0].state, { ...saved, lastErrorAgeSeconds: 190 });
+  await runWakeRunners(d.state, [runner], runnerDeps(d, now, async () => printed({ wakes: [] })));
+  const recovered = readWakeStates(d.state).drain;
+  assert.equal(recovered.lastError, undefined);
+  assert.equal(recovered.lastErrorAt, undefined);
+  assert.equal(recovered.lastErrorCode, undefined);
+});
+
+test('Desk issue polls classify only the process group timeout and do not claim stale host pressure', async () => {
+  const state = tmp('wake-timeout-');
+  const runner = deskPoll();
+  for (const [failure, code, finish, reason] of [
+    [{ killed: true, code: null }, 'poll-timeout', 'healthy', /^poll-timeout: 240s limit/],
+    [{ killed: true, code: null }, 'poll-timeout', 'stale', /overloaded at poll start.*stale/],
+    [{ killed: true, code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }, 'poll-failed', 'busy', /output.*limit/],
+    [{ code: null, signal: 'SIGTERM' }, 'poll-failed', 'busy', /SIGTERM/],
+    [{ code: 17 }, 'poll-failed', 'busy', /exit.*17/],
+    [{ code: 'ENOENT' }, 'poll-failed', 'busy', /executable.*not found/],
+    [{ code: 'EACCES' }, 'poll-failed', 'busy', /permission denied/],
+    [{ code: 'EPERM' }, 'poll-failed', 'busy', /permission denied/],
+    [{ code: 'private code', signal: 'private signal' }, 'poll-failed', 'busy', /command failed/],
+  ]) {
+    let now = NOW;
+    hostReading(state, { pressure: 2 });
+    const fakeExec = (_file, _args, opts, cb) => {
+      now += opts.timeout;
+      if (finish !== 'stale') hostReading(state, { at: now, pressure: finish === 'healthy' ? 1 : 2 });
+      cb(failure, 'private output', 'private stderr: quota timed out');
+    };
+    const run = (_argv, ms) => runCommand(['/nonexistent/command'], ms, fakeExec);
+    const d = { state, now: () => now };
+    const r = (await runWakeRunners(state, [runner], runnerDeps(d, NOW, run))).drain;
+    assert.equal(r.lastErrorCode, code);
+    assert.match(r.lastError, reason);
+    assert.doesNotMatch(JSON.stringify(r), /private|quota|nonexistent/);
+    if (finish !== 'stale') assert.doesNotMatch(r.lastError, /overloaded/);
+  }
+});
+
+test('an unrelated poll keeps its own command error even when the exit code is known', async () => {
+  const run = async () => ({ ok: false, code: 9, error: 'first stderr line' });
+  assert.equal((await runWakeRunner(RUNNER, { ...world().deps(), run })).lastError, 'first stderr line');
+});
+
+for (const route of ['delivered', 'fallback', 'other runner']) test(`Desk issue poll send time follows confirmation: ${route}`, async () => {
+  const state = tmp('wake-confirm-');
+  hostReading(state, { pressure: 2 });
+  const runner = route === 'other runner' ? RUNNER : deskPoll();
+  let now = NOW;
+  const iso = (offset) => new Date(NOW + offset * 1000).toISOString();
+  const run = async (argv) => {
+    if (argv[0] === 'ack') { now += 20000; return printed({ ok: true }); }
+    now += 150000;
+    return printed({ wakes: [{ message: 'Update', fallback: OTHER, done: ['ack'], seenAt: iso(route === 'other runner' ? -10 : 120) }] });
+  };
+  const send = async (session) => {
+    now += 10000;
+    return route === 'fallback' && session === SESSION ? { ok: false, refused: true, error: 'not found' } : { ok: true };
+  };
+  const states = await runWakeRunners(state, [runner], { ...world().deps(), run, send, clock: () => now });
+  const saved = states[runner.name];
+  assert.equal(saved.lastRunAt, iso(0));
+  assert.equal(saved.open[route === 'fallback' ? OTHER : SESSION].at, iso(0));
+  const [entry] = readWakeDecisions(state);
+  const [sent, delay] = route === 'fallback' ? [170, 50] : route === 'delivered' ? [160, 40] : [0, 10];
+  assert.equal(entry.decision, route === 'fallback' ? 'fallback' : 'delivered');
+  assert.deepEqual([entry.at, entry.sentAt, entry.delaySeconds], [iso(sent), iso(sent), delay]);
+});
+
+test('a healthy Desk poll timeout and subsequent invalid response each report their own failure', async () => {
+  const state = tmp('wake-poll-error-');
+  const runner = deskPoll();
+  let now = NOW;
+  const d = { state, now: () => now };
+  hostReading(state);
+  const run = async (_argv, ms) => {
+    assert.equal(ms, 120000);
+    now += ms;
+    return { ok: false, timedOut: true, error: 'private details' };
+  };
+  const first = (await runWakeRunners(state, [runner], runnerDeps(d, now, run))).drain;
+  assert.equal(first.lastErrorCode, 'poll-timeout');
+  assert.doesNotMatch(first.lastError, /overloaded|private/);
+  const invalid = async () => { now += 500; return { ok: true, stdout: 'private invalid output' }; };
+  const next = (await runWakeRunners(state, [runner], runnerDeps(d, now, invalid))).drain;
+  assert.equal(next.lastErrorCode, 'poll-failed');
+  assert.equal(next.lastErrorAt, new Date(now).toISOString());
+  assert.match(next.lastError, /JSON/);
+  assert.doesNotMatch(JSON.stringify(next), /private|poll-timeout/);
 });
 
 test('each wake goes to its session, the runner\'s session when it names none, and each delivery is reported', async () => {

@@ -35,7 +35,7 @@
 //
 // Nothing runs unless ~/.config/shepherd/wakes.json (or SHEPHERD_WAKES_CONFIG) says "enabled": true. Each runner's command
 // runs at most every everySeconds (300 by default), and the watch's 60-second pass checks which ones are due. Its state is
-// <state>/wake-runners.json. A command gets WAKE_TIMEOUT_MS to print its wakes.
+// <state>/wake-runners.json. A Desk issue poll gets extra time under measured host overload.
 //
 // Each runner's state also keeps when, in the last UNANSWERED_KEEP_MS, a wake failed because the app did not answer in time
 // (`unanswered`). unansweredWakes() counts them across runners: an app whose socket still opens but takes no messages shows
@@ -50,7 +50,8 @@ import { ShepherdError } from './error.mjs';
 import { allSuccessions, successorOf, verifySuccessionChain } from './handoff.mjs';
 import { loopState, promptHash, readTail } from './history.mjs';
 import { sendOnce, sendTo } from './socket.mjs';
-import { issueWakeCheck, reserveIssueBatch } from './issue-wake.mjs';
+import { isIssuePoll, issueWakeCheck, reserveIssueBatch } from './issue-wake.mjs';
+import { hostOverload } from './place.mjs';
 import { followSession, resolveListed, resolveRoleSession } from './operate.mjs';
 import { listedForDrain, lookupSessionIds, rowMatchesId, rowsForWakes, rowsWithArchivedMeta } from './rows.mjs';
 import { isOversizeSession, readJson, writeJson } from './store.mjs';
@@ -59,6 +60,7 @@ import { OLD_SCHEDULE, conflictingSchedules, missingScheduleProof, oldSchedule, 
 
 export const WAKE_DEFAULT_SECONDS = 300;
 export const WAKE_TIMEOUT_MS = 2 * 60000;
+const BUSY_ISSUE_POLL_MS = 4 * 60000;
 export const WAKE_HOLD_MS = 30 * 60000;
 export const WAKE_SEND_MS = 120000;
 export const MAX_WAKE_DECISIONS = 500;
@@ -321,14 +323,27 @@ export function parseWakeOutput(stdout, { preview = false } = {}) {
 }
 
 // Runs an argv with no shell, returning what it printed. A non-zero exit, a timeout or a missing program is a failure with its reason.
-export const runCommand = (argv, timeoutMs) => new Promise((resolve) => {
+export const runCommand = (argv, timeoutMs, execute = execFile) => new Promise((resolve) => {
   const [program, ...args] = argv;
-  execFile(program, args, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: MAX_OUTPUT, env: process.env }, (error, stdout, stderr) => {
+  execute(program, args, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: MAX_OUTPUT, env: process.env }, (error, stdout, stderr) => {
     if (!error) return resolve({ ok: true, stdout, error: null });
+    if (error.killed === true && error.code === null) {
+      return resolve({ ok: false, stdout, timedOut: true, error: `${path.basename(program)} timed out after ${timeoutMs}ms` });
+    }
     const reason = String(stderr).trim().split('\n')[0] || error.message;
-    resolve({ ok: false, stdout, error: `${path.basename(program)} failed: ${reason}`.slice(0, MAX_LINE) });
+    resolve({ ok: false, stdout, code: error.code, signal: error.signal, error: `${path.basename(program)} failed: ${reason}`.slice(0, MAX_LINE) });
   });
 });
+
+// Stderr can contain private data from an earlier step of the poll. Report only process evidence.
+function issuePollFailure({ code, signal }) {
+  if (code === 'ENOENT') return 'executable not found (ENOENT)';
+  if (code === 'EACCES' || code === 'EPERM') return `permission denied (${code})`;
+  if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return 'command output exceeded the size limit';
+  if (Number.isSafeInteger(code) && code !== 0) return `command exited with code ${code}`;
+  if (typeof signal === 'string' && Object.hasOwn(os.constants.signals, signal)) return `command terminated by ${signal}`;
+  return 'the issue poll command failed';
+}
 
 // One request on the app's socket and the reply to it (the last frame, which is the request's own or a socket error).
 async function request(d, frame) {
@@ -1024,6 +1039,7 @@ const remoteConfigOrError = () => {
 };
 export const runnerDeps = (d, now, run = runCommand, { remote, ssh = ['ssh'], remoteTimeoutMs } = {}) => ({
   run,
+  clock: d.now,
   issueApp: d,
   remote: { ...(remote ? { config: remote } : { ...remoteConfigOrError(), refresh: remoteConfigOrError }), state: d.state, ssh, ...(remoteTimeoutMs ? { timeoutMs: remoteTimeoutMs } : {}) },
   send: wakeSender(d),
@@ -1154,14 +1170,30 @@ export async function runWakeRunner(runner, deps, previous = {}) {
   const decisions = [];
   const problems = [];
   const remote = remoteWakes(runner, deps, state, nowIso, decisions, problems);
-  const failed = async (reason) => {
+  const issuePoll = isIssuePoll(runner.command);
+  const hostState = deps.state ?? deps.issueApp?.state;
+  const busyAtStart = issuePoll && hostOverload(hostState, deps.now).overloaded;
+  const timeoutMs = busyAtStart ? BUSY_ISSUE_POLL_MS : WAKE_TIMEOUT_MS;
+  const failed = async (reason, timedOut = false) => {
+    if (issuePoll) {
+      const finished = deps.clock?.() ?? deps.now;
+      state.lastErrorAt = new Date(finished).toISOString();
+      state.lastErrorCode = timedOut ? 'poll-timeout' : 'poll-failed';
+      if (timedOut) {
+        // A four-minute poll can outlive the reading that set its budget.
+        const { overloaded, stale } = hostOverload(hostState, finished);
+        reason = `${overloaded ? 'host overloaded, ' : ''}${timeoutMs / 1000}s limit reached`;
+        if (stale && busyAtStart) reason += '; host was overloaded at poll start, reading now stale';
+      }
+      reason = `${state.lastErrorCode}: ${reason}`;
+    }
     remote.prepare([]);
     await remote.settle();
     if (decisions.length && typeof deps.onDecisions === 'function') deps.onDecisions(decisions);
     return fail(state, reason);
   };
-  const ran = await deps.run(runner.command, WAKE_TIMEOUT_MS);
-  if (!ran.ok) return failed(ran.error ?? 'the command failed');
+  const ran = await deps.run(runner.command, timeoutMs);
+  if (!ran.ok) return failed(issuePoll ? issuePollFailure(ran) : ran.error ?? 'the command failed', ran.timedOut === true);
   let output;
   try {
     output = parseWakeOutput(ran.stdout);
@@ -1303,8 +1335,14 @@ export async function runWakeRunner(runner, deps, previous = {}) {
 
     // A thrown transport error can say "closed" without proving the app refused this batch.
     const refused = (sent) => (!issue?.check || sent?.reply === 'error' || sent?.refused === true) && isDefiniteSendRefusal(sent);
+    // Keep holds on the original run clock. Date delivery at confirmation, before any recheck or callback.
+    let sentAt = nowIso;
+    const confirmed = (sent) => {
+      if (issuePoll && sent?.ok) sentAt = new Date(deps.clock?.() ?? deps.now).toISOString();
+      return sent;
+    };
     const sendLocal = async (target, message, options, fallback = false) => {
-      if (!batch) return remote.sendLocal(wake, target.session, message, options);
+      if (!batch) return confirmed(await remote.sendLocal(wake, target.session, message, options));
       const from = fallback && primary;
       if (prior && (!batch.matches(target, from) || prior.check.hash !== promptHash(message))) return holdIssue();
       const requestId = batch.begin(target, message, from);
@@ -1317,7 +1355,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         return destination && (!batch.retry || batch.historyClear()) && current(destination.row);
       });
       const issueBatch = { requestId, current, beforeRetry, retrySession: batch.retry?.session_id };
-      const sent = await remote.sendLocal(wake, target.session, message, { ...options, issueBatch });
+      const sent = confirmed(await remote.sendLocal(wake, target.session, message, { ...options, issueBatch }));
       if (!batch.finish(sent, refused(sent))) return holdIssue();
       if (sent?.held && issueBatch.beforeRetry) return holdIssue();
       // A normal handoff warning can be sent and acknowledged, but never authorizes recovery.
@@ -1359,9 +1397,9 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         (state.open ??= {})[primary.session] = { at: nowIso, message: wake.message };
         state.lastDelivered += 1;
         decisions.push(makeDecision({
-          at: nowIso, runner: runner.name, decision: 'delivered', repo: wake.repo,
+          at: sentAt, runner: runner.name, decision: 'delivered', repo: wake.repo,
           target: primary.target, targetKind: primary.targetKind, resolvedSession: primary.session, resolvedName: primary.name,
-          seenAt: wake.seenAt, sentAt: nowIso, reason: primary.note ?? sent.note,
+          seenAt: wake.seenAt, sentAt, reason: primary.note ?? sent.note,
         }));
         if (batch) await acknowledge();
         else await finishWake(wake, null);
@@ -1448,9 +1486,9 @@ export async function runWakeRunner(runner, deps, previous = {}) {
       (state.open ??= {})[fb.session] = { at: nowIso, message: fallbackMessage };
       state.lastDelivered += 1;
       decisions.push(makeDecision({
-        at: nowIso, runner: runner.name, decision: 'fallback', repo: wake.repo,
+        at: sentAt, runner: runner.name, decision: 'fallback', repo: wake.repo,
         target: fb.target, targetKind: fb.targetKind, resolvedSession: fb.session, resolvedName: fb.name,
-        fallbackFrom: primary.target, seenAt: wake.seenAt, sentAt: nowIso, reason: fallbackReason,
+        fallbackFrom: primary.target, seenAt: wake.seenAt, sentAt, reason: fallbackReason,
       }));
       if (batch) await acknowledge();
       else await finishWake(wake, null);
@@ -2120,7 +2158,8 @@ export function wakeStatusLines(runners, states, now, decisions = []) {
     const delivered = state.lastWakes === undefined ? '' : `, ${state.lastDelivered}/${state.lastWakes} wake${state.lastWakes === 1 ? '' : 's'} delivered`;
     const open = Object.keys(state.open ?? {}).length;
     const openLabel = open ? `, ${open} open` : '';
-    return [`wake runner ${runner.name}: ran ${ago(state.lastRunAt, now)}${delivered}${openLabel}${state.lastError ? `, last error: ${state.lastError}` : ''}`, ...(state.status ?? [])];
+    const age = Number.isFinite(Date.parse(state.lastErrorAt)) ? ` (${ago(state.lastErrorAt, now)})` : '';
+    return [`wake runner ${runner.name}: ran ${ago(state.lastRunAt, now)}${delivered}${openLabel}${state.lastError ? `, last error: ${state.lastError}${age}` : ''}`, ...(state.status ?? [])];
   });
   const decisionLines = Array.isArray(decisions) ? decisions.map(formatWakeDecision) : [];
   return [...runnerLines, ...decisionLines];

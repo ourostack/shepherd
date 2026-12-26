@@ -62,17 +62,25 @@ function diskIssue(bytes) {
 
 // A heartbeat can supply five-minute load or swap-outs in place of the watch's load and swap-ins.
 const measured = (...values) => values.some(nonnegative) && values.every((v) => v === undefined || nonnegative(v));
-function capacityIssue({ load1, load5, cores, pressure, swapInsPerSec: ins, swapout_per_s: outs }) {
-  if (!Number.isSafeInteger(cores) || cores <= 0) return 'the core count is unknown';
-  if (!measured(load1, load5)) return 'the load is unknown';
-  if (load1 / cores >= LIMITS.load1PerCore || load5 / cores > LIMITS.load5PerCore) return 'load per core is too high';
+function overloadIssue({ load1, load5, cores, pressure, swapInsPerSec: ins, swapout_per_s: outs }) {
+  const hasCores = Number.isSafeInteger(cores) && cores > 0;
+  const perCore = (load) => hasCores && nonnegative(load) ? load / cores : null;
+  if (perCore(load1) >= LIMITS.load1PerCore || perCore(load5) > LIMITS.load5PerCore) return 'load per core is too high';
   if (pressure === 2) return 'memory pressure warning';
   if (pressure === 4) return 'memory pressure is critical';
+  if (nonnegative(outs) && outs > LIMITS.swapOutsPerSec) return 'the swap-out rate is too high';
+  const busy = perCore(load1 ?? load5) >= LIMITS.busyLoadPerCore;
+  if (nonnegative(ins) && (ins >= TARGETS.swapInsPerSec || (ins >= LIMITS.busySwapIns && busy))) return 'the swap-in rate is too high';
+}
+
+function capacityIssue(reading) {
+  const { load1, load5, cores, pressure, swapInsPerSec: ins, swapout_per_s: outs } = reading;
+  if (!Number.isSafeInteger(cores) || cores <= 0) return 'the core count is unknown';
+  if (!measured(load1, load5)) return 'the load is unknown';
+  const overload = overloadIssue(reading);
+  if (overload) return overload;
   if (pressure !== 1) return 'memory pressure is unknown';
   if (!measured(ins, outs)) return 'the swap rate is unknown';
-  if (outs > LIMITS.swapOutsPerSec) return 'the swap-out rate is too high';
-  const busy = (load1 ?? load5) / cores >= LIMITS.busyLoadPerCore;
-  if (ins >= TARGETS.swapInsPerSec || (ins >= LIMITS.busySwapIns && busy)) return 'the swap-in rate is too high';
 }
 
 const hasListing = (r) => 'list' in r || 'listMs' in r;
@@ -85,11 +93,12 @@ function listingIssue(r, now) {
 
 // A listing runs every ten minutes. Keep its timestamp and the latest load timestamp independently.
 // An undated row needs a newer sample; it must not let a delayed write erase a more recent failure.
-function miniState(d, freeBytes) {
-  const now = d.now();
+function currentReadings(state, now) {
+  let text;
+  try { text = fs.readFileSync(path.join(state, READINGS), 'utf8'); } catch { return { why: 'no responsiveness reading' }; }
   let latest, listing;
   let invalidTail = false;
-  for (const line of fs.readFileSync(at(d, READINGS), 'utf8').split('\n')) {
+  for (const line of text.split('\n')) {
     if (!line) continue;
     let r;
     try { r = JSON.parse(line); } catch { /* invalid sample */ }
@@ -101,13 +110,26 @@ function miniState(d, freeBytes) {
     if (!latest || r.at >= latest.at) latest = r;
     if (hasListing(r) && (!listing || r.at >= listing.at)) listing = r;
   }
-  if (!latest || invalidTail) return { open: false, why: 'missing or invalid reading time' };
-  if (now - latest.at > LIMITS.readingMs) return { open: false, why: 'the responsiveness reading is stale' };
-  if ('appMs' in latest && !nonnegative(latest.appMs)) return { open: false, why: 'the app did not answer its latest hello' };
+  if (!latest || invalidTail) return { why: 'missing or invalid reading time' };
+  if (now - latest.at > LIMITS.readingMs) return { stale: true, why: 'the responsiveness reading is stale' };
   const { load1, cores, pressure, swapInsPerSec } = latest;
+  return { latest, listing, capacity: { load1, cores, pressure, swapInsPerSec } };
+}
+
+// A missing reading or unreachable app rules out placement but does not prove the host is overloaded.
+export function hostOverload(state, now) {
+  const { capacity, stale = false } = currentReadings(state, now);
+  return { overloaded: !!(capacity && overloadIssue(capacity)), stale };
+}
+
+function miniState(d, freeBytes) {
+  const now = d.now();
+  const { latest, listing, capacity, why } = currentReadings(d.state, now);
+  if (why) return { open: false, why };
+  if ('appMs' in latest && !nonnegative(latest.appMs)) return { open: false, why: 'the app did not answer its latest hello' };
   let bytes;
   try { bytes = freeBytes(); } catch { /* disk space unknown */ }
-  const issue = capacityIssue({ load1, cores, pressure, swapInsPerSec }) || listingIssue(listing, now) || diskIssue(bytes);
+  const issue = capacityIssue(capacity) || listingIssue(listing, now) || diskIssue(bytes);
   return issue ? { open: false, why: issue } : { open: true, why: 'within limits' };
 }
 
