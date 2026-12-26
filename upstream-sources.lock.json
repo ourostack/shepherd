@@ -4,7 +4,7 @@
     {
       "id": "ourostack-ouro-ui-ax",
       "repository": "ourostack/ouro-ui",
-      "commit": "7424e1747190aa4796f1c12e2a8e8c6fc6f05196",
+      "commit": "fb4a8e244419ac5abc2e41ad2491085584a6b5b0",
       "license": "MIT",
       "files": [
         {
@@ -20,7 +20,7 @@
         {
           "sourcePath": "registry/ouro/ax/ax-claims.ts",
           "generatedPath": "lib/ouro-ui/registry/ouro/ax/ax-claims.ts",
-          "sha256": "2675ad27b71ba13d2ac06b7abf709f17fb2f68f07c00f1d294c2dbaee022f529"
+          "sha256": "bd266c64857c0bc9a7d6051b9b06c97c8e6a486d709ca1445cb66706448f5d66"
         },
         {
           "sourcePath": "registry/ouro/ax/cli.ts",
@@ -30,12 +30,12 @@
         {
           "sourcePath": "registry/ouro/ax/ax-command.ts",
           "generatedPath": "lib/ouro-ui/registry/ouro/ax/ax-command.ts",
-          "sha256": "2bceee5581a2a0a4cf48583a11b9dd4c4b3a18c9a5faafe848f715e122f071f4"
+          "sha256": "d3cca6ed60f4f0a719aa8d30ff0ca3e53e6574b4495fb71b6a472b1010beed3d"
         },
         {
           "sourcePath": "registry/ouro/ax/component.ts",
           "generatedPath": "lib/ouro-ui/registry/ouro/ax/component.ts",
-          "sha256": "3b1991a11e372d318e057dfa34678fb5af45c28166eb3b2e6c70138cb5e2b6ec"
+          "sha256": "39f68dd128d9f7da391d572b417491789df00c7aefaccee90876558b9483d423"
         },
         {
           "sourcePath": "registry/ouro/ax/dev-commands.ts",
@@ -50,7 +50,7 @@
         {
           "sourcePath": "registry/ouro/ax/effects.ts",
           "generatedPath": "lib/ouro-ui/registry/ouro/ax/effects.ts",
-          "sha256": "3cb78086416f3154f69792bb2020f6a98741cc7d1fbbc38217658ff8a4a67692"
+          "sha256": "1ea8619ae25a6b2d69824db512b5542605116abce3cc03f6823d733b07f28356"
         },
         {
           "sourcePath": "registry/ouro/ax/example-cli.ts",
@@ -155,7 +155,7 @@
         {
           "sourcePath": "registry/ouro/ax/xray.ts",
           "generatedPath": "lib/ouro-ui/registry/ouro/ax/xray.ts",
-          "sha256": "6d565785459d09becb962592f29eb9a3aa7df9d8d6d4cb625379a95311d1ba79"
+          "sha256": "12295206b4b537abbcf5d5c701f5d56eb266439bf507e5f187a107227e61ff23"
         }
       ]
     }
