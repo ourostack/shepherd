@@ -64,6 +64,7 @@ test('a fresh heartbeat cannot override stale, incomplete or adverse capacity or
   const capacity = { at: ago(1), hold: false, pressure: 1, swapout_per_s: 0, load1: 2, load5: 2, cores: 12 };
   assert.equal(laptopState(beat({ admission: capacity }), NOW).eligible, true);
   for (const over of [
+    { exit: 75 }, { healthy: false },
     { at: ago(3) }, { at: ago(-1) }, { at: undefined }, { hold: true, why: ['private details'] }, { hold: 'false' }, { error: 'private details' },
     { pressure: 2 }, { load5: 25 }, { cores: null }, { swapout_per_s: 101 }, { swapout_per_s: null }, { swapInsPerSec: 1000 },
     { load1: undefined, load5: 18, swapInsPerSec: 200 },
@@ -105,6 +106,21 @@ test('the mini needs current load, normal pressure, low swap activity and disk s
   assert.doesNotMatch(JSON.stringify(failed), /private details/);
 });
 
+test('a failed app hello rules out the mini despite a recent good listing, until the app answers again', async () => {
+  const d = fresh();
+  const earlier = listed({ at: NOW - 60000, appMs: 50 });
+  const ask = (laptop) => place(d, { local: true }, probes(d, laptop));
+  for (const appMs of [null, -1, '1']) {
+    record(d, earlier, reading({ appMs }));
+    const r = await ask();
+    assert.equal(r.place, 'wait');
+    assert.match(r.why, /app/);
+    assert.equal((await ask(beat())).place, 'laptop');
+  }
+  record(d, earlier, reading({ at: NOW - 1000, appMs: null }), reading({ appMs: 2500 }));
+  assert.equal((await ask()).place, 'mini');
+});
+
 test('the latest sampled listing survives intervening readings and recovers on the next good listing', async () => {
   const d = fresh();
   const ask = () => place(d, { local: true }, probes(d));
@@ -138,6 +154,22 @@ test('a late write cannot conceal a newer failure, and an invalid timestamp is n
   record(d, listed({ at: NOW + 1000 }), reading());
   assert.equal((await ask()).place, 'wait');
   record(d, listed({ at: String(NOW) }), reading());
+  assert.equal((await ask()).place, 'wait');
+});
+
+test('a malformed row cannot let a late write replace a newer listing or capacity failure', async () => {
+  const d = fresh();
+  const ask = () => place(d, { local: true }, probes(d));
+  const delayed = listed({ at: NOW - 60000 });
+  const failed = reading({ at: NOW - 30000, list: 'unavailable' });
+  record(d, failed, { at: 'bad' }, delayed);
+  assert.equal((await ask()).place, 'wait');
+  record(d, failed, { at: 'bad' }, delayed, reading());
+  assert.equal((await ask()).place, 'wait');
+  record(d, failed, { at: 'bad' }, delayed, listed());
+  assert.equal((await ask()).place, 'mini');
+  record(d, reading({ pressure: 2 }));
+  fs.appendFileSync(path.join(d.state, 'responsiveness.jsonl'), `{\n${JSON.stringify(delayed)}\n`);
   assert.equal((await ask()).place, 'wait');
 });
 
@@ -177,6 +209,20 @@ test('open cloud skips both hosts; recorded blocks route to a healthy host or wa
   assert.deepEqual(log.map((l) => [l.place, l.repo]), [['cloud', 'o/b'], ['mini', 'o/a'], ['laptop', 'o/a'], ['wait', 'o/a']]);
   assert.equal(log.at(-1).reason, 'no-eligible-host');
   assert.doesNotMatch(JSON.stringify({ wait, log }) + renderPlace(wait), /private details|laptop start/);
+});
+
+test('a block that expires or clears during host checks sends cloud-capable work to the cloud', async () => {
+  const d = fresh();
+  blockCloud(d, { minutes: 1 });
+  d.now = () => NOW + 50000;
+  const expired = await place(d, {}, { laptop: async () => { d.now = () => NOW + 70000; return null; } });
+  assert.deepEqual([expired.place, expired.cloud.blocked], ['cloud', false]);
+  blockCloud(d, { repo: 'o/a' });
+  const cleared = await place(d, { repo: 'o/a' }, {
+    laptop: async () => beat(),
+    mini: () => { clearCloud(d, { repo: 'o/a' }); return { open: true, why: 'within limits' }; },
+  });
+  assert.deepEqual([cleared.place, cleared.cloud.blocked, cleared.start, cleared.fallback], ['cloud', false, undefined, undefined]);
 });
 
 test('only an eligible laptop gets a start route, as the recommendation or fallback', async () => {

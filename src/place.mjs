@@ -83,24 +83,27 @@ function listingIssue(r, now) {
   if (r.listMs >= TARGETS.listMs) return 'the app listing took too long';
 }
 
-// A listing runs every ten minutes. Pick each latest sample by time, not write order. The daily report
-// filters out undated rows; here a bad timestamp must invalidate earlier evidence until a fresh sample.
+// A listing runs every ten minutes. Keep its timestamp and the latest load timestamp independently.
+// An undated row needs a newer sample; it must not let a delayed write erase a more recent failure.
 function miniState(d, freeBytes) {
   const now = d.now();
   let latest, listing;
+  let invalidTail = false;
   for (const line of fs.readFileSync(at(d, READINGS), 'utf8').split('\n')) {
     if (!line) continue;
     let r;
     try { r = JSON.parse(line); } catch { /* invalid sample */ }
     if (!Number.isSafeInteger(r?.at) || r.at > now) {
-      latest = listing = null;
+      invalidTail = true;
       continue;
     }
+    if (!latest || r.at > latest.at) invalidTail = false;
     if (!latest || r.at >= latest.at) latest = r;
     if (hasListing(r) && (!listing || r.at >= listing.at)) listing = r;
   }
-  if (!latest) return { open: false, why: 'missing or invalid reading time' };
+  if (!latest || invalidTail) return { open: false, why: 'missing or invalid reading time' };
   if (now - latest.at > LIMITS.readingMs) return { open: false, why: 'the responsiveness reading is stale' };
+  if ('appMs' in latest && !nonnegative(latest.appMs)) return { open: false, why: 'the app did not answer its latest hello' };
   const { load1, cores, pressure, swapInsPerSec } = latest;
   let bytes;
   try { bytes = freeBytes(); } catch { /* disk space unknown */ }
@@ -122,6 +125,7 @@ function laptopIssue(beat, now) {
   for (const r of [beat, beat.admission, beat.admit === true ? undefined : beat.admit]) {
     if (r === undefined) continue;
     if (!r || typeof r !== 'object' || r.error) return 'the health check failed';
+    if (r !== beat && (('exit' in r && r.exit !== 0) || ('healthy' in r && r.healthy !== true))) return 'the laptop health check did not pass';
     if (('hold' in r && r.hold !== false) || ('ok' in r && r.ok !== true) || r.admit === false) return 'the health check did not pass';
     const at = timestamp(r.at);
     const { load1, load5, cores, pressure = r.memory_pressure, swapInsPerSec = r.swap_ins_per_s, swapout_per_s = r.swapoutPerSec } = r;
@@ -183,7 +187,7 @@ export const liveProbes = (d, freeBytes = () => {
 }) => ({ mini: () => miniState(d, freeBytes), laptop: () => laptopBeat(d) });
 
 export async function place(d, { repo = null, local = false, miniOnly = false } = {}, probes = liveProbes(d)) {
-  const cloud = cloudState(d, repo);
+  let cloud = cloudState(d, repo);
   let mini;
   let laptop = { alive: false, eligible: false, why: 'not checked' };
   if (miniOnly || local || cloud.blocked) {
@@ -195,6 +199,7 @@ export async function place(d, { repo = null, local = false, miniOnly = false } 
     if (!miniOnly) laptop = laptopState(beat, d.now());
     mini = typeof state?.open === 'boolean' && typeof state.why === 'string'
       ? { open: state.open, why: state.why } : { open: false, why: 'no responsiveness reading' };
+    if (!local && !miniOnly) cloud = cloudState(d, repo);
   }
   const answer = decide({ local, miniOnly, mini, laptop, cloud });
   const start = answer.place === 'laptop' || answer.fallback ? { start: laptopStart(d) } : {};
