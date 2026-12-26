@@ -487,7 +487,16 @@ export function runWakeRunners(stateDir: string, runners: WakeRunner[], runnerDe
 export function runnerDeps(deps: Deps, now: number): object;
 /** Runs the runners that are due (each at its own everySeconds); due remembers the next run between passes. Returns the states of those that ran. */
 export function runDueWakes(deps: Deps, runners: WakeRunner[], due: Map<string, number>, now?: number): Promise<Record<string, WakeState>>;
-export function planWakes(runners: WakeRunner[]): Promise<{ name: string; error: string | null; status: string[]; decisions?: Omit<WakeDecision, 'at' | 'runner'>[]; wakes: { session: string | null; name?: string; role?: string; fallback?: WakeFallback; fallbackRole?: string; cutover?: WakeCutover; cutovers?: WakeCutover[]; repo?: string; seenAt?: string; message: string; replaces: string | null }[] }[]>;
+/** Age of the status comment when Desk saw the event. Neither age nor a handoff establishes that a worker stopped. */
+export interface WakeClaimPreview {
+  number: number;
+  seenAt: string;
+  quietSeconds: number;
+  hasHandoff: boolean;
+  url: string;
+}
+/** Runs each producer, which can consume a one-time offer. Sends no wakes and runs no delivery callbacks. */
+export function planWakes(runners: WakeRunner[]): Promise<{ name: string; error: string | null; deliveryBlocked?: true; status: string[]; decisions?: Omit<WakeDecision, 'at' | 'runner'>[]; wakes: { session: string | null; name?: string; role?: string; fallback?: WakeFallback; fallbackRole?: string; cutover?: WakeCutover; cutovers?: WakeCutover[]; repo?: string; seenAt?: string; claims?: WakeClaimPreview[]; invalidClaims?: number; message: string; replaces: string | null }[] }[]>;
 export function readWakeStates(stateDir: string): Record<string, WakeState>;
 export function wakeStatusLines(runners: WakeRunner[], states: Record<string, WakeState>, now: number, decisions?: WakeDecision[]): string[];
 

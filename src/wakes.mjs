@@ -232,7 +232,7 @@ function sharedPickupProblem(record) {
 }
 
 // The command's output as wakes, status lines, and optional runner decisions, or the reason it is not one.
-export function parseWakeOutput(stdout) {
+export function parseWakeOutput(stdout, { preview = false } = {}) {
   let parsed;
   try {
     parsed = JSON.parse(stdout);
@@ -242,6 +242,7 @@ export function parseWakeOutput(stdout) {
   const err = (msg) => new Error(msg);
   const record = isRecord(parsed) ? parsed : {};
   if (!Array.isArray(record.wakes)) throw new Error('the command printed no "wakes" array');
+  let deliveryError;
   const wakes = record.wakes.map((entry, index) => {
     const wake = isRecord(entry) ? entry : {};
     if (typeof wake.message !== 'string' || !wake.message.trim()) throw new Error(`wakes[${index}] has no message`);
@@ -251,7 +252,14 @@ export function parseWakeOutput(stdout) {
     const fallback = validateFallback(wake.fallback, `wakes[${index}]`, err);
     if (wake.fallbackRole !== undefined && (typeof wake.fallbackRole !== 'string' || !wake.fallbackRole.trim())) throw new Error(`wakes[${index}].fallbackRole is not a role name`);
     const cutover = validateCutover(wake.cutover, `wakes[${index}].cutover`, err);
-    if (wake.repo !== undefined && (typeof wake.repo !== 'string' || !wake.repo.trim())) throw new Error(`wakes[${index}].repo is not a repository name`);
+    const previewingClaims = preview && Array.isArray(wake.events) && wake.events.some((event) => event?.carryOn !== undefined);
+    if (wake.repo !== undefined && (typeof wake.repo !== 'string' || !wake.repo.trim())) {
+      const problem = `wakes[${index}].repo is not a repository name`;
+      if (!previewingClaims) throw new Error(problem);
+      // Keep the rest of the preview, but report the first error that would stop the whole runner.
+      deliveryError ??= problem;
+    }
+    const repo = previewingClaims ? previewRepo(wake.repo) : wake.repo;
     const seenAt = validateTimestamp(wake.seenAt, `wakes[${index}].seenAt`, err);
     if (wake.done !== undefined && (!Array.isArray(wake.done) || wake.done.length === 0 || wake.done.some((part) => typeof part !== 'string'))) throw new Error(`wakes[${index}].done is not an argv`);
     if (wake.replaces !== undefined && (typeof wake.replaces !== 'string' || !wake.replaces.trim())) throw new Error(`wakes[${index}].replaces is not a message prefix`);
@@ -268,7 +276,7 @@ export function parseWakeOutput(stdout) {
       ...(fallback !== undefined ? { fallback } : {}),
       ...(wake.fallbackRole !== undefined ? { fallbackRole: wake.fallbackRole.trim() } : {}),
       ...(cutover !== undefined ? { cutover } : {}),
-      ...(wake.repo !== undefined ? { repo: cleanLine(wake.repo) } : {}),
+      ...(repo !== undefined ? { repo: cleanLine(repo) } : {}),
       ...(seenAt !== undefined ? { seenAt } : {}),
       ...(done !== undefined ? { done } : {}),
       ...(wake.replaces !== undefined ? { replaces: wake.replaces } : {}),
@@ -309,7 +317,7 @@ export function parseWakeOutput(stdout) {
     ? record.status.filter((line) => typeof line === 'string').map(cleanLine).filter(Boolean).slice(0, MAX_STATUS_LINES)
     : [];
   const pickupProblem = sharedPickupProblem(record);
-  return { wakes, status, decisions, ...(pickupProblem && { pickupProblem }) };
+  return { wakes, status, decisions, ...(pickupProblem && { pickupProblem }), ...(deliveryError && { deliveryError }) };
 }
 
 // Runs an argv with no shell, returning what it printed. A non-zero exit, a timeout or a missing program is a failure with its reason.
@@ -2015,6 +2023,48 @@ export async function runDueWakes(d, runners, due, now = d.now(), waitMs = WAKE_
   return ran;
 }
 
+// Validate link components before cleanLine can turn a malformed repository into a plausible one.
+function previewRepo(repo) {
+  const match = typeof repo === 'string' && /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\/([\w.-]{1,100})$/i.exec(repo);
+  if (match && !/^\.{1,2}$|\.git$/i.test(match[1])) return repo;
+}
+
+function claimTime(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(value)) return NaN;
+  const ms = Date.parse(value);
+  // Date.parse normalizes dates such as February 30.
+  const day = value.slice(0, 10);
+  return Number.isFinite(ms) && new Date(day).toISOString().startsWith(day) ? ms : NaN;
+}
+
+function previewClaims({ repo, events = [] }) {
+  const claims = [];
+  let invalidClaims = 0;
+  for (const event of events) {
+    if (event?.carryOn === undefined) continue;
+    const { number, seenAt, carryOn } = event;
+    const { id, at, commit, handoff } = carryOn ?? {};
+    const quietMs = claimTime(seenAt) - claimTime(at);
+    if (!repo || !Number.isSafeInteger(number) || number <= 0 || !Number.isSafeInteger(id) || id <= 0
+      || !Number.isFinite(quietMs) || quietMs < 0
+      || (commit !== undefined && (typeof commit !== 'string' || !/^[a-f0-9]{40}$/.test(commit)))
+      || (handoff !== undefined && (typeof handoff !== 'string' || !/^[a-f0-9]{64}$/.test(handoff)))) {
+      invalidClaims++;
+      continue;
+    }
+    const link = commit ? `commit/${commit}` : `issues/${number}#issuecomment-${id}`;
+    claims.push({ number, seenAt, quietSeconds: Math.floor(quietMs / 1000), hasHandoff: handoff !== undefined, url: `https://github.com/${repo}/${link}` });
+  }
+  return { ...(claims.length ? { claims } : {}), ...(invalidClaims ? { invalidClaims } : {}) };
+}
+
+export function previewClaimLines({ repo, claims = [], invalidClaims }) {
+  const lines = claims.map(({ number, seenAt, quietSeconds, hasHandoff, url }) =>
+    `    ${repo}#${number}: ${hasHandoff ? 'handoff ready for review' : 'check claim'}; status quiet ${delayLabel(quietSeconds)} at ${seenAt}  ${url}`);
+  if (invalidClaims) lines.push(`    Skipped ${invalidClaims} invalid claim${invalidClaims === 1 ? '' : 's'}. Check the runner's issue events.`);
+  return lines;
+}
+
 // What each runner would deliver now, with nothing sent or reported: `shepherd wakes poll` when wakes.json is off.
 export async function planWakes(runners, run = runCommand) {
   const plans = [];
@@ -2025,10 +2075,11 @@ export async function planWakes(runners, run = runCommand) {
       continue;
     }
     try {
-      const out = parseWakeOutput(ran.stdout);
+      const out = parseWakeOutput(ran.stdout, { preview: true });
       plans.push({
         name: runner.name,
-        error: out.pickupProblem?.error ?? null,
+        error: [out.deliveryError, out.pickupProblem?.error].filter(Boolean).join('. ') || null,
+        ...(out.deliveryError && { deliveryBlocked: true }),
         status: out.status,
         ...(out.decisions.length ? { decisions: out.decisions } : {}),
         wakes: out.wakes.map((wake) => {
@@ -2047,6 +2098,7 @@ export async function planWakes(runners, run = runCommand) {
             ...(runnerCutovers.length ? { cutovers: runnerCutovers } : {}),
             ...(wake.repo !== undefined ? { repo: wake.repo } : {}),
             ...(wake.seenAt !== undefined ? { seenAt: wake.seenAt } : {}),
+            ...previewClaims(wake),
             message: wake.message,
             replaces: wake.replaces ?? null,
           };

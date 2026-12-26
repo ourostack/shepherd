@@ -21,6 +21,7 @@ import { install, installCli, renderCliInstall } from './install.mjs';
 import { blockCloud, clearCloud, place, renderPlace, renderReport, report } from './place.mjs';
 import { renderQuota, renderReadings } from './quota.mjs';
 import { remoteStatus } from './remote-wakes.mjs';
+import { previewClaimLines } from './wakes.mjs';
 import { renderSpend, spend } from './spend.mjs';
 import { runResident, watchDuties } from './resident.mjs';
 import { agentCommands } from './agent-cli.mjs';
@@ -226,9 +227,9 @@ export const COMMANDS = [
     },
   }),
   command({
-    name: 'wakes', summary: 'each wake runner\'s last run, wakes delivered, open wakes, recent decisions and status lines (status); poll runs each now and sends only when wakes.json says "enabled": true', effect: 'private',
+    name: 'wakes', summary: 'status shows each runner’s last run, deliveries, open wakes, decisions and status lines; poll runs each command now and sends only when wakes.json says "enabled": true. When off, it previews quiet claims and can consume a one-time offer', effect: 'private',
     args: [sub('wakes', ['status', 'poll'], 'status')],
-    output: '{ enabled, file, runners: [{ name, state }], decisions, remote: [held remote wakes], retirements?: [legacy schedules without delivery credit] }; status --json includes full offer manifests, which may contain private data. Poll while off: { enabled, file, plans }',
+    output: '{ enabled, file, runners: [{ name, state }], decisions, remote: [held remote wakes], retirements?: [legacy schedules without delivery credit] }; status --json includes full offer manifests, which may contain private data. Poll while off: { enabled, file, plans }. With deliveryBlocked: true, the runner’s error prevents delivery of all previewed wakes. Each wake can include claims [{ number, seenAt, quietSeconds, hasHandoff, url }] and an invalidClaims count. Quiet time measures the age of the status comment at observation. It never authorizes release.',
     exit: () => 'ok',
     text: (r) => textOf(r),
     async run(input, ctx) {
@@ -246,12 +247,13 @@ export const COMMANDS = [
           return cut ? `${base} -> cutover ${cut.slice(0, 8)}` : base;
         };
         const preview = (p) => lines(
-          p.error ? `wake runner ${p.name}: ${p.error}` : null,
+          p.error ? `wake runner ${p.name}: ${p.deliveryBlocked ? 'delivery blocked: ' : ''}${p.error}` : null,
           p.error ? p.status : [],
-          !p.error || p.wakes.length ? `wake runner ${p.name}: would send ${p.wakes.length} wake(s)` : null,
-          p.wakes.map((w) => `  ${targetOf(w)}: ${w.message.slice(0, 80)}`),
+          !p.deliveryBlocked && (!p.error || p.wakes.length) ? `wake runner ${p.name}: would send ${p.wakes.length} wake(s)` : null,
+          p.wakes.map((w) => lines(`  ${targetOf(w)}: ${w.message.slice(0, 80)}`, previewClaimLines(w))),
         );
-        return withText({ enabled: false, file, plans }, lines(`wakes are off (${file} does not say "enabled": true): nothing was sent`, plans.map(preview)));
+        const note = plans.some((p) => p.wakes.some((w) => w.claims)) ? 'A quiet status comment does not mean the worker stopped or that you can release the claim.' : null;
+        return withText({ enabled: false, file, plans }, lines(`wakes are off (${file} does not say "enabled": true): nothing was sent`, plans.map(preview), note));
       }
       const states = id === 'poll' ? await runWakeRunners(d.state, cfg.runners, runnerDeps(d, now)) : readWakeStates(d.state);
       const decisions = readWakeDecisions(d.state, { limit: 20 });

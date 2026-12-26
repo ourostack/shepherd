@@ -687,6 +687,7 @@ test('shepherd wakes shows recent decisions from wake-decisions.jsonl in text an
     const preview = run(['wakes', 'poll', '--copilot-home', home], env);
     assert.equal(preview.status, 0, preview.stderr);
     assert.match(preview.stdout, /wake runner issues: .*pickup/);
+    assert.match(preview.stdout, /wake runner issues: would send 1 wake/);
     assert.match(preview.stdout, /Desk status/);
     assert.match(preview.stdout, /no session: ordinary/);
     const previewJson = run(['wakes', 'poll', '--json', '--copilot-home', home], env);
@@ -714,6 +715,60 @@ test('shepherd wakes shows recent decisions from wake-decisions.jsonl in text an
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('shepherd wakes poll while off previews claims beyond the message excerpt and does not deliver or acknowledge them', (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-claims-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const file = path.join(home, 'wakes.json');
+  const repo = 'example/widgets', commit = 'a'.repeat(40);
+  const message = `New or changed issues in ${repo}: Carry on first: #17 ${'a long title '.repeat(5)}, #18.`;
+  const event = { title: 'Issue', seenAt: '2026-11-16T16:00:00Z', why: 'carry on' };
+  const carryOn = { id: 31, at: '2026-11-16T14:00:00Z' };
+  const done = [process.execPath, '-e', 'require("node:fs").writeFileSync(process.argv[1], "ack")', path.join(home, 'ack')];
+  const output = { wakes: [{ message: 'ordinary' }, { message, repo, done, events: [
+    { ...event, number: 17, carryOn },
+    { ...event, number: 18, why: 'reply', carryOn: { ...carryOn, commit, handoff: 'b'.repeat(64) } },
+    { ...event, number: 19, carryOn: { ...carryOn, commit: 'unsafe' } },
+  ] }] };
+  const configure = () => {
+    const command = [process.execPath, '-e', 'console.log(process.argv[1])', JSON.stringify(output)];
+    fs.writeFileSync(file, JSON.stringify({ enabled: false, runners: [{ name: 'issues', session: 'drain', command }] }));
+  };
+  configure();
+  const env = { HOME: home, SHEPHERD_WAKES_CONFIG: file };
+  const args = ['wakes', 'poll', '--copilot-home', home];
+  const help = run(['wakes', '--help'], env);
+  assert.match(help.stdout, /one-time\s+offer/);
+  assert.match(help.stdout, /quietSeconds/);
+  const text = run(args, env);
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(text.stdout, /nothing was sent/);
+  assert.match(text.stdout, /would send 2 wake/);
+  assert.match(text.stdout, /drain: ordinary/);
+  assert.match(text.stdout, /example\/widgets#17.*check claim.*quiet 2h.*https:\/\/github\.com\/example\/widgets\/issues\/17#issuecomment-31/);
+  assert.match(text.stdout, /example\/widgets#18.*handoff ready for review.*quiet 2h.*https:\/\/github\.com\/example\/widgets\/commit\/a{40}/);
+  assert.match(text.stdout, /1 invalid claim/);
+  assert.match(text.stdout, /does not mean the worker stopped/);
+  const json = run([...args, '--json'], env);
+  assert.equal(json.status, 0, json.stderr);
+  const [, wake] = JSON.parse(json.stdout).plans[0].wakes;
+  assert.equal(wake.message, message);
+  assert.deepEqual(wake.claims.map((claim) => claim.number), [17, 18]);
+  assert.equal(wake.invalidClaims, 1);
+  assert.doesNotMatch(text.stdout + json.stdout, /unsafe|b{64}|carryOn|writeFileSync/);
+
+  output.wakes.push({ repo: null, message: 'bad repository', events: [{ ...event, number: 20, carryOn }] });
+  configure();
+  const blocked = run(args, env);
+  assert.match(blocked.stdout, /delivery blocked.*wakes\[2\]\.repo is not a repository name/);
+  assert.doesNotMatch(blocked.stdout, /would send/);
+  assert.match(blocked.stdout, /example\/widgets#18.*handoff ready for review/);
+  const [plan] = JSON.parse(run([...args, '--json'], env).stdout).plans;
+  assert.match(plan.error, /wakes\[2\]\.repo is not a repository name/);
+  assert.equal(plan.deliveryBlocked, true);
+  assert.deepEqual(plan.wakes[1].claims, wake.claims);
+  assert.deepEqual(fs.readdirSync(home), ['wakes.json']);
 });
 
 test('responsiveness status: a cached success beside an unavailable listing is not known, and a timeout is over target, in JSON and text', () => {
