@@ -3586,6 +3586,109 @@ test('archive takes the named session without a creation record and logs the sup
   });
 });
 
+test('archive protects a Desk destination known only to the database and holds if lookup fails', async (t) => {
+  await withCopilot({ workspaces: [lane('w-old', OLD)] }, async ({ d, home, app }) => {
+    process.env.DESK_DRAINS_DIR = home;
+    t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+    const job = { name: 'Builds', session: 'db-alias', everyMinutes: 30, prompt: 'Check' };
+    fs.writeFileSync(path.join(home, 'schedules.json'), JSON.stringify({ schedules: [job] }));
+    d.sql = async q => q.includes('workspace_session_aliases')
+      ? [{ alias_id: 'db-alias-1', project_session_id: 'w-old', session_id: OLD, archived: 0 }] : [];
+    const args = { session_id: OLD, keep_worktree: true };
+    const held = await archiveSession(d, args);
+    assert.equal(held.code, 'desk-schedules');
+    assert.equal(held.desk_schedules[0].name, 'Builds');
+    assert.ok(held.leave_schedules);
+    d.sql = async () => { throw new Error('Private path'); };
+    const unknown = await archiveSession(d, { ...args, leave_schedules: held.leave_schedules });
+    assert.equal(unknown.ok, false);
+    assert.match(unknown.error, /could not verify.*destination/i);
+    assert.doesNotMatch(unknown.error, /Private path/);
+    assert.match(unknown.unchecked.join(' '), /"Builds" in "schedules.json"/);
+    assert.notEqual(unknown.leave_schedules, held.leave_schedules, 'the owner agreed to something else');
+    for (const [name, text] of [['schedules.json', JSON.stringify({ schedules: [job, { ...job, name: 'Reports' }] })], ['schedules.d/other.json', '{broken']]) {
+      fs.mkdirSync(path.join(home, 'schedules.d'), { recursive: true });
+      const file = path.join(home, name);
+      const before = fs.existsSync(file) ? fs.readFileSync(file) : null;
+      fs.writeFileSync(file, text);
+      const more = await archiveSession(d, { ...args, leave_schedules: unknown.leave_schedules });
+      assert.equal(more.ok, false, `a confirmation does not cover a later problem in ${name}`);
+      assert.match(more.error, name === 'schedules.json' ? /"Reports"/ : /other\.json.*"Builds"/);
+      if (before) fs.writeFileSync(file, before); else fs.rmSync(file);
+    }
+    assert.equal(app.received.some(m => m.type.startsWith('archive_')), false);
+    const anyway = await archiveSession(d, { ...args, leave_schedules: unknown.leave_schedules });
+    assert.equal(anyway.ok, true, anyway.error);
+    assert.match(anyway.note, /could not all be checked/);
+  });
+});
+
+test('archive resolves archived sidebar aliases and rechecks prefix ambiguity when the socket opens', async t => {
+  const workspaces = [lane('w-old', OLD, { archivedAt: '2026-01-01', sessionAliases: ['prior-alias'] }), lane('w-new', NEWER)];
+  await withCopilot({ workspaces }, async ({ d, home, app }) => {
+    process.env.DESK_DRAINS_DIR = home;
+    t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+    d.sleep = async () => {};
+    d.sql = async () => [];
+    writeHistory(home, NEWER, [{ type: 'user.message', data: { content: `Succeeds: ${OLD}` } }, { type: 'assistant.turn_end' }]);
+    const save = session => fs.writeFileSync(path.join(home, 'schedules.json'), JSON.stringify({ schedules: [
+      { session, name: 'Builds', everyMinutes: 30, prompt: 'Check' },
+    ] }));
+    const args = { session_id: NEWER, keep_worktree: true };
+    save('prior-alias');
+    assert.equal((await archiveSession(d, args)).desk_schedules?.[0].effective_session, NEWER);
+    save('w-new');
+    const warning = await archiveSession(d, args);
+    const { exchange } = d;
+    d.exchange = async (frames, options) => {
+      if (frames[0].type === 'archive_workspace') workspaces.push(lane('w-other', IDLE, { sessionAliases: ['w-new'] }));
+      return exchange(frames, options);
+    };
+    d.exchange.supportsBeforeSend = true;
+    const held = await archiveSession(d, { ...args, leave_schedules: warning.leave_schedules });
+    assert.equal(held.ok, false);
+    assert.match(held.error, /ambiguous/i);
+    assert.equal(app.received.some(m => m.type.startsWith('archive_')), false);
+  });
+});
+
+test('archive never suggests a Desk transfer on a claim alone, a rival, a stop or an ambiguous prefix', async (t) => {
+  await withCopilot({ workspaces: [lane('w-old', OLD), lane('w-new', NEWER), lane('w-idle', IDLE)] }, async ({ d, home, app }) => {
+    process.env.DESK_DRAINS_DIR = home;
+    t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+    const save = session => fs.writeFileSync(path.join(home, 'schedules.json'), JSON.stringify({
+      schedules: [{ name: 'Daily report', session, prompt: 'Check', everyMinutes: 30 }],
+    }));
+    const claim = { type: 'user.message', data: { content: `Succeeds: ${OLD}` } };
+    const turn = { type: 'assistant.turn_end' };
+    const stop = { type: 'abort', data: { reason: 'user_initiated' } };
+    const check = async () => {
+      const result = await archiveSession(d, { session_id: OLD, keep_worktree: true });
+      assert.equal(result.code, 'desk-schedules');
+      assert.match(result.error, /Daily report/);
+      return result.successor_id;
+    };
+    save(OLD);
+    writeHistory(home, NEWER, [claim]);
+    assert.equal(await check(), undefined);
+    writeHistory(home, NEWER, [claim, turn, stop]);
+    assert.equal(await check(), undefined);
+    writeHistory(home, NEWER, [claim, turn]);
+    assert.equal(await check(), NEWER);
+    writeHistory(home, IDLE, [claim, turn]);
+    assert.equal(await check(), undefined);
+    writeHistory(home, IDLE, [turn]);
+    save(OLD.slice(0, 8));
+    assert.equal(await check(), undefined);
+    save(OLD);
+    for (const reason of ['user_initiated', 'remote_command', 'user_abort']) {
+      writeHistory(home, OLD, [{ type: 'abort', data: { reason } }]);
+      assert.equal(await check(), undefined, reason);
+    }
+    assert.equal(app.received.some(m => m.type.startsWith('archive_')), false);
+  });
+});
+
 test('archive reports running turns and worktree changes before dispatch, and can keep the worktree', async () => {
   await withCopilot({ workspaces: [lane('w-old', OLD), lane('w-working', WORKING, { session: { sessionId: WORKING, isRunning: true } })] }, async ({ d, app }) => {
     await assert.rejects(archiveSession(d, { session_id: WORKING, keep_worktree: true }), (e) => e.code === 'session-running' && /let the turn finish/.test(e.fix));

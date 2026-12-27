@@ -42,7 +42,7 @@ extension PlanInput: ReinsInput {
 }
 
 extension ArchiveInput: ReinsInput {
-    public static var reinsSchema: ReinsSchema { .object(properties: ["id": .string, "keepWorktree": .boolean], required: ["id"]) }
+    public static var reinsSchema: ReinsSchema { .object(properties: ["id": .string, "keepWorktree": .boolean, "leaveSchedules": .string], required: ["id"]) }
 }
 
 extension AutomationInput: ReinsInput {

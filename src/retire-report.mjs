@@ -184,8 +184,10 @@ export function reportLines(report, retire, size, actionLine) {
     chats ? summary(chats, 'chat') : 'Chat counts unavailable.',
   ];
   if (report.counts.unknownUpdatedAt) lines.push(`Workspace update time unknown: ${report.counts.unknownUpdatedAt}.`);
-  const holds = retire.filter((a) => a.what === 'hold');
-  const actions = [...retire.filter((a) => a.what !== 'hold'), ...size];
+  const schedules = [...retire, ...size].filter(a => a.reason === 'desk-schedules');
+  const holds = retire.filter((a) => a.what === 'hold' && a.reason !== 'desk-schedules');
+  const actions = [...retire.filter((a) => a.what !== 'hold'), ...size.filter(a => a.reason !== 'desk-schedules')];
+  lines.push(...schedules.map(actionLine));
   for (const action of actions.slice(0, 8)) lines.push(actionLine(action));
   if (actions.length > 8) lines.push(`${actions.length - 8} more actions.`);
   if (holds.length <= 6 && holds.every((a) => a.why.length <= 500)) lines.push(...holds.map(actionLine));

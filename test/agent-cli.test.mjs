@@ -1265,6 +1265,53 @@ test('shepherd archive --json reports the worktree check and can archive while k
   });
 });
 
+test('archive names every Desk schedule before sending, then leaves only the reviewed set behind', async () => {
+  await withApp(async ({ appHome, home, app }) => {
+    const dir = path.join(home, 'drains');
+    fs.mkdirSync(path.join(dir, 'schedules.d'), { recursive: true });
+    const save = (file, schedules) => fs.writeFileSync(path.join(dir, file), JSON.stringify({ schedules }));
+    const job = { session: IDLE, prompt: 'Private instructions', everyMinutes: 30 };
+    save('schedules.json', [{ ...job, name: 'Build monitor' }, { ...job, name: 'Other job', session: WORKING, alertSession: IDLE }]);
+    const owner = 'schedules.d/checks.json';
+    const checks = [{ ...job, name: 'Daily summary', session: 'w-idle' }, { ...job, session: IDLE.slice(0, 8) }];
+    save(owner, checks);
+    save('schedules.d/.draft.json', [{ ...job, name: 'Draft' }]);
+    writeHistory(appHome, WORKING, [{ type: 'user.message', data: { content: `Succeeds: ${IDLE}` } }, { type: 'assistant.turn_end' }]);
+    const options = { home, env: { DESK_DRAINS_DIR: dir } };
+    const args = ['archive', IDLE.slice(0, 8), '--keep-worktree', '--copilot-home', appHome];
+    const archives = () => app.received.filter(m => m.type.startsWith('archive_'));
+    const refused = await cli([...args, '--json'], options);
+    assert.deepEqual(archives(), [], 'the first warning must come before the archive frame');
+    assert.equal(refused.status, 1);
+    const warning = json(refused);
+    assert.equal(warning.code, 'desk-schedules');
+    assert.deepEqual(warning.desk_schedules.map(s => s.name), ['Build monitor', 'Daily summary', IDLE.slice(0, 8)]);
+    assert.equal(warning.successor_id, WORKING);
+    for (const text of [refused.stderr, warning.error]) {
+      for (const name of ['Build monitor', 'Daily summary', IDLE.slice(0, 8), owner, WORKING, '--keep-worktree', '--leave-schedules']) assert.ok(text.includes(name), text);
+      assert.match(text, /name.*old session/i);
+      assert.doesNotMatch(text, /Private instructions|Other job|Draft/);
+    }
+    assert.ok(warning.leave_schedules);
+    const preview = await cli([...args, '--dry-run'], options);
+    assert.match(preview.stdout, /Build monitor.*Daily summary/);
+    save(owner, [...checks, { ...job, name: 'New check' }]);
+    const stale = await cli([...args, '--leave-schedules', warning.leave_schedules, '--json'], options);
+    assert.equal(stale.status, 1);
+    assert.match(stale.stderr, /New check/);
+    assert.deepEqual(archives(), []);
+    const before = fs.readFileSync(path.join(dir, owner));
+    const result = await cli(['archive', '--input', '-', '--json', '--copilot-home', appHome], {
+      ...options, stdin: JSON.stringify({ session_id: IDLE, keep_worktree: true, leave_schedules: json(stale).leave_schedules }),
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(json(result).desk_schedules, json(stale).desk_schedules);
+    assert.match(json(result).note, /Build monitor.*Daily summary.*New check.*stop/i);
+    assert.deepEqual(archives().map(m => m.delete_worktree), [false]);
+    assert.deepEqual(fs.readFileSync(path.join(dir, owner)), before);
+  });
+});
+
 test('shepherd automation <id> --json saves, reads and clears a session\'s automation', async () => {
   await withApp(async ({ appHome, home }) => {
     const save = json(await cli(['automation', WORKING, '--prompt', 'Check the build', '--interval', 'minutes', '--every-minutes', '30', '--json', '--copilot-home', appHome], { home }));

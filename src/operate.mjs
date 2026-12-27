@@ -17,7 +17,7 @@ import { SEND_WAIT_MS, addProbe, drainTargets, isDrainProtected, isOversizeSessi
 import { archive } from './socket.mjs';
 import { formatForApp } from './format.mjs';
 import { SLOW_SEND_MS, agentLabel, callingRuntime, callingSession, forwardedSession, recordedSend, replayConflict, sendVia, slowSendNotice } from './sender.mjs';
-import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsWithArchivedMeta, STATUS_TAIL_BYTES, tailFacts } from './rows.mjs';
+import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsForWakes, rowsWithArchivedMeta, STATUS_TAIL_BYTES, tailFacts } from './rows.mjs';
 
 const REQUEST_WAIT_MS = 30000;
 const CREATE_WAIT_MS = 300000;
@@ -155,7 +155,7 @@ function followChain(from, listed, successions) {
 //   follows the live successor immediately so wakes and messages do not reload the oversize predecessor while it is being retired.
 // A prefix of 8 or more characters names the predecessor too. Anything else, including two different predecessors for one prefix,
 // fails as findSession does (naming the matching archived session when one is known in `archived`).
-export function followSession(d, listed, value, { archived = [] } = {}) {
+export function followSession(d, listed, value, { archived = [], write = true } = {}) {
   const liveIds = listed.map((r) => r.id);
   try {
     const direct = findSession(listed, value);
@@ -172,7 +172,7 @@ export function followSession(d, listed, value, { archived = [] } = {}) {
       }
     }
     if (shouldFollow) {
-      const redirected = followChain(direct.id, listed, allSuccessions(d, liveIds, { write: true }));
+      const redirected = followChain(direct.id, listed, allSuccessions(d, liveIds, { write }));
       if (redirected) return redirected;
     }
     return { row: direct };
@@ -187,7 +187,7 @@ export function followSession(d, listed, value, { archived = [] } = {}) {
     if (error.code === 'short-id' && archivedHit.status !== 'hit') throw error;
     let successions = {};
     try {
-      successions = allSuccessions(d, liveIds, { write: true });
+      successions = allSuccessions(d, liveIds, { write });
     } catch {
       if (archivedHit.status === 'hit') {
         throw knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) });
@@ -1669,7 +1669,6 @@ export async function plan(d, args) {
   return compact({ ok: responded.ok, approved, session_id: row.id, feedback_sent: told ? told.ok : undefined, error: responded.error });
 }
 
-// A session whose successor (a later session's first message says `Succeeds:` it) is listed, and which is flagged oversize.
 // Archives the named session, not a successor. Only delete a worktree after checking its work.
 export async function archiveSession(d, args) {
   const { row, listed } = await resolveSession(d, args.session_id, { follow: false });
@@ -1683,17 +1682,25 @@ export async function archiveSession(d, args) {
   if (row.workspaceType === 'worktree' && !keepWorktree) {
     const hold = await landedGate(row, d);
     if (hold) throw new ShepherdError({ code: 'worktree-not-safe', problem: hold.why, fix: `run ${retry} --keep-worktree to archive without deleting the worktree` });
-    const current = (await resolveSession(d, row.id, { follow: false })).row;
-    checkRunning(current);
+    checkRunning((await resolveSession(d, row.id, { follow: false })).row);
   }
+  const refreshListed = async () => {
+    const all = await rowsForWakes(d, d.now());
+    const current = all.find(r => !r.archived && r.id === row.id);
+    if (!current || current.workspaceId !== row.workspaceId) {
+      throw new ShepherdError({ code: 'session-changed', problem: 'the archive target is no longer listed in the same workspace', fix: 'check shepherd sessions and retry the preview' });
+    }
+    checkRunning(current);
+    return all;
+  };
   // Compressed in the same pass, like every Shepherd archive: a finished history loses nothing, and sendTo or restore-history
   // brings it back if the session is ever restored.
-  const archived = await archive(d, row, { keepWorktree, waitMs: ARCHIVE_WAIT_MS });
+  const { compressed, ...archived } = await archive(d, row, { keepWorktree, waitMs: ARCHIVE_WAIT_MS, refreshListed, leaveSchedules: args.leave_schedules });
   if (archived.ok) {
     logArchive(d, compact({ id: row.id, name: row.name, reason: 'requested', why: str(args.why), kept_worktree: keepWorktree }));
     removeProbe(d, row.id);
   }
-  return compact({ ok: archived.ok, session_id: row.id, error: archived.error });
+  return compact(archived);
 }
 
 // Shows a session in the app's window, as following its link does.

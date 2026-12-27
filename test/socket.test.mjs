@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { appReady, archive, exchange, historyFile, sendTo } from '../src/index.mjs';
+import { appReady, archive, exchange, followSession, historyFile, resolveWakeTarget, sendTo } from '../src/index.mjs';
+import { fakeApp, row, sessionHistory, testDeps } from './fake-sidebar.mjs';
 import { fakeHistoryDeps } from './fake-history.mjs';
 import { startFakeApp } from './fake-app.mjs';
 
@@ -67,6 +68,111 @@ test('archive: a row with no workspace archives the session; a refusal says why,
     const refused = await archive(d, { id: GONE }, { waitMs: 3000 });
     assert.equal(refused.ok, false);
     assert.equal(refused.error, `${GONE} is archived`);
+  });
+});
+
+function scheduled(t) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'scheduled-archive-'));
+  process.env.DESK_DRAINS_DIR = home;
+  process.env.SHEPHERD_WAKES_CONFIG = path.join(home, 'wakes.json');
+  t.after(() => { delete process.env.DESK_DRAINS_DIR; delete process.env.SHEPHERD_WAKES_CONFIG; });
+  const app = fakeApp();
+  const d = testDeps(home, { app });
+  const save = schedules => fs.writeFileSync(path.join(home, 'schedules.json'), JSON.stringify({ schedules }));
+  return { home, d, app, save };
+}
+
+test('archive protects the effective target of only the cut-over schedule without changing direct sends', async t => {
+  const { home, d, app, save } = scheduled(t);
+  sessionHistory(home, GONE, 'Original', { turned: true });
+  sessionHistory(home, SESS, `Succeeds: ${GONE}`, { turned: true });
+  const listed = [row(GONE), row(SESS)];
+  const job = { name: 'Builds', session: GONE, everyMinutes: 30, prompt: 'Check' };
+  save([job, { ...job, name: 'Unrelated' }]);
+  const cutovers = [{ schedule: job.name, from: GONE, to: SESS, confirmedAt: new Date(d.now() - 100).toISOString() }];
+  const runner = { name: 'Desk', command: ['node', path.join(home, 'run.mjs'), 'schedule', 'poll'], cutovers };
+  fs.writeFileSync(process.env.SHEPHERD_WAKES_CONFIG, JSON.stringify({ enabled: true, runners: [runner] }));
+  assert.equal(resolveWakeTarget(d, listed, { ...job, cutovers }).session, SESS);
+  assert.equal(followSession(d, listed, GONE).row.id, GONE);
+  const result = await archive(d, listed[1], { listed, compress: false });
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.desk_schedules.map(s => [s.name, s.session, s.effective_session]), [['Builds', GONE, SESS]]);
+  assert.match(result.error, /cutover/i);
+  assert.deepEqual(app.archived, []);
+  assert.equal(fs.existsSync(path.join(d.state, 'lineage.json')), false, 'the review is read-only');
+  const other = 'cccccccc-0000-4000-8000-000000000003';
+  const unscoped = [GONE, other].map((from, i) => ({ from, to: i ? 'unverified' : SESS, confirmedAt: cutovers[0].confirmedAt }));
+  fs.writeFileSync(process.env.SHEPHERD_WAKES_CONFIG, JSON.stringify({ enabled: true, runners: [{ ...runner, cutovers: unscoped }] }));
+  save([job, { ...job, name: 'Other chain', session: other }]);
+  const scoped = await archive(d, listed[1], { listed: [...listed, row(other)], compress: false });
+  assert.deepEqual(scoped.desk_schedules.map(s => s.name), ['Builds']);
+  assert.ok(scoped.leave_schedules);
+});
+
+test('leave distinguishes unchanged Desk files from wakes that can follow archived lineage', async t => {
+  const { home, d, save } = scheduled(t);
+  sessionHistory(home, GONE, 'Original', { turned: true });
+  sessionHistory(home, SESS, `Succeeds: ${GONE}`, { turned: true });
+  const job = { name: 'Builds', session: GONE, everyMinutes: 30, prompt: 'Check' };
+  save([job]);
+  const listed = [row(GONE), row(SESS)];
+  const preview = await archive(d, listed[0], { listed, compress: false });
+  assert.match(preview.error, /follow.*successor/i);
+  const done = await archive(d, listed[0], { listed, compress: false, leaveSchedules: preview.leave_schedules });
+  assert.equal(done.ok, true);
+  assert.match(done.note, /follow.*successor/i);
+  const after = [{ ...listed[0], archived: true }, listed[1]];
+  assert.equal(resolveWakeTarget(d, after, job).session, SESS);
+  const guard = await archive(d, listed[1], { listed: after, compress: false });
+  assert.equal(guard.ok, false, 'the live end of the hand-off is protected too');
+});
+
+test('leave consent is invalid if a short destination becomes ambiguous or disappears', async t => {
+  const { d, save, app } = scheduled(t);
+  const target = row(SESS);
+  save([{ name: 'Builds', session: SESS.slice(0, 8), everyMinutes: 30, prompt: 'Check' }]);
+  const options = { listed: [target], compress: false };
+  const { leave_schedules } = await archive(d, target, options);
+  assert.ok(leave_schedules);
+  const conflict = await archive(d, target, { ...options, listed: [target, row(`${SESS.slice(0, 8)}-other`)], leaveSchedules: leave_schedules });
+  assert.equal(conflict.ok, false);
+  assert.match(conflict.error, /ambiguous/i);
+  assert.notEqual(conflict.leave_schedules, leave_schedules);
+  save([]);
+  const stale = await archive(d, target, { ...options, leaveSchedules: leave_schedules });
+  assert.equal(stale.ok, false);
+  assert.match(stale.error, /changed/i);
+  assert.deepEqual(app.archived, []);
+});
+
+test('archive rechecks Desk at dispatch and never reports a stopped wake on an app refusal', { skip }, async (t) => {
+  await withApp({ refuse: [SESS] }, async ({ home, app, d }) => {
+    process.env.DESK_DRAINS_DIR = home;
+    t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+    d.exchange.supportsBeforeSend = true;
+    const file = path.join(home, 'schedules.json');
+    const row = { id: SESS };
+    const job = { session: SESS.toUpperCase(), name: 'Daily reports', everyMinutes: 30, prompt: 'Private' };
+    const warning = await archive(d, row, { beforeSend: () => {
+      fs.writeFileSync(file, JSON.stringify({ schedules: [job] }));
+      return true;
+    } });
+    assert.equal(warning.ok, false);
+    assert.match(warning.error, /Daily reports/);
+    assert.deepEqual(app.received, []);
+    fs.writeFileSync(file, '{"schedules": [Private');
+    const broken = await archive(d, row, { leaveSchedules: warning.leave_schedules });
+    assert.match(broken.error, /Could not verify.*schedules\.json/);
+    assert.doesNotMatch(broken.error, /Private/);
+    assert.equal(broken.unchecked.length, 1);
+    assert.notEqual(broken.leave_schedules, warning.leave_schedules);
+    assert.deepEqual(app.received, []);
+    fs.writeFileSync(file, JSON.stringify({ schedules: [job] }));
+    const refused = await archive(d, row, { leaveSchedules: warning.leave_schedules });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.error, `${SESS} is archived`);
+    assert.equal(refused.note, undefined);
+    assert.deepEqual(app.received.map(m => m.type), ['archive_session']);
   });
 });
 

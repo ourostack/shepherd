@@ -177,9 +177,13 @@ export function rowMatchesId(row, value, { prefixMin = 8, exactOnly = false } = 
 
 // Read-only lookup in data.db across workspaces (project-session ids), workspace_session_aliases, and sessions.
 // Safe against missing databases, older schemas without aliases, and non-SQL test doubles.
-export async function lookupSessionIds(d, value, { prefixMin = 8, exactOnly = false } = {}) {
+export async function lookupSessionIds(d, value, { prefixMin = 8, exactOnly = false, strict = false } = {}) {
   const wanted = str(value)?.trim() ?? '';
-  if (!wanted || !SESSION_ID.test(wanted) || typeof d?.sql !== 'function') return [];
+  if (!wanted || !SESSION_ID.test(wanted)) return [];
+  if (typeof d?.sql !== 'function') {
+    if (strict) throw new Error('session database unavailable');
+    return [];
+  }
   const lower = wanted.toLowerCase();
   const allowPrefix = !exactOnly && wanted.length >= prefixMin;
   const matches = (candidate) => {
@@ -191,8 +195,10 @@ export async function lookupSessionIds(d, value, { prefixMin = 8, exactOnly = fa
   const run = async (query) => {
     try {
       const res = await d.sql(query);
+      if (strict && !Array.isArray(res)) throw new Error('invalid session lookup result');
       return Array.isArray(res) ? res : [];
-    } catch {
+    } catch (error) {
+      if (strict) throw error;
       return [];
     }
   };
