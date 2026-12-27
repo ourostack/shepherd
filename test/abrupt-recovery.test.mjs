@@ -1208,19 +1208,23 @@ test('a failed parent directory sync prevents creation in a new recovery locatio
     fsyncSync(fd);
   });
   let creates = 0;
-  const result = await applyAbruptRecovery(c.d, {
+  const opts = {
     ...candidateOptions(c), stateDir: path.join(c.home, 'new', 'state'),
     publicKeyPem: loadRecoveryPublicKey(c.state).publicKeyPem,
     createSession: async () => { creates++; },
-  });
+  };
+  const result = await applyAbruptRecovery(c.d, opts);
   assert.equal(result.code, 'delivery-state-unavailable', result.why);
   assert.match(result.why, /parent sync failed/);
+  const retry = await applyAbruptRecovery(c.d, opts);
+  assert.equal(retry.code, 'delivery-state-unavailable', retry.why);
   assert.equal(creates, 0);
 });
 
 for (const [fault, sql] of [
   ['truncated authority', "UPDATE authority SET id = id || char(0) || 'extra'"],
   ['misfiled debit', "UPDATE attempts SET card = 'different/card'"],
+  ['false cancellation', "UPDATE attempts SET record = json_set(record, '$.outcome', 'not-attempted')"],
 ]) {
   test(`a ${fault} cannot restore a spent attempt`, async (t) => {
     const c = await candidateCase(t);
@@ -1236,14 +1240,18 @@ for (const [fault, sql] of [
   });
 }
 
-test('a misfiled delivery cannot authorize a repeat send', async (t) => {
+test('a changed delivery key or false cancellation cannot hide a send', async (t) => {
   const c = deliveryCase(t);
   let sends = 0;
   const opts = { ...c.opts, deliver: async () => { sends++; return { deliveryState: 'unknown' }; } };
   assert.equal((await applyAbruptRecovery(c.d, opts)).code, 'delivery-uncertain');
   const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
   const db = new DatabaseSync(ledgerPath(c.state));
-  try { db.exec("UPDATE attempts SET deliveryKey = 'different'"); } finally { db.close(); }
+  try {
+    db.exec("UPDATE attempts SET record = json_set(record, '$.outcome', 'not-attempted')");
+    assert.throws(() => readAbruptRecoveryState(c.state), /recovery attempt/);
+    db.exec("UPDATE attempts SET record = json_set(record, '$.outcome', 'uncertain'), deliveryKey = 'different'");
+  } finally { db.close(); }
   const retry = await applyAbruptRecovery(c.d, opts);
   assert.equal(retry.code, 'delivery-state-unavailable', retry.why);
   assert.equal(sends, 1);

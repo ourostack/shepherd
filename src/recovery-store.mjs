@@ -32,12 +32,14 @@ function syncDirectory(dir) {
 
 export function ensureRecoveryDirectory(dir) {
   const first = fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (!first) return;
+  if (!first) return false;
   // Sync each new name in its parent, including the first missing ancestor.
   const existing = path.dirname(path.resolve(first));
   for (let current = path.resolve(dir); current !== existing; current = path.dirname(current)) {
+    if (current === path.dirname(current)) throw new Error('cannot verify recovery directory ancestry');
     syncDirectory(path.dirname(current));
   }
+  return true;
 }
 
 function initialize(db, dir, fence, marker) {
@@ -46,6 +48,7 @@ function initialize(db, dir, fence, marker) {
     CREATE TABLE links (card TEXT, previous TEXT, PRIMARY KEY (card, previous)) STRICT;
     CREATE TABLE attempts (
       id TEXT PRIMARY KEY, card TEXT NOT NULL, scope TEXT NOT NULL, maximum INTEGER NOT NULL,
+      charged INTEGER NOT NULL DEFAULT 1 CHECK (charged IN (0, 1)),
       record TEXT NOT NULL, deliveryKey TEXT, delivery TEXT,
       CHECK ((deliveryKey IS NULL) = (delivery IS NULL))
     ) STRICT;
@@ -101,6 +104,8 @@ function checkAttemptKeys(db) {
   // send filed under a different key. Compare the indexes with the saved facts.
   const mismatch = db.prepare(`
     SELECT 1 FROM attempts WHERE card IS NOT record ->> 'card'
+      OR charged IS NOT (record ->> 'outcome' IS NOT 'not-attempted')
+      OR (charged = 0 AND (delivery IS NOT NULL OR record ->> 'successorId' IS NOT NULL))
       OR (delivery IS NULL AND record ->> 'authorityMode' IS NOT 'read-only-candidate')
       OR (delivery IS NOT NULL AND (
         record ->> 'authorityMode' IS NOT 'write-resumption'
@@ -109,6 +114,8 @@ function checkAttemptKeys(db) {
         OR record ->> 'leaseToken' IS NOT delivery ->> 'leaseToken'
         OR record ->> 'selectedWorkerId' IS NOT delivery ->> 'selectedWorkerId'
         OR record ->> 'deliveryState' IS NOT delivery ->> 'deliveryState'
+        OR delivery ->> 'outcome' IS NOT CASE WHEN record ->> 'outcome' = 'reconciled-delivered'
+          THEN 'delivered' ELSE record ->> 'outcome' END
       ))
     LIMIT 1
   `).get();
@@ -127,9 +134,9 @@ function withLedger(dir, mode, work) {
   if (fresh) {
     if (!write) return work(null);
     if (mode === 'finish') throw new Error('the recovery store disappeared during the attempt');
-    ensureRecoveryDirectory(dir);
-    fs.mkdirSync(fence, { mode: 0o700 });
-    syncDirectory(dir);
+    // Create the fence before syncing its ancestors. Even a failed sync must
+    // leave a visibly incomplete store, not a fresh location on the next try.
+    if (!ensureRecoveryDirectory(fence)) throw new Error(`recovery initialization already started in ${dir}`);
     fs.closeSync(fs.openSync(file, 'wx', 0o600));
   }
   if (!fresh) {
@@ -169,7 +176,7 @@ function budget(db, { card, previousCards, maxAttempts }) {
       UNION SELECT previous FROM links JOIN family ON card = name
       UNION SELECT card FROM links JOIN family ON previous = name
     )
-    SELECT count(*) AS n FROM attempts WHERE card IN family AND record ->> 'outcome' IS NOT 'not-attempted'
+    SELECT count(*) AS n FROM attempts WHERE card IN family AND charged = 1
   `).get(JSON.stringify([card, ...previousCards])).n : 0;
   return { attempts, maxAttempts, remaining: Math.max(0, maxAttempts - attempts) };
 }
@@ -218,8 +225,9 @@ export function finishAttempt(dir, scope, id, record, delivery = null) {
       if (current.outcome !== 'uncertain') throw new Error('this recovery attempt already ended');
       checkDelivery(delivery, row.deliveryKey);
     }
-    db.prepare('UPDATE attempts SET record = ?, delivery = ? WHERE id = ?')
-      .run(JSON.stringify({ ...JSON.parse(row.record), ...record }), delivery ? JSON.stringify(delivery) : null, id);
+    const charged = record.outcome === 'not-attempted' ? 0 : 1;
+    db.prepare('UPDATE attempts SET record = ?, delivery = ?, charged = ? WHERE id = ?')
+      .run(JSON.stringify({ ...JSON.parse(row.record), ...record }), delivery ? JSON.stringify(delivery) : null, charged, id);
     return { entry: delivery, budget: budget(db, scope) };
   });
 }
@@ -239,7 +247,7 @@ export function readAbruptRecoveryState(dir) {
     if (db) for (const row of db.prepare('SELECT * FROM attempts ORDER BY rowid').iterate()) {
       const current = scopes.get(row.scope) ?? { attempts: 0, records: [], deliveries: {} };
       const record = JSON.parse(row.record);
-      if (record.outcome === 'not-attempted') continue;
+      if (!row.charged) continue;
       current.attempts++;
       current.maxAttempts = row.maximum;
       if (!current.lastAttemptAt || record.at > current.lastAttemptAt) current.lastAttemptAt = record.at;
