@@ -1,4 +1,5 @@
 // One conversation with the GitHub Copilot app's local WebSocket. The app's port and token are in <home>/run/.
+import { noteAutomatic } from './automatic-messages.mjs';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -152,6 +153,7 @@ export async function sendOnce(deps, id, prompt, waitMs, delivery, { deliveryEvi
   if (typeof deps.historyPath === 'function') await restoreHistory(deps, id);
   const error = await prepareSend(deps, id);
   if (error) return { ok: false, reply: 'model_fallback_failed', error, ...(deliveryEvidence ? { notSent: true } : {}) };
+  noteAutomatic(deps.state, prompt);
   const request_id = requestId ?? randomUUID();
   const mine = (j) => j.request_id === request_id && (j.session_id === undefined || j.session_id === id)
     && (j.data?.session_id === undefined || j.data.session_id === id);

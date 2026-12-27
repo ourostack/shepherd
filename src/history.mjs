@@ -114,17 +114,18 @@ export function foldHistory(file, step, initial, seen = null) {
 
 // Whether a person's stop still stands at the end of a whole history, however far back it is. Only a later message from a
 // person lifts it: an app relaunch, the turn's own last events, autopilot's next prompt or another agent's message don't.
-export function standingStop(file, seen = null) {
-  const now = foldHistory(file, stopAfter, false, seen);
+// `isAutomatic(text)` says whether Shepherd sent a message itself.
+export function standingStop(file, seen = null, isAutomatic = () => false) {
+  const now = foldHistory(file, (stopped, line) => stopAfter(stopped, line, isAutomatic), false, seen);
   return { ...now, stopped: now.value };
 }
 
-function stopAfter(stopped, line) {
+function stopAfter(stopped, line, isAutomatic) {
   if (!line.includes('"ab') && !line.includes('"user.message"')) return stopped;
   const e = parse(line);
   if (!e) return stopped || tornStop(line);
   if (e.agentId !== undefined) return stopped;
-  if (e.type === 'user.message') return stopped && !fromPerson(e.data);
+  if (e.type === 'user.message') return stopped && !fromPerson(e.data, isAutomatic);
   return stopped || (e.type === 'abort' && (!e.data?.reason || PERSON_ABORTS.has(e.data.reason)));
 }
 
@@ -132,7 +133,7 @@ function stopAfter(stopped, line) {
 // for its own, such as autopilot's credit limit.
 const PERSON_ABORTS = new Set(['user_initiated', 'remote_command', 'user_abort']);
 
-// How Shepherd's own automatic messages start. Histories hold them unmarked, so they are known by their words.
+// How Shepherd's own automatic messages start, for those sent before it kept a note of each.
 const AUTOMATIC_MESSAGE = new RegExp(`^(?:${[
   '\\[Relayed (?:at|by) ', '\\[(?:From|Forwarded, unverified) [^\\n]*, not the owner\\.', '\\[quota-balance\\] ',
   'The app was restarted at \\d', 'The app stopped while you were working ', 'Your loop stopped: ',
@@ -140,10 +141,10 @@ const AUTOMATIC_MESSAGE = new RegExp(`^(?:${[
 ].join('|')})`);
 
 // The app marks what autopilot, a skill or another agent sent.
-function fromPerson(data) {
+function fromPerson(data, isAutomatic) {
   if (data?.isAutopilotContinuation || data?.agentAuthored || (data?.source && data.source !== 'user')) return false;
   const text = typeof data?.content === 'string' ? data.content : '';
-  return !AUTOMATIC_MESSAGE.test(text) && !text.includes('<!-- shepherd-wake: ');
+  return !AUTOMATIC_MESSAGE.test(text) && !text.includes('<!-- shepherd-wake: ') && !isAutomatic(text);
 }
 
 // A crash can cut a line short, and the next event can land on the same line. A stop anywhere on it is still a stop unless
