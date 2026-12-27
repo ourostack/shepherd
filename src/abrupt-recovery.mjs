@@ -22,7 +22,7 @@ import { nextSessionName, predecessorMeta } from './cold-handoff.mjs';
 import { restoreHistory } from './compress.mjs';
 import { ShepherdError } from './error.mjs';
 import { allSuccessions, liveSuccessorOf } from './handoff.mjs';
-import { loopState, readFrom, readTail } from './history.mjs';
+import { loopState, readFrom, readTail, standingStop } from './history.mjs';
 import { plain } from './notice.mjs';
 import { create } from './operate.mjs';
 import { rowMatchesId, rows } from './rows.mjs';
@@ -617,10 +617,10 @@ function isHeartbeatMissingOrStale(heartbeat, nowMs) {
   return false;
 }
 
-function hasExplicitStopEvidence({ row, d = null, historySignals, stopSignal, explicitStop, assignment }) {
+function hasExplicitStopEvidence({ row, d = null, standing = null, historySignals, stopSignal, explicitStop, assignment }) {
   if (explicitStop === true || stopSignal === 'explicit-stop') return 'explicit stop requested or recorded';
   if (assignment?.status === 'stopped-by-user' || assignment?.explicitStop === true) return 'assignment was explicitly stopped by the person';
-  if (historySignals.loop.why === 'stopped by the person' || historySignals.sawUserAbort) return 'session history ends with a user-initiated stop';
+  if (standing?.stopped || historySignals.loop.why === 'stopped by the person' || historySignals.sawUserAbort) return 'session history ends with a user-initiated stop';
   const rowStop = explicitStopReason(row, d);
   if (rowStop) return `session ${rowStop}`;
   return null;
@@ -660,6 +660,7 @@ export async function inspectHostRelease(d, opts = {}) {
     ? opts.historyLines
     : (sessionId && typeof d?.historyPath === 'function' ? readTail(d.historyPath(sessionId)) : []);
   const historySignals = classifyHistorySignals(historyLines);
+  const standing = sessionId && typeof d?.historyPath === 'function' ? standingStop(d.historyPath(sessionId)) : null;
   const heartbeatMissing = isHeartbeatMissingOrStale(opts.heartbeat, nowMs);
 
   const finalize = ({
@@ -755,7 +756,7 @@ export async function inspectHostRelease(d, opts = {}) {
 
   // 3. Fail closed if writer generation identity (pid + processStartedAt) is missing or invalid.
   if (!recordedPid || !recordedStartIso || parsedRecordedStart.ms === null) {
-    const explicitWhy = hasExplicitStopEvidence({ row: opts.row, d, historySignals, stopSignal: opts.stopSignal, explicitStop: opts.explicitStop, assignment: opts.assignment });
+    const explicitWhy = hasExplicitStopEvidence({ row: opts.row, d, standing, historySignals, stopSignal: opts.stopSignal, explicitStop: opts.explicitStop, assignment: opts.assignment });
     if (explicitWhy) {
       return finalize({
         hostRelease: 'unknown',
@@ -1008,6 +1009,7 @@ export async function inspectHostRelease(d, opts = {}) {
   const explicitWhy = hasExplicitStopEvidence({
     row: opts.row,
     d,
+    standing,
     historySignals,
     stopSignal: opts.stopSignal,
     explicitStop: opts.explicitStop,
@@ -1734,6 +1736,7 @@ function walkDeskRecoveryFreezeChain({
   const expectedReceiptCanonical = canonicalJson(expectedReceipt);
   const visited = new Set();
   const freezeClaims = [];
+  const supersededOwners = [];
   let curOid = freezeOid;
   let curClaim = freezeClaim;
 
@@ -1820,6 +1823,7 @@ function walkDeskRecoveryFreezeChain({
       if (supObservedMs === null || supObservedMs < prevInitMs || supObservedMs > curInitMs) {
         return { ok: false, code: 'receipt-invalid', reason: `superseding receipt observedAt on ${card} falls outside [${prevR.initiatedAt}, ${r.initiatedAt}]` };
       }
+      supersededOwners.push(r.supersededTargetOwner);
       curOid = parentOid;
       curClaim = prevRead.claim;
       continue;
@@ -1845,7 +1849,7 @@ function walkDeskRecoveryFreezeChain({
     if (curInitMs < fromRead.claimedMs) {
       return { ok: false, code: 'authority-conflict', reason: `recovery freeze initiatedAt (${r.initiatedAt}) predates predecessor claimedAt (${fromClaim.claimedAt})` };
     }
-    return { ok: true, fromClaim, fromClaimMs: fromRead.claimedMs, baseInitMs: curInitMs };
+    return { ok: true, fromClaim, fromClaimMs: fromRead.claimedMs, baseInitMs: curInitMs, supersededOwners };
   }
 }
 
@@ -2094,6 +2098,7 @@ export function verifyDeskAuthority(authorityInput, {
     recoveryToken: rf.recoveryToken,
     fromOwner: rf.fromOwner,
     fromHost: rf.fromHost,
+    supersededOwners: chainCheck.supersededOwners,
     selectedOwner: claim.owner,
     selectedHost: claim.host,
     initiatedAt: rf.initiatedAt,
@@ -2178,7 +2183,14 @@ function hasObservedContinuation(d, id, entry, historyLines = null) {
   return false;
 }
 
-async function verifySelectedWorker(d, { selectedOwner, selectedHost, localHostName, predecessorId, listed }) {
+// Why the chosen worker's own history forbids continuing it, or null. A live worker with no history yet was never stopped.
+function workerStopReason({ read, stopped }) {
+  if (stopped) return 'was stopped by the person';
+  if (read === 'compressed' || read === 'unreadable') return `has a history that is ${read}, so a stop in it cannot be ruled out`;
+  return null;
+}
+
+async function verifySelectedWorker(d, { selectedOwner, selectedHost, localHostName, predecessorId, listed, standingOf }) {
   if (selectedOwner === predecessorId) {
     return { ok: false, code: 'authority-conflict', reason: `Desk-selected worker ${selectedOwner} matches dead predecessor ${predecessorId}` };
   }
@@ -2204,7 +2216,7 @@ async function verifySelectedWorker(d, { selectedOwner, selectedHost, localHostN
     return { ok: false, code: 'remote-writer', reason: `Desk-selected worker ${selectedOwner} is marked remote; local Shepherd cannot deliver across hosts` };
   }
 
-  const explicitStop = explicitStopReason(selectedRow, d);
+  const explicitStop = explicitStopReason(selectedRow, d) ?? workerStopReason(standingOf(selectedRow.id));
   if (explicitStop) {
     return { ok: false, code: 'selected-worker-unavailable', reason: `Desk-selected worker ${selectedOwner} ${explicitStop}` };
   }
@@ -2284,8 +2296,13 @@ function classifyDeliveryReply(got, requestId, dispatchMayHaveStarted) {
   return { ok: false, deliveryState: 'unknown', messageId: null, error: `${errText}; delivery is unknown` };
 }
 
-async function deliverContinuation(d, targetId, prompt, deliveryMode, { deliver = null, waitMs = null } = {}) {
+// `lastCheck` runs with nothing between it and the send. What it returns (a hold) means nothing was sent.
+async function deliverContinuation(d, targetId, prompt, deliveryMode, { deliver = null, waitMs = null, lastCheck }) {
+  let hold = null;
+  const clear = () => { hold = lastCheck(); return !hold; };
+  const notSent = () => ({ ok: false, deliveryState: 'not_sent', messageId: null, error: hold.why, hold });
   if (typeof deliver === 'function') {
+    if (!clear()) return notSent();
     try {
       const res = await deliver(d, targetId, prompt, deliveryMode);
       const rawState = str(res?.deliveryState ?? res?.delivery_state)?.toLowerCase() ?? null;
@@ -2311,6 +2328,7 @@ async function deliverContinuation(d, targetId, prompt, deliveryMode, { deliver 
   const requestId = crypto.randomUUID();
   let dispatchMayHaveStarted = false;
   const effectiveWait = Number.isFinite(waitMs) ? waitMs : (Number.isFinite(d.sendWaitMs) ? d.sendWaitMs : DELIVERY_WAIT_MS);
+  if (!clear()) return notSent();
   try {
     const got = await d.exchange(
       [{ type: 'send_message', session_id: targetId, prompt, delivery_mode: deliveryMode, request_id: requestId }],
@@ -2330,8 +2348,10 @@ async function deliverContinuation(d, targetId, prompt, deliveryMode, { deliver 
           return !reply.request_id && reply.session_id === targetId && /^session_(message_sent|message_queued|message_delivery_unknown|resume_failed)$/.test(String(reply.type));
         },
         waitMs: effectiveWait,
+        ...(d.exchange.supportsBeforeSend ? { beforeSend: clear } : {}),
       },
     );
+    if (hold) return notSent();
     return classifyDeliveryReply(got, requestId, dispatchMayHaveStarted);
   } catch (error) {
     return { ok: false, deliveryState: 'unknown', messageId: null, error: error?.message || String(error) };
@@ -2749,6 +2769,34 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     }
   }
 
+  // The latest stop decides, not the one a receipt saw when it was signed. Read again from each history before every step
+  // that lets something continue; a history nobody can read may hide a stop, so it holds too.
+  const standings = new Map();
+  const standingOf = (id) => {
+    const now = typeof d?.historyPath === 'function' ? standingStop(d.historyPath(id), standings.get(id)) : { read: 'missing', stopped: false };
+    standings.set(id, now);
+    return now;
+  };
+  const stopOnWork = (supersededOwners = []) => {
+    for (const id of [effectiveSessionId, ...supersededOwners]) {
+      const standing = standingOf(id);
+      const own = id === effectiveSessionId;
+      const lines = own && Array.isArray(opts.historyLines) ? opts.historyLines : (standing.read === 'whole' ? readTail(d.historyPath(id)) : []);
+      const listedRow = Array.isArray(opts.listed) ? opts.listed.find((r) => rowMatchesId(r, id, { exactOnly: true })) : null;
+      const signals = own ? { stopSignal: opts.stopSignal, explicitStop: opts.explicitStop, assignment: opts.assignment } : {};
+      const why = hasExplicitStopEvidence({ row: own ? opts.row ?? listedRow : listedRow, d, standing, historySignals: classifyHistorySignals(lines), ...signals });
+      if (why) return { code: 'explicit-stop', loss: 'explicit-stop', why: `${why}; preserving explicit user stop` };
+      if (standing.read !== 'whole') {
+        const fix = standing.read === 'compressed' ? `run shepherd restore-history ${id} first` : 'recover on the Mac that has it, or start the work again by hand';
+        return { code: 'stop-unverified', loss: 'unknown', why: `the history of ${id} is ${standing.read}, so nobody can tell whether the person stopped it; ${fix}` };
+      }
+    }
+    return null;
+  };
+  const heldForStop = ({ code, why, loss }, extra = {}) => held(code, why, {
+    receipt, receiptPath, predecessor_id: effectiveSessionId, loss, ...(diagnostics ? { diagnostics } : {}), ...extra,
+  });
+
   // ---------- WRITE-RESUMPTION PATH (binds strictly to Desk's Git lease winner) ----------
   if (authorityMode === 'write-resumption') {
     // Gate 3 (before Desk or alongside): Verify Desk's durable Git lease ref directly (rejects caller-asserted JSON grants!).
@@ -2779,29 +2827,8 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     if (!effectiveSessionId) effectiveSessionId = auth.fromOwner;
     if (!receipt) receipt = auth.receipt;
 
-    // Even when verifying directly from Desk's embedded receipt, never bypass an explicit user stop on the predecessor.
-    if (canResolveReceiptFromDesk) {
-      const predLines = Array.isArray(opts.historyLines)
-        ? opts.historyLines
-        : (typeof d?.historyPath === 'function' ? readTail(d.historyPath(effectiveSessionId)) : []);
-      const explicitWhy = hasExplicitStopEvidence({
-        row: opts.row,
-        d,
-        historySignals: classifyHistorySignals(predLines),
-        stopSignal: opts.stopSignal,
-        explicitStop: opts.explicitStop,
-        assignment: opts.assignment,
-      });
-      if (explicitWhy) {
-        return held('explicit-stop', `${explicitWhy}; preserving explicit user stop`, {
-          receipt,
-          receiptPath,
-          predecessor_id: effectiveSessionId,
-          loss: 'explicit-stop',
-          ...(diagnostics ? { diagnostics } : {}),
-        });
-      }
-    }
+    const stopBefore = stopOnWork(auth.supersededOwners);
+    if (stopBefore) return heldForStop(stopBefore);
 
     // Cross-check caller-supplied receipt against Desk's verified fromToken, fromOwner, and fromHost.
     if (hasExplicitReceipt) {
@@ -2866,7 +2893,10 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       localHostName,
       predecessorId: effectiveSessionId,
       listed: opts.listed,
+      standingOf,
     });
+    const stopSince = stopOnWork(auth.supersededOwners);
+    if (stopSince) return heldForStop(stopSince);
     if (!workerCheck.ok) {
       return held(workerCheck.code, workerCheck.reason, {
         receipt,
@@ -3184,6 +3214,12 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     sent = await deliverContinuation(d, selectedWorker.id, prompt, deliveryMode, {
       deliver: opts.deliver,
       waitMs: opts.sendWaitMs,
+      lastCheck: () => {
+        const stop = stopOnWork(auth.supersededOwners);
+        if (stop) return stop;
+        const why = workerStopReason(standingOf(selectedWorker.id));
+        return why ? { code: 'selected-worker-unavailable', loss: receipt.loss, why: `Desk-selected worker ${selectedWorker.id} ${why}` } : null;
+      },
     });
     const accepted = sent.deliveryState === 'accepted';
     const completed = persistDelivery(
@@ -3207,6 +3243,8 @@ async function evaluateAndMaybeApply(d, opts, apply) {
         error: sent.error,
       });
     }
+
+    if (sent.hold) return heldForStop(sent.hold, { deliveryState: 'not_sent', budget: updatedBudget, successor_id: selectedWorker.id });
 
     // Definite pre-dispatch refusal (`deliveryState === 'not_sent'`).
     return writeResult({
@@ -3245,6 +3283,8 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   if (!liveRows && apply && typeof d?.exchange === 'function') {
     try { liveRows = await rows(d); } catch { liveRows = null; }
   }
+  const stopBefore = stopOnWork();
+  if (stopBefore) return heldForStop(stopBefore);
   let existingSuccessorId = null;
   let existingSuccessorRow = null;
   if (liveRows) {
@@ -3358,6 +3398,8 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     },
   };
 
+  const stopSince = stopOnWork();
+  if (stopSince) return heldForStop(stopSince);
   const createSession = opts.createSession ?? create;
   let created;
   try {
