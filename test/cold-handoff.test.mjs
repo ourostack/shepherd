@@ -5,12 +5,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { MAX_HISTORY_BYTES, SOFT_ROTATE_BYTES, coldHandoff, coldHandoffPrompt, latestCheckpoint, nextSessionName, noticeOversizedSessions, pickTargets, resume, tailSummary, watchRetire } from '../src/index.mjs';
+import { MAX_HISTORY_BYTES, SOFT_ROTATE_BYTES, coldHandoff, coldHandoffPrompt, deps, latestCheckpoint, nextSessionName, noticeOversizedSessions, pickTargets, resume, tailSummary, watchRetire } from '../src/index.mjs';
 import { readLineage, readSuccessions } from '../src/handoff.mjs';
 import { readOversize } from '../src/size-watch.mjs';
 import { archiveRow, drainTargets, statePath, writeJson } from '../src/store.mjs';
 import { fakeApp, NOW, row, sessionHistory, sparseHistory, testDeps, working } from './fake-sidebar.mjs';
 import { startFakeApp } from './fake-app.mjs';
+import { copilotReplies, WORKSPACE_SESSION } from './fake-copilot.mjs';
 import { activityReply, retirementDb } from './fake-retire.mjs';
 
 const MB = 1024 ** 2;
@@ -109,6 +110,63 @@ test('coldHandoff creates a Succeeds successor with checkpoint + automations, re
   assert.equal(readLineage(d)[NEXT]?.predecessor, OLD);
   assert.equal(readSuccessions(d)[NEXT]?.predecessor, OLD);
   fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('coldHandoff keeps asking for approval when a manual session still has auto-approve set', async (t) => {
+  const home = tmp('cold-manual-');
+  const db = retirementDb(t);
+  db.exec(`
+    ALTER TABLE sessions ADD COLUMN mode TEXT;
+    ALTER TABLE sessions ADD COLUMN agent TEXT;
+    ALTER TABLE sessions ADD COLUMN permission_mode TEXT;
+    ALTER TABLE sessions ADD COLUMN auto_approve INTEGER;
+    INSERT INTO sessions (id, session_type, permission_mode, auto_approve) VALUES ('${OLD}', 'project', 'manual', 1);
+    INSERT INTO workspaces (id, session_id, project_id, workspace_type, branch) VALUES ('w-old', '${OLD}', 'proj-1', 'branch', 'main');
+  `);
+  const app = await startFakeApp(home, { reply: copilotReplies({ projects: [{ id: 'proj-1', name: 'Project' }] }) });
+  t.after(async () => { await app.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  const d = { ...deps({ copilotHome: home, state: path.join(home, 'state') }), sql: async (q) => db.prepare(q).all() };
+
+  const result = await coldHandoff(d, OLD, { listed: [], archive: false });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.successor_id, WORKSPACE_SESSION);
+  const workspace = app.received.find((m) => m.type === 'create_branch_workspace');
+  const session = app.received.find((m) => m.type === 'create_session');
+  assert.deepEqual([workspace.kickoff_permission_mode, session.permission_mode], ['manual', 'manual']);
+});
+
+test('coldHandoff grants automatic approval only when the predecessor records it', async (t) => {
+  const home = tmp('cold-permissions-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const reply = copilotReplies();
+  for (const [record, expected, sidebar] of [
+    [{ permission_mode: 'allow-all', auto_approve: 0 }, 'allow-all'],
+    [{ permission_mode: 'on' }, 'allow-all'],
+    [{ permission_mode: 'off', auto_approve: 1 }, 'manual'],
+    [{ permission_mode: 'read-only', auto_approve: 1 }, 'manual'],
+    [{ permission_mode: 'unknown', auto_approve: 1 }, 'manual'],
+    [{ permission_mode: null, auto_approve: 1 }, 'allow-all'],
+    [{ auto_approve: 0 }, 'manual'],
+    [{ auto_approve: '0' }, 'manual'],
+    [{ auto_approve: 1 }, 'manual', { permissionMode: 'manual' }],
+    [{ permission_mode: 'allow-all' }, 'manual', { permission_mode: 'manual' }],
+    [{ permission_mode: 'allow-all' }, 'manual', { readOnly: true }],
+    [{ auto_approve: 1 }, 'manual', { read_only: 1 }],
+    [{ permission_mode: 'manual' }, 'manual', { permissionMode: 'allow-all' }],
+    [{}, 'manual'],
+    [null, 'manual'],
+    [null, 'manual', { permissionMode: 'allow-all' }],
+  ]) {
+    const frames = [];
+    const d = {
+      ...testDeps(home),
+      sql: async (q) => record && q.includes('FROM sessions s') ? [record] : [],
+      exchange: async (messages) => { frames.push(...messages); return messages.flatMap((m) => reply(m) ?? []); },
+    };
+    const result = await coldHandoff(d, OLD, { listed: [], row: row(OLD, { kind: 'chat', ...sidebar }), archive: false });
+    assert.equal(result.ok, true, result.error);
+    assert.equal(frames.find((m) => m.type === 'create_session').permission_mode, expected, JSON.stringify({ record, sidebar }));
+  }
 });
 
 test('coldHandoff keeps the predecessor model even when ordinary new sessions would rewrite it', async (t) => {

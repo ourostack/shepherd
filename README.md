@@ -124,6 +124,8 @@ For paths and `owner/repo`, the result names the repository and its ID and repor
 
 A cold handoff preserves the predecessor’s recorded model even if a new-session preference would rewrite it. For ordinary creation, `--model` remains optional. To require explicit selection, set `{"require_model": true}` in `create.json` and pass `--model` (`kickoff.model` in the library). This opt-in takes precedence over model defaults and rewrites and stops creation if the model is missing.
 
+A cold handoff keeps a `manual` session asking for approval, even if the old auto-approve flag is still on. Shepherd consults that flag only when no permission mode was recorded. If it cannot confirm automatic approval, the successor starts in `manual`.
+
 The questions and plans that `answer` and `plan` act on are heard by the resident `watch --every`, which keeps one observer connection open; without it, `answer` and `plan` refuse. Read replies through `messages`, or use `send --wait` to receive the answer in the same call. The CLI archive keeps the history uncompressed.
 
 `messages` keeps at most `--count` messages, with up to `ceil(count / 2)` slots reserved for the latest assistant replies and the rest filled from the newest messages of either role. Thus `--count 1` returns the latest reply when one is found. The result's `selection: "recent-with-replies"` marks this non-contiguous window, in history order. Reads widen from 4 to 16 to 64 MiB until enough replies are found or the beginning is reached; `beginningReached: false` and `replySearchLimited: true` mean older replies may lie outside that search. The requested count is no longer silently capped at 50.

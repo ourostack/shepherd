@@ -67,6 +67,19 @@ export function tailSummary(historyPath, maxMessages = MAX_SNIPPETS) {
   return out.slice(-maxMessages);
 }
 
+function predecessorPermission(sess, row) {
+  const allows = (mode) => mode === 'allow-all' || mode === 'on';
+  // A sidebar restriction can veto automatic approval, but cannot grant it.
+  if ([row?.readOnly, row?.read_only].some((flag) => flag && flag !== 'false')) return 'manual';
+  for (const mode of [row?.permissionMode, row?.permission_mode]) {
+    if (mode != null && !allows(mode)) return 'manual';
+  }
+  const approved = sess.permission_mode == null
+    ? sess.auto_approve === 1 || sess.auto_approve === true
+    : allows(sess.permission_mode);
+  return approved ? 'allow-all' : 'manual';
+}
+
 // Read-only session, workspace, and active automation metadata from data.db, falling back to `row` when unavailable.
 export async function predecessorMeta(d, id, row = null) {
   const fallback = {
@@ -78,7 +91,7 @@ export async function predecessorMeta(d, id, row = null) {
     reasoningEffort: null,
     contextTier: null,
     agent: null,
-    permissionMode: 'allow-all',
+    permissionMode: null,
     projectId: row?.projectId ?? null,
     workspaceType: row?.kind === 'chat' ? null : 'branch',
     branch: row?.branch ?? null,
@@ -121,9 +134,6 @@ export async function predecessorMeta(d, id, row = null) {
     }
   } catch { /* no automations table or fake sql */ }
   if (!sess) return { ...fallback, automations };
-  const permissionMode = sess.auto_approve || sess.permission_mode === 'allow-all' || sess.permission_mode === 'on'
-    ? 'allow-all'
-    : (str(sess.permission_mode) ?? fallback.permissionMode);
   return {
     id,
     name: str(sess.title) ?? str(sess.workspace_name) ?? fallback.name,
@@ -133,7 +143,7 @@ export async function predecessorMeta(d, id, row = null) {
     reasoningEffort: str(sess.reasoning_effort),
     contextTier: str(sess.context_tier),
     agent: str(sess.agent),
-    permissionMode,
+    permissionMode: predecessorPermission(sess, row),
     projectId: str(sess.project_id) ?? fallback.projectId,
     workspaceType: str(sess.workspace_type) ?? fallback.workspaceType,
     branch: str(sess.branch) ?? fallback.branch,
@@ -249,7 +259,7 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
       ...(meta.agent ? { agent: meta.agent } : {}),
       ...(meta.reasoningEffort ? { reasoning_effort: meta.reasoningEffort } : {}),
       ...(meta.contextTier ? { context_tier: meta.contextTier } : {}),
-      ...(meta.permissionMode ? { permission_mode: meta.permissionMode } : {}),
+      permission_mode: meta.permissionMode ?? 'manual',
     },
   };
 
