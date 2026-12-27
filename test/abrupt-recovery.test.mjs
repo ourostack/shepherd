@@ -47,6 +47,9 @@ import {
   verifyHostReleaseReceipt,
 } from '../src/index.mjs';
 import { readLineage, readSuccessions } from '../src/handoff.mjs';
+import { AGENT_LABEL, RELAYED_LABEL } from '../src/operate.mjs';
+import { markerLine } from '../src/remote-wakes.mjs';
+import { agentLabel } from '../src/sender.mjs';
 import { runWakeRunner } from '../src/wakes.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { copilotReplies } from './fake-copilot.mjs';
@@ -201,13 +204,13 @@ function signTestReceipt(stateDir, payload) {
   };
 }
 
-// Builds a real bare Git lease-authority commit chain `T_B -> T_freeze -> T_C` matching Desk 3.2.1281.
 // A lost worker leaves a history behind, cut off mid-turn. Recovery reads it for the person's latest stop.
 function lostMidTurn(home, id, nowMs) {
   if (fs.existsSync(path.join(home, 'session-state', id))) return;
   writeHistory(home, id, [{ type: 'user.message', data: { content: 'Work' }, at: nowMs - 60_000 }, { type: 'assistant.turn_start', at: nowMs - 60_000 }]);
 }
 
+// Builds a real bare Git lease-authority commit chain `T_B -> T_freeze -> T_C` matching Desk 3.2.1281.
 function buildDeskLeaseChain(repoDir, {
   stateDir,
   card = CARD_1,
@@ -905,14 +908,19 @@ test('write-resumption never promotes read-only sessions and fails closed on mis
     card: CARD_1, parent: oidF2,
     claim: { card: CARD_1, owner: SESSION_C, host: LOCAL_HOST, claimedAt: tFinal, revision: 4, recoveredFrom: { kind: 'abrupt', fromOwner: SESSION_B, fromHost: LOCAL_HOST, fromToken: oidB, recoveryToken: oidF2, initiatedAt: tF2, recoveredAt: tFinal, hostRelease: 'released', loss: 'verified', receipt: rB, effects, reconciledEffects: buildReconciledEffects(effects), fencingCoverage: buildFencingCoverageFor(effects) } },
   });
-  lostMidTurn(root, SESSION_D, NOW);
-  const supPlan = await planAbruptRecovery(d, {
+  const supOpts = {
     scope: { name: 'armed-worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: supRepo },
     sessionId: SESSION_B,
     checkpoint: cpFile,
     listed: [healthyC],
     stateDir: state,
-  });
+  };
+  // D left no history here, so nobody can tell whether the person stopped it.
+  const supUnknown = await planAbruptRecovery(d, supOpts);
+  assert.deepEqual([supUnknown.decision, supUnknown.code], ['held', 'stop-unverified'], supUnknown.why);
+  assert.match(supUnknown.why, new RegExp(SESSION_D));
+  lostMidTurn(root, SESSION_D, NOW);
+  const supPlan = await planAbruptRecovery(d, supOpts);
   assert.equal(supPlan.ok, true, JSON.stringify(supPlan));
   assert.equal(supPlan.leaseToken, oidC);
   assert.equal(supPlan.selectedWorker.id, SESSION_C);
@@ -921,6 +929,7 @@ test('write-resumption never promotes read-only sessions and fails closed on mis
   fs.appendFileSync(d.historyPath(SESSION_D), `${JSON.stringify({ type: 'abort', data: { reason: 'user_initiated' }, timestamp: new Date(NOW).toISOString() })}\n`);
   const supStopped = await applyAbruptRecovery(d, { ...base, scope: { name: 'armed-worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: supRepo }, listed: [healthyC] });
   assert.deepEqual([supStopped.decision, supStopped.code], ['held', 'explicit-stop'], supStopped.why);
+  assert.match(supStopped.why, new RegExp(`replaced worker ${SESSION_D}`));
 
   assert.equal(sends, 0);
   assert.equal(spawns, 0);
@@ -2255,6 +2264,7 @@ test('PID reuse safety: unrelated newer process reusing the old PID is not miscl
   const root = mkTmp(t, 'shepherd-pid-reuse-');
   const state = path.join(root, 'state');
   const d = { ...testDeps(root, { state, now: NOW }), hostname: () => LOCAL_HOST };
+  lostMidTurn(root, SESSION_B, NOW);
   const oldStart = new Date(NOW - 3_600_000).toISOString();
   const newStart = new Date(NOW - 10_000).toISOString();
   const writer = { pid: 42420, processGroup: 42420, processStartedAt: oldStart, host: LOCAL_HOST, exitSignal: 'SIGKILL' };
@@ -2302,6 +2312,7 @@ test('Ed25519 provenance rejects caller-forged JSON, foreign keys, any tampered 
   const home = path.join(root, 'home');
   fs.mkdirSync(home, { recursive: true });
   const now = Date.now();
+  lostMidTurn(home, SESSION_B, now);
 
   const worker = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
   t.after(() => { killSafe(-worker.pid, 'SIGKILL'); killSafe(worker.pid, 'SIGKILL'); });
@@ -2694,6 +2705,7 @@ test('abruptRecoveryPrompt embeds durable checkpoint and per-operation destinati
 test('parseProcessTable parses single-digit lstart dates into strict ISO UTC, marks zombies dead, and keeps stopped (T) processes alive', async (t) => {
   const root = mkTmp(t, 'shepherd-ps-parse-');
   const state = path.join(root, 'state');
+  lostMidTurn(root, SESSION_B, NOW);
   const parsed = parseProcessTable([
     '  100     1   100 Z+   Fri Nov  7 12:25:54 2026     (node) <defunct>',
     '  101     1   101 T    Fri Nov  7 12:25:54 2026     node paused-worker.mjs',
@@ -2846,6 +2858,7 @@ test('verifyHostReleaseReceipt and CLI recover verify --public-key match raw and
   const state = path.join(root, 'issuer-state');
   const otherState = path.join(root, 'empty-verifier-state');
   const now = Date.now();
+  lostMidTurn(root, SESSION_B, now);
   const d = { ...testDeps(root, { state, now }), hostname: () => LOCAL_HOST };
 
   const issued = await inspectHostRelease(d, {
@@ -3139,6 +3152,19 @@ const STOPS = {
   'followed by the end of the turn and an app relaunch': (d) => appendHistory(d, SESSION_B, PERSON_STOP, { type: 'assistant.turn_end' }, { type: 'session.resume' }),
   'followed by a sub-agent\'s own message': (d) => appendHistory(d, SESSION_B, PERSON_STOP, { type: 'assistant.turn_end' }, { type: 'user.message', agentId: 'sub', data: { content: 'go' } }, { type: 'session.resume' }),
   'cut short as it was written': (d) => fs.appendFileSync(d.historyPath(SESSION_B), '{"type":"abort","data":{"reason":"user_init'),
+  'cut short, with the relaunch on the same line': (d) => fs.appendFileSync(d.historyPath(SESSION_B), '{"type":"abort","data":{"reason":"user_init{"type":"session.resume","data":{}}\n'),
+  'cut short inside its own name': (d) => fs.appendFileSync(d.historyPath(SESSION_B), '{"type":"abor\n{"type":"session.resume","data":{}}\n'),
+  'on the same line as an event that was cut short': (d) => fs.appendFileSync(d.historyPath(SESSION_B), `{"type":"tool.execution_complete","data":{"res${JSON.stringify(PERSON_STOP)}\n{"type":"session.resume","data":{}}\n`),
+  'made from another device': (d) => appendHistory(d, SESSION_B, { type: 'abort', data: { reason: 'remote_command' } }, { type: 'session.resume' }),
+  'followed by messages no person wrote': (d) => appendHistory(d, SESSION_B, PERSON_STOP, ...[
+    { content: 'continue', isAutopilotContinuation: true },
+    { content: 'continue', source: 'autopilot' },
+    { content: 'Go on', agentAuthored: true },
+    { content: `${AGENT_LABEL}\nGo on` },
+    { content: `${agentLabel({ name: 'lead', session_id: SESSION_A, machine: 'test-host', send_id: 'x' })}\nGo on` },
+    { content: `${RELAYED_LABEL}\nGo on` },
+    { content: `Wake\n${markerLine('wake-1')}` },
+  ].map((data) => ({ type: 'user.message', data }))),
 };
 const ROUTES = {
   'Desk\'s own receipt': () => ({}),
@@ -3232,6 +3258,60 @@ test('recovery holds on the chosen worker\'s own stop beyond the last 4 MB of it
   const r = await applyAbruptRecovery(c.d, c.opts);
   assert.deepEqual([r.decision, r.code], ['held', 'selected-worker-unavailable'], r.why);
   assert.deepEqual(c.sent, []);
+});
+
+test('recovery holds on a stop made while a read-only candidate is being created, before its first message leaves', async (t) => {
+  for (const hook of [true, false]) {
+    for (const at of ['create_session', 'set_session_mode']) {
+      const c = stopCase(t);
+      delete c.opts.createSession;
+      const exchange = async (messages, { beforeSend } = {}) => {
+        if (beforeSend && !await beforeSend()) return [];
+        const [m] = messages;
+        if (!m) return [];
+        c.sent.push(m.type);
+        if (m.type === at) appendHistory(c.d, SESSION_B, PERSON_STOP);
+        const { request_id, session_id } = m;
+        if (m.type === 'create_session') return [{ type: 'session_created', request_id, session_id: SESSION_D }];
+        if (m.type === 'rename_session') return [{ type: 'session_title_updated', request_id, session_id, title: m.title }];
+        if (m.type === 'set_session_mode') return [{ type: 'session_mode_result', request_id, session_id, mode: m.mode }];
+        return [{ type: 'session_message_sent', request_id, session_id }];
+      };
+      exchange.supportsBeforeSend = hook;
+      const r = await applyAbruptRecovery({ ...c.d, exchange }, { ...c.opts, ...ROUTES['a read-only candidate'](c), listed: [] });
+      assert.deepEqual([r.decision, r.code, r.deliveryState, r.successor_id], ['held', 'explicit-stop', 'not_sent', SESSION_D], r.why);
+      assert.match(r.why, /created but not started/);
+      assert.equal(c.sent.at(-1), at, 'nothing leaves after the stop');
+      assert.equal(r.budget.attempts, 1);
+    }
+  }
+});
+
+test('repeating a finished or uncertain recovery still says what became of it once the old history is compressed', async (t) => {
+  for (const [deliveryState, code] of [['accepted', 'already-delivered'], ['unknown', 'delivery-uncertain']]) {
+    const c = stopCase(t);
+    c.opts.deliver = async (_d, id) => { c.sent.push(id); return { ok: deliveryState === 'accepted', deliveryState }; };
+    await applyAbruptRecovery(c.d, c.opts);
+    await c.d.gzip(c.d.historyPath(SESSION_B));
+    const again = await applyAbruptRecovery(c.d, c.opts);
+    assert.equal(again.code, code, again.why);
+    assert.equal(c.sent.length, 1);
+  }
+});
+
+test('a release receipt does not call a loss verified while the history that would show a stop cannot be read', async (t) => {
+  const c = stopCase(t);
+  appendHistory(c.d, SESSION_B, PERSON_STOP);
+  await c.d.gzip(c.d.historyPath(SESSION_B));
+  const r = await inspectHostRelease(c.d, { sessionId: SESSION_B, ...ROUTES['a fresh writer check'](c), stateDir: c.state });
+  assert.deepEqual([r.hostRelease, r.loss, r.reasonCode], ['released', 'unknown', 'stop-unverified'], r.reason);
+});
+
+test('recovery is not held by autopilot reaching its own credit limit', async (t) => {
+  const c = stopCase(t);
+  appendHistory(c.d, SESSION_B, { type: 'abort', data: { reason: 'autopilot_credit_limit' } });
+  const r = await applyAbruptRecovery(c.d, c.opts);
+  assert.equal(r.code, 'recovered', r.why);
 });
 
 // ---------------------------------------------------------------------------
