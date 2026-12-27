@@ -1614,8 +1614,11 @@ test('a Desk issue wake still respects an interrupted session’s stop, stuck lo
   d.historySize = () => 501 * 1024 * 1024;
   assert.match((await go()).lastError, /500 MB resume cap/);
   d.historySize = () => 0;
-  writeHistory(home, DRAIN_1, [{ type: 'abort', data: { reason: 'user_initiated' }, at: NOW - 300_000 }]);
-  assert.match((await go()).lastError, /stopped by the person/);
+  for (const reason of ['user_initiated', 'remote_command', 'user_abort']) {
+    writeHistory(home, DRAIN_1, [{ type: 'abort', data: { reason }, at: NOW - 300_000 }]);
+    assert.match((await go()).lastError, /stopped by the person/, reason);
+    assert.deepEqual(app.sent, [], reason);
+  }
   writeHistory(home, DRAIN_1, [{ type: 'assistant.turn_start', at: NOW - 600_000 }]);
   assert.match((await go()).lastError, /loop stopped/);
   workspaces[0].archivedAt = new Date(NOW).toISOString();

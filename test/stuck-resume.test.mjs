@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { rows } from '../src/rows.mjs';
 import { RESUME_TEXT, resumeStuck, stuckPlan, stuckResumeConfig } from '../src/stuck-resume.mjs';
 import { NOW, fakeApp, iso, row, sparseHistory, testDeps, writeHistory } from './fake-sidebar.mjs';
 
@@ -121,6 +122,36 @@ test('the stuck-resume config is off with no file, on only with "enabled": true,
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+for (const reason of ['user_initiated', 'remote_command', 'user_abort', undefined]) {
+  test(`a person's stop (${reason ?? 'no reason'}) prevents a resume even on the interrupted banner`, async (t) => {
+    const home = tmp();
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    const app = fakeApp({ chats: [{ id: TRACKER, isRunning: false, wasInterrupted: true }] });
+    const d = testDeps(home, { app });
+    const stopped = [
+      { type: 'user.message', data: { content: 'Start work.' }, at: NOW - 620_000 },
+      { type: 'assistant.turn_start', at: NOW - 610_000 },
+      { type: 'abort', data: { reason }, at: NOW - 600_000 },
+    ];
+    writeHistory(home, TRACKER, stopped);
+    const listed = await rows(d);
+    assert.equal(await resumeStuck(listed, d), 0);
+    assert.deepEqual(app.sent, []);
+    assert.deepEqual(stuckPlan(listed, d), []);
+    assert.equal(listed[0].state, 'idle');
+    assert.equal(listed[0].detail, 'stopped by the person');
+
+    writeHistory(home, TRACKER, [
+      ...stopped,
+      { type: 'user.message', data: { content: 'Continue.' } },
+      { type: 'assistant.turn_start' },
+      { type: 'assistant.turn_end' },
+    ], NOW - 300_000);
+    assert.equal(await resumeStuck(await rows(d), d), 1, 'a later unanswered message is new work');
+    assert.deepEqual(app.sent.map((m) => m.id), [TRACKER]);
+  });
+}
 
 test('an idle session on the interrupted banner is resumed once, and the message names what died', async () => {
   const home = tmp();
