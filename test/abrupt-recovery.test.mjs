@@ -914,11 +914,12 @@ function deliveryCase(t) {
   const home = mkTmp(t, 'shepherd-delivery-intent-');
   const state = path.join(home, 'state');
   const repoDir = path.join(home, 'authority.git');
-  const { leaseToken } = buildDeskLeaseChain(repoDir, { stateDir: state, nowMs: Date.now() });
+  const { leaseToken, receipt } = buildDeskLeaseChain(repoDir, { stateDir: state, nowMs: Date.now() });
   const { file: checkpoint } = makeCompleteCheckpoint(home, SESSION_B);
   return {
     home,
     state,
+    receipt,
     key: `${CARD_1}|${leaseToken}|${SESSION_C}`,
     d: { ...testDeps(home, { state }), hostname: () => LOCAL_HOST, now: () => Date.now() },
     opts: {
@@ -3078,4 +3079,132 @@ test('verifyDeskAuthority, planAbruptRecovery, and CLI recover plan succeed on b
   assert.equal(nonBarePlan.ok, true, JSON.stringify(nonBarePlan));
   assert.equal(nonBarePlan.decision, 'planned');
   assert.equal(nonBarePlan.selectedWorker.id, SESSION_C);
+});
+
+// ---------------------------------------------------------------------------
+// The latest stop is honoured before anything continues (#1009)
+// ---------------------------------------------------------------------------
+
+const PERSON_STOP = { type: 'abort', data: { reason: 'user_initiated' } };
+const appendHistory = (d, id, ...events) => fs.appendFileSync(d.historyPath(id),
+  events.map((e) => `${JSON.stringify({ data: {}, timestamp: new Date().toISOString(), ...e })}\n`).join(''));
+
+// Disposable predecessor B, lost mid-turn, and a live chosen worker C that records what reaches it.
+function stopCase(t) {
+  const c = deliveryCase(t);
+  const at = Date.now() - 60_000;
+  writeHistory(c.home, SESSION_B, [
+    { type: 'session.start', at },
+    { type: 'user.message', data: { content: 'Work' }, at },
+    { type: 'assistant.turn_start', at },
+  ]);
+  const sent = [];
+  c.opts.deliver = async (_d, id) => { sent.push(id); return { ok: true, deliveryState: 'accepted' }; };
+  c.opts.createSession = async () => { sent.push('created'); return { ok: true, session_id: SESSION_D }; };
+  return { ...c, sent };
+}
+
+// The predecessor's stop, however recovery was asked for and wherever the stop sits in its history.
+const STOPS = {
+  'as the last event': (d) => appendHistory(d, SESSION_B, PERSON_STOP),
+  'more than 4 MB before the end of the history': (d) => {
+    const output = { type: 'tool.execution_complete', data: { toolCallId: 'x', result: 'x'.repeat(MB) } };
+    appendHistory(d, SESSION_B, PERSON_STOP, output, output, output, output, output);
+  },
+  'followed by the end of the turn and an app relaunch': (d) => appendHistory(d, SESSION_B, PERSON_STOP, { type: 'assistant.turn_end' }, { type: 'session.resume' }),
+  'followed by a sub-agent\'s own message': (d) => appendHistory(d, SESSION_B, PERSON_STOP, { type: 'assistant.turn_end' }, { type: 'user.message', agentId: 'sub', data: { content: 'go' } }, { type: 'session.resume' }),
+  'cut short as it was written': (d) => fs.appendFileSync(d.historyPath(SESSION_B), '{"type":"abort","data":{"reason":"user_init'),
+};
+const ROUTES = {
+  'Desk\'s own receipt': () => ({}),
+  'a receipt passed in': ({ receipt }) => ({ receipt }),
+  'a fresh writer check': () => ({
+    writer: { pid: 55200, processGroup: 55200, processStartedAt: new Date(Date.now() - 120_000).toISOString(), host: LOCAL_HOST, exitSignal: 'SIGKILL' },
+    listProcesses: async () => [], openBy: async () => [],
+  }),
+  'a read-only candidate': ({ receipt }) => ({ receipt, authorityMode: 'read-only-candidate', scope: { name: 'worker', armed: true, maxAttempts: 3, card: CARD_1 }, leaseToken: receipt.leaseToken, effects: [] }),
+};
+for (const [route, extra] of Object.entries(ROUTES)) {
+  for (const [where, stop] of Object.entries(STOPS)) {
+    test(`recovery through ${route} holds on the person's stop ${where}`, async (t) => {
+      const c = stopCase(t);
+      stop(c.d);
+      const opts = { ...c.opts, ...extra(c) };
+      for (const run of [planAbruptRecovery, applyAbruptRecovery]) {
+        const r = await run(c.d, opts);
+        assert.deepEqual([r.decision, r.code, r.writeAuthorized], ['held', 'explicit-stop', false], r.why);
+      }
+      assert.deepEqual(c.sent, []);
+    });
+  }
+
+  test(`recovery through ${route} continues once when the person wrote again after their stop`, async (t) => {
+    const c = stopCase(t);
+    appendHistory(c.d, SESSION_B, PERSON_STOP, { type: 'user.message', data: { content: 'Carry on' } }, { type: 'assistant.turn_start' });
+    const r = await applyAbruptRecovery(c.d, { ...c.opts, ...extra(c) });
+    assert.equal(r.code, 'recovered', r.why);
+    assert.equal(c.sent.length, 1);
+  });
+
+  test(`recovery through ${route} holds when the history that would show a stop cannot be read`, async (t) => {
+    const c = stopCase(t);
+    const opts = { ...c.opts, ...extra(c) };
+    const file = c.d.historyPath(SESSION_B);
+    appendHistory(c.d, SESSION_B, PERSON_STOP);
+    await c.d.gzip(file);
+    const zipped = await applyAbruptRecovery(c.d, opts);
+    assert.deepEqual([zipped.decision, zipped.code], ['held', 'stop-unverified'], zipped.why);
+    assert.match(zipped.why, /restore-history/);
+    fs.renameSync(`${file}.gz`, `${file}.elsewhere`);
+    const missing = await applyAbruptRecovery(c.d, opts);
+    assert.deepEqual([missing.decision, missing.code], ['held', 'stop-unverified'], missing.why);
+    fs.mkdirSync(file);
+    const unreadable = await applyAbruptRecovery(c.d, opts);
+    assert.deepEqual([unreadable.decision, unreadable.code], ['held', 'stop-unverified'], unreadable.why);
+    assert.deepEqual(c.sent, []);
+  });
+}
+
+test('recovery holds on a stop made while Desk\'s Git lease is being checked', async (t) => {
+  for (const id of [SESSION_B, SESSION_C]) {
+    const c = stopCase(t);
+    sessionHistory(c.home, SESSION_C, 'Ready', { turned: true, at: Date.now() - 30_000 });
+    let stopped = false;
+    const git = (repo, args) => {
+      if (!stopped) { stopped = true; appendHistory(c.d, id, PERSON_STOP); }
+      return spawnSync('git', ['--git-dir', repo, ...args], { encoding: 'utf8', env: cleanGitEnv() });
+    };
+    const r = await applyAbruptRecovery(c.d, { ...c.opts, ...ROUTES['a fresh writer check'](), git });
+    assert.deepEqual([r.decision, r.code], ['held', id === SESSION_B ? 'explicit-stop' : 'selected-worker-unavailable'], r.why);
+    assert.deepEqual(c.sent, []);
+  }
+});
+
+test('recovery holds on a stop made as the continuation is about to leave, and says it was not sent', async (t) => {
+  for (const id of [SESSION_B, SESSION_C]) {
+    const c = stopCase(t);
+    sessionHistory(c.home, SESSION_C, 'Ready', { turned: true, at: Date.now() - 30_000 });
+    delete c.opts.deliver;
+    const exchange = async (messages, { beforeSend }) => {
+      appendHistory(c.d, id, PERSON_STOP);
+      if (!await beforeSend()) return [];
+      c.sent.push(...messages);
+      return [{ type: 'session_message_sent', request_id: messages[0].request_id }];
+    };
+    exchange.supportsBeforeSend = true;
+    const r = await applyAbruptRecovery({ ...c.d, exchange }, c.opts);
+    assert.deepEqual([r.decision, r.code, r.deliveryState], ['held', id === SESSION_B ? 'explicit-stop' : 'selected-worker-unavailable', 'not_sent'], r.why);
+    assert.deepEqual(c.sent, []);
+    assert.equal(fs.existsSync(journalPath(c.state, c.key)), false, 'nothing left, so nothing is uncertain');
+  }
+});
+
+test('recovery holds on the chosen worker\'s own stop beyond the last 4 MB of its history', async (t) => {
+  const c = stopCase(t);
+  sessionHistory(c.home, SESSION_C, 'Ready', { turned: true, at: Date.now() - 30_000 });
+  const output = { type: 'tool.execution_complete', data: { toolCallId: 'x', result: 'x'.repeat(MB) } };
+  appendHistory(c.d, SESSION_C, PERSON_STOP, output, output, output, output, output);
+  const r = await applyAbruptRecovery(c.d, c.opts);
+  assert.deepEqual([r.decision, r.code], ['held', 'selected-worker-unavailable'], r.why);
+  assert.deepEqual(c.sent, []);
 });
