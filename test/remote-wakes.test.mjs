@@ -188,7 +188,16 @@ function confirmationHome(t) {
     fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv) + '\\n');
     if (fs.existsSync(process.env.HOME + '/publishing')) fs.writeFileSync(fs.readFileSync(process.env.HOME + '/publishing', 'utf8'), '{');
     const file = process.env.HOME + '/receipt';
-    console.log(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : JSON.stringify({ ok: true, changed: true, reason: 'recorded', id: process.argv[process.argv.indexOf('--wake') + 1] }));
+    const finish = () => console.log(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : JSON.stringify({ ok: true, changed: true, reason: 'recorded', id: process.argv[process.argv.indexOf('--wake') + 1] }));
+    if (fs.existsSync(file + '.pause')) {
+      const until = Date.now() + 15000;
+      const wait = () => {
+        if (fs.existsSync(file + '.resume')) return finish();
+        if (Date.now() > until) process.exit(3);
+        setTimeout(wait, 20);
+      };
+      wait();
+    } else finish();
   `);
   const land = async (minute) => {
     const now = new Date(Date.UTC(2026, 0, 1, 1, minute)).toISOString();
@@ -242,6 +251,23 @@ test('origin confirmation races can consume the original callback only once', as
   assert.deepEqual(w.effects().filter(Array.isArray), [pin.done]);
   assert.ok(w.effects().filter((effect) => !Array.isArray(effect)).every((effect) => effect.check));
   assert.equal(readRecord(w.state, pin.occurrence).pin.phase, 'acked');
+});
+
+test('origin confirmation survives an empty poll and a new finding during its callback', async (t) => {
+  const w = confirmationHome(t);
+  const original = await w.land(1);
+  fs.writeFileSync(path.join(w.home, 'receipt.pause'), '');
+  const pending = w.confirm(original);
+  await settle(() => w.effects().some(Array.isArray));
+  const other = runnerWorld(w.state);
+  await other.go([]);
+  const newer = await w.land(2);
+  fs.writeFileSync(path.join(w.home, 'receipt.resume'), '');
+  assert.equal((await pending).id, original.manifest.id);
+  assert.deepEqual(other.calls, []);
+  assert.deepEqual(w.effects().filter(Array.isArray), [original.done]);
+  assert.equal(readRecord(w.state, original.occurrence).pin.phase, 'acked');
+  assert.deepEqual(readRecord(w.state, newer.occurrence).pin, newer);
 });
 
 test('origin confirmation invalidates a pending positive check when a later check contradicts it', async (t) => {

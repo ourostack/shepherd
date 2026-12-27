@@ -1701,6 +1701,7 @@ export async function confirmScheduleReceipt({ occurrence, offerId, authorize })
   const claimed = update((slot) => {
     authorized(slot, observed);
     slot.reporting = randomUUID();
+    slot.confirming = slot.reporting;
     slot.scheduleReport = payloadDigest(JSON.stringify(pin.done));
     slot.pin.lastError = 'the original schedule receipt was requested but has not been confirmed';
     return slot;
@@ -1710,6 +1711,7 @@ export async function confirmScheduleReceipt({ occurrence, offerId, authorize })
   update((slot) => {
     verify(slot, claimed);
     delete slot.reporting;
+    delete slot.confirming;
     if (error) {
       slot.pin.rejected = true;
       slot.pin.lastError = error;
@@ -1783,6 +1785,8 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
           throw new Error('another runner owns this occurrence');
         }
         if (collision && prior) return revoke(slot, CONFLICTING_SCHEDULE);
+        // An omitted finding cannot withdraw Desk's separate, already claimed authorization.
+        if (!batch && slot.reporting && slot.confirming === slot.reporting) return;
         const hadPin = !!slot.pin;
         const session = wake && sessionOf(wake);
         const host = remote.configError ? undefined : hostOf(session);
