@@ -14,6 +14,7 @@ import { historyFile } from '../src/index.mjs';
 
 const NOW = 1e12;
 const GiB = 1024 ** 3;
+const lowBytes = 553708 * 1024;
 const ago = (min) => new Date(NOW - min * 60000).toISOString();
 const tmp = (n) => fs.mkdtempSync(path.join(os.tmpdir(), n));
 const fresh = () => ({ state: tmp('place-'), now: () => NOW });
@@ -77,6 +78,33 @@ test('a fresh heartbeat cannot override stale, incomplete or adverse capacity or
   for (const over of [{ list: 'unavailable' }, { list: 'completed' }, { ...capacity, pressure: 4 }, { admit: { ...capacity, ok: false } }]) {
     assert.equal(laptopState(beat(over), NOW).eligible, false, JSON.stringify(over));
   }
+});
+
+test('a connected laptop needs a current disk reading for both primary and fallback placement', async () => {
+  const d = fresh();
+  record(d, listed());
+  const ask = (disk, miniFree) => place(d, { local: true }, probes(d, beat({ disk }), miniFree));
+  for (const disk of [
+    { free_bytes: lowBytes, free_gb: 275 }, { free_gb: 0 }, undefined,
+    { free_bytes: 32 * GiB, error: 'private details' },
+    ...[ago(21), ago(-1), 'invalid'].map((at) => ({ at, free_bytes: 32 * GiB })),
+  ]) {
+    const here = await ask(disk, 20 * GiB);
+    assert.deepEqual([here.place, here.fallback, here.start], ['mini', undefined, undefined]);
+    assert.match(renderPlace(here), /laptop unavailable: .*disk/);
+    if (disk?.free_gb === 0) assert.match(here.laptop.why, /less than 20 GiB/);
+    const wait = await ask(disk, lowBytes);
+    assert.deepEqual([wait.place, wait.reason, wait.start, wait.laptop.alive, wait.laptop.eligible],
+      ['wait', 'no-eligible-host', undefined, true, false]);
+    assert.doesNotMatch(JSON.stringify(wait), /private details/);
+  }
+  const disconnected = beat({ hub: { connected: false }, disk: { free_bytes: lowBytes } });
+  const offline = await place(d, { local: true }, probes(d, disconnected));
+  assert.deepEqual([offline.laptop.alive, offline.laptop.eligible, offline.fallback, offline.start], [false, false, undefined, undefined]);
+  assert.match(renderPlace(offline), /laptop unavailable: .*hub.*disk/);
+  const recovered = { at: ago(10), free_bytes: 20 * GiB };
+  assert.equal((await ask(recovered, lowBytes)).place, 'laptop');
+  assert.equal((await ask(recovered, 20 * GiB)).fallback, 'laptop');
 });
 
 test('the mini needs current load, normal pressure, low swap activity and disk space; swap fullness alone is harmless', async () => {
@@ -258,6 +286,51 @@ test('mini-only skips the laptop even when the mini cannot take the lane', async
     assert.doesNotMatch(renderPlace(r), /laptop/);
   }
   assert.equal(checks, 0);
+});
+
+test('place and wakes status see a nearly full checkout even when the state volume has room', () => {
+  const home = tmp('place-volumes-');
+  const d = { state: stateDir(home) };
+  fs.mkdirSync(d.state, { recursive: true });
+  record(d, listed());
+  const gh = path.join(home, 'gh');
+  fs.writeFileSync(gh, '#!/bin/sh\necho checked >> "$HOME/checks"\necho "$BEAT"\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(d.state, 'place.json'), JSON.stringify({ laptop: { gist: 'test', gh } }));
+  const wakes = path.join(home, 'wakes.json');
+  fs.writeFileSync(wakes, JSON.stringify({ enabled: true, runners: [] }));
+  const bin = path.resolve(import.meta.dirname, '../bin/shepherd.mjs');
+  let work = lowBytes, state = 30 * GiB, laptop = lowBytes;
+  const run = (expectedExit, ...args) => {
+    const stub = `import fs from "node:fs"; Date.now = () => ${NOW};
+      fs.statfsSync = dir => ({ bavail: (dir === process.cwd() ? ${work} : ${state}) / 1024, bsize: 1024 });`;
+    const r = spawnSync(process.execPath, [`--import=data:text/javascript,${encodeURIComponent(stub)}`, bin, ...args], {
+      cwd: home, encoding: 'utf8', env: { HOME: home, SHEPHERD_HOME: home, TMPDIR: os.tmpdir(),
+        SHEPHERD_WAKES_CONFIG: wakes, BEAT: JSON.stringify(beat({ disk: { free_bytes: laptop } })) },
+    });
+    assert.equal(r.status, expectedExit, r.stderr + r.stdout);
+    return r.stdout;
+  };
+  const status = JSON.parse(run(0, 'wakes', 'status', '--json')).placement;
+  assert.equal(fs.existsSync(path.join(d.state, 'place-log.jsonl')), false);
+  const wait = JSON.parse(run(3, 'place', '--local', '--json'));
+  assert.deepEqual([wait.place, wait.reason, wait.start, wait.fallback], ['wait', 'no-eligible-host', undefined, undefined]);
+  assert.deepEqual(status, { mini: wait.mini, laptop: wait.laptop });
+  assert.match(wait.mini.why, /20 GiB.*working volume/);
+  const text = run(0, 'wakes', 'status');
+  assert.match(text, /mini unavailable: .*20 GiB.*working volume/);
+  assert.match(text, /laptop unavailable: .*20 GiB/);
+  const checks = () => fs.readFileSync(path.join(home, 'checks'), 'utf8');
+  const before = checks();
+  run(0, 'wakes', 'poll');
+  assert.equal(checks(), before);
+  laptop = 20 * GiB;
+  assert.equal(JSON.parse(run(0, 'place', '--local', '--json')).place, 'laptop');
+  work = 20 * GiB;
+  state = lowBytes;
+  assert.match(run(0, 'place', '--local'), /20 GiB.*state volume/);
+  state = 20 * GiB;
+  assert.match(run(0, 'place', '--local'), /^mini: .*fallback: laptop/);
+  assert.doesNotMatch(run(0, 'wakes', 'status'), /unavailable|less than/);
 });
 
 test('the CLI returns wait and exits 3 in JSON and text, then succeeds after recovery', () => {
@@ -493,7 +566,7 @@ test('shepherd place records spent compute from the app\'s own history, end to e
   assert.equal(first.status, 3, first.stderr);
   const answer = JSON.parse(first.stdout);
   assert.deepEqual([answer.place, answer.reason, answer.cloud.reason, answer.cloud.until], ['wait', 'no-eligible-host', 'spent', nextReset(now - 2 * MIN)]);
-  assert.match(answer.why, /^cloud's included compute is spent for example's repositories \(a cloud start was refused for it at \d{4}-\d\d-\d\d \d\d:\d\d UTC\), .*; mini: .*; laptop: no laptop heartbeat$/);
+  assert.match(answer.why, /^cloud's included compute is spent for example's repositories \(a cloud start was refused for it at \d{4}-\d\d-\d\d \d\d:\d\d UTC\), .*; mini unavailable: .*; laptop unavailable: no laptop heartbeat$/);
   assert.doesNotMatch(first.stdout, /Payment Required|limit reached/);
   assert.equal(run('cloud-blocked', '--spent', '--minutes', '5').status, 2, '--spent and --minutes do not go together');
   const one = spawnSync(process.execPath, [bin, 'place', 'cloud-open', '--repo', 'example/project', '--copilot-home', home], { encoding: 'utf8' });
@@ -515,11 +588,11 @@ test('with cloud closed for spent compute, only a local host that qualifies and 
   const full = spentIn(); healthy(full);
   const laptop = await askWith(full, { room: 10 * GiB, laptop: goodBeat });
   assert.deepEqual([laptop.place, laptop.cloud.reason, laptop.start.route], ['laptop', 'spent', 'hub']);
-  assert.match(laptop.why, /; mini: less than 20 GiB of disk space is free; laptop: healthy heartbeat 1 min old$/);
+  assert.match(laptop.why, /; mini unavailable: less than 20 GiB of disk space is free on the working volume; laptop: healthy heartbeat 1 min old$/);
   const offline = spentIn(); healthy(offline);
   const wait = await askWith(offline, { room: 10 * GiB, laptop: staleBeat });
   assert.deepEqual([wait.place, wait.reason, wait.cloud.reason], ['wait', 'no-eligible-host', 'spent']);
-  assert.match(wait.why, /; mini: less than 20 GiB of disk space is free; laptop: the laptop heartbeat is 30 min old$/);
+  assert.match(wait.why, /; mini unavailable: less than 20 GiB of disk space is free on the working volume; laptop unavailable: the laptop heartbeat is 30 min old$/);
   assert.match(renderPlace(wait), /\n  Try shepherd place again with the same flags after the next health check\.$/);
   const open = withHome();
   coordinator(open.copilotHome, 'coord', { starts: [{ call: 'c14', asked: NOW - 4 * MIN, end: failed('503 Service Unavailable', NOW - 3 * MIN) }] });

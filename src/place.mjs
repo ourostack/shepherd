@@ -262,9 +262,10 @@ export function noteCloudStarts(d, starts, now = d.now()) {
   return { recorded, note: fresh ? `the last cloud start, ${nonNegMins(now - latest.v.at)} min ago, failed with ${latest.v.kind} and was not refused, so cloud stays open` : null };
 }
 
-function diskIssue(bytes) {
-  if (!nonnegative(bytes)) return 'free disk space is unknown';
-  if (bytes < LIMITS.minFreeGiB * 1024 ** 3) return `less than ${LIMITS.minFreeGiB} GiB of disk space is free`;
+function diskIssue(bytes, volume) {
+  const where = volume ? ` on the ${volume} volume` : '';
+  if (!nonnegative(bytes)) return `free disk space${where} is unknown`;
+  if (bytes < LIMITS.minFreeGiB * 1024 ** 3) return `less than ${LIMITS.minFreeGiB} GiB of disk space is free${where}`;
 }
 
 // A heartbeat can supply five-minute load or swap-outs in place of the watch's load and swap-ins.
@@ -330,26 +331,38 @@ export function hostOverload(state, now) {
 }
 
 function miniState(d, freeBytes) {
+  // A checkout and the app's state can be on different filesystems.
+  const checkDisk = (dir, volume) => {
+    let bytes;
+    try { bytes = freeBytes(dir); } catch { /* disk space unknown */ }
+    return diskIssue(bytes, volume);
+  };
+  const disk = checkDisk(process.cwd(), 'working') || checkDisk(d.state, 'state');
+  if (disk) return { open: false, why: disk };
   const now = d.now();
   const { latest, listing, capacity, why } = currentReadings(d.state, now);
   if (why) return { open: false, why };
   if ('appMs' in latest && !nonnegative(latest.appMs)) return { open: false, why: 'the app did not answer its latest hello' };
-  let bytes;
-  try { bytes = freeBytes(); } catch { /* disk space unknown */ }
-  const issue = capacityIssue(capacity) || listingIssue(listing, now) || diskIssue(bytes);
+  const issue = capacityIssue(capacity) || listingIssue(listing, now);
   return issue ? { open: false, why: issue } : { open: true, why: 'within limits' };
 }
 
 const timestamp = (value) => typeof value === 'string' ? Date.parse(value) : NaN;
 
+function laptopDiskIssue(disk, now, maxAgeMs) {
+  if (disk?.error) return 'the disk space check failed';
+  if (disk?.at !== undefined) {
+    const at = timestamp(disk.at);
+    if (!Number.isFinite(at) || at > now || now - at > maxAgeMs) return 'no fresh disk space reading';
+  }
+  // free_gb is rounded in decimal GB. Only the lower bound is safe when the exact byte count is absent.
+  const bytes = disk?.free_bytes === undefined && nonnegative(disk?.free_gb) ? Math.max(0, disk.free_gb - 0.5) * 1e9 : disk?.free_bytes;
+  return diskIssue(bytes);
+}
+
 // The normal heartbeat reports overall health. If it also carries capacity data, that evidence must
 // stand on its own: a new heartbeat cannot refresh an older collection.
 function laptopIssue(beat, now) {
-  const disk = beat.disk;
-  // free_gb is rounded in decimal GB. Only the lower bound is safe when the exact byte count is absent.
-  const bytes = disk?.free_bytes === undefined && nonnegative(disk?.free_gb) ? (disk.free_gb - 0.5) * 1e9 : disk?.free_bytes;
-  const diskProblem = diskIssue(bytes);
-  if (diskProblem) return diskProblem;
   if (beat.healthy !== true) return beat.healthy === false ? 'the heartbeat reports unhealthy' : 'the heartbeat does not confirm health';
   for (const r of [beat, beat.admission, beat.admit === true ? undefined : beat.admit]) {
     if (r === undefined) continue;
@@ -378,21 +391,39 @@ export function laptopState(beat, now) {
   const { interval_sec: interval = LIMITS.defaultIntervalSec } = beat;
   if (!Number.isSafeInteger(interval) || interval < 1) return offline('invalid laptop heartbeat interval');
   const ageMin = nonNegMins(now - written);
-  if (now - written > interval * LIMITS.staleIntervals * 1000) return { ...offline(`the laptop heartbeat is ${ageMin} min old`), ageMin };
+  const maxAgeMs = interval * LIMITS.staleIntervals * 1000;
+  if (now - written > maxAgeMs) return { ...offline(`the laptop heartbeat is ${ageMin} min old`), ageMin };
   if (beat.error) return { ...offline('the laptop heartbeat collection failed'), ageMin };
-  if (beat.hub?.connected !== true || beat.hub.error || beat.hub.unknown) return { ...offline('no confirmed hub connection'), ageMin };
-  const issue = laptopIssue(beat, now);
+  const disk = laptopDiskIssue(beat.disk, now, maxAgeMs);
+  if (beat.hub?.connected !== true || beat.hub.error || beat.hub.unknown) {
+    const why = ['no confirmed hub connection', disk].filter(Boolean).join('; ');
+    return { ...offline(why), ageMin };
+  }
+  const issue = disk || laptopIssue(beat, now);
   return { alive: true, eligible: !issue, why: issue || `healthy heartbeat ${ageMin} min old`, ageMin };
+}
+
+const hostLabel = (name, available, why) => `${name}${available ? '' : ' unavailable'}: ${why || 'health unknown'}`;
+
+export function renderPlacementStatus({ mini, laptop }) {
+  const hosts = [hostLabel('mini', mini.open, mini.why)];
+  if (laptop) hosts.push(hostLabel('laptop', laptop.eligible, laptop.why));
+  return `placement: ${hosts.join('; ')}`;
 }
 
 export function decide({ local = false, miniOnly = false, mini, laptop, cloud }) {
   if (!miniOnly && !local && !cloud.blocked) return { place: 'cloud', why: 'it needs nothing local, and cloud is the default' };
   const need = miniOnly ? 'it needs state only the mini has' : local ? 'it needs local tools' : cloud.why ?? `cloud is blocked for ${cloud.minutesLeft} more min (403)`;
   const canUseLaptop = !miniOnly && laptop?.alive === true && laptop.eligible === true;
-  const why = `${need}; mini: ${mini?.why || 'health unknown'}`;
+  const reasons = [need, hostLabel('mini', mini?.open === true, mini?.why)];
+  const reported = laptop?.alive === true || laptop?.ageMin !== undefined;
+  if (!miniOnly && (mini?.open !== true || (reported && !canUseLaptop))) {
+    reasons.push(hostLabel('laptop', canUseLaptop, laptop?.why));
+  }
+  const why = reasons.join('; ');
   if (mini?.open === true) return { place: 'mini', why, ...(canUseLaptop ? { fallback: 'laptop' } : {}) };
-  if (canUseLaptop) return { place: 'laptop', why: `${why}; laptop: ${laptop.why}` };
-  return { place: 'wait', reason: 'no-eligible-host', why: miniOnly ? why : `${why}; laptop: ${laptop?.why || 'health unknown'}` };
+  if (canUseLaptop) return { place: 'laptop', why };
+  return { place: 'wait', reason: 'no-eligible-host', why };
 }
 
 // The laptop heartbeat the config names: { laptop: { gist, file, gh } }, read through the gh CLI. Null when unset or unreadable.
@@ -410,8 +441,8 @@ export function laptopStart(d) {
   return { route: 'hub', hub: cfg.hub ?? null, command: `${cfg.mac || './mac'} session laptop open ${cfg.cwd || '~/personal-desk'} '<prompt>' --agent desk:worker` };
 }
 
-export const liveProbes = (d, freeBytes = () => {
-  const { bavail, bsize } = fs.statfsSync(d.state);
+export const liveProbes = (d, freeBytes = (dir) => {
+  const { bavail, bsize } = fs.statfsSync(dir);
   return bavail * bsize;
 }) => ({ mini: () => miniState(d, freeBytes), laptop: () => laptopBeat(d), starts: () => readCloudStarts(d) });
 
@@ -419,27 +450,36 @@ export const liveProbes = (d, freeBytes = () => {
 // for its session histories to be left alone. Blocks already recorded, cloud-blocked and cloud-open work either way.
 const HELD = 'a hold is on for this Mac, so its session histories were not read for refused cloud starts; record one with shepherd place cloud-blocked';
 
+async function readHosts(d, probes, miniOnly) {
+  let beat, state;
+  if (!miniOnly) {
+    try { beat = await probes.laptop?.(); } catch { /* no heartbeat */ }
+  }
+  try { state = await probes.mini?.(); } catch { /* no reading */ }
+  const mini = typeof state?.open === 'boolean' && typeof state.why === 'string'
+    ? { open: state.open, why: state.why } : { open: false, why: 'no responsiveness reading' };
+  return miniOnly ? { mini } : { mini, laptop: laptopState(beat, d.now()) };
+}
+
+// Status reads the same evidence without recommending a lane or recording an ask.
+export function placementStatus(d) {
+  return readHosts(d, liveProbes(d), !laptopConfig(d)?.gist);
+}
+
 export async function place(d, { repo = null, local = false, miniOnly = false } = {}, probes = liveProbes(d)) {
   // The cloud starts are recorded first, so a refusal since the last answer closes cloud in this one.
   const cloudCapable = !local && !miniOnly;
   const held = cloudCapable && probes.starts ? macHold() !== null : false;
   const { note } = cloudCapable && probes.starts && !held ? noteCloudStarts(d, await probes.starts(), d.now()) : { note: null };
   let cloud = cloudState(d, repo);
-  let mini;
-  let laptop = { alive: false, eligible: false, why: 'not checked' };
+  let hosts = {};
   if (miniOnly || local || cloud.blocked) {
-    let beat, state;
-    if (!miniOnly) {
-      try { beat = await probes.laptop?.(); } catch { /* no heartbeat */ }
-    }
-    try { state = await probes.mini?.(); } catch { /* no reading */ }
-    if (!miniOnly) laptop = laptopState(beat, d.now());
-    mini = typeof state?.open === 'boolean' && typeof state.why === 'string'
-      ? { open: state.open, why: state.why } : { open: false, why: 'no responsiveness reading' };
+    hosts = await readHosts(d, probes, miniOnly);
     if (!local && !miniOnly) cloud = cloudState(d, repo);
   }
   if (!cloud.blocked && note) cloud = { ...cloud, note };
   if (held) cloud = { ...cloud, unread: HELD };
+  const { mini, laptop = { alive: false, eligible: false, why: 'not checked' } } = hosts;
   const answer = decide({ local, miniOnly, mini, laptop, cloud });
   const start = answer.place === 'laptop' || answer.fallback ? { start: laptopStart(d) } : {};
   const result = { ...answer, repo, local, miniOnly, mini, laptop, cloud, ...start };
