@@ -589,6 +589,8 @@ export interface AgentOperation {
   created?: boolean | 'unknown';
   session_id?: string;
   workspace_id?: string;
+  /** The session the workspace names when create could not confirm ownership. Shepherd has not written to it. */
+  candidate_session_id?: string;
   branch_name?: string;
   /** Recovery key returned for an unkeyed create when the workspace can be identified. */
   idempotency_key?: string;

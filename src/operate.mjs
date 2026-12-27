@@ -21,6 +21,8 @@ import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsForWakes,
 
 const REQUEST_WAIT_MS = 30000;
 const CREATE_WAIT_MS = 300000;
+// A repeated create has one question to answer before it can finish. On a busy Mac the app can take longer than a read allows.
+const RECOVER_WAIT_MS = 120000;
 const ARCHIVE_WAIT_MS = 60000;
 const ANSWER_WAIT_MS = 15000;
 // With --wait and no --timeout, how long the session has to answer once the app has taken the message.
@@ -1378,25 +1380,41 @@ function sessionEvidence(w) {
   return { id, conflict, ids };
 }
 
-// A workspace can exist before it has a session, so it is not necessarily in rows() yet.
+// A workspace can exist before it has a session, so it is not necessarily in rows() yet. When ownership cannot be confirmed,
+// `problem` says why, and `candidate` is the one session the workspace names when nothing listed contradicts it. A candidate
+// never gets the first message.
 async function lateWorkspace(d, request, workspaceId) {
-  if (!workspaceId && !recoverableBranch(request)) return null;
+  if (!workspaceId && !recoverableBranch(request)) return { problem: 'nothing identifies the workspace the app may have made' };
   const listed = await ask(d, { type: 'list_workspaces' }, (reply, id) => (
     reply.type === 'workspace_list' && (!reply.request_id || reply.request_id === id) ? 'ok' : 'ignore'
-  ), REQUEST_WAIT_MS);
-  if (!listed.ok || !Array.isArray(listed.frame.workspaces) || listed.frame.partial || listed.frame.has_more || listed.frame.next_cursor) return null;
+  ), RECOVER_WAIT_MS);
+  if (!listed.ok) {
+    // The app's own records can still name the session to look at. They are not proof enough to write to it.
+    const known = workspaceId ? await lookupSessionIds(d, workspaceId, { exactOnly: true }) : [];
+    return { candidate: known.length === 1 && !known[0].archived ? known[0].sessionId : undefined, problem: `the app did not list its workspaces (${listed.error})` };
+  }
+  if (!Array.isArray(listed.frame.workspaces)) return { problem: 'the app sent an unusable list of workspaces' };
   const matches = listed.frame.workspaces.filter((w) => isRecord(w) && (workspaceId ? w.id === workspaceId
     : w.branch === request.branch_name && (w.repositoryId ?? w.projectId) === request.project_id && w.workspaceType === 'worktree'));
-  if (matches.length !== 1) return null;
+  const wanted = workspaceId ? `workspace ${workspaceId}` : `a worktree on ${request.branch_name}`;
+  if (!matches.length) return { problem: `the app's list does not show ${wanted}` };
+  if (matches.length > 1) return { problem: `the app lists ${matches.length} entries for ${wanted}` };
   const [workspace] = matches;
+  const evidence = sessionEvidence(workspace);
+  if (evidence.conflict) return { problem: 'the workspace reports conflicting session ids' };
+  // Read every entry before naming a session: a later one can show that it is a duplicate or belongs elsewhere.
   const others = new Set();
+  let unreadable = false;
   for (const row of listed.frame.workspaces) {
     if (row === workspace) continue;
-    if (!isRecord(row) || row.id === workspace.id) return null;
+    if (!isRecord(row)) { unreadable = true; continue; }
+    if (row.id === workspace.id) return { problem: `the app lists more than one entry for workspace ${workspace.id}` };
     for (const id of sessionEvidence(row).ids) others.add(id.toLowerCase());
   }
-  const evidence = sessionEvidence(workspace);
-  if (evidence.conflict || (evidence.id && others.has(evidence.id.toLowerCase()))) return null;
+  if (evidence.id && others.has(evidence.id.toLowerCase())) return { problem: 'another workspace reports the same session id' };
+  const candidate = SESSION_ID.test(evidence.id ?? '') && matchesCreate(workspace, request, true) ? evidence.id : undefined;
+  if (listed.frame.partial || listed.frame.has_more || listed.frame.next_cursor) return { candidate, problem: "the app's list is incomplete, so another workspace could claim the same session" };
+  if (unreadable) return { candidate, problem: "the app's list has an unreadable entry, so another workspace could claim the same session" };
   return { workspace, evidence, others };
 }
 
@@ -1457,7 +1475,11 @@ export async function create(d, args) {
     });
     if (receipt?.claim('plan', request)) return create(d, args);
   }
-  const unknown = (reason) => {
+  // Every caller of this stops before the kickoff is reserved, so the first message was not sent.
+  const unknown = (reason, candidate) => {
+    // An overlapping call may have reached the kickoff while this one waited for the app.
+    const done = receipt && createReceipt(d, args, args.idempotency_key).previous;
+    if (done) return { ...done, reused: true };
     const canFind = knownWorkspace || recoverableBranch(request);
     let key, warning;
     if (!receipt && canFind) {
@@ -1478,8 +1500,9 @@ export async function create(d, args) {
       : 'Check shepherd sessions before taking any further action';
     return compact({
       ok: false, created: 'unknown', ...request.registration, request_id: open?.request_id ?? request.request_id, branch_name: request.branch_name,
-      workspace_id: knownWorkspace, idempotency_key: key, reused: reused || undefined,
-      error: `${reason}; creation is unknown. ${next}; do not create another session`,
+      workspace_id: knownWorkspace, candidate_session_id: candidate, idempotency_key: key, reused: reused || undefined,
+      delivery_state: str(kickoff.prompt) ? 'not_sent' : undefined,
+      error: `${reason}; creation is unknown. ${candidate ? `Session ${candidate} looks like the one this made. ` : ''}${str(kickoff.prompt) ? `${candidate ? 'It still needs its first message, which' : 'The first message'} was not sent. ` : ''}${next}; do not create another session`,
     });
   };
   const finish = (result) => {
@@ -1488,7 +1511,8 @@ export async function create(d, args) {
     // The app can echo the prompt in an error. Keep the dispatch reservation, not its error text.
     if (result.delivery_state === 'unknown') return { ...result, ...(reused ? { reused: true } : {}) };
     const existing = receipt.claim(result.delivery_state === 'not_sent' ? receipt.kickoffStage : 'result', result);
-    if (existing) return { ...(receipt.read('result') ?? existing), reused: true };
+    // Another caller may have started a later attempt since this one read the receipt. Report that, never an older "not sent".
+    if (existing) return { ...(createReceipt(d, args, args.idempotency_key).previous ?? receipt.read('result') ?? existing), reused: true };
     return reused ? { ...result, reused: true } : result;
   };
   const failed = (reply, requestId) => {
@@ -1512,10 +1536,10 @@ export async function create(d, args) {
     recovered = await lateWorkspace(d, request, knownWorkspace);
     workspace = recovered?.workspace;
     if (session && (!workspace || !matchesCreate(workspace, request, true) || workspace.id !== session.workspace_id || recovered.evidence.id !== session.session_id)) {
-      const blocked = { ok: false, created: true, ...request.registration, ...session, error: 'The app did not confirm which workspace owns this session. Check shepherd sessions before retrying with the same --idempotency-key; do not create another session' };
+      const blocked = { ok: false, created: true, ...request.registration, ...session, error: `The app did not confirm which workspace owns session ${session.session_id}${recovered?.problem ? ` (${recovered.problem})` : ''}.${kickoff.prompt ? ' It still needs its first message, which was not sent.' : ''} Check shepherd sessions before retrying with the same --idempotency-key; do not create another session` };
       return kickoff.prompt ? finish({ ...blocked, delivery_state: 'not_sent' }) : { ...blocked, reused: true };
     }
-    if (!workspace) return unknown('the app did not confirm a unique workspace and session owner');
+    if (!workspace) return unknown(recovered.problem, recovered.candidate);
   } else if (dispatched && !session) {
     return unknown('the app did not confirm the chat id');
   } else if (!session && !chat) {
