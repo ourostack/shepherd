@@ -33,6 +33,8 @@
 // A remote wake's occurrence guards against a second send. Only its current, exact offer can report a matching
 // log entry or a confirmed refusal before dispatch (remote-wakes.mjs).
 //
+// A runner with `pickups` set delivers Desk's shared pickups instead, each to a new session of its own (pickups.mjs).
+//
 // Nothing runs unless ~/.config/shepherd/wakes.json (or SHEPHERD_WAKES_CONFIG) says "enabled": true. Each runner's command
 // runs at most every everySeconds (300 by default), and the watch's 60-second pass checks which ones are due. Its state is
 // <state>/wake-runners.json. A Desk issue poll gets extra time under measured host overload.
@@ -51,6 +53,7 @@ import { allSuccessions, successorOf, verifySuccessionChain } from './handoff.mj
 import { loopState, promptHash, readTail } from './history.mjs';
 import { sendOnce, sendTo } from './socket.mjs';
 import { isIssuePoll, issueWakeCheck, reserveIssueBatch } from './issue-wake.mjs';
+import { deliverPickups, pickupLines, pickupSource, savePickups } from './pickups.mjs';
 import { hostOverload } from './place.mjs';
 import { followSession, resolveListed, resolveRoleSession } from './operate.mjs';
 import { listedForDrain, lookupSessionIds, rowMatchesId, rowsForWakes, rowsWithArchivedMeta } from './rows.mjs';
@@ -199,6 +202,10 @@ function runnersOf(list, file) {
     if (r.fallbackRole !== undefined && (typeof r.fallbackRole !== 'string' || !r.fallbackRole.trim())) throw bad(`runners[${i}].fallbackRole must be a non-empty role name`);
     const cutovers = validateCutovers(r.cutovers, `runners[${i}]`, bad);
     if (r.delivery !== undefined && r.delivery !== 'immediate' && r.delivery !== 'enqueue') throw bad(`runners[${i}].delivery must be "immediate" or "enqueue"`);
+    if (r.pickups !== undefined && r.pickups !== true && r.pickups !== false
+      && !(isRecord(r.pickups) && Object.keys(r.pickups).every((key) => key === 'model') && typeof r.pickups.model === 'string' && r.pickups.model.trim())) {
+      throw bad(`runners[${i}].pickups must be true or { "model": "<model id>" }`);
+    }
     const name = r.name.trim();
     if (names.has(name)) throw bad(`runners[${i}].name ${name} is listed twice`);
     names.add(name);
@@ -212,6 +219,7 @@ function runnersOf(list, file) {
       ...(fallback !== undefined ? { fallback } : {}),
       ...(r.fallbackRole !== undefined ? { fallbackRole: r.fallbackRole.trim() } : {}),
       ...(cutovers?.length ? { cutovers } : {}),
+      ...(r.pickups ? { pickups: r.pickups === true ? {} : { model: r.pickups.model.trim() } } : {}),
     };
   });
 }
@@ -236,7 +244,7 @@ function sharedPickupProblem(record) {
 }
 
 // The command's output as wakes, status lines, and optional runner decisions, or the reason it is not one.
-export function parseWakeOutput(stdout, { preview = false } = {}) {
+export function parseWakeOutput(stdout, { preview = false, pickups = false } = {}) {
   let parsed;
   try {
     parsed = JSON.parse(stdout);
@@ -320,8 +328,10 @@ export function parseWakeOutput(stdout, { preview = false } = {}) {
   const status = Array.isArray(record.status)
     ? record.status.filter((line) => typeof line === 'string').map(cleanLine).filter(Boolean).slice(0, MAX_STATUS_LINES)
     : [];
-  const pickupProblem = sharedPickupProblem(record);
-  return { wakes, status, decisions, ...(pickupProblem && { pickupProblem }), ...(deliveryError && { deliveryError }) };
+  // A runner set up for pickups delivers them. A recovered `resumed` offer never comes from its own poll.
+  const deliverable = pickups && record.resumed === undefined && (record.pickups === undefined || Array.isArray(record.pickups));
+  const pickupProblem = deliverable ? null : sharedPickupProblem(record);
+  return { wakes, status, decisions, ...(deliverable && { pickups: record.pickups ?? [], pickupState: isRecord(record.pickupState) ? record.pickupState : {} }), ...(pickupProblem && { pickupProblem }), ...(deliveryError && { deliveryError }) };
 }
 
 // Runs an argv with no shell, returning what it printed. A non-zero exit, a timeout or a missing program is a failure with its reason.
@@ -1194,17 +1204,22 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     if (decisions.length && typeof deps.onDecisions === 'function') deps.onDecisions(decisions);
     return fail(state, reason);
   };
+  const pickupStore = runner.pickups && (deps.state ?? deps.issueApp?.state);
+  const source = runner.pickups && (pickupStore && deps.issueApp ? pickupSource(runner) : { problem: 'Shepherd has no app or state folder to deliver them with' });
+  // Set up wrongly, it would win work it cannot deliver. Desk keeps every pickup it is not asked for.
+  if (source?.problem) return failed(`cannot deliver shared pickups, so it did not poll: ${source.problem}`);
   const ran = await deps.run(runner.command, timeoutMs);
   if (!ran.ok) return failed(issuePoll ? issuePollFailure(ran) : ran.error ?? 'the command failed', ran.timedOut === true);
   let output;
   try {
-    output = parseWakeOutput(ran.stdout);
+    output = parseWakeOutput(ran.stdout, { pickups: Boolean(source) });
   } catch (error) {
     return failed(error.message);
   }
   state.status = output.status;
   state.lastWakes = output.wakes.length;
   state.lastDelivered = 0;
+  if (output.pickups) problems.push(...savePickups(runner, source, output, pickupStore, nowIso));
   if (output.pickupProblem) {
     // Keep the observation across quiet polls, even if an unrelated wake stalls. This is not a delivery receipt.
     recordWakeDecisions(deps.state, [{ at: nowIso, runner: runner.name, decision: 'undeliverable', seenAt: nowIso, reason: output.pickupProblem.reason }]);
@@ -1516,6 +1531,12 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     finally { batch?.close?.(); }
   }
 
+  if (output.pickups) {
+    const work = await deliverPickups(runner, source, output, deps, pickupStore);
+    state.lastPickupsDelivered = work.delivered;
+    problems.push(...work.problems);
+    decisions.push(...work.decisions.map((entry) => makeDecision({ runner: runner.name, ...entry })));
+  }
   await remote.settle();
   if (decisions.length && typeof deps.onDecisions === 'function') deps.onDecisions(decisions);
   if (output.pickupProblem || problems.length) state.lastError = [output.pickupProblem?.error, problems[0]].filter(Boolean).join('; ');
@@ -2115,13 +2136,14 @@ export async function planWakes(runners, run = runCommand) {
       continue;
     }
     try {
-      const out = parseWakeOutput(ran.stdout, { preview: true });
+      const out = parseWakeOutput(ran.stdout, { preview: true, pickups: Boolean(runner.pickups) });
       plans.push({
         name: runner.name,
         error: [out.deliveryError, out.pickupProblem?.error].filter(Boolean).join('. ') || null,
         ...(out.deliveryError && { deliveryBlocked: true }),
         status: out.status,
         ...(out.decisions.length ? { decisions: out.decisions } : {}),
+        ...(out.pickups?.length ? { pickups: out.pickups.map((offer) => ({ repo: previewRepo(offer?.repo) ?? null, number: Number.isSafeInteger(offer?.number) ? offer.number : null })) } : {}),
         wakes: out.wakes.map((wake) => {
           const role = wake.role ?? (wake.session ? undefined : runner.role);
           const session = wake.session ?? (wake.role ? null : runner.session ?? null);
@@ -2152,8 +2174,8 @@ export async function planWakes(runners, run = runCommand) {
 }
 
 // One `shepherd wakes` line per runner (last run, wakes delivered, open wakes, last error), then the lines its command reported,
-// and optionally the recent wake decisions.
-export function wakeStatusLines(runners, states, now, decisions = []) {
+// the open shared pickups, and optionally the recent wake decisions.
+export function wakeStatusLines(runners, states, now, decisions = [], pickups = []) {
   const runnerLines = runners.flatMap((runner) => {
     const state = states[runner.name];
     if (!state?.lastRunAt) return [`wake runner ${runner.name}: not run yet`];
@@ -2164,7 +2186,7 @@ export function wakeStatusLines(runners, states, now, decisions = []) {
     return [`wake runner ${runner.name}: ran ${ago(state.lastRunAt, now)}${delivered}${openLabel}${state.lastError ? `, last error: ${state.lastError}${age}` : ''}`, ...(state.status ?? [])];
   });
   const decisionLines = Array.isArray(decisions) ? decisions.map(formatWakeDecision) : [];
-  return [...runnerLines, ...decisionLines];
+  return [...runnerLines, ...pickupLines(pickups), ...decisionLines];
 }
 
 export const readWakeStates = (stateDir) => readJson(wakeStateFile(stateDir), {});
