@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { blockCloud, clearCloud, cloudState, decide, judgeStart, laptopBeat, laptopState, liveProbes, nextReset, place, placeConfigFile, renderPlace, report } from '../src/place.mjs';
+import { blockCloud, clearCloud, cloudStartCalls, cloudState, decide, judgeStart, laptopBeat, laptopState, liveProbes, nextReset, place, placeConfigFile, renderPlace, report } from '../src/place.mjs';
 import { stateDir } from '../src/sessions.mjs';
 import { fakeHistoryDeps } from './fake-history.mjs';
 import { historyFile } from '../src/index.mjs';
@@ -370,7 +370,8 @@ const PROVISIONING_500 = "Couldn't provision a GitHub Sandbox for the cloud sess
 
 test('a failed cloud start is judged by its words: spent compute, another refusal, or only a failure of a named kind', () => {
   const judge = (text) => judgeStart({ at: NOW - 5 * MIN, done: { at: NOW - 4 * MIN, failed: true, text } });
-  for (const spent of ['Cloud sandbox usage is blocked: the budget for example has reached its limit', 'included compute usage exhausted for this billing cycle', 'Cloud sandbox usage is blocked once you use up your quota']) {
+  for (const spent of ['Cloud sandbox usage is blocked: the budget for example has reached its limit', 'included compute usage exhausted for this billing cycle', 'Cloud sandbox usage is blocked once you use up your quota',
+    'Cloud sandbox usage is blocked: the budget of 500 included minutes was reached', 'request failed: budget of 500 minutes reached', '429 minutes used: sandbox usage budget exhausted']) {
     assert.deepEqual(judge(spent), { reason: 'spent', at: NOW - 4 * MIN }, spent);
   }
   for (const refused of ['403 Forbidden: cloud sandboxes are not enabled for this repository', '402 Payment Required', 'access denied']) {
@@ -378,6 +379,12 @@ test('a failed cloud start is judged by its words: spent compute, another refusa
   }
   for (const [text, kind] of [
     [PROVISIONING_500, 'a server error'],
+    ['HTTP 503', 'a server error'],
+    ['HTTP/1.1 502 while checking the budget', 'a server error'],
+    ['status: 500, budget exceeded', 'a server error'],
+    ['500 server error', 'a server error'],
+    ['HTTP 429', 'a rate or model limit'],
+    ['500 included minutes', 'an error Shepherd does not recognise'],
     ['502 Bad Gateway: could not check whether the sandbox usage budget was exceeded', 'a server error'],
     ['connect ECONNRESET', 'a network error'],
     ['premium request quota exceeded', 'a rate or model limit'],
@@ -477,6 +484,11 @@ test('shepherd place records spent compute from the app\'s own history, end to e
   const now = Date.now();
   coordinator(home, 'coord', { starts: [{ call: 'c12', asked: now - 3 * MIN, end: failed('402 Payment Required: budget limit reached', now - 2 * MIN) }] });
   const run = (...args) => spawnSync(process.execPath, [bin, 'place', ...args, '--copilot-home', home, '--json'], { encoding: 'utf8' });
+  const holdFile = path.join(tmp('place-cli-hold-'), 'hold.json');
+  fs.writeFileSync(holdFile, '{"what":"session histories","why":"evidence","who":"its owner"}');
+  const held = spawnSync(process.execPath, [bin, 'place', '--repo', 'example/project', '--copilot-home', home, '--json'], { encoding: 'utf8', env: { ...process.env, SHEPHERD_HOLD_CONFIG: holdFile } });
+  assert.equal(held.status, 0, held.stderr);
+  assert.deepEqual([JSON.parse(held.stdout).place, JSON.parse(held.stdout).cloud.unread !== undefined], ['cloud', true], 'under a hold the history is not read');
   const first = run('--repo', 'example/project');
   assert.equal(first.status, 3, first.stderr);
   const answer = JSON.parse(first.stdout);
@@ -514,4 +526,59 @@ test('with cloud closed for spent compute, only a local host that qualifies and 
   const checked = [];
   const r = await place(open, { repo: 'example/project' }, { starts: liveProbes(open).starts, mini: async () => { checked.push('mini'); return { open: false, why: 'offline' }; }, laptop: async () => { checked.push('laptop'); return null; } });
   assert.deepEqual([r.place, r.cloud.blocked, checked], ['cloud', false, []], 'a 503 and offline hosts are not spent compute: cloud stays open and no host is checked');
+});
+
+test('every form a failed create_session takes is read: an error object, a plain failed result, failed content, and an error answer', () => {
+  const text = 'Cloud sandbox usage is blocked: the budget for this account has been reached';
+  const forms = [
+    { success: false, error: { code: 'failure', message: text } },
+    { success: false, error: text },
+    { success: false, result: text },
+    { success: false, result: { content: text } },
+    { success: true, result: { content: JSON.stringify({ ok: false, error: text }) } },
+    { success: true, result: `Error: ${text}` },
+  ];
+  for (const form of forms) {
+    const lines = (event('tool.execution_start', { toolCallId: 'f', toolName: 'create_session', arguments: { execution_location: 'cloud' } }, NOW - 2 * MIN)
+      + event('tool.execution_complete', { toolCallId: 'f', ...form }, NOW - MIN)).split('\n');
+    const [start] = cloudStartCalls(lines);
+    assert.equal(judgeStart(start)?.reason, 'spent', JSON.stringify(form));
+  }
+  const ok = (event('tool.execution_start', { toolCallId: 'g', toolName: 'create_session', arguments: { execution_location: 'cloud' } }, NOW - 2 * MIN)
+    + event('tool.execution_complete', { toolCallId: 'g', ...answered(NOW - MIN).data }, NOW - MIN)).split('\n');
+  assert.equal(judgeStart(cloudStartCalls(ok)[0]).reason, 'ok');
+});
+
+test('no history is read for --local or --mini-only, or while a hold is on; recorded blocks, cloud-blocked and cloud-open still work', async () => {
+  const d = withHome();
+  coordinator(d.copilotHome, 'coord', { starts: [{ call: 'h1', asked: NOW - 3 * MIN, end: failed('403 Forbidden', NOW - 2 * MIN) }] });
+  let reads = 0;
+  const counted = (dd) => ({ ...liveProbes(dd, () => 256 * GiB), laptop: async () => null, starts: async () => { reads += 1; return liveProbes(dd).starts(); } });
+  healthy(d);
+  for (const opts of [{ local: true }, { miniOnly: true }]) assert.equal((await place(d, { repo: 'example/project', ...opts }, counted(d))).place, 'mini');
+  assert.equal(reads, 0, 'a lane that cannot go to the cloud reads no history');
+  const holdFile = path.join(tmp('place-hold-'), 'hold.json');
+  const saved = process.env.SHEPHERD_HOLD_CONFIG;
+  process.env.SHEPHERD_HOLD_CONFIG = holdFile;
+  try {
+    for (const hold of ['{"what":"session histories","why":"evidence","who":"its owner"}', 'not json']) {
+      fs.writeFileSync(holdFile, hold);
+      const r = await place(d, { repo: 'example/project' }, counted(d));
+      assert.deepEqual([r.place, r.cloud.blocked, reads], ['cloud', false, 0], `${hold}: no history is read under a hold, and nothing is recorded from it`);
+      assert.match(r.cloud.unread, /^a hold is on for this Mac, so its session histories were not read/);
+      assert.match(renderPlace(r), /\n  a hold is on for this Mac, .*record one with shepherd place cloud-blocked$/);
+    }
+    assert.equal(fs.existsSync(path.join(d.state, 'cloud-starts.json')), false);
+    blockCloud(d, { spent: true });
+    const held = await place(d, { repo: 'example/project' }, counted(d));
+    assert.deepEqual([held.place, held.cloud.reason, reads], ['mini', 'spent', 0], 'a block recorded by hand holds under the hold');
+    clearCloud(d);
+    assert.equal((await place(d, { repo: 'example/project' }, counted(d))).place, 'cloud', 'cloud-open works under the hold');
+  } finally {
+    if (saved === undefined) delete process.env.SHEPHERD_HOLD_CONFIG; else process.env.SHEPHERD_HOLD_CONFIG = saved;
+  }
+  const e = withHome();
+  coordinator(e.copilotHome, 'coord', { starts: [{ call: 'h2', asked: NOW - 3 * MIN, end: failed('403 Forbidden', NOW - 2 * MIN) }] });
+  const lifted = await ask(e);
+  assert.deepEqual([lifted.place, lifted.cloud.reason, lifted.cloud.unread], ['mini', 'refused', undefined], 'with no hold, the refusal is recorded');
 });

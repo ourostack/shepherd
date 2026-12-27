@@ -684,8 +684,8 @@ export interface LaptopState { alive: boolean; eligible: boolean; why: string; a
 export type CloudBlockReason = 'manual' | 'refused' | 'spent';
 /** A cloud block: repo null and no owner holds every repository; owner holds that owner's repositories (and lanes that name none). */
 export interface CloudBlock { until: number; repo: string | null; owner?: string; reason?: CloudBlockReason; at?: number; start?: string }
-/** `why` is built from the reason, scope and times, never a failure's words. `note`: the last cloud start failed in the last hour but was not refused, so cloud stays open. */
-export interface CloudState { blocked: boolean; until?: number; minutesLeft?: number; reason?: CloudBlockReason; why?: string; at?: number; owner?: string; note?: string }
+/** `why` is built from the reason, scope and times, never a failure's words. `note`: the last cloud start failed in the last hour but was not refused, so cloud stays open. `unread`: a hold on this Mac kept its histories from being read. */
+export interface CloudState { blocked: boolean; until?: number; minutesLeft?: number; reason?: CloudBlockReason; why?: string; at?: number; owner?: string; note?: string; unread?: string }
 export type PlaceDecision =
   | { place: 'cloud' | 'laptop'; why: string; reason?: never; fallback?: never }
   | { place: 'mini'; why: string; reason?: never; fallback?: 'laptop' }
@@ -696,7 +696,7 @@ export function decidePlace(input: { local?: boolean; miniOnly?: boolean; mini?:
 export function cloudBlocks(deps: Pick<Deps, 'state' | 'now'>, now?: number): CloudBlock[];
 export function blockCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null; minutes?: number; spent?: boolean }): CloudBlock;
 export function clearCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null }): CloudBlock[];
-/** Before it answers, records a block for each cloud start (`probes.starts`, by default the app's create_session calls in this Mac's recent histories) that was refused or found the included compute spent. A start that never answers is not judged. */
+/** Before it answers, records a block for each cloud start (`probes.starts`, by default the app's create_session calls in this Mac's recent histories) that was refused or found the included compute spent. A start that never answers is not judged. Starts are read only for a lane that may go to the cloud, and not while a hold (`macHold`) is on. */
 export function place(deps: Pick<Deps, 'state' | 'now'> & Partial<Pick<Deps, 'copilotHome' | 'sql'>>, opts?: { repo?: string | null; local?: boolean; miniOnly?: boolean }, probes?: { mini?: () => MiniState | Promise<MiniState>; laptop?: () => Promise<Record<string, any> | null>; starts?: () => Promise<Record<string, any>[]> | Record<string, any>[] }): Promise<PlaceResult>;
 export function placeReport(deps: Pick<Deps, 'sql' | 'historyPath' | 'state' | 'now'>, opts?: { days?: number }): Promise<Record<string, any>>;
 

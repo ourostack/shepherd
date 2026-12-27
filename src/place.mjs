@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { readTail } from './history.mjs';
+import { macHold } from './hold.mjs';
 
 export const LIMITS = {
   staleIntervals: 2, defaultIntervalSec: 600, blockMinutes: 60,
@@ -100,13 +101,15 @@ export function cloudState(d, repo, now = d.now()) {
 // ---------- cloud starts ----------
 
 // What a failed start's words say, first match wins. A rate or model limit, a server error, a network error or a
-// cancellation is only a failure. Spent needs both what is spent (a budget, spending limit, included, compute or sandbox
+// cancellation is only a failure. A status number counts only where it reads as a status (HTTP 500, status 503, "(500)",
+// "502 Bad Gateway"), so a refusal that mentions 500 included minutes is still read for what it says. Spent needs both what is spent (a budget, spending limit, included, compute or sandbox
 // usage, or the payment method) and that it ran out or stopped usage: a bare quota, billing or budget word is not enough
 // for a month-long block. Refused: a 403, a 402 or a denial. Anything else is only a failure. The words are read here and
 // never kept or shown: a block says only its reason and when.
+const status = (codes) => new RegExp(`\\bHTTP(?:/\\d(?:\\.\\d)?)?[\\s:]+(?:${codes})\\b|\\bstatus(?: code)?[\\s:=]+(?:${codes})\\b|\\((?:${codes})\\)`, 'i');
 const FAILURES = [
-  ['a rate or model limit', /premium request|ai credits?|rate limit|too many requests|\b429\b/i],
-  ['a server error', /\b5\d\d\b|bad gateway|service unavailable|gateway time-?out|internal server error/i],
+  ['a rate or model limit', new RegExp(`premium request|ai credits?|rate limit|too many requests|${status('429').source}`, 'i')],
+  ['a server error', new RegExp(`bad gateway|service unavailable|gateway time-?out|internal server error|\\b5\\d\\d server error|${status('5\\d\\d').source}`, 'i')],
   ['a network error', /network error|network is unreachable|ECONN\w*|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up/i],
   ['a cancellation', /\bcancel(?:l?ed)?\b|\babort(?:ed)?\b|\binterrupted\b/i],
 ];
@@ -412,9 +415,15 @@ export const liveProbes = (d, freeBytes = () => {
   return bavail * bsize;
 }) => ({ mini: () => miniState(d, freeBytes), laptop: () => laptopBeat(d), starts: () => readCloudStarts(d) });
 
+// Cloud starts are read only for a lane that may go to the cloud, and never while a hold on this Mac (hold.json) asks
+// for its session histories to be left alone. Blocks already recorded, cloud-blocked and cloud-open work either way.
+const HELD = 'a hold is on for this Mac, so its session histories were not read for refused cloud starts; record one with shepherd place cloud-blocked';
+
 export async function place(d, { repo = null, local = false, miniOnly = false } = {}, probes = liveProbes(d)) {
   // The cloud starts are recorded first, so a refusal since the last answer closes cloud in this one.
-  const { note } = probes.starts ? noteCloudStarts(d, await probes.starts(), d.now()) : { note: null };
+  const cloudCapable = !local && !miniOnly;
+  const held = cloudCapable && probes.starts ? macHold() !== null : false;
+  const { note } = cloudCapable && probes.starts && !held ? noteCloudStarts(d, await probes.starts(), d.now()) : { note: null };
   let cloud = cloudState(d, repo);
   let mini;
   let laptop = { alive: false, eligible: false, why: 'not checked' };
@@ -430,6 +439,7 @@ export async function place(d, { repo = null, local = false, miniOnly = false } 
     if (!local && !miniOnly) cloud = cloudState(d, repo);
   }
   if (!cloud.blocked && note) cloud = { ...cloud, note };
+  if (held) cloud = { ...cloud, unread: HELD };
   const answer = decide({ local, miniOnly, mini, laptop, cloud });
   const start = answer.place === 'laptop' || answer.fallback ? { start: laptopStart(d) } : {};
   const result = { ...answer, repo, local, miniOnly, mini, laptop, cloud, ...start };
@@ -489,7 +499,7 @@ export async function report(d, { days = 7 } = {}) {
 export function renderPlace(r) {
   const result = `${r.place}: ${r.why}`;
   if (r.place === 'wait') return `${result}\n  Try shepherd place again with the same flags after the next health check.`;
-  if (r.place === 'cloud' && r.cloud?.note) return `${result}\n  ${r.cloud.note}`;
+  if (r.place === 'cloud' && (r.cloud?.note || r.cloud?.unread)) return [result, r.cloud.note, r.cloud.unread].filter(Boolean).join('\n  ');
   if (!r.start) return result;
   return `${result}${r.fallback ? '; fallback: laptop' : ''}\n  laptop start: ${r.start.command}${r.start.hub ? ` (hub device ${r.start.hub})` : ''}`;
 }
