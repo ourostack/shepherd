@@ -27,7 +27,7 @@ import { allSuccessions, liveSuccessorOf } from './handoff.mjs';
 import { foldHistory, loopState, readFrom, readTail, standingStop } from './history.mjs';
 import { plain } from './notice.mjs';
 import { create } from './operate.mjs';
-import { continuationProbe, deliveryStateKey, finishAttempt, recoveryFacts, reserveAttempt } from './recovery-store.mjs';
+import { continuationProbe, deliveryStateKey, ensureRecoveryDirectory, finishAttempt, recoveryFacts, reserveAttempt } from './recovery-store.mjs';
 import { rowMatchesId, rows } from './rows.mjs';
 import { statePath, writeJson } from './store.mjs';
 import { explicitStopReason, isCrashStopDetail, stoppedReason } from './wakes.mjs';
@@ -185,7 +185,7 @@ export function ensureRecoveryIdentity(stateDir) {
   const dir = recoveryIdentityDir(stateDir);
   const privateKeyPath = path.join(dir, 'private.pem');
   const publicKeyPath = path.join(dir, 'public.pem');
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  ensureRecoveryDirectory(dir);
   try { fs.chmodSync(dir, 0o700); } catch { /* ignore on non-POSIX */ }
 
   const hasPrivate = fs.existsSync(privateKeyPath);
@@ -2938,20 +2938,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
         if (apply && stateDir) {
           const reconciledAt = new Date(nowMs).toISOString();
           const reconciledDelivery = { ...prevDelivery, outcome: 'delivered', deliveryState: 'accepted', reconciledAt };
-          const record = {
-            at: prevDelivery.sentAt,
-            reconciledAt,
-            predecessorId: effectiveSessionId,
-            successorId: selectedWorker.id,
-            selectedWorkerId: selectedWorker.id,
-            outcome: 'reconciled-delivered',
-            deliveryState: 'accepted',
-            authorityMode: 'write-resumption',
-            writeAuthorized: true,
-            card: auth.card,
-            leaseToken: auth.leaseToken,
-            fromToken: auth.fromToken,
-          };
+          const record = { reconciledAt, outcome: 'reconciled-delivered', deliveryState: 'accepted' };
           try { ({ budget } = finishAttempt(stateDir, scope, prior.id, record, reconciledDelivery)); }
           catch (error) { return unavailable(error); }
           recordRecoveryLineage(d, stateDir, effectiveSessionId, selectedWorker.id);

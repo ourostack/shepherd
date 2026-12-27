@@ -30,6 +30,16 @@ function syncDirectory(dir) {
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 
+export function ensureRecoveryDirectory(dir) {
+  const first = fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!first) return;
+  // Sync each new name in its parent, including the first missing ancestor.
+  const existing = path.dirname(path.resolve(first));
+  for (let current = path.resolve(dir); current !== existing; current = path.dirname(current)) {
+    syncDirectory(path.dirname(current));
+  }
+}
+
 function initialize(db, dir, fence, marker) {
   db.exec(`
     CREATE TABLE authority (id TEXT PRIMARY KEY) STRICT;
@@ -86,6 +96,25 @@ function checkJournalFormat(file) {
   } finally { fs.closeSync(fd); }
 }
 
+function checkAttemptKeys(db) {
+  // A lookup by the requested key alone cannot see a debit or an uncertain
+  // send filed under a different key. Compare the indexes with the saved facts.
+  const mismatch = db.prepare(`
+    SELECT 1 FROM attempts WHERE card IS NOT record ->> 'card'
+      OR (delivery IS NULL AND record ->> 'authorityMode' IS NOT 'read-only-candidate')
+      OR (delivery IS NOT NULL AND (
+        record ->> 'authorityMode' IS NOT 'write-resumption'
+        OR card IS NOT delivery ->> 'card'
+        OR deliveryKey IS NOT (card || '|' || (delivery ->> 'leaseToken') || '|' || (delivery ->> 'selectedWorkerId'))
+        OR record ->> 'leaseToken' IS NOT delivery ->> 'leaseToken'
+        OR record ->> 'selectedWorkerId' IS NOT delivery ->> 'selectedWorkerId'
+        OR record ->> 'deliveryState' IS NOT delivery ->> 'deliveryState'
+      ))
+    LIMIT 1
+  `).get();
+  if (mismatch) throw new Error('recovery attempt does not match its card or delivery');
+}
+
 // Only synchronous ledger work runs in a transaction. Neither the app nor the
 // delivery transport is called with a transaction open. Plans never initialize.
 function withLedger(dir, mode, work) {
@@ -98,7 +127,7 @@ function withLedger(dir, mode, work) {
   if (fresh) {
     if (!write) return work(null);
     if (mode === 'finish') throw new Error('the recovery store disappeared during the attempt');
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    ensureRecoveryDirectory(dir);
     fs.mkdirSync(fence, { mode: 0o700 });
     syncDirectory(dir);
     fs.closeSync(fs.openSync(file, 'wx', 0o600));
@@ -118,11 +147,13 @@ function withLedger(dir, mode, work) {
     if (write) db.exec('PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON');
     if (fresh) initialize(db, dir, fence, marker);
     db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
-    const rows = db.prepare('SELECT id FROM authority').all();
-    if (!checkPaths(dir) || rows.length !== 1 || !rows[0].id.startsWith('shepherd-recovery-v1:')
-      || !stat(marker)?.isFile() || fs.readFileSync(marker, 'utf8') !== rows[0].id) {
+    const rows = db.prepare('SELECT CAST(id AS BLOB) AS id FROM authority').all();
+    const seal = stat(marker)?.isFile() ? fs.readFileSync(marker) : null;
+    if (!checkPaths(dir) || rows.length !== 1 || !seal?.equals(rows[0].id)
+      || !/^shepherd-recovery-v1:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(seal.toString())) {
       throw new Error(`missing or inconsistent recovery authority in ${dir}`);
     }
+    checkAttemptKeys(db);
     const value = work(db);
     db.exec('COMMIT');
     return value;
@@ -178,7 +209,7 @@ export function reserveAttempt(dir, scope, record, key = null, delivery = null) 
 
 export function finishAttempt(dir, scope, id, record, delivery = null) {
   return withLedger(dir, 'finish', (db) => {
-    const row = db.prepare('SELECT deliveryKey, delivery FROM attempts WHERE id = ? AND card = ?').get(id, scope.card);
+    const row = db.prepare('SELECT record, deliveryKey, delivery FROM attempts WHERE id = ? AND card = ?').get(id, scope.card);
     if (!row) throw new Error('missing recovery attempt');
     if (row.deliveryKey) {
       const current = checkDelivery(JSON.parse(row.delivery), row.deliveryKey);
@@ -188,7 +219,7 @@ export function finishAttempt(dir, scope, id, record, delivery = null) {
       checkDelivery(delivery, row.deliveryKey);
     }
     db.prepare('UPDATE attempts SET record = ?, delivery = ? WHERE id = ?')
-      .run(JSON.stringify(record), delivery ? JSON.stringify(delivery) : null, id);
+      .run(JSON.stringify({ ...JSON.parse(row.record), ...record }), delivery ? JSON.stringify(delivery) : null, id);
     return { entry: delivery, budget: budget(db, scope) };
   });
 }

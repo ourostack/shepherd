@@ -1198,6 +1198,57 @@ test('scope names that cannot round-trip through the ledger are refused before c
 const authorityPath = (state) => path.join(abruptRecoveryStateFile(state), 'authority');
 const ledgerPath = (state) => path.join(state, 'recovery.sqlite');
 
+test('a failed parent directory sync prevents creation in a new recovery location', async (t) => {
+  const c = await candidateCase(t);
+  const parent = fs.statSync(c.home);
+  const { fsyncSync } = fs;
+  t.mock.method(fs, 'fsyncSync', (fd) => {
+    const info = fs.fstatSync(fd);
+    if (info.dev === parent.dev && info.ino === parent.ino) throw new Error('parent sync failed');
+    fsyncSync(fd);
+  });
+  let creates = 0;
+  const result = await applyAbruptRecovery(c.d, {
+    ...candidateOptions(c), stateDir: path.join(c.home, 'new', 'state'),
+    publicKeyPem: loadRecoveryPublicKey(c.state).publicKeyPem,
+    createSession: async () => { creates++; },
+  });
+  assert.equal(result.code, 'delivery-state-unavailable', result.why);
+  assert.match(result.why, /parent sync failed/);
+  assert.equal(creates, 0);
+});
+
+for (const [fault, sql] of [
+  ['truncated authority', "UPDATE authority SET id = id || char(0) || 'extra'"],
+  ['misfiled debit', "UPDATE attempts SET card = 'different/card'"],
+]) {
+  test(`a ${fault} cannot restore a spent attempt`, async (t) => {
+    const c = await candidateCase(t);
+    let creates = 0;
+    const opts = { ...candidateOptions(c), createSession: async () => { creates++; return { ok: false }; } };
+    assert.equal((await applyAbruptRecovery(c.d, opts)).code, 'spawn-failed');
+    const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+    const db = new DatabaseSync(ledgerPath(c.state));
+    try { db.exec(sql); } finally { db.close(); }
+    const result = await applyAbruptRecovery(c.d, opts);
+    assert.equal(result.code, 'delivery-state-unavailable', result.why);
+    assert.equal(creates, 1);
+  });
+}
+
+test('a misfiled delivery cannot authorize a repeat send', async (t) => {
+  const c = deliveryCase(t);
+  let sends = 0;
+  const opts = { ...c.opts, deliver: async () => { sends++; return { deliveryState: 'unknown' }; } };
+  assert.equal((await applyAbruptRecovery(c.d, opts)).code, 'delivery-uncertain');
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  const db = new DatabaseSync(ledgerPath(c.state));
+  try { db.exec("UPDATE attempts SET deliveryKey = 'different'"); } finally { db.close(); }
+  const retry = await applyAbruptRecovery(c.d, opts);
+  assert.equal(retry.code, 'delivery-state-unavailable', retry.why);
+  assert.equal(sends, 1);
+});
+
 test('a plan refuses a closed WAL ledger without creating sidecar files', async (t) => {
   const c = await candidateCase(t);
   const opts = candidateOptions(c);
@@ -1341,7 +1392,9 @@ for (const point of ['uncertain', 'failed']) {
 }
 
 test('recovery sender killed after dispatch cannot replay the continuation, even through another scope', async (t) => {
-  const { home, state, d, opts } = deliveryCase(t);
+  const { home, state, d, opts, receipt } = deliveryCase(t);
+  const receiptPath = path.join(home, 'original-receipt.json');
+  fs.writeFileSync(receiptPath, JSON.stringify(receipt));
   let sender;
   const app = await startFakeApp(home, {
     reply: (m) => {
@@ -1356,7 +1409,7 @@ test('recovery sender killed after dispatch cannot replay the continuation, even
     const { home, state, opts, host } = JSON.parse(process.argv[1]);
     await applyAbruptRecovery({ ...deps({ copilotHome: home, state }), sql: async (q) => (q.includes('FROM sessions s') ? [${JSON.stringify(MAY_WRITE)}] : []), hostname: () => host }, opts);
   `;
-  sender = spawn(process.execPath, ['--input-type=module', '-e', source, JSON.stringify({ home, state, opts, host: LOCAL_HOST })], {
+  sender = spawn(process.execPath, ['--input-type=module', '-e', source, JSON.stringify({ home, state, opts: { ...opts, receipt: receiptPath }, host: LOCAL_HOST })], {
     cwd: path.join(import.meta.dirname, '..'),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -1387,6 +1440,7 @@ test('recovery sender killed after dispatch cannot replay the continuation, even
   const reconciled = await applyAbruptRecovery(d, retryOpts);
   assert.equal(reconciled.code, 'already-delivered', JSON.stringify(reconciled));
   assert.equal(reconciled.budget.attempts, 1);
+  assert.equal(readAbruptRecoveryState(state).scopes.worker.records[0].receiptPath, receiptPath);
   assert.equal(readLineage(d)[SESSION_C]?.predecessor, SESSION_B);
   assert.equal(readSuccessions(d)[SESSION_C]?.predecessor, SESSION_B);
   assert.equal(retries, 0);
