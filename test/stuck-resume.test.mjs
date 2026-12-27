@@ -7,7 +7,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { rows } from '../src/rows.mjs';
-import { RESUME_TEXT, resumeStuck, stuckPlan, stuckResumeConfig } from '../src/stuck-resume.mjs';
+import { REMOTE_TIMEOUT_MS } from '../src/remote-wakes.mjs';
+import { SEND_WAIT_MS } from '../src/store.mjs';
+import { WAKE_SEND_MS } from '../src/wakes.mjs';
+import { RESUME_SEND_MS, RESUME_TEXT, resumeStuck, stuckPlan, stuckResumeConfig } from '../src/stuck-resume.mjs';
 import { NOW, fakeApp, iso, row, sparseHistory, testDeps, writeHistory } from './fake-sidebar.mjs';
 
 // At 15:49 UTC the stopped session had stopped half an hour earlier.
@@ -209,4 +212,30 @@ test('a session a live one has taken over is not resumed; it is when the success
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('a stuck session, a local wake and a wake to another Mac all give a slow session as long to load as a send does', () => {
+  assert.equal(SEND_WAIT_MS, 600_000);
+  assert.equal(RESUME_SEND_MS, SEND_WAIT_MS);
+  assert.equal(WAKE_SEND_MS, SEND_WAIT_MS);
+  assert.ok(REMOTE_TIMEOUT_MS > SEND_WAIT_MS, 'ssh outlasts the wait on the far side');
+});
+
+test('a resume is on record before it is sent, and a session that carried on during a slow one before it is left alone', async () => {
+  const home = tmp();
+  try {
+    const stuck = [{ type: 'user.message', data: { content: 'Go.' } }];
+    for (const id of [TRACKER, SMALL]) writeHistory(home, id, stuck, NOW - 300_000);
+    const d = testDeps(home, { app: fakeApp() });
+    const listed = [TRACKER, SMALL].map((id) => row(id, { state: 'idle', wasInterrupted: true, lastActivity: STOPPED }));
+    const sent = [];
+    const count = await resumeStuck(listed, d, NOW, { send: async (id) => {
+      sent.push(id);
+      const saved = JSON.parse(fs.readFileSync(path.join(d.state, 'stuck-resume.json'), 'utf8'));
+      assert.equal(saved.resumed[id].ok, false);
+      writeHistory(home, SMALL, [...stuck, { type: 'assistant.turn_start' }], NOW + 60_000);
+      return { ok: true };
+    } });
+    assert.deepEqual([count, sent], [1, [TRACKER]]);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });

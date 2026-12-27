@@ -11,7 +11,10 @@ import { MAX_HISTORY_BYTES } from './sessions.mjs';
 import { ALREADY_ARCHIVED, archive, deleteWorkspace } from './socket.mjs';
 
 export const FILES = { successions: 'successions.json', oversize: 'oversize.json', retireLog: 'retire-log.jsonl', retireSupersessions: 'retire-supersessions.json', probes: 'probes.json', pending: 'pending.json', lineage: 'lineage.json', abruptRecovery: 'abrupt-recovery.json', sidebarUnsupported: 'sidebar-unsupported.json' };
-export const DELIVER_MS = 60000;
+// How long one send waits for the app to take the message. A session that is asleep loads first, which took over 120 s on a
+// busy Mac (#1295), and closing the connection sooner appears to make the app cancel the send. A session that is awake
+// answers at once, so only a slow load or an app that does not answer uses this up.
+export const SEND_WAIT_MS = 10 * 60000;
 
 export const statePath = (d, name) => path.join(d.state, FILES[name]);
 export const sessionsRoot = (d) => path.join(d.copilotHome, 'session-state');

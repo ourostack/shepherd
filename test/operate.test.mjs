@@ -11,6 +11,7 @@ import path from 'node:path';
 import { deps, parseProcessTable } from '../src/index.mjs';
 import { approveStalePlans } from '../src/plan-backstop.mjs';
 import { AGENT_LABEL, answer, archiveSession, automation, automationOf, create, deliver, findSession, messages, plan, readMessages, RELAYED_LABEL, runOperation, runWorkflow, send, session, sessions, show, workflows } from '../src/operate.mjs';
+import { slowSendNotice } from '../src/sender.mjs';
 import { toolArgs } from '../src/agent-cli.mjs';
 import { formatForApp } from '../src/format.mjs';
 import { agentLabel } from '../src/sender.mjs';
@@ -1525,7 +1526,7 @@ test('a handoff keeps its source across two apps and can be checked against the 
         + entry('tool.execution_complete', { toolCallId: 'other', result: JSON.stringify(result) }));
       assert.notEqual((await check(d, tool.toolCallId)).evidence, 'recorded_send', 'a different shell cannot supply the result');
       fs.appendFileSync(history, entry('tool.execution_start', { toolCallId: 'read', toolName: 'read_bash', arguments: { shellId: '7' } })
-        + entry('tool.execution_complete', { toolCallId: 'read', result: { content: `${JSON.stringify(result)}\n<shellId: 7 completed with exit code 0>` } }));
+        + entry('tool.execution_complete', { toolCallId: 'read', result: { content: `shepherd: ${slowSendNotice('far')}\n${JSON.stringify(result)}\n<shellId: 7 completed with exit code 0>` } }));
       const before = fs.readFileSync(history);
       const proof = await check(d, tool.toolCallId);
       assert.equal(proof.evidence, 'recorded_send');
@@ -1616,6 +1617,9 @@ test('a wait that moves to the background can report accepted delivery after a n
     const pending = start + entry('tool.execution_complete', { toolCallId: 'sync', result: '<shellId: 11>' });
     fs.writeFileSync(history, pending);
     assert.equal((await check()).evidence, 'recorded_intent');
+    const slow = start + entry('tool.execution_complete', { toolCallId: 'sync', result: `shepherd: ${slowSendNotice()}\n<shellId: 11>` });
+    fs.writeFileSync(history, slow + entry('tool.execution_start', { toolCallId: 'read', toolName: 'read_bash', arguments: { shellId: '11' } }) + end('read', output));
+    assert.equal((await check()).evidence, 'recorded_send', 'the notice before a shell handle is not the result');
     const reading = pending + entry('tool.execution_start', { toolCallId: 'read', toolName: 'read_bash', arguments: { shellId: '11' } });
     fs.writeFileSync(history, reading + end('read', output.slice(8)));
     assert.equal((await check()).evidence, 'unverifiable');
@@ -2872,7 +2876,7 @@ test('a message the app began to deliver but did not confirm is not called lost'
     assert.equal(r.delivery_state, 'unknown');
     assert.equal(r.awaiting_permission, true);
     assert.doesNotMatch(JSON.stringify(r), /private-/);
-    assert.match(r.error, /began delivering the message but had not confirmed it in time/);
+    assert.match(r.error, /began delivering the message but had not confirmed it after \d+s/);
     assert.ok(r.error.includes(`shepherd messages ${WORKING}`));
   });
 });
@@ -2892,7 +2896,7 @@ test('a send timeout ignores a permission on another session and one completed d
     assert.equal(r.delivery_state, 'unknown');
     assert.equal(r.awaiting_permission, undefined);
     assert.doesNotMatch(r.error, /permission/);
-    assert.match(r.error, /the app did not answer in time/);
+    assert.match(r.error, /the app had not said it took the message after \d+s/);
   });
 });
 
@@ -2911,7 +2915,7 @@ test('a slow or inconclusive history cannot replace the original unknown send re
       assert.equal(r.delivery_state, 'unknown');
       assert.equal(r.request_id, sends.at(-1).request_id);
       assert.equal(r.awaiting_permission, undefined);
-      assert.match(r.error, /the app did not answer in time/);
+      assert.match(r.error, /the app had not said it took the message after \d+s/);
       assert.deepEqual(await send(d, args), { ...r, reused: true });
     };
     await check('missing');
@@ -3751,5 +3755,94 @@ test('archived or non-live project-session ids follow a live hand-off successor,
       send(dWithDb, { session_id: DB_ONLY_PS, message: 'hi', as_user: true }),
       (e) => e.code === 'no-session' && e.problem.includes('project-session id of session "Unlisted drain"') && e.problem.includes(DB_ONLY_SESS) && e.fix.includes(DB_ONLY_SESS),
     );
+  });
+});
+
+// An app whose sleeping session takes this long to load. It takes a send only if the sender is still connected by then, and
+// cancels it without a word otherwise. The clock is made up, so nothing really waits.
+function slowToLoad(d, loadMs) {
+  let now = Date.parse('2026-12-01T12:00:00Z');
+  const exchange = d.exchange;
+  const taken = [];
+  const asked = [];
+  delete d.sendWaitMs;
+  d.now = () => now;
+  d.sleep = async (ms) => { now += ms; };
+  d.exchange = async (frames, options) => {
+    const [m] = frames;
+    if (m.type !== 'send_message') return exchange(frames, options);
+    asked.push(m);
+    now += Math.min(loadMs, options.waitMs);
+    if (options.waitMs < loadMs) return [];
+    taken.push(m);
+    return [{ type: 'session_message_sent', request_id: m.request_id, session_id: m.session_id }];
+  };
+  return { taken, asked };
+}
+
+test('a session that takes 200 s to load still gets the message once, with or without --wait', async () => {
+  for (const args of [{}, { wait: true }, { wait: true, timeout_ms: 600_000 }]) {
+    await withCopilot({ workspaces: sidebar() }, async ({ d, home }) => {
+      histories(d, home);
+      const { taken, asked } = slowToLoad(d, 200_000);
+      const r = await send(d, { session_id: IDLE, message: 'Question', as_user: true, ...args });
+      assert.equal(r.delivery_state, 'accepted', r.error);
+      assert.deepEqual([asked.length, taken.length], [1, 1]);
+      // The session never answers here. Without a --timeout it has two minutes from when the app took the message.
+      if (args.wait) {
+        assert.equal(r.reply_state, 'timed_out');
+        const waited = d.now() - Date.parse('2026-12-01T12:00:00Z');
+        const limit = args.timeout_ms ?? 320_000;
+        assert.ok(waited >= limit && waited < limit + 5000, `waited ${waited}`);
+      }
+    });
+  }
+});
+
+test('a send the app never confirms says what is known, and never that sending again is safe', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, home }) => {
+    histories(d, home);
+    const { taken, asked } = slowToLoad(d, 900_000);
+    const r = await send(d, { session_id: IDLE, message: 'Question', as_user: true });
+    assert.deepEqual([asked.length, taken.length], [1, 0]);
+    assert.equal(r.delivery_state, 'unknown');
+    assert.match(r.error, /had not said it took the message after 600s, so Shepherd stopped waiting\. The app may have cancelled it then, but Shepherd cannot tell/);
+    assert.match(r.error, /may have arrived, may still arrive or may never arrive[\s\S]*Not finding it there does not make sending again safe/);
+  });
+});
+
+test('a send that waits on a slow app says so while it waits, and a quick one says nothing', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const d = (exchange) => ({ now: () => 0, notices: [], notice(text) { this.notices.push(text); }, exchange, sql: async () => [] });
+  const reached = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const slow = d(async ([m]) => { reached.resolve(); await gate.promise; return [{ type: 'session_message_sent', request_id: m.request_id }]; });
+  const sent = deliver(slow, IDLE, 'hi', 'immediate', 'r1');
+  await reached.promise;
+  t.mock.timers.tick(20_000);
+  assert.equal(slow.notices.length, 1);
+  assert.match(slow.notices[0], /still waiting for the app to take the message[\s\S]*nobody can say whether the message arrives\.$/);
+  gate.resolve();
+  assert.equal((await sent).ok, true);
+  const quick = d(async ([m]) => [{ type: 'session_message_sent', request_id: m.request_id }]);
+  await deliver(quick, IDLE, 'hi', 'immediate', 'r2');
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(quick.notices, []);
+});
+
+test('send --via outlasts the far side\'s own wait, and says when it is slow', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await withCopilot({ workspaces: sidebar() }, async ({ d }) => {
+    delete d.sendWaitMs;
+    const limits = [];
+    d.notices = [];
+    d.notice = (text) => d.notices.push(text);
+    d.ssh = async (host, input, timeout) => { limits.push(timeout); t.mock.timers.tick(20_000); throw new Error('lost'); };
+    for (const args of [{}, { wait: true }, { wait: true, timeout_ms: 90_000 }]) {
+      assert.equal((await send(d, { session_id: IDLE, message: 'Question', as_user: true, via: 'far', ...args })).delivery_state, 'unknown');
+    }
+    assert.deepEqual(limits, [630_000, 750_000, 120_000]);
+    assert.match(d.notices[0], /^still waiting for Shepherd on far to answer/);
+    assert.equal(d.notices.length, 3);
   });
 });

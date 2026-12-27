@@ -17,7 +17,7 @@ import { MAX_HISTORY_BYTES } from './sessions.mjs';
 import { mb, plain } from './notice.mjs';
 import { coldHandoff } from './cold-handoff.mjs';
 import { holdNotice, macHold } from './hold.mjs';
-import { DELIVER_MS, readJson, sessionsRoot, statePath, writeJson } from './store.mjs';
+import { SEND_WAIT_MS, readJson, sessionsRoot, statePath, writeJson } from './store.mjs';
 import { sendOnce } from './socket.mjs';
 
 export const OVERSIZE_BYTES = MAX_HISTORY_BYTES;
@@ -84,7 +84,7 @@ export function whereItLeftOff(row, d) {
   return parts.length ? parts.join('; ') : 'no push or pull request in the end of its history';
 }
 
-const send = (d, id, text) => (d.send ? d.send(id, text) : sendOnce(d, id, text, DELIVER_MS, 'immediate'));
+const send = (d, id, text) => (d.send ? d.send(id, text) : sendOnce(d, id, text, SEND_WAIT_MS, 'immediate'));
 const failed = (error) => ({ ok: false, error: error.message });
 
 // Flags every over-limit session, asks for a hand-off as one grows, proactively nudges running sessions past SOFT_ROTATE_BYTES,
