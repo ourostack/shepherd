@@ -3312,7 +3312,7 @@ test('create never guesses which repository to use or treats a failed listing as
     [{ repositories: [{ ...repo, githubHost: 42 }] }, 'projects-unlisted'],
     [{ repositories: [repo, { ...repo, githubOwner: 'other' }] }, 'projects-unlisted'],
     [{ repositories: [{ ...repo, mainRepoPath: 'remote://host/work' }] }, 'repository-unavailable'],
-    [{ repositories: [repo], hydration_complete: false }, 'projects-unlisted'],
+    [{ repositories: [], hydration_complete: false }, 'projects-unlisted'],
     [{ projects: [repo] }, 'projects-unlisted'],
     [{ type: 'error', message: 'access denied' }, 'projects-unlisted'],
   ]) {
@@ -3321,6 +3321,92 @@ test('create never guesses which repository to use or treats a failed listing as
       assert.deepEqual(app.received.map((m) => m.type), ['list_repositories']);
     });
   }
+});
+
+const orchard = { id: 'one', name: 'orchard', githubOwner: 'example', githubRepo: 'orchard', mainRepoPath: '/work/one' };
+const listing = (list) => ({ reply: (m) => m.type === 'list_repositories' ? [{ type: 'repository_list', request_id: m.request_id, ...list }] : null });
+
+test('create uses the repository asked for when it is listed, whatever is wrong with the rest of the list', async () => {
+  const other = { id: 'two', name: 'pear', githubOwner: 'example', githubRepo: 'pear' };
+  for (const [name, list] of [
+    ['an unfinished list', { repositories: [orchard], hydration_complete: false }],
+    ['an entry with no path', { repositories: [other, orchard] }],
+    ['an entry with no id', { repositories: [{ ...other, id: '', mainRepoPath: '/work/two' }, orchard] }],
+    ['an entry with a bad host', { repositories: [{ ...other, mainRepoPath: '/work/two', githubHost: 42 }, orchard] }],
+    ['entries that are not repositories', { repositories: [null, 'pear', orchard] }],
+    ['two others that share an id', { repositories: [orchard, { ...other, mainRepoPath: '/work/two' }, { ...other, mainRepoPath: '/work/three' }] }],
+  ]) {
+    for (const add of [false, true]) {
+      await withCopilot(listing(list), async ({ d, app }) => {
+        const r = await create(d, { project_id: 'example/orchard', ...(add ? { add } : {}) });
+        assert.equal(r.ok, true, `${name}: ${r.error}`);
+        assert.equal(r.repository_id, 'one', name);
+        assert.equal(r.registration, 'reused', name);
+        assert.equal(app.received.find((m) => m.type === 'create_worktree_workspace').repository_id, 'one', name);
+        assert.equal(app.received.some((m) => m.type.startsWith('create_repository_')), false, name);
+      });
+    }
+  }
+});
+
+test('create by path, id or name is not refused because of another entry', async () => {
+  const repositories = [];
+  await withCopilot(listing({ repositories, hydration_complete: false }), async ({ d, root }) => {
+    const loop = path.join(root, 'loop');
+    fs.symlinkSync(loop, loop);
+    const checkout = path.join(root, 'checkout');
+    fs.mkdirSync(checkout);
+    repositories.push({ ...orchard, mainRepoPath: checkout }, { id: 'loop', name: 'loop', mainRepoPath: loop }, { name: 'no-id' });
+    for (const project_id of [checkout, 'one', 'orchard']) {
+      const r = await create(d, { project_id });
+      assert.equal(r.ok, true, `${project_id}: ${r.error}`);
+    }
+    fs.mkdirSync(path.join(root, 'unlisted'));
+    await assert.rejects(create(d, { project_id: path.join(root, 'unlisted'), add: true }), (e) => e.code === 'projects-unlisted' && /'loop' has a directory that cannot be checked/.test(e.problem));
+  });
+});
+
+test('a list that cannot settle the lookup says what is wrong with it, and gives an id that works', async () => {
+  const other = { id: 'two', name: 'pear', githubOwner: 'example', githubRepo: 'pear' };
+  const { mainRepoPath: _path, ...noPath } = orchard;
+  for (const [list, problem, id] of [
+    [{ repositories: [], hydration_complete: false }, /has not finished loading/, null],
+    [{ projects: [] }, /reply has no repository list/, null],
+    [{ repositories: [other] }, /entry 'example\/pear' has no path/, null],
+    [{ repositories: [null, other, other, other] }, /entry number 1 is not a repository; .*; and 2 more/, null],
+    [{ repositories: [{ ...orchard, githubHost: 42 }] }, /entry 'example\/orchard' has a githubHost that is not text/, 'one'],
+    [{ repositories: [noPath] }, /entry 'example\/orchard' has no path/, 'one'],
+    [{ repositories: [{ ...orchard, id: 'whole' }, noPath] }, /entry 'example\/orchard' has no path/, 'whole or one'],
+    [{ repositories: [orchard, { ...orchard, githubRepo: 'pear' }] }, /shares its id 'one' with another entry/, null],
+    [{ repositories: [{ ...noPath, id: 'example/pear' }] }, /has no path/, null],
+    [{ repositories: [{ ...noPath, id: '--add' }] }, /has no path/, null],
+  ]) {
+    await withCopilot(listing(list), async ({ d, app }) => {
+      for (const add of [false, true]) {
+        await assert.rejects(create(d, { project_id: 'example/orchard', ...(add ? { add } : {}) }), (e) => {
+          assert.equal(e.code, 'projects-unlisted');
+          assert.match(e.problem, problem);
+          assert.match(e.fix, /exact repository id/);
+          if (id) assert.ok(e.fix.endsWith(`: ${id}`), e.fix);
+          else assert.match(e.fix, /project_id in shepherd sessions/);
+          return true;
+        });
+      }
+      assert.ok(app.received.every((m) => m.type === 'list_repositories'), 'nothing is added or opened');
+      for (const known of id ? id.split(' or ') : []) assert.equal((await create(d, { project_id: known })).ok, true, `the id ${known} works`);
+    });
+  }
+});
+
+test('create will not fall back to a name when the id asked for is on two entries, and names both ids of a tie', async () => {
+  const twice = [{ id: 'one', name: 'a', mainRepoPath: '/work/a' }, { id: 'one', name: 'b', mainRepoPath: '/work/b' }, { id: 'three', name: 'one', mainRepoPath: '/work/c' }];
+  await withCopilot(listing({ repositories: twice }), async ({ d, app }) => {
+    await assert.rejects(create(d, { project_id: 'one' }), { code: 'projects-unlisted' });
+    assert.ok(app.received.every((m) => m.type === 'list_repositories'));
+  });
+  await withCopilot(listing({ repositories: [orchard, { ...orchard, id: 'two', mainRepoPath: '/work/two' }] }), async ({ d }) => {
+    await assert.rejects(create(d, { project_id: 'example/orchard' }), (e) => e.code === 'ambiguous-project' && /one or two/.test(e.fix));
+  });
 });
 
 test('create stops after a refused, mismatched, ambiguous or unanswered registration without retrying or sending a kickoff', async () => {

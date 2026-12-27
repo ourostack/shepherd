@@ -962,11 +962,6 @@ function repositorySource(value) {
   return { type: 'create_repository_from_clone', url: `https://github.com/${value}.git`, github_owner: match[1], github_repo: match[2] };
 }
 
-function validRepository(repo) {
-  return isRecord(repo) && str(repo.id)?.trim() && str(repo.mainRepoPath)
-    && ['githubOwner', 'githubRepo', 'githubHost', 'workingDirectory'].every((key) => repo[key] == null || typeof repo[key] === 'string');
-}
-
 function canonicalDirectory(directory) {
   if (!str(directory) || !path.isAbsolute(directory)) return null;
   try { return fs.realpathSync.native(directory); }
@@ -999,7 +994,32 @@ function readyRepository(repo, source) {
   return Boolean(source.path) || !repo.originHealth || repo.originHealth.status === 'healthy';
 }
 
-// A persisted snapshot can omit GitHub identity. Never use one, or a broadcast, to decide a checkout is missing.
+// What stops the app's entry for a repository from being used, or null. Looking up an id or a name needs only the id.
+function entryFault(repo, source) {
+  if (!isRecord(repo)) return 'is not a repository';
+  if (!str(repo.id)?.trim()) return 'has no id';
+  if (!source) return null;
+  if (!str(repo.mainRepoPath)) return 'has no path';
+  const field = ['githubOwner', 'githubRepo', 'githubHost', 'workingDirectory'].find((key) => repo[key] != null && typeof repo[key] !== 'string');
+  if (field) return `has a ${field} that is not text`;
+  if (!source.path) return null;
+  try { registeredDirectory(repo); return null; }
+  catch (error) { return `has a directory that cannot be checked (${error.problem ?? error.message})`; }
+}
+
+const quoted = (value) => `'${value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').slice(0, 120)}'`;
+
+function entryLabel(repo, index) {
+  if (isRecord(repo)) {
+    if (str(repo.githubOwner) && str(repo.githubRepo)) return quoted(`${repo.githubOwner}/${repo.githubRepo}`);
+    const known = str(repo.name) ?? str(repo.mainRepoPath) ?? str(repo.id);
+    if (known) return quoted(known);
+  }
+  return `number ${index + 1}`;
+}
+
+// A list can be unfinished or hold a broken entry. `targets` are the entries safe to use, `broken` the rest, and `gap`
+// says what is wrong with the list. A gap never hides a target that is there, and never proves that one is missing.
 async function listTargets(d, source) {
   let listed = await ask(d, { type: 'list_repositories', ...(source ? { prefer_hydrated: true } : {}) }, (reply, requestId) => (
     reply.type === 'repository_list' && ((!source && !reply.request_id) || reply.request_id === requestId) ? 'ok' : 'ignore'
@@ -1012,22 +1032,55 @@ async function listTargets(d, source) {
     key = 'project_id';
   }
   const projects = key === 'repository_id' ? listed.frame?.repositories : listed.frame?.projects;
-  const complete = Array.isArray(projects) && projects.every((p) => source ? validRepository(p) : isRecord(p) && str(p.id))
-    && new Set(projects.map((p) => p.id)).size === projects.length && (!source || listed.frame.hydration_complete !== false);
-  if (!listed.ok || !complete) {
-    throw new ShepherdError({ code: 'projects-unlisted', problem: `the app did not list its repositories (${listed.error ?? 'incomplete response'})`, fix: 'check the repositories in the app before running shepherd create again' });
-  }
-  return { projects, key };
+  if (!listed.ok || !Array.isArray(projects)) throw unlisted(`the app did not list its repositories (${listed.error ?? 'its reply has no repository list'})`);
+  const uses = new Map();
+  for (const p of projects) if (str(p?.id)) uses.set(p.id, (uses.get(p.id) ?? 0) + 1);
+  const targets = [], broken = [], faults = [];
+  projects.forEach((p, index) => {
+    const fault = entryFault(p, source) ?? (uses.get(p.id) > 1 ? `shares its id ${quoted(p.id)} with another entry` : null);
+    if (!fault) return targets.push(p);
+    broken.push(p);
+    return faults.push(`its entry ${entryLabel(p, index)} ${fault}`);
+  });
+  if (source && listed.frame.hydration_complete === false) faults.unshift('it has not finished loading them');
+  const gap = faults.length > 2 ? `${faults[0]}; ${faults[1]}; and ${faults.length - 2} more` : faults.join('; ');
+  // An id that reads as a path or owner/repo, or that a shell would change, would not come back as the same id.
+  const ids = (found) => found.map((p) => p?.id).filter((id) => str(id) && uses.get(id) === 1 && /^[a-z0-9][a-z0-9_.:-]*$/i.test(id));
+  return { targets, broken, gap: gap || null, ids, key };
 }
 
-function uniqueTarget(projects, value, source) {
-  const matches = source ? projects.filter((p) => matchesRepository(p, source)) : projects.filter((p) => p.name === value);
-  if (matches.length > 1) throw new ShepherdError({ code: 'ambiguous-project', problem: `'${value}' matches ${matches.length} repositories`, fix: 'run shepherd create --project with the exact repository id or checkout path' });
+function unlisted(problem, ids = []) {
+  const fix = ids.length ? `run shepherd create without --add, and with --project set to the exact repository id: ${ids.join(' or ')}`
+    : 'check the repositories in the app and try again, or run shepherd create --project with the exact repository id (project_id in shepherd sessions)';
+  return new ShepherdError({ code: 'projects-unlisted', problem, fix });
+}
+
+// Whether a broken entry could still be the one asked for. If so, using another entry would be a guess.
+function mayBeTarget(repo, value, source) {
+  if (!isRecord(repo)) return false;
+  if (!source) return repo.id === value || repo.name === value;
+  if (source.path) return repo.mainRepoPath === source.path;
+  const same = (key, wanted) => str(repo[key])?.toLowerCase() === wanted.toLowerCase();
+  return same('githubOwner', source.github_owner) && same('githubRepo', source.github_repo)
+    && !str(repo.workingDirectory) && (!str(repo.githubHost) || same('githubHost', 'github.com'));
+}
+
+async function findTarget(d, value, source) {
+  const { targets, broken, gap, ids, key } = await listTargets(d, source);
+  const byId = !source && targets.find((p) => p.id === value);
+  if (byId) return { found: byId, targets, key };
+  const matches = targets.filter((p) => source ? matchesRepository(p, source) : p.name === value);
+  const doubtful = broken.filter((p) => mayBeTarget(p, value, source));
+  if (doubtful.length || (!matches.length && gap)) throw unlisted(`the app's list does not settle which repository '${value}' is (${gap})`, ids([...matches, ...doubtful]));
+  if (matches.length > 1) {
+    const known = ids(matches);
+    throw new ShepherdError({ code: 'ambiguous-project', problem: `'${value}' matches ${matches.length} repositories`, fix: `run shepherd create --project with the exact repository id${known.length ? ` (${known.join(' or ')})` : ''} or checkout path` });
+  }
   const found = matches[0];
   if (source && found && !readyRepository(found, source)) {
     throw new ShepherdError({ code: 'repository-unavailable', problem: `the app has no ready local checkout for '${value}'`, fix: 'check the checkout in the app before running shepherd create again' });
   }
-  return found;
+  return { found, targets, key };
 }
 
 const registrationUnknown = (value, reason) => new ShepherdError({ code: 'registration-unknown', problem: `could not confirm registration of '${value}' (${reason})`, fix: 'check the app for a pending add or clone; once registered, run shepherd create without --add' });
@@ -1045,14 +1098,13 @@ async function registerRepository(d, value, source, request_id) {
     throw new ShepherdError({ code: 'registration-failed', problem: `the app could not add '${value}': ${reason}`, fix: 'check the repository and its access in the app before running shepherd create again' });
   }
   const repo = added.frame.repository;
-  if (!validRepository(repo) || !matchesRepository(repo, source) || !readyRepository(repo, source) || added.frame.open_session === true) throw registrationUnknown(value, 'unexpected repository reply');
-  let listed;
-  try { listed = await listTargets(d, source); }
+  if (entryFault(repo, source) || !matchesRepository(repo, source) || !readyRepository(repo, source) || added.frame.open_session === true) throw registrationUnknown(value, 'unexpected repository reply');
+  let found;
+  try { ({ found } = await findTarget(d, value, source)); }
   catch (error) {
-    if (!(error instanceof ShepherdError)) throw error;
+    if (!['projects-unlisted', 'registration-unsupported'].includes(error.code)) throw error;
     throw registrationUnknown(value, error.problem);
   }
-  const found = uniqueTarget(listed.projects, value, source);
   if (found?.id !== repo.id) throw registrationUnknown(value, 'the repository list did not confirm the same id');
   return found;
 }
@@ -1073,7 +1125,7 @@ async function addMissing(d, value, source) {
   let pending = false;
   try {
     // A different caller may have finished between our first lookup and the exclusive reservation.
-    const current = uniqueTarget((await listTargets(d, source)).projects, value, source);
+    const { found: current } = await findTarget(d, value, source);
     if (current) return { repo: current, registration: 'reused' };
     pending = true;
     const repo = await registerRepository(d, value, source, requestId);
@@ -1090,8 +1142,7 @@ async function addMissing(d, value, source) {
 async function projectTarget(d, value, add) {
   const source = repositorySource(value);
   if (add && !source) throw badRepository('--add needs a local directory or GitHub owner/repo');
-  const { projects, key } = await listTargets(d, source);
-  const found = (!source && projects.find((p) => p.id === value)) || uniqueTarget(projects, value, source);
+  const { found, targets, key } = await findTarget(d, value, source);
   if (source) {
     if (!found && !add) {
       const action = source.path ? 'register the directory' : 'clone the repository from GitHub.com';
@@ -1100,7 +1151,7 @@ async function projectTarget(d, value, add) {
     const { repo, registration } = found ? { repo: found, registration: 'reused' } : await addMissing(d, value, source);
     return { id: repo.id, key, repo, directory: source.path, receipt: { repository: value, repository_id: repo.id, registration } };
   }
-  if (!found) throw new ShepherdError({ code: 'no-project', problem: `no project '${value}' in the Copilot app${projects.length ? ` (it has: ${projects.map((p) => str(p.name) ?? '?').join(', ')})` : ''}`, fix: 'pass a project id or name from shepherd sessions' });
+  if (!found) throw new ShepherdError({ code: 'no-project', problem: `no project '${value}' in the Copilot app${targets.length ? ` (it has: ${targets.map((p) => str(p.name) ?? '?').join(', ')})` : ''}`, fix: 'pass a project id or name from shepherd sessions' });
   return { id: found.id, key, repo: found };
 }
 
