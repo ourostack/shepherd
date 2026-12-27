@@ -947,8 +947,15 @@ export async function send(d, args) {
 
 const badRepository = (problem) => new ShepherdError({ code: 'bad-repository', problem, fix: 'use shepherd create --project with an existing absolute path, ./directory or GitHub owner/repo; use --add only with permission to register or clone it' });
 
+const directorySelector = (value) => path.isAbsolute(value) || /^\.\.?(?:\/|$)/.test(value);
+
+function githubSelector(value) {
+  const match = /^([a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?)\/([a-z0-9._-]{1,100})$/i.exec(value);
+  return match && !/^\.{1,2}$|\.git$/i.test(match[2]) ? match : null;
+}
+
 function repositorySource(value) {
-  if (path.isAbsolute(value) || /^\.\.?(?:\/|$)/.test(value)) {
+  if (directorySelector(value)) {
     try {
       const directory = fs.realpathSync.native(value);
       if (fs.statSync(directory).isDirectory()) return { type: 'create_repository_from_path', path: directory };
@@ -957,14 +964,23 @@ function repositorySource(value) {
     }
     throw badRepository(`'${value}' is not a directory`);
   }
-  const match = /^([a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?)\/([a-z0-9._-]{1,100})$/i.exec(value);
-  if (!match || /^\.{1,2}$|\.git$/i.test(match[2])) return null;
+  const match = githubSelector(value);
+  if (!match) return null;
   return { type: 'create_repository_from_clone', url: `https://github.com/${value}.git`, github_owner: match[1], github_repo: match[2] };
 }
 
-function validRepository(repo) {
-  return isRecord(repo) && str(repo.id)?.trim() && str(repo.mainRepoPath)
-    && ['githubOwner', 'githubRepo', 'githubHost', 'workingDirectory'].every((key) => repo[key] == null || typeof repo[key] === 'string');
+const invalidScope = (scope) => scope != null && (typeof scope !== 'string' || path.isAbsolute(scope) || scope.split(path.sep).includes('..'));
+const rootScope = (scope) => !scope || (!invalidScope(scope) && scope.split(path.sep).every((part) => !part || part === '.'));
+
+function repositoryProblem(repo) {
+  if (!isRecord(repo)) return 'not a repository';
+  if (!str(repo.id)?.trim()) return 'missing or invalid id';
+  if (!str(repo.mainRepoPath) || (!path.isAbsolute(repo.mainRepoPath) && !repo.mainRepoPath.startsWith('remote://'))) return 'missing or invalid checkout path (mainRepoPath)';
+  if (invalidScope(repo.workingDirectory)) return 'invalid workingDirectory';
+  for (const key of ['githubOwner', 'githubRepo', 'githubHost']) {
+    if (repo[key] != null && typeof repo[key] !== 'string') return `invalid ${key}`;
+  }
+  return null;
 }
 
 function canonicalDirectory(directory) {
@@ -977,29 +993,88 @@ function canonicalDirectory(directory) {
 }
 
 function registeredDirectory(repo, root = canonicalDirectory(repo.mainRepoPath)) {
-  if (!root || !repo.workingDirectory) return root;
-  const scope = str(repo.workingDirectory);
-  if (!scope || path.isAbsolute(scope) || scope.split(path.sep).includes('..')) return null;
+  if (!root || rootScope(repo.workingDirectory)) return root;
+  const scope = repo.workingDirectory;
+  if (invalidScope(scope)) return null;
   const directory = canonicalDirectory(path.join(root, scope));
   return directory?.startsWith(root + path.sep) ? directory : null;
 }
 
 function matchesRepository(repo, source) {
   if (source.path) return registeredDirectory(repo) === source.path;
-  return !repo.workingDirectory && (repo.githubHost ?? 'github.com').toLowerCase() === 'github.com'
+  return rootScope(repo.workingDirectory) && (repo.githubHost ?? 'github.com').toLowerCase() === 'github.com'
     && str(repo.githubOwner)?.toLowerCase() === source.github_owner.toLowerCase()
     && str(repo.githubRepo)?.toLowerCase() === source.github_repo.toLowerCase();
 }
 
 function readyRepository(repo, source) {
-  if (repo.isPending || !path.isAbsolute(repo.mainRepoPath)) return false;
+  // A missing path fails repositoryProblem, but the id can still help the user check the checkout.
+  if (repo.isPending || (str(repo.mainRepoPath) && !path.isAbsolute(repo.mainRepoPath))) return false;
   if (repo.containerKind === 'folder') return Boolean(source.path);
   if (repo.containerKind && repo.containerKind !== 'repository') return false;
   if (repo.checkoutHealth && repo.checkoutHealth !== 'healthy') return false;
   return Boolean(source.path) || !repo.originHealth || repo.originHealth.status === 'healthy';
 }
 
-// A persisted snapshot can omit GitHub identity. Never use one, or a broadcast, to decide a checkout is missing.
+const validProjectIds = (projects) => projects.every((p) => isRecord(p) && str(p.id)) && new Set(projects.map((p) => p.id)).size === projects.length;
+
+function repositoryFix(matches = [], source, projects = matches) {
+  if (!validProjectIds(projects)) return 'repair the missing or duplicate repository ids in the app before retrying shepherd create; exact id lookup also needs a valid list';
+  const ids = matches.filter((repo) => repo.id.trim() && !directorySelector(repo.id) && !githubSelector(repo.id)
+    && (!source || readyRepository(repo, source))).map((repo) => repo.id);
+  if (matches.length && !ids.length) return 'check the checkout and its id in the app before retrying shepherd create; no matching id can be used safely';
+  const hint = ids.length ? ` (matching: ${ids.join(', ')})` : ' (use project_id from shepherd sessions --json if present)';
+  return `verify the checkout in the app. In the same shepherd create command, set --project to the exact repository id${hint} and omit --add`;
+}
+
+const unlisted = (problem, fix = repositoryFix()) => new ShepherdError({ code: 'projects-unlisted', problem, fix });
+
+function repositoryLabel(repo, index) {
+  const github = str(repo?.githubOwner) && str(repo?.githubRepo) ? `${repo.githubOwner}/${repo.githubRepo}` : null;
+  const name = str(repo?.name)?.trim() || github || str(repo?.id)?.trim();
+  return name ? `repository '${name}'` : `repository entry ${index + 1}`;
+}
+
+// A partial list can identify a checkout, but cannot establish that one is missing.
+function repositoryMatches(frame, source) {
+  const matches = [];
+  const seen = new Set();
+  const duplicates = new Set();
+  let invalid, invalidMatch;
+  for (const [index, repo] of frame.repositories.entries()) {
+    const id = str(repo?.id);
+    if (id && seen.has(id)) duplicates.add(id);
+    if (id) seen.add(id);
+    let problem = repositoryProblem(repo);
+    // A malformed host or scope can hide a competing checkout. Never recommend its id.
+    const badHost = repo?.githubHost != null && typeof repo.githubHost !== 'string';
+    const badScope = invalidScope(repo?.workingDirectory);
+    const candidate = badHost || badScope ? { ...repo, githubHost: badHost ? null : repo.githubHost, workingDirectory: badScope ? null : repo.workingDirectory } : repo;
+    let match = false;
+    try { match = isRecord(candidate) && matchesRepository(candidate, source); }
+    catch (error) {
+      if (!(error instanceof ShepherdError) || error.code !== 'bad-repository') throw error;
+      problem = error.problem;
+    }
+    if (match && !badScope && (source.path || !badHost)) matches.push(repo);
+    if (problem) {
+      const detail = `${repositoryLabel(repo, index)}: ${problem}`;
+      invalid ??= detail;
+      if (match) invalidMatch ??= detail;
+    }
+  }
+  const duplicate = matches.length ? matches.find((repo) => duplicates.has(repo.id))?.id : duplicates.values().next().value;
+  if (duplicate) throw new ShepherdError({ code: 'projects-unlisted', problem: `the app listed duplicate repository id '${duplicate}'`, fix: 'resolve the duplicate in the app before retrying the same shepherd create command; only use a unique repository id with --project, without --add' });
+  if (matches.length && !invalidMatch) return matches;
+  const problems = [];
+  if (invalid) problems.push(invalidMatch ?? invalid);
+  if (frame.hydration_complete !== undefined && frame.hydration_complete !== true) problems.push('repository hydration is incomplete');
+  if (frame.partial || frame.truncated || frame.has_more || frame.next_cursor) problems.push('the app returned only part of its repository list');
+  if (problems.length) throw unlisted(problems.join('; '), repositoryFix(matches, source, frame.repositories));
+  return matches;
+}
+
+// Ask for GitHub identity, and never use a broadcast to decide a checkout is missing.
 async function listTargets(d, source) {
   let listed = await ask(d, { type: 'list_repositories', ...(source ? { prefer_hydrated: true } : {}) }, (reply, requestId) => (
     reply.type === 'repository_list' && ((!source && !reply.request_id) || reply.request_id === requestId) ? 'ok' : 'ignore'
@@ -1007,25 +1082,28 @@ async function listTargets(d, source) {
   let key = 'repository_id';
   // Only old builds answer with singular project_list. Today's projects_list contains persistent Projects.
   if (!listed.ok && /unknown variant .?list_repositories/i.test(listed.error ?? '')) {
-    if (source) throw new ShepherdError({ code: 'registration-unsupported', problem: 'this app cannot look up repositories by path or owner/repo', fix: 'add the checkout in the app, then run shepherd create --project with its id' });
+    if (source) throw new ShepherdError({ code: 'registration-unsupported', problem: 'this app cannot look up repositories by path or owner/repo', fix: repositoryFix() });
     listed = await ask(d, { type: 'list_projects' }, (reply, requestId) => (reply.type === 'project_list' && (!reply.request_id || reply.request_id === requestId) ? 'ok' : 'ignore'), REQUEST_WAIT_MS);
     key = 'project_id';
   }
   const projects = key === 'repository_id' ? listed.frame?.repositories : listed.frame?.projects;
-  const complete = Array.isArray(projects) && projects.every((p) => source ? validRepository(p) : isRecord(p) && str(p.id))
-    && new Set(projects.map((p) => p.id)).size === projects.length && (!source || listed.frame.hydration_complete !== false);
-  if (!listed.ok || !complete) {
-    throw new ShepherdError({ code: 'projects-unlisted', problem: `the app did not list its repositories (${listed.error ?? 'incomplete response'})`, fix: 'check the repositories in the app before running shepherd create again' });
+  if (!listed.ok) throw unlisted(`the app did not list its repositories (${listed.error})`);
+  if (!Array.isArray(projects)) throw unlisted('the app did not return a list of repositories');
+  if (source) return { projects, matches: repositoryMatches(listed.frame, source), key };
+  if (!validProjectIds(projects)) {
+    throw new ShepherdError({ code: 'projects-unlisted', problem: 'the app listed missing or duplicate repository ids', fix: 'check the repositories in the app before running shepherd create again' });
   }
   return { projects, key };
 }
 
-function uniqueTarget(projects, value, source) {
-  const matches = source ? projects.filter((p) => matchesRepository(p, source)) : projects.filter((p) => p.name === value);
-  if (matches.length > 1) throw new ShepherdError({ code: 'ambiguous-project', problem: `'${value}' matches ${matches.length} repositories`, fix: 'run shepherd create --project with the exact repository id or checkout path' });
+function uniqueTarget(listed, value, source) {
+  const matches = source ? listed.matches : listed.projects.filter((p) => p.name === value);
+  if (matches.length > 1) {
+    throw new ShepherdError({ code: 'ambiguous-project', problem: `'${value}' matches ${matches.length} repositories`, fix: repositoryFix(matches, source, listed.projects) });
+  }
   const found = matches[0];
   if (source && found && !readyRepository(found, source)) {
-    throw new ShepherdError({ code: 'repository-unavailable', problem: `the app has no ready local checkout for '${value}'`, fix: 'check the checkout in the app before running shepherd create again' });
+    throw new ShepherdError({ code: 'repository-unavailable', problem: `the app has no ready local checkout for '${value}' (repository id: ${found.id})`, fix: 'check the checkout in the app before running shepherd create again' });
   }
   return found;
 }
@@ -1045,14 +1123,14 @@ async function registerRepository(d, value, source, request_id) {
     throw new ShepherdError({ code: 'registration-failed', problem: `the app could not add '${value}': ${reason}`, fix: 'check the repository and its access in the app before running shepherd create again' });
   }
   const repo = added.frame.repository;
-  if (!validRepository(repo) || !matchesRepository(repo, source) || !readyRepository(repo, source) || added.frame.open_session === true) throw registrationUnknown(value, 'unexpected repository reply');
+  if (repositoryProblem(repo) || !matchesRepository(repo, source) || !readyRepository(repo, source) || added.frame.open_session === true) throw registrationUnknown(value, 'unexpected repository reply');
   let listed;
   try { listed = await listTargets(d, source); }
   catch (error) {
     if (!(error instanceof ShepherdError)) throw error;
     throw registrationUnknown(value, error.problem);
   }
-  const found = uniqueTarget(listed.projects, value, source);
+  const found = uniqueTarget(listed, value, source);
   if (found?.id !== repo.id) throw registrationUnknown(value, 'the repository list did not confirm the same id');
   return found;
 }
@@ -1073,7 +1151,7 @@ async function addMissing(d, value, source) {
   let pending = false;
   try {
     // A different caller may have finished between our first lookup and the exclusive reservation.
-    const current = uniqueTarget((await listTargets(d, source)).projects, value, source);
+    const current = uniqueTarget(await listTargets(d, source), value, source);
     if (current) return { repo: current, registration: 'reused' };
     pending = true;
     const repo = await registerRepository(d, value, source, requestId);
@@ -1090,8 +1168,9 @@ async function addMissing(d, value, source) {
 async function projectTarget(d, value, add) {
   const source = repositorySource(value);
   if (add && !source) throw badRepository('--add needs a local directory or GitHub owner/repo');
-  const { projects, key } = await listTargets(d, source);
-  const found = (!source && projects.find((p) => p.id === value)) || uniqueTarget(projects, value, source);
+  const listed = await listTargets(d, source);
+  const { projects, key } = listed;
+  const found = (!source && projects.find((p) => p.id === value)) || uniqueTarget(listed, value, source);
   if (source) {
     if (!found && !add) {
       const action = source.path ? 'register the directory' : 'clone the repository from GitHub.com';
@@ -1102,6 +1181,15 @@ async function projectTarget(d, value, add) {
   }
   if (!found) throw new ShepherdError({ code: 'no-project', problem: `no project '${value}' in the Copilot app${projects.length ? ` (it has: ${projects.map((p) => str(p.name) ?? '?').join(', ')})` : ''}`, fix: 'pass a project id or name from shepherd sessions' });
   return { id: found.id, key, repo: found };
+}
+
+// A recorded plan binds --project and --add. Switching to an id would change the request.
+async function plannedTarget(d, value) {
+  try { return await projectTarget(d, value, false); }
+  catch (error) {
+    if (!(error instanceof ShepherdError)) throw error;
+    throw new ShepherdError({ code: error.code, problem: error.problem, fix: 'check the checkout in the app, then repeat shepherd create with the same inputs and --idempotency-key' });
+  }
 }
 
 // A scoped checkout can be displayed at its Git root. Only the selected subdirectory may become the session's cwd.
@@ -1417,7 +1505,7 @@ export async function create(d, args) {
     return unknown('the app did not confirm the chat id');
   } else if (!session && !chat) {
     const { folder, worktree } = request;
-    if (!target) target = await projectTarget(d, project, false);
+    if (!target) target = await plannedTarget(d, project);
     if (target.id !== request.project_id || (target.repo.containerKind === 'folder') !== folder || (!worktree && target.repo.workingDirectory && !request.verify)) {
       return { ok: false, created: false, error: 'The repository no longer matches the planned create. Check shepherd sessions before retrying with the same --idempotency-key' };
     }
@@ -1443,7 +1531,7 @@ export async function create(d, args) {
         knownWorkspace = workspaceId;
       }
       const inPlace = request.verify && !request.worktree;
-      if (inPlace && !target) target = await projectTarget(d, project, false);
+      if (inPlace && !target) target = await plannedTarget(d, project);
       cwd = inPlace ? inPlaceDirectory(target, workspace.displayPath) : str(workspace.displayPath);
       if (inPlace && (target.id !== request.project_id || !cwd)) return unknown('the workspace did not confirm the requested directory');
       const evidence = recovered?.evidence ?? sessionEvidence(workspace);
