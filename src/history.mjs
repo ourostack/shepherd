@@ -89,6 +89,45 @@ export function readFrom(f, from, maxBytes, chunkBytes = 256 * 1024, onSkip = ()
   } finally { fs.closeSync(fd); }
 }
 
+// Whether a person's stop still stands at the end of a whole history, however far back it is. Only a later message to the
+// session lifts it: an app relaunch, the turn's own last events or a sub-agent's messages don't. `read` is 'whole', or why
+// nobody can tell: 'missing', 'compressed' or 'unreadable'. Pass the last answer as `seen` to read only what was added since.
+const STOP_SCAN_BYTES = 16 * 1024 * 1024;
+export function standingStop(file, seen = null) {
+  try {
+    const st = fs.statSync(file, { throwIfNoEntry: false });
+    if (!st) return { read: fs.existsSync(`${file}.gz`) ? 'compressed' : 'missing', stopped: false };
+    if (!st.isFile()) return { read: 'unreadable', stopped: false };
+    const same = seen?.read === 'whole' && seen.ino === st.ino && seen.offset <= st.size;
+    let offset = same ? seen.offset : 0;
+    let settled = same ? seen.settled : false;
+    const after = (stopped, line) => {
+      if (!line.includes('"abort"') && !line.includes('"user.message"')) return stopped;
+      const e = parse(line);
+      if (!e) return stopped || tornStop(line);
+      if (e.agentId !== undefined) return stopped;
+      if (e.type === 'user.message') return false;
+      return stopped || (e.type === 'abort' && (!e.data?.reason || e.data.reason === 'user_initiated'));
+    };
+    for (;;) {
+      const batch = readFrom(file, offset, STOP_SCAN_BYTES, undefined, undefined, true);
+      settled = batch.lines.reduce(after, settled);
+      if (batch.offset <= offset) break;
+      offset = batch.offset;
+    }
+    // The last line may have no newline yet. It counts now, and is read again next time.
+    const rest = readTail(file, Math.max(0, fs.statSync(file).size - offset), { keepPartial: true });
+    return { read: 'whole', stopped: rest.reduce(after, settled), settled, offset, ino: st.ino };
+  } catch { return { read: 'unreadable', stopped: false }; }
+}
+
+// A crash can cut the stop's own line short. It is still a stop unless what is left names another reason.
+function tornStop(line) {
+  if (!/^\{"type"\s*:\s*"abort"/.test(line)) return false;
+  const reason = /"reason"\s*:\s*"([^"]*)/.exec(line)?.[1] ?? '';
+  return 'user_initiated'.startsWith(reason);
+}
+
 // When the session's agent loop last did something (the time of its last loop event in these lines), or null.
 export function lastTurnAt(lines) {
   for (let i = lines.length - 1; i >= 0; i--) {

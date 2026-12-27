@@ -194,6 +194,12 @@ function signTestReceipt(stateDir, payload) {
 }
 
 // Builds a real bare Git lease-authority commit chain `T_B -> T_freeze -> T_C` matching Desk 3.2.1281.
+// A lost worker leaves a history behind, cut off mid-turn. Recovery reads it for the person's latest stop.
+function lostMidTurn(home, id, nowMs) {
+  if (fs.existsSync(path.join(home, 'session-state', id))) return;
+  writeHistory(home, id, [{ type: 'user.message', data: { content: 'Work' }, at: nowMs - 60_000 }, { type: 'assistant.turn_start', at: nowMs - 60_000 }]);
+}
+
 function buildDeskLeaseChain(repoDir, {
   stateDir,
   card = CARD_1,
@@ -225,6 +231,7 @@ function buildDeskLeaseChain(repoDir, {
     revision: 1,
   };
   const fromToken = commitLeaseClaim(repoDir, { card, claim: fromClaim, message: `claim ${card}` });
+  lostMidTurn(path.dirname(stateDir), fromOwner, nowMs);
 
   const receipt = receiptOverride
     ?? (typeof buildReceipt === 'function' ? buildReceipt(fromToken, tReceipt) : signTestReceipt(stateDir, {
@@ -890,6 +897,7 @@ test('write-resumption never promotes read-only sessions and fails closed on mis
     card: CARD_1, parent: oidF2,
     claim: { card: CARD_1, owner: SESSION_C, host: LOCAL_HOST, claimedAt: tFinal, revision: 4, recoveredFrom: { kind: 'abrupt', fromOwner: SESSION_B, fromHost: LOCAL_HOST, fromToken: oidB, recoveryToken: oidF2, initiatedAt: tF2, recoveredAt: tFinal, hostRelease: 'released', loss: 'verified', receipt: rB, effects, reconciledEffects: buildReconciledEffects(effects), fencingCoverage: buildFencingCoverageFor(effects) } },
   });
+  lostMidTurn(root, SESSION_D, NOW);
   const supPlan = await planAbruptRecovery(d, {
     scope: { name: 'armed-worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: supRepo },
     sessionId: SESSION_B,
@@ -900,6 +908,11 @@ test('write-resumption never promotes read-only sessions and fails closed on mis
   assert.equal(supPlan.ok, true, JSON.stringify(supPlan));
   assert.equal(supPlan.leaseToken, oidC);
   assert.equal(supPlan.selectedWorker.id, SESSION_C);
+
+  // The same work's latest stop may be on D, the replacement that C took over from.
+  fs.appendFileSync(d.historyPath(SESSION_D), `${JSON.stringify({ type: 'abort', data: { reason: 'user_initiated' }, timestamp: new Date(NOW).toISOString() })}\n`);
+  const supStopped = await applyAbruptRecovery(d, { ...base, scope: { name: 'armed-worker', armed: true, maxAttempts: 3, card: CARD_1, authorityRepo: supRepo }, listed: [healthyC] });
+  assert.deepEqual([supStopped.decision, supStopped.code], ['held', 'explicit-stop'], supStopped.why);
 
   assert.equal(sends, 0);
   assert.equal(spawns, 0);
@@ -1325,6 +1338,7 @@ test('fake-app delivery: uncertain delivery holds without duplicate sends until 
   buildDeskLeaseChain(repo4, { stateDir: state4, effects, nowMs: Date.now() });
   const silentHome = path.join(home, 'silent-home');
   writeSessionsDb(silentHome, [{ id: SESSION_C, name: 'Worker (3)', workspaceId: 'w-c', mode: 'autopilot', permissionMode: 'allow-all' }]);
+  lostMidTurn(silentHome, SESSION_B, Date.now());
   const silentSent = [];
   const silentApp = await startFakeApp(silentHome, {
     silent: [SESSION_C],
@@ -2490,6 +2504,7 @@ test('CLI recover plan and apply with --authority-repo bind to Desk-selected wor
   writeSessionsDb(home, [
     { id: SESSION_C, name: 'CLI Winner C', workspaceId: 'w-c', mode: 'autopilot', permissionMode: 'allow-all' },
   ]);
+  lostMidTurn(home, SESSION_B, now);
 
   const sent = [];
   const baseReply = copilotReplies({ workspaces, projects: [{ id: 'proj-1', name: 'Project' }] });
@@ -2996,6 +3011,7 @@ test('verifyDeskAuthority, planAbruptRecovery, and CLI recover plan succeed on b
   // 2) planAbruptRecovery succeeds on the bare authority repo under safe.bareRepository = explicit.
   const d = { ...testDeps(copilotHome, { state, now }), hostname: () => localHost, now: () => now };
   const liveC = row(SESSION_C, { name: 'Bare Explicit C', mode: 'autopilot', permissionMode: 'allow-all' });
+  lostMidTurn(copilotHome, SESSION_B, now);
   const barePlan = await planAbruptRecovery(d, {
     scope: { name: 'armed-worker', armed: true, maxAttempts: 2, card: CARD_1, authorityRepo: bareRepo },
     sessionId: SESSION_B,
