@@ -89,6 +89,66 @@ export function readFrom(f, from, maxBytes, chunkBytes = 256 * 1024, onSkip = ()
   } finally { fs.closeSync(fd); }
 }
 
+// Whether a person's stop still stands at the end of a whole history, however far back it is. Only a later message from a
+// person lifts it: an app relaunch, the turn's own last events, autopilot's next prompt or another agent's message don't.
+// `read` is 'whole', or why nobody can tell: 'missing', 'compressed' or 'unreadable'. Pass the last answer as `seen` to read only what was added since.
+// `isAutomatic(text)` says whether Shepherd sent a message itself.
+const STOP_SCAN_BYTES = 16 * 1024 * 1024;
+export function standingStop(file, seen = null, isAutomatic = () => false) {
+  try {
+    const st = fs.statSync(file, { throwIfNoEntry: false });
+    if (!st) return { read: fs.existsSync(`${file}.gz`) ? 'compressed' : 'missing', stopped: false };
+    if (!st.isFile()) return { read: 'unreadable', stopped: false };
+    const same = seen?.read === 'whole' && seen.ino === st.ino && seen.offset <= st.size;
+    let offset = same ? seen.offset : 0;
+    let settled = same ? seen.settled : false;
+    const after = (stopped, line) => {
+      if (!line.includes('"ab') && !line.includes('"user.message"')) return stopped;
+      const e = parse(line);
+      if (!e) return stopped || tornStop(line);
+      if (e.agentId !== undefined) return stopped;
+      if (e.type === 'user.message') return stopped && !fromPerson(e.data, isAutomatic);
+      return stopped || (e.type === 'abort' && (!e.data?.reason || PERSON_ABORTS.has(e.data.reason)));
+    };
+    for (;;) {
+      const batch = readFrom(file, offset, STOP_SCAN_BYTES, undefined, undefined, true);
+      settled = batch.lines.reduce(after, settled);
+      if (batch.offset <= offset) break;
+      offset = batch.offset;
+    }
+    // The last line may have no newline yet. It counts now, and is read again next time.
+    const rest = readTail(file, Math.max(0, fs.statSync(file).size - offset), { keepPartial: true });
+    return { read: 'whole', stopped: rest.reduce(after, settled), settled, offset, ino: st.ino };
+  } catch { return { read: 'unreadable', stopped: false }; }
+}
+
+// The app's reasons for an abort somebody asked for, at the keyboard, from another device or through a tool. It uses others
+// for its own, such as autopilot's credit limit.
+const PERSON_ABORTS = new Set(['user_initiated', 'remote_command', 'user_abort']);
+
+// How Shepherd's own automatic messages start, for those sent before it kept a note of each.
+const AUTOMATIC_MESSAGE = new RegExp(`^(?:${[
+  '\\[Relayed (?:at|by) ', '\\[(?:From|Forwarded, unverified) [^\\n]*, not the owner\\.', '\\[quota-balance\\] ',
+  'The app was restarted at \\d', 'The app stopped while you were working ', 'Your loop stopped: ',
+  'The session "[^\\n]*" has (?:a|reached a) ', 'These sessions have histories over ', 'I archived "', 'Morning sign-ins: ', 'Fallback \\(',
+].join('|')})`);
+
+// The app marks what autopilot, a skill or another agent sent.
+function fromPerson(data, isAutomatic) {
+  if (data?.isAutopilotContinuation || data?.agentAuthored || (data?.source && data.source !== 'user')) return false;
+  const text = typeof data?.content === 'string' ? data.content : '';
+  return !AUTOMATIC_MESSAGE.test(text) && !text.includes('<!-- shepherd-wake: ') && !isAutomatic(text);
+}
+
+// A crash can cut a line short, and the next event can land on the same line. A stop anywhere on it is still a stop unless
+// it names another reason in full.
+function tornStop(line) {
+  return line.split(/"type"\s*:\s*(?="ab)/).slice(1).some((rest) => {
+    const reason = /^"abort"\s*,\s*"data"\s*:\s*\{\s*"reason"\s*:\s*"([a-z_]+)"/.exec(rest)?.[1];
+    return !reason || PERSON_ABORTS.has(reason);
+  });
+}
+
 // When the session's agent loop last did something (the time of its last loop event in these lines), or null.
 export function lastTurnAt(lines) {
   for (let i = lines.length - 1; i >= 0; i--) {
