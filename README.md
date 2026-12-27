@@ -352,12 +352,12 @@ Write `~/.config/shepherd/wakes.json`:
 ```
 
 - `pickups`: `true`, or `{ "model": "<model id>" }` to choose the worker's model. A machine whose `create.json` requires a model needs the second form.
-- Every drain in the `--config` file must have a `pickupJournal`. Keep drains with a named session in another config, state file and runner. If anything here is wrong, Shepherd doesn't poll, says why in `shepherd wakes status`, and Desk keeps the work.
+- Every drain in the `--config` file must have a `pickupJournal`. Keep drains with a named session in another config, state file and runner. If anything here is wrong, Shepherd doesn't poll, says why in `shepherd wakes status`, and Desk keeps the work. `shepherd wakes poll` makes the same check.
 - A poll with no pickups starts nothing and uses no model.
 - Shepherd saves each pickup under `<state>/pickups/`, confirms the save to Desk, checks that Desk still offers it, and creates one session named `owner/repo#number`. It checks once more just before the first message, and sends only if the app says the session runs on this machine. The message holds Desk's own words and both markers, unchanged.
 - The pickup's ID is the create key, so a restart or a lost reply continues with the same session. If a first message may have been sent, Shepherd looks for its receipt and never sends it again.
 - `shepherd wakes status` lists each open pickup, its session, any prompt that session waits on, and why no worker has it yet. `--json` gives them in `pickups`. Shepherd tries again after 5 minutes, then waits longer each time, up to an hour. If the app refused to make the session, the wait can grow to a day.
-- `delivered` means the session has the message. Only Desk decides that it's claimed or answered, from the marked issue comment. Then the pickup leaves the list.
+- `delivered` means the session has the message. Only Desk decides that it's claimed or answered, from the marked issue comment. Then the pickup leaves the list. It also leaves when Desk refuses the save, drops the issue or makes a newer offer for it. `shepherd wakes status` keeps those among recent decisions.
 
 **Without `pickups`, a runner cannot deliver them.** The same goes for a recovered `resumed` offer on any runner. Shepherd reports the error alongside ordinary wakes. With wakes enabled, `shepherd wakes status` keeps the error and recovery instructions among recent decisions after a quiet poll. This history is bounded, not proof of delivery or a claim.
 

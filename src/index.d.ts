@@ -442,13 +442,15 @@ export interface SharedPickup {
   repo?: string;
   number?: number;
   pickup_id?: string;
-  /** saved: Desk has not confirmed the save. acked: no worker yet. sent: the first message has no receipt. refused: Desk refused the save. */
-  state: 'saved' | 'acked' | 'sent' | 'delivered' | 'refused' | 'unreadable';
+  /** saved: Desk has not confirmed the save. acked: no worker yet. sent: the first message has no receipt. */
+  state: 'saved' | 'acked' | 'sent' | 'delivered' | 'unreadable';
   saved_at?: string;
   session_id?: string;
   /** What the session waits on, such as `permission`. */
   awaiting?: string;
   retry_at?: string;
+  /** The session that was given an earlier version of the same issue. */
+  earlier_session_id?: string;
   detail: string;
 }
 /** The open shared pickups, oldest first, without Desk's message or markers. */

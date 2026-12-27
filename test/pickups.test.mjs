@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { deliverPickups, pickupLines, pickupSource, readPickups, savePickups } from '../src/pickups.mjs';
+import { promptHash } from '../src/history.mjs';
 import { deps } from '../src/sessions.mjs';
 import { drainsDir } from '../src/store.mjs';
 import { parseWakeOutput, planWakes, readWakeDecisions, readWakeStates, runWakeRunners, runnerDeps, wakeStatusLines, wakesConfig } from '../src/wakes.mjs';
@@ -66,7 +67,7 @@ async function world(fn, { workspace = {}, drains = [{ repo: REPO, pickupJournal
     const kind = argv[2] === 'ack' ? 'ack' : argv.includes('--resume') ? 'resume' : 'poll';
     w.calls.push(kind);
     if (kind === 'ack') assert.deepEqual(argv, w.offer.ack);
-    if (kind === 'resume') assert.deepEqual(argv, [process.execPath, launcher, 'poll', '--pickup-receipts', '--resume', `${REPO}#7`, '--config', config, '--state', state]);
+    if (kind === 'resume') assert.deepEqual(argv, [process.execPath, launcher, 'poll', '--pickup-receipts', '--resume', `${w.offer.repo}#7`, '--config', config, '--state', state]);
     return w[kind](argv);
   };
   w.go = async (ms = 0) => {
@@ -252,6 +253,110 @@ test('a crash at each saved step resumes the same worker', async () => {
   }
 });
 
+// The record as a killed process leaves it: the app has the message, and nothing after beforeSend was saved.
+async function killedWhileSending(w, { reserved = true } = {}) {
+  let cut;
+  const { exchange } = w.d;
+  w.d.exchange = Object.assign(async (frames, options) => {
+    if (frames[0].type !== 'send_message' || cut) return exchange(frames, options);
+    if (!reserved) {
+      cut = { ...w.record(), session_id: WORKSPACE_SESSION, check: { session_id: WORKSPACE_SESSION, request_id: 'never-sent', hash: 'x', sent_at: new Date().toISOString() } };
+      throw new Error('killed before the write');
+    }
+    return exchange(frames, { ...options, beforeSend: async (...args) => {
+      const allowed = await options.beforeSend(...args);
+      cut = w.record();
+      return allowed;
+    } });
+  }, { supportsBeforeSend: true });
+  await w.go();
+  assert.ok(cut.check);
+  assert.equal(cut.phase, 'acked');
+  const file = path.join(w.d.state, 'pickups', `${ID}.json`);
+  fs.writeFileSync(file, JSON.stringify({ data: cut, checksum: promptHash(JSON.stringify(cut)) }));
+}
+
+test('a restart mid-send never says that no worker has it, whatever Desk or the app says next', async () => {
+  for (const change of [
+    (w) => { w.resume = () => ok({ errors: [{ error: 'Issue changed' }] }); },
+    (w) => { w.workspaces[0].session.executionLocation = undefined; },
+  ]) await world(async (w) => {
+    await killedWhileSending(w);
+    assert.match(w.lines(), /may have it.*Do not start another worker/);
+    change(w);
+    const kickoffs = fs.readdirSync(path.join(w.d.state, 'create-receipts'), { recursive: true }).filter((name) => /kickoff|result/.test(name));
+    assert.ok(kickoffs.length);
+    // The process died before it could save what the app answered.
+    for (const name of kickoffs.filter((item) => /result/.test(item))) fs.renameSync(path.join(w.d.state, 'create-receipts', name), path.join(w.root, 'result.json'));
+    const next = await w.go(HOUR);
+    assert.match(next.lastError, /may have it.*will not be sent again/);
+    assert.doesNotMatch(w.lines(), /no worker has it|was not sent/);
+    w.land();
+    assert.equal((await w.go(2 * HOUR)).lastPickupsDelivered, 1);
+    assert.equal(w.count('send_message'), 1);
+  });
+});
+
+test('a restart just before the send is held by the same checks, then sends once', async () => {
+  await world(async (w) => {
+    const { resume } = w;
+    await killedWhileSending(w, { reserved: false });
+    w.resume = () => ok({ errors: [{ error: 'Issue changed' }] });
+    assert.match((await w.go(HOUR)).lastError, /no worker has it yet.*Issue changed/);
+    assert.equal(w.record().check, undefined);
+    w.resume = resume;
+    assert.equal((await w.go(3 * HOUR)).lastPickupsDelivered, 1);
+    assert.deepEqual([w.count('create_session'), w.count('send_message')], [1, 1]);
+  });
+});
+
+test('a lock left without an owner is taken over, and one that stays held is reported', async () => {
+  await world(async (w) => {
+    w.ack = () => ({ ok: false, error: 'down' });
+    await w.go();
+    const lock = path.join(w.d.state, 'pickups', `${ID}.json.lock`);
+    fs.mkdirSync(lock);
+    const old = new Date(Date.now() - HOUR);
+    fs.utimesSync(lock, old, old);
+    assert.match((await w.go()).lastError, /has not confirmed the save/);
+    assert.equal(fs.existsSync(lock), false);
+    fs.mkdirSync(lock);
+    fs.writeFileSync(path.join(lock, `pickup-${process.pid}-00000000-0000-4000-8000-000000000001`), '');
+    fs.utimesSync(lock, old, old);
+    assert.match((await w.go()).lastError, /another process has held .*\.lock since/);
+  });
+});
+
+test('a pickup leaves status when Desk refuses its save or stops listing it', async () => {
+  await world(async (w) => {
+    w.ack = () => ok({ ok: false, changed: false, reason: 'stale_or_wrong_observer' });
+    await w.go();
+    assert.deepEqual(w.status(), []);
+    assert.match(w.lines(), /Desk offers the issue again if it still needs a worker/);
+  });
+  await world(async (w) => {
+    await w.go();
+    w.poll = () => ok({ wakes: [], pickups: [], pickupState: { [REPO]: [] }, status: [], errors: [{ repo: REPO, error: 'offline' }] });
+    await w.go(HOUR);
+    assert.equal(w.status().length, 1, 'a poll that failed proves nothing');
+    w.poll = () => ok({ wakes: [], pickups: [], pickupState: { [REPO]: [] }, status: [], errors: [] });
+    await w.go(2 * HOUR);
+    assert.deepEqual(w.status(), []);
+    assert.match(w.lines(), /Desk no longer lists this pickup/);
+  });
+});
+
+test('a failed create says what to fix, never to run create by hand', async () => {
+  await world(async (w) => {
+    w.offer = { ...w.offer, repo: 'example/missing', ack: w.offer.ack.with(4, 'example/missing') };
+    const { entry } = w;
+    w.poll = () => ok({ wakes: [], pickups: [w.offer], pickupState: { 'example/missing': [entry] }, status: [], errors: [] });
+    w.resume = () => ok({ errors: [], resumed: w.offer, pickupState: { 'example/missing': [entry] } });
+    assert.match((await w.go()).lastError, /not in the Copilot app\. Add the repository in the Copilot app\. Shepherd tries again after/);
+    assert.doesNotMatch(w.lines(), /shepherd create/);
+  }, { drains: [{ repo: 'example/missing', pickupJournal: {} }] });
+});
+
 test('overlapping passes start one worker', async () => {
   await world(async (w) => {
     await Promise.all([w.go(), w.go(), w.go()]);
@@ -305,7 +410,10 @@ test('a runner set up wrongly does not poll, so Desk keeps the work', async () =
     const state = await w.go();
     assert.match(state.lastError, /cannot deliver shared pickups, so it did not poll/);
     assert.match(state.lastError, reason);
-    assert.deepEqual(w.calls, []);
+    assert.doesNotMatch(state.lastError, /poll-failed/);
+    const [plan] = await planWakes([w.runner], w.run);
+    assert.match(plan.error, reason);
+    assert.deepEqual(w.calls, [], 'neither a pass nor a preview polled');
   });
 });
 

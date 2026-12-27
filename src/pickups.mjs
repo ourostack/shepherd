@@ -17,6 +17,8 @@ import { ownedLock, readJson } from './store.mjs';
 
 const COMMAND_MS = 2 * 60000;
 const MINUTE = 60000;
+// Longer than making a session and sending its first message can take.
+const STUCK_LOCK_MS = 30 * MINUTE;
 const RETRY_MINUTES = 5;
 const MAX_RETRY_MINUTES = 60;
 // The app refused to make the session, so the next try is a new create. Each one can leave an empty checkout behind.
@@ -31,7 +33,13 @@ const text = (v) => typeof v === 'string' && v.trim() !== '';
 const label = ({ repo, number }) => `${repo}#${number}`;
 const digest = (value) => promptHash(JSON.stringify(value));
 const oneLine = (value) => String(value).replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim().slice(0, 600);
-const reasonOf = (error) => oneLine(error?.problem ? `${error.problem}. ${error.fix ?? ''}` : error?.message ?? error);
+// What to do about a create that failed. Its own advice is for someone who runs it by hand, and that would start an extra session.
+const FIXES = {
+  'registration-required': 'Add the repository in the Copilot app',
+  'missing-model': 'Set "pickups": { "model": "<model id>" } on this runner in wakes.json',
+};
+const withoutAdvice = (value) => String(value ?? 'the session was not started').replace(/(^|[.;:] )(repeat|check|run|rerun|use) shepherd .*$/is, '').trim() || 'the session was not started';
+const reasonOf = (error) => oneLine(error?.problem ? [error.problem, FIXES[error.code]].filter(Boolean).join('. ') : withoutAdvice(error?.message ?? error));
 
 export const pickupsDir = (stateDir) => path.join(stateDir, 'pickups');
 
@@ -87,9 +95,26 @@ function writeRecord(file, data, fresh = false) {
   } finally { fs.rmSync(staged, { force: true }); }
 }
 
-function withLock(file, fn) {
+// A crash between making the lock's folder and naming its owner leaves it empty, which `ownedLock` never takes over.
+function takeLock(lock) {
   let marker;
-  try { marker = ownedLock(`${file}.lock`, 'pickup'); } catch { return undefined; }
+  try { marker = ownedLock(lock, 'pickup'); } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    try {
+      if (Date.now() - fs.statSync(lock).mtimeMs < MINUTE) return null;
+      fs.rmdirSync(lock); // Only ever removes an empty folder.
+      marker = ownedLock(lock, 'pickup');
+    } catch { return null; }
+  }
+  // A process that stalled for that whole minute could write its name into the new folder. Whoever comes second steps back.
+  if (fs.readdirSync(lock).length === 1) return marker;
+  fs.unlinkSync(marker);
+  return null;
+}
+
+function withLock(file, fn) {
+  const marker = takeLock(`${file}.lock`);
+  if (!marker) return undefined;
   const release = () => {
     try {
       fs.unlinkSync(marker);
@@ -199,11 +224,15 @@ async function advance(file, record, { runner, output, deps, app, list }) {
   if (entry && record.offeredAt && Date.parse(entry.offeredAt) > Date.parse(record.offeredAt)) {
     return save({ phase: 'replaced', note: 'Desk has made a newer offer for this issue', awaiting: undefined });
   }
+  // Desk drops an issue that has been closed for a month, and a review nobody asks for any more.
+  if (!entry && record.offeredAt && output.pickupsComplete && Array.isArray(output.pickupState?.[pickup.repo])) {
+    return save({ phase: 'dropped', note: 'Desk no longer lists this pickup', awaiting: undefined });
+  }
 
   if (record.phase === 'saved') {
     const { value, error } = await runJson(deps, pickup.ack);
     const saved = value?.ok === true && !value.error && ((value.changed === true && value.reason === 'saved') || (value.changed === false && value.reason === 'already_saved'));
-    if (!saved && value?.reason === 'stale_or_wrong_observer') return hold('Desk refused the save: the pickup is stale or belongs to another observer', { phase: 'refused' });
+    if (!saved && value?.reason === 'stale_or_wrong_observer') return hold('Desk refused the save: the pickup is stale or belongs to another observer. Desk offers the issue again if it still needs a worker', { phase: 'refused' });
     if (!saved) return hold(`Desk has not confirmed the save (${error ?? oneLine(value.reason ?? 'unexpected answer')})`);
     save({ phase: 'acked', note: undefined });
   }
@@ -219,12 +248,15 @@ async function advance(file, record, { runner, output, deps, app, list }) {
     return record;
   }
 
-  if (record.retryAt && Date.parse(record.retryAt) > deps.now) return record;
+  // An earlier pass stopped while it was sending. `create` knows whether that message may have gone, so ask it before anything
+  // else can hold the pickup: beforeSend still makes both checks if it was never sent.
+  const interrupted = Boolean(record.check);
+  if (!interrupted && record.retryAt && Date.parse(record.retryAt) > deps.now) return record;
   const later = (note, change = {}, most = MAX_RETRY_MINUTES) => hold(note, { ...change, tries: (record.tries ?? 0) + 1, retryAt: retryAt(clock(), record.tries ?? 0, most) });
 
-  const changed = await stillOffered(deps, record);
+  const changed = interrupted ? null : await stillOffered(deps, record);
   if (changed) return later(changed);
-  if (record.session_id) {
+  if (record.session_id && !interrupted) {
     let problem;
     try { problem = workerProblem(await list(), record.session_id); } catch (error) { problem = `the app could not list its sessions (${reasonOf(error)})`; }
     if (problem) return later(`${problem}, so its first message was not sent`);
@@ -252,9 +284,10 @@ async function advance(file, record, { runner, output, deps, app, list }) {
   const session = made.session_id ? { session_id: made.session_id } : {};
   const settled = { ...session, tries: undefined, retryAt: undefined };
   if (made.delivery_state === 'accepted') return save({ ...settled, phase: 'delivered', deliveredAt: new Date(clock()).toISOString(), note: undefined });
-  if (made.delivery_state === 'unknown') return hold(made.error, { ...settled, phase: 'sent' });
-  if (made.created === false) return later(made.error, { attempt: record.attempt + 1, args: undefined }, MAX_REFUSED_MINUTES);
-  return later(made.error, session);
+  if (made.delivery_state === 'unknown') return hold(withoutAdvice(made.error), { ...settled, phase: 'sent' });
+  // Everything below is proof that no first message went out.
+  if (made.created === false) return later(withoutAdvice(made.error), { attempt: record.attempt + 1, args: undefined, check: undefined }, MAX_REFUSED_MINUTES);
+  return later(withoutAdvice(made.error), { ...session, check: undefined });
 }
 
 const waitingText = (awaiting) => ({ permission: 'a permission prompt', input: 'an answer to its question', plan: 'approval of its plan' })[awaiting] ?? awaiting;
@@ -263,6 +296,7 @@ function describe(record) {
   const { phase, session_id: id, note, awaiting, retryAt: next } = record;
   const waiting = awaiting ? ` Session ${id} is waiting for ${waitingText(awaiting)}. Open it in the Copilot app` : '';
   if (phase === 'saved') return `saved here, no worker yet. ${note ?? 'Desk has not confirmed the save yet'}. Shepherd tries again on the next poll`;
+  if (phase === 'acked' && record.check) return `session ${id} may have it: its first message was being sent. Shepherd checks on the next poll. Do not start another worker for it`;
   if (phase === 'acked') return `no worker has it yet. ${(note ?? 'A session is being started').replace(/\.$/, '')}. ${next ? `Shepherd tries again after ${next}` : 'Shepherd tries again on the next poll'}`;
   if (phase === 'sent') return `session ${id} may have it, but Shepherd has no receipt. It is held for that session and will not be sent again.${waiting || ` Run shepherd messages ${id} to look`}`;
   if (phase === 'delivered') return `delivered to session ${id}, not claimed yet: Desk confirms that from the issue.${waiting}`;
@@ -284,6 +318,7 @@ export async function deliverPickups(runner, source, output, deps, stateDir) {
     if (!mine || !OPEN.includes(before.phase)) continue;
     const { repo, updatedAt } = before.pickup;
     let after;
+    const lock = `${file}.lock`;
     try {
       // Another pass that holds the lock is already working on it.
       after = await withLock(file, () => {
@@ -294,7 +329,12 @@ export async function deliverPickups(runner, source, output, deps, stateDir) {
       problems.push(`shared pickup ${label(before.pickup)}: ${reasonOf(error)}`);
       continue;
     }
-    if (!after) continue;
+    if (!after) {
+      let since;
+      try { since = fs.statSync(lock).mtimeMs; } catch { continue; }
+      if (Date.now() - since > STUCK_LOCK_MS) problems.push(`shared pickup ${label(before.pickup)}: another process has held ${lock} since ${new Date(since).toISOString()}, so this pass left it alone`);
+      continue;
+    }
     const held = ['saved', 'acked', 'sent', 'refused'].includes(after.phase);
     if (held) problems.push(`shared pickup ${label(after.pickup)}: ${describe(after)}`);
     const base = { at: new Date(deps.clock?.() ?? deps.now).toISOString(), repo, resolvedSession: after.session_id, targetKind: 'session', seenAt: before.savedAt };
@@ -303,6 +343,8 @@ export async function deliverPickups(runner, source, output, deps, stateDir) {
       decisions.push({ ...base, decision: 'delivered', sentAt: after.deliveredAt, reason: `shared pickup ${label(after.pickup)}, updated ${updatedAt}` });
     } else if (after.phase !== before.phase && after.phase === 'settled') {
       decisions.push({ ...base, decision: 'acknowledged', reason: `Desk reads shared pickup ${label(after.pickup)} as ${after.status}` });
+    } else if (after.phase !== before.phase && ['replaced', 'dropped'].includes(after.phase)) {
+      decisions.push({ ...base, decision: 'acknowledged', reason: `shared pickup ${label(after.pickup)}: ${after.note}` });
     } else if (held && (after.phase !== before.phase || after.note !== before.note)) {
       decisions.push({ ...base, decision: after.phase === 'sent' ? 'held' : 'undeliverable', reason: `shared pickup ${label(after.pickup)}: ${after.note ?? describe(after)}` });
     }
@@ -315,16 +357,22 @@ export function readPickups(stateDir) {
   let files;
   try { files = recordFiles(stateDir); } catch (error) { return [{ state: 'unreadable', detail: `could not read the saved pickups (${error.code ?? 'unavailable'})` }]; }
   const out = [];
+  const earlier = new Map();
   for (const file of files) {
     let record;
     try { record = readRecord(file); } catch {
       out.push({ pickup_id: path.basename(file, '.json'), state: 'unreadable', detail: 'the saved pickup is damaged, so no worker is started for it' });
       continue;
     }
-    if (!OPEN.includes(record.phase) && record.phase !== 'refused') continue;
+    if (record.phase === 'replaced' && record.session_id) earlier.set(label(record.pickup), record.session_id);
+    if (!OPEN.includes(record.phase)) continue;
     const { pickup, phase, savedAt, session_id, awaiting, retryAt: retry } = record;
     out.push({ repo: pickup.repo, number: pickup.number, pickup_id: pickup.pickupId, state: phase, saved_at: savedAt,
       ...(session_id ? { session_id } : {}), ...(awaiting ? { awaiting } : {}), ...(phase === 'acked' && retry ? { retry_at: retry } : {}), detail: describe(record) });
+  }
+  for (const item of out) {
+    const other = item.repo && earlier.get(label(item));
+    if (other) Object.assign(item, { earlier_session_id: other, detail: `${item.detail}. Session ${other} was given an earlier version of this issue` });
   }
   return out.sort((a, b) => String(a.saved_at ?? '').localeCompare(String(b.saved_at ?? '')));
 }

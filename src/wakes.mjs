@@ -82,6 +82,8 @@ const SESSION_ID_LIKE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 export const UNANSWERED = 'the app did not answer in time';
 export const UNANSWERED_KEEP_MS = 60 * MINUTE;
 
+const UNPOLLED = 'cannot deliver shared pickups, so it did not poll';
+
 const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const squash = (text) => text.replace(/\s+/g, ' ').trim();
 const cleanLine = (line) => line.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim().slice(0, MAX_LINE);
@@ -331,7 +333,7 @@ export function parseWakeOutput(stdout, { preview = false, pickups = false } = {
   // A runner set up for pickups delivers them. A recovered `resumed` offer never comes from its own poll.
   const deliverable = pickups && record.resumed === undefined && (record.pickups === undefined || Array.isArray(record.pickups));
   const pickupProblem = deliverable ? null : sharedPickupProblem(record);
-  return { wakes, status, decisions, ...(deliverable && { pickups: record.pickups ?? [], pickupState: isRecord(record.pickupState) ? record.pickupState : {} }), ...(pickupProblem && { pickupProblem }), ...(deliveryError && { deliveryError }) };
+  return { wakes, status, decisions, ...(deliverable && { pickups: record.pickups ?? [], pickupState: isRecord(record.pickupState) ? record.pickupState : {}, pickupsComplete: Array.isArray(record.errors) && !record.errors.length }), ...(pickupProblem && { pickupProblem }), ...(deliveryError && { deliveryError }) };
 }
 
 // Runs an argv with no shell, returning what it printed. A non-zero exit, a timeout or a missing program is a failure with its reason.
@@ -1186,8 +1188,8 @@ export async function runWakeRunner(runner, deps, previous = {}) {
   const hostState = deps.state ?? deps.issueApp?.state;
   const busyAtStart = issuePoll && hostOverload(hostState, deps.now).overloaded;
   const timeoutMs = busyAtStart ? BUSY_ISSUE_POLL_MS : WAKE_TIMEOUT_MS;
-  const failed = async (reason, timedOut = false) => {
-    if (issuePoll) {
+  const failed = async (reason, timedOut = false, polled = true) => {
+    if (issuePoll && polled) {
       const finished = deps.clock?.() ?? deps.now;
       state.lastErrorAt = new Date(finished).toISOString();
       state.lastErrorCode = timedOut ? 'poll-timeout' : 'poll-failed';
@@ -1207,7 +1209,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
   const pickupStore = runner.pickups && (deps.state ?? deps.issueApp?.state);
   const source = runner.pickups && (pickupStore && deps.issueApp ? pickupSource(runner) : { problem: 'Shepherd has no app or state folder to deliver them with' });
   // Set up wrongly, it would win work it cannot deliver. Desk keeps every pickup it is not asked for.
-  if (source?.problem) return failed(`cannot deliver shared pickups, so it did not poll: ${source.problem}`);
+  if (source?.problem) return failed(`${UNPOLLED}: ${source.problem}`, false, false);
   const ran = await deps.run(runner.command, timeoutMs);
   if (!ran.ok) return failed(issuePoll ? issuePollFailure(ran) : ran.error ?? 'the command failed', ran.timedOut === true);
   let output;
@@ -2130,6 +2132,11 @@ export function previewClaimLines({ repo, claims = [], invalidClaims }) {
 export async function planWakes(runners, run = runCommand) {
   const plans = [];
   for (const runner of runners) {
+    const setup = runner.pickups && pickupSource(runner).problem;
+    if (setup) {
+      plans.push({ name: runner.name, error: `${UNPOLLED}: ${setup}`, wakes: [], status: [] });
+      continue;
+    }
     const ran = await run(runner.command, WAKE_TIMEOUT_MS);
     if (!ran.ok) {
       plans.push({ name: runner.name, error: ran.error ?? 'the command failed', wakes: [], status: [] });
