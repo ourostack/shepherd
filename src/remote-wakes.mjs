@@ -353,14 +353,14 @@ export const saveRecord = (stateDir, rec) => writeJson(recordFile(stateDir, rec.
   rec.scheduleRetirement ? { version: 2, occurrence: rec.occurrence, scheduleGuard: rec } : rec, { strict: true });
 
 // Only the read/modify/write is exclusive. Never wait for SSH or a wake callback under this lock.
-export function updateRecord(stateDir, occurrence, change, { retiring = false } = {}) {
+export function updateRecord(stateDir, occurrence, change, { retiring = false, existing = false } = {}) {
   const file = recordFile(stateDir, occurrence);
   const lock = `${file}.lock`;
-  if (!retiring) fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  if (!retiring && !existing) fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const marker = retiring && ownedLock(lock, 'retire');
   if (!retiring) fs.mkdirSync(lock, { mode: 0o700 });
   try {
-    if (retiring && !fs.lstatSync(file).isFile()) throw new Error('the original occurrence is not a regular file');
+    if ((retiring || existing) && !fs.lstatSync(file).isFile()) throw new Error('the original occurrence is not a regular file');
     const current = readRecord(stateDir, occurrence);
     if (current?.unreadable) throw new Error(current.unreadable);
     const next = change(current);

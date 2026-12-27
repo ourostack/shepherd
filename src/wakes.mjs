@@ -47,7 +47,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { ShepherdError } from './error.mjs';
 import { allSuccessions, successorOf, verifySuccessionChain } from './handoff.mjs';
 import { loopState, promptHash, readTail } from './history.mjs';
@@ -57,9 +57,11 @@ import { deliverPickups, pickupLines, pickupSource, savePickups } from './pickup
 import { hostOverload } from './place.mjs';
 import { followSession, resolveListed, resolveRoleSession } from './operate.mjs';
 import { listedForDrain, lookupSessionIds, rowMatchesId, rowsForWakes, rowsWithArchivedMeta } from './rows.mjs';
-import { SEND_WAIT_MS, isOversizeSession, readJson, writeJson } from './store.mjs';
+import { stateDir } from './sessions.mjs';
+import { SEND_WAIT_MS, drainsDir, isOversizeSession, readJson, writeJson } from './store.mjs';
 import { bindScheduleOccurrence, callRemote, judgeRemote, payloadDigest, readRecord, readRecords, remoteConfig, scheduleBound, updateRecord, wakeId, wireOccurrence } from './remote-wakes.mjs';
-import { OLD_SCHEDULE, conflictingSchedules, missingScheduleProof, oldSchedule, sameScheduleSend, scheduleHold, scheduleReceipt } from './schedule-receipt.mjs';
+import { OLD_SCHEDULE, conflictingSchedules, missingScheduleProof, oldSchedule, sameScheduleSend, scheduleHold, scheduleReceipt, unreportedFinding } from './schedule-receipt.mjs';
+import { verifyExclusiveSchedule } from './schedule-retirement.mjs';
 
 export const WAKE_DEFAULT_SECONDS = 300;
 export const WAKE_TIMEOUT_MS = 2 * 60000;
@@ -1636,6 +1638,84 @@ function receiptError(reported, rec, refused) {
   if (!reported.ok) return reported.error ?? 'the command failed';
   if (rec.manifest.generation !== undefined && (receipt?.changed !== true || receipt?.ok !== true)) return 'the runner did not confirm the receipt for this generation';
   return null;
+}
+
+function confirmationOrigin(slot) {
+  const { pin } = slot;
+  const config = wakesConfig();
+  const runner = config.runners.find((r) => r.name === slot.owner);
+  const remote = remoteConfig();
+  const host = remote.sessions.get(pin.session)?.host;
+  if (!config.enabled || !runner || scheduleHold(slot, [], runner, host)) throw new Error(STALE_OFFER);
+  const [node, script, ...args] = runner.command;
+  const dir = drainsDir();
+  const { values, positionals } = parseArgs({
+    args, allowPositionals: true,
+    options: { config: { type: 'string' }, state: { type: 'string' }, json: { type: 'boolean' } },
+  });
+  const done = [process.execPath, pin.done[1], 'schedule', 'ack', ...(values.config ? ['--config', path.resolve(values.config)] : []),
+    '--name', pin.name, '--wake', pin.manifest.id, ...(values.state ? ['--state', path.resolve(values.state)] : [])];
+  if (pin.done.at(-1) === '--json') done.push('--json');
+  if (!isDeepStrictEqual(positionals, ['schedule', 'poll']) || !isDeepStrictEqual(done, pin.done) ||
+      (node !== 'node' && fs.realpathSync(node) !== fs.realpathSync(process.execPath)) ||
+      script !== path.join(dir, 'run.mjs') || !pin.done[1].startsWith(path.join(dir, 'releases') + path.sep)) throw new Error(STALE_OFFER);
+  const callback = fs.lstatSync(pin.done[1], { bigint: true });
+  if (!callback.isFile() || fs.realpathSync(pin.done[1]) !== path.join(fs.realpathSync(dir), path.relative(dir, pin.done[1]))) {
+    throw new Error(STALE_OFFER);
+  }
+  return { runner, endpoint: remote.hosts[host], callback: [callback.dev, callback.ino, callback.ctimeNs, callback.size] };
+}
+
+// This path must never enter poll/reserve: losing a pin or binding is not permission to create another.
+export async function confirmScheduleReceipt({ occurrence, offerId, authorize }) {
+  if (typeof occurrence !== 'string' || !/^[0-9a-f]{16}$/.test(occurrence) || typeof offerId !== 'string' ||
+      typeof authorize !== 'function') throw new Error('the original occurrence, offer ID and Desk authorization are required');
+  const state = stateDir();
+  const original = readRecord(state, occurrence);
+  if (!unreportedFinding(original, offerId) || original.pin.lastError !== NO_OFFER) throw new Error(STALE_OFFER);
+  const { pin } = original;
+  const { id } = pin.manifest;
+  const origin = confirmationOrigin(original);
+  const verify = (slot, expected) => {
+    if (!isDeepStrictEqual(slot, expected) || !isDeepStrictEqual(confirmationOrigin(slot), origin)) throw new Error(STALE_OFFER);
+    verifyExclusiveSchedule(state, slot);
+  };
+  const update = (change) => updateRecord(state, occurrence, change, { existing: true });
+  const authorized = (slot) => {
+    verify(slot, original);
+    if (authorize(structuredClone(pin)) !== true) throw new Error(NO_OFFER);
+    verify(readRecord(state, occurrence), original);
+  };
+  update(authorized);
+  const ran = await callRemote(['ssh'], pin, { [pin.host]: origin.endpoint }, { check: true });
+  const verdict = judgeRemote(ran, pin, { check: true });
+  if (verdict.state !== 'present') throw new Error('the original landing was not confirmed; the receipt stays held');
+
+  const claimed = update((slot) => {
+    authorized(slot);
+    slot.reporting = randomUUID();
+    slot.scheduleReport = payloadDigest(JSON.stringify(pin.done));
+    slot.pin.lastError = 'the original schedule receipt was requested but has not been confirmed';
+    return slot;
+  });
+  const result = await runCommand(pin.done, WAKE_TIMEOUT_MS);
+  const error = receiptError(result, pin, false);
+  update((slot) => {
+    verify(slot, claimed);
+    delete slot.reporting;
+    if (error) {
+      slot.pin.rejected = true;
+      slot.pin.lastError = error;
+    } else {
+      slot.scheduleSettlement = { id, retired: [] };
+      slot.pin.phase = 'acked';
+      slot.pin.ackedAt = new Date().toISOString();
+      delete slot.pin.lastError;
+    }
+    return slot;
+  });
+  if (error) throw new Error(error);
+  return { ok: true, changed: true, id, offerId, occurrence };
 }
 
 // A stable occurrence guards one possible effect. A different offer can be recorded behind it, never substituted for it.
