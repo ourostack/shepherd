@@ -112,7 +112,7 @@ test('coldHandoff creates a Succeeds successor with checkpoint + automations, re
   fs.rmSync(home, { recursive: true, force: true });
 });
 
-test('coldHandoff keeps asking for approval when a manual session still has auto-approve set', async (t) => {
+async function handoffFromSidebar(t, { permission, autoApprove, workspace = {}, session = {}, row, mode = 'autopilot' }) {
   const home = tmp('cold-manual-');
   const db = retirementDb(t);
   db.exec(`
@@ -120,50 +120,95 @@ test('coldHandoff keeps asking for approval when a manual session still has auto
     ALTER TABLE sessions ADD COLUMN agent TEXT;
     ALTER TABLE sessions ADD COLUMN permission_mode TEXT;
     ALTER TABLE sessions ADD COLUMN auto_approve INTEGER;
-    INSERT INTO sessions (id, session_type, permission_mode, auto_approve) VALUES ('${OLD}', 'project', 'manual', 1);
     INSERT INTO workspaces (id, session_id, project_id, workspace_type, branch) VALUES ('w-old', '${OLD}', 'proj-1', 'branch', 'main');
   `);
-  const app = await startFakeApp(home, { reply: copilotReplies({ projects: [{ id: 'proj-1', name: 'Project' }] }) });
+  db.prepare("INSERT INTO sessions (id, session_type, mode, permission_mode, auto_approve) VALUES (?, 'project', ?, ?, ?)").run(OLD, mode, permission, autoApprove);
+  const app = await startFakeApp(home, { reply: copilotReplies({
+    projects: [{ id: 'proj-1', name: 'Project' }],
+    workspaces: [{ id: 'w-old', projectId: 'proj-1', ...workspace, session: { sessionId: OLD, ...session } }],
+  }) });
   t.after(async () => { await app.close(); fs.rmSync(home, { recursive: true, force: true }); });
   const d = { ...deps({ copilotHome: home, state: path.join(home, 'state') }), sql: async (q) => db.prepare(q).all() };
 
-  const result = await coldHandoff(d, OLD, { listed: [], archive: false });
-  assert.equal(result.ok, true, result.error);
-  assert.equal(result.successor_id, WORKSPACE_SESSION);
-  const workspace = app.received.find((m) => m.type === 'create_branch_workspace');
-  const session = app.received.find((m) => m.type === 'create_session');
-  assert.deepEqual([workspace.kickoff_permission_mode, session.permission_mode], ['manual', 'manual']);
+  const archived = [];
+  const result = await coldHandoff(d, OLD, { row, archivePredecessor: async (_d, old) => { archived.push(old.id); return true; } });
+  assert.ok(app.received.some((m) => m.type === 'list_workspaces'));
+  return { result, frames: app.received, archived, d };
+}
+
+test('coldHandoff keeps asking for approval when a manual session still has auto-approve set', async (t) => {
+  for (const fixture of [
+    { permission: 'manual', autoApprove: 1 },
+    { permission: null, autoApprove: 1, session: { permissionMode: 'manual' } },
+    { permission: 'allow-all', autoApprove: 1, workspace: { permission_mode: 'manual' }, session: { permissionMode: 'allow-all' }, row: row(OLD) },
+  ]) {
+    const { result, frames } = await handoffFromSidebar(t, fixture);
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.successor_id, WORKSPACE_SESSION);
+    const workspace = frames.find((m) => m.type === 'create_branch_workspace');
+    const session = frames.find((m) => m.type === 'create_session');
+    assert.deepEqual([workspace.kickoff_permission_mode, session.permission_mode], ['manual', 'manual'], JSON.stringify(fixture));
+  }
+});
+
+test('coldHandoff stops before creating a workspace or session if it cannot preserve a restriction', async (t) => {
+  for (const fixture of [
+    { permission: 'read-only', autoApprove: 0 },
+    { permission: 'read-only', autoApprove: 1, session: { permissionMode: 'manual' } },
+    { permission: 'allow-all', autoApprove: 1, session: { readOnly: true } },
+    { permission: 'manual', autoApprove: 0, workspace: { read_only: 1 } },
+    { permission: 'allow-all', autoApprove: 1, session: { permission_mode: 'read-only' }, row: row(OLD) },
+    { permission: 'manual', autoApprove: 0, mode: 'plan' },
+    { permission: 'manual', autoApprove: 0, mode: 'read-only' },
+    { permission: 'manual', autoApprove: 0, session: { mode: 'plan' } },
+    { permission: 'unknown', autoApprove: 1 },
+  ]) {
+    const { result, frames, archived, d } = await handoffFromSidebar(t, fixture);
+    assert.deepEqual(frames.filter((m) => /^(create_|send_message|archive_)/.test(m.type)).map((m) => m.type), [], JSON.stringify(fixture));
+    assert.equal(result.ok, false);
+    assert.match(result.error, /cannot preserve/i);
+    assert.deepEqual(readLineage(d), {});
+    assert.deepEqual(archived, []);
+  }
 });
 
 test('coldHandoff grants automatic approval only when the predecessor records it', async (t) => {
   const home = tmp('cold-permissions-');
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  const reply = copilotReplies();
   for (const [record, expected, sidebar] of [
     [{ permission_mode: 'allow-all', auto_approve: 0 }, 'allow-all'],
     [{ permission_mode: 'on' }, 'allow-all'],
-    [{ permission_mode: 'off', auto_approve: 1 }, 'manual'],
-    [{ permission_mode: 'read-only', auto_approve: 1 }, 'manual'],
-    [{ permission_mode: 'unknown', auto_approve: 1 }, 'manual'],
+    [{ permission_mode: 'off', auto_approve: 1 }, null],
+    [{ permission_mode: 'read-only', auto_approve: 1 }, null],
+    [{ permission_mode: 'unknown', auto_approve: 1 }, null],
     [{ permission_mode: null, auto_approve: 1 }, 'allow-all'],
     [{ auto_approve: 0 }, 'manual'],
     [{ auto_approve: '0' }, 'manual'],
     [{ auto_approve: 1 }, 'manual', { permissionMode: 'manual' }],
     [{ permission_mode: 'allow-all' }, 'manual', { permission_mode: 'manual' }],
-    [{ permission_mode: 'allow-all' }, 'manual', { readOnly: true }],
-    [{ auto_approve: 1 }, 'manual', { read_only: 1 }],
+    [{ permission_mode: 'allow-all' }, null, { readOnly: true }],
+    [{ auto_approve: 1 }, null, { session: { read_only: 1 } }],
+    [{ permission_mode: 'manual' }, null, { permissionMode: 'manual', permission_mode: 'read-only' }],
     [{ permission_mode: 'manual' }, 'manual', { permissionMode: 'allow-all' }],
-    [{}, 'manual'],
-    [null, 'manual'],
-    [null, 'manual', { permissionMode: 'allow-all' }],
+    [{}, null],
+    [null, null],
+    [null, null, { permissionMode: 'allow-all' }],
   ]) {
     const frames = [];
+    const reply = copilotReplies({ chats: [{ id: OLD, ...sidebar }] });
     const d = {
       ...testDeps(home),
       sql: async (q) => record && q.includes('FROM sessions s') ? [record] : [],
       exchange: async (messages) => { frames.push(...messages); return messages.flatMap((m) => reply(m) ?? []); },
     };
-    const result = await coldHandoff(d, OLD, { listed: [], row: row(OLD, { kind: 'chat', ...sidebar }), archive: false });
+    const result = await coldHandoff(d, OLD, { archive: false });
+    assert.ok(frames.some((m) => m.type === 'list_general_chat_sessions'));
+    if (!expected) {
+      assert.equal(result.ok, false, JSON.stringify({ record, sidebar }));
+      assert.match(result.error, /cannot preserve/i);
+      assert.equal(frames.some((m) => m.type.startsWith('create_')), false);
+      continue;
+    }
     assert.equal(result.ok, true, result.error);
     assert.equal(frames.find((m) => m.type === 'create_session').permission_mode, expected, JSON.stringify({ record, sidebar }));
   }
@@ -178,7 +223,7 @@ test('coldHandoff keeps the predecessor model even when ordinary new sessions wo
     const requests = [];
     const d = {
       ...testDeps(home), createConfigFile,
-      sql: async (q) => q.includes('FROM sessions s') ? [{ id: OLD, session_type: 'general_chat', model, reasoning_effort: 'high' }] : [],
+      sql: async (q) => q.includes('FROM sessions s') ? [{ id: OLD, session_type: 'general_chat', permission_mode: 'manual', model, reasoning_effort: 'high' }] : [],
       exchange: async (frames) => { requests.push(...frames); return []; },
     };
     await coldHandoff(d, OLD, { listed: [], archive: false });
@@ -191,7 +236,7 @@ test('coldHandoff keeps the predecessor model even when ordinary new sessions wo
 test('coldHandoff is idempotent when a live successor already exists, and does not archive if creation fails', async () => {
   const home = tmp('cold-idem-');
   sessionHistory(home, NEXT, `Succeeds: ${OLD}\n\nCarry on.`, { turned: true });
-  const d = testDeps(home, { app: fakeApp() });
+  const d = { ...testDeps(home), sql: async (q) => q.includes('FROM sessions s') ? [{ permission_mode: 'manual' }] : [] };
   let createCalled = false;
   const skip = await coldHandoff(d, OLD, {
     listed: [row(OLD, { state: 'idle' }), row(NEXT, { name: 'Ops coordinator (5)', ...working })],
@@ -209,6 +254,7 @@ test('coldHandoff is idempotent when a live successor already exists, and does n
     archivePredecessor: async () => { archived = true; return true; },
   });
   assert.equal(fail.ok, false);
+  assert.equal(fail.error, 'socket closed');
   assert.equal(archived, false);
   fs.rmSync(home, { recursive: true, force: true });
 });
@@ -388,7 +434,10 @@ test('coldHandoff with real archiveRow archives an oversize drain target once it
   sparseHistory(home, OLD, 540 * MB);
   const workspaces = [sidebarLane(OLD, 'Drain (1)')];
   const app = fakeApp({ workspaces });
-  const d = { ...testDeps(home, { app }), drainTargets: () => drainTargets(drainsDir) };
+  const d = {
+    ...testDeps(home, { app }), drainTargets: () => drainTargets(drainsDir),
+    sql: async (q) => q.includes('FROM sessions s') ? [{ permission_mode: 'manual' }] : [],
+  };
 
   const res = await coldHandoff(d, OLD, {
     row: row(OLD, { name: 'Drain (1)' }),

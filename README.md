@@ -124,7 +124,7 @@ For paths and `owner/repo`, the result names the repository and its ID and repor
 
 A cold handoff preserves the predecessor’s recorded model even if a new-session preference would rewrite it. For ordinary creation, `--model` remains optional. To require explicit selection, set `{"require_model": true}` in `create.json` and pass `--model` (`kickoff.model` in the library). This opt-in takes precedence over model defaults and rewrites and stops creation if the model is missing.
 
-A cold handoff keeps a `manual` session asking for approval, even if the old auto-approve flag is still on. Shepherd consults that flag only when no permission mode was recorded. If it cannot confirm automatic approval, the successor starts in `manual`.
+A cold handoff keeps a `manual` session asking for approval, even if the old auto-approve flag is still on. Shepherd consults that flag only when no permission mode was recorded. The sidebar can restrict approval but cannot grant it. If the session is read-only, in plan mode, or its permissions cannot be verified or preserved, Shepherd stops before creating a workspace or successor and leaves the original session in place.
 
 The questions and plans that `answer` and `plan` act on are heard by the resident `watch --every`, which keeps one observer connection open; without it, `answer` and `plan` refuse. Read replies through `messages`, or use `send --wait` to receive the answer in the same call. The CLI archive keeps the history uncompressed.
 

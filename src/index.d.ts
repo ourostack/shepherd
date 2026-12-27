@@ -299,6 +299,9 @@ export interface AppSessionRow {
   updatedAt: string | null;
   lastActivity: string | null;
   awaiting?: 'input' | 'plan' | 'permission';
+  /** Sidebar restrictions only; absence does not imply automatic approval. */
+  permissionMode?: string;
+  readOnly?: boolean;
   openPullRequest?: string;
   automation?: true;
 }

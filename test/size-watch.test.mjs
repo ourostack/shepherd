@@ -159,7 +159,11 @@ test('the size watch\'s own hand-off starts a successor and leaves the giant in 
   sparseHistory(home, COLD, 640 * MB);
   const frames = [];
   const replies = copilotReplies();
-  const d = { ...testDeps(home), exchange: async (messages) => { frames.push(...messages); return messages.flatMap((m) => replies(m) ?? []); } };
+  const d = {
+    ...testDeps(home),
+    sql: async (q) => q.includes('FROM sessions s') ? [{ permission_mode: 'manual' }] : [],
+    exchange: async (messages) => { frames.push(...messages); return messages.flatMap((m) => replies(m) ?? []); },
+  };
   const r = await noticeOversizedSessions([row(COLD, { name: 'Lane', projectRepo: null })], d, { autoHandoff: true });
   assert.equal(r.handedOff, 1);
   assert.deepEqual([readOversize(d)[COLD].to, readOversize(d)[COLD].successorId], ['handoff', CHAT_SESSION]);

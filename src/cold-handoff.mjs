@@ -7,7 +7,7 @@ import { allSuccessions, liveSuccessorOf, readLineage, readSuccessions } from '.
 import { readTail } from './history.mjs';
 import { mb, plain } from './notice.mjs';
 import { create } from './operate.mjs';
-import { rowMatchesId, rows } from './rows.mjs';
+import { permissionLimits, rowMatchesId, rows } from './rows.mjs';
 import { MAX_HISTORY_BYTES } from './sessions.mjs';
 import { archiveRow, sessionsRoot, statePath, writeJson } from './store.mjs';
 import { whereItLeftOff } from './size-watch.mjs';
@@ -67,17 +67,11 @@ export function tailSummary(historyPath, maxMessages = MAX_SNIPPETS) {
   return out.slice(-maxMessages);
 }
 
-function predecessorPermission(sess, row) {
-  const allows = (mode) => mode === 'allow-all' || mode === 'on';
-  // A sidebar restriction can veto automatic approval, but cannot grant it.
-  if ([row?.readOnly, row?.read_only].some((flag) => flag && flag !== 'false')) return 'manual';
-  for (const mode of [row?.permissionMode, row?.permission_mode]) {
-    if (mode != null && !allows(mode)) return 'manual';
-  }
-  const approved = sess.permission_mode == null
-    ? sess.auto_approve === 1 || sess.auto_approve === true
-    : allows(sess.permission_mode);
-  return approved ? 'allow-all' : 'manual';
+function predecessorPermission(sess) {
+  if (sess.permission_mode != null) return sess.permission_mode === 'on' ? 'allow-all' : str(sess.permission_mode);
+  if (sess.auto_approve === 1 || sess.auto_approve === true) return 'allow-all';
+  if (sess.auto_approve === 0 || sess.auto_approve === false || sess.auto_approve === '0') return 'manual';
+  return null;
 }
 
 // Read-only session, workspace, and active automation metadata from data.db, falling back to `row` when unavailable.
@@ -143,7 +137,7 @@ export async function predecessorMeta(d, id, row = null) {
     reasoningEffort: str(sess.reasoning_effort),
     contextTier: str(sess.context_tier),
     agent: str(sess.agent),
-    permissionMode: predecessorPermission(sess, row),
+    permissionMode: predecessorPermission(sess),
     projectId: str(sess.project_id) ?? fallback.projectId,
     workspaceType: str(sess.workspace_type) ?? fallback.workspaceType,
     branch: str(sess.branch) ?? fallback.branch,
@@ -207,9 +201,12 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
   // Guard against creating a second successor when one is already live.
   let liveRows = listed;
   if (!liveRows && d?.exchange) {
-    try { liveRows = await rows(d); } catch { liveRows = null; }
+    try { liveRows = await rows(d); } catch (e) {
+      return { ok: false, predecessor_id: id, error: `Cannot check the session's sidebar restrictions: ${e.message}` };
+    }
   }
-  const targetRow = row ?? liveRows?.find((r) => rowMatchesId(r, id)) ?? null;
+  const listedRow = liveRows?.find((r) => rowMatchesId(r, id));
+  const targetRow = row ?? listedRow ?? null;
   const sessionId = targetRow?.id ?? id;
   if (liveRows) {
     const liveIds = liveRows.map((r) => r.id);
@@ -222,6 +219,13 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
   }
 
   const meta = await predecessorMeta(d, sessionId, targetRow);
+  const limits = permissionLimits(meta, listedRow, row);
+  const permissionMode = limits.permissionMode ?? meta.permissionMode;
+  if (!meta.permissionMode || limits.readOnly || !['manual', 'allow-all'].includes(permissionMode)) {
+    const reason = limits.readOnly || permissionMode === 'read-only' ? 'the session is read-only or has a restricted mode'
+      : !meta.permissionMode ? 'the saved permission is unavailable' : 'the permission mode is not supported';
+    return { ok: false, predecessor_id: sessionId, error: `Cannot preserve permissions in a successor: ${reason}. Check the original session before handing it off.` };
+  }
   const oldName = name ?? meta.name ?? sessionId;
   const nextName = nextSessionName(oldName);
   const sizeBytes = bytes ?? d.historySize?.(sessionId) ?? 0;
@@ -259,7 +263,7 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
       ...(meta.agent ? { agent: meta.agent } : {}),
       ...(meta.reasoningEffort ? { reasoning_effort: meta.reasoningEffort } : {}),
       ...(meta.contextTier ? { context_tier: meta.contextTier } : {}),
-      permission_mode: meta.permissionMode ?? 'manual',
+      permission_mode: permissionMode,
     },
   };
 

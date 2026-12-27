@@ -423,6 +423,23 @@ function fullRow(d, now, id, row, isRunning) {
   return { id, ...row, state, detail, lastActivity: facts.lastActivity ?? row.updatedAt, ...(facts.awaiting ? { awaiting: facts.awaiting } : {}), ...(facts.prompt ? { prompt: facts.prompt } : {}) };
 }
 
+// The sidebar can narrow a recorded permission, never grant it. Keep the
+// strictest restriction across the entry and its nested session.
+export function permissionLimits(...sources) {
+  let manual = false;
+  for (const source of sources) {
+    if (!source) continue;
+    if (source.mode != null && !['autopilot', 'interactive'].includes(source.mode)) return { readOnly: true };
+    if ([source.readOnly, source.read_only].some((flag) => flag && flag !== 'false')) return { readOnly: true };
+    for (const mode of [source.permissionMode, source.permission_mode]) {
+      if (mode == null || mode === 'allow-all' || mode === 'on') continue;
+      if (mode !== 'manual') return { permissionMode: str(mode) ?? 'unknown' };
+      manual = true;
+    }
+  }
+  return manual ? { permissionMode: 'manual' } : {};
+}
+
 function workspaceRow(d, now, workspace, meta) {
   const session = meta.session;
   const binding = arr(workspace.checkoutBindings)[0];
@@ -434,6 +451,7 @@ function workspaceRow(d, now, workspace, meta) {
     coordinatingCreatorSessionId: str(workspace.coordinatingCreatorSessionId), wasInterrupted: session.wasInterrupted === true,
     isRunning: session.isRunning === true, remote: (str(workspace.hostId) ?? 'local') !== 'local' || (str(session.executionLocation) ?? 'local') !== 'local',
     updatedAt: str(session.updatedAt) ?? str(workspace.updatedAt),
+    ...permissionLimits(workspace, session),
     ...(openPr ? { openPullRequest: str(openPr.htmlUrl) ?? `#${String(openPr.number)}` } : {}),
     ...(meta.archived ? { archived: true } : {}),
     ...(session.sessionAutomation || workspace.agentMergeEnabled === true ? { automation: true } : {}),
@@ -447,6 +465,7 @@ function chatRow(d, now, chat, meta) {
     createdAt: str(chat.createdAt), creatorSessionId: null, coordinatingCreatorSessionId: str(chat.coordinatingCreatorSessionId), parentSessionId: str(chat.parentSessionId),
     wasInterrupted: chat.wasInterrupted === true,
     isRunning: chat.isRunning === true, remote: (str(chat.executionLocation) ?? 'local') !== 'local', updatedAt: str(chat.updatedAt),
+    ...permissionLimits(chat, chat.session),
     ...(meta.archived ? { archived: true } : {}),
     ...(chat.sessionAutomation || chat.session?.sessionAutomation ? { automation: true } : {}),
   }, chat.isRunning === true);
