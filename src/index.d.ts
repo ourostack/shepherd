@@ -411,10 +411,13 @@ export function retireDeps(opts?: { copilotHome?: string; base?: Deps }): Deps &
 export function retireSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean; superseded?: AutomationSupersession[] | Record<string, AutomationSupersession> | null }): Promise<RetireAction[]>;
 /** One pass of the size watch and, with retire, hand-off and orphan retirement. apply false is a plan. */
 export function watchRetire(deps: Deps, opts?: { apply?: boolean; retire?: boolean; autoHandoff?: boolean }): Promise<RetireResult>;
-export interface MacHold { what: string | null; why: string | null; who: string | null; problem: string | null }
+/** `reading` is "allowed" only when hold.json says exactly that. */
+export interface MacHold { what: string | null; why: string | null; who: string | null; problem: string | null; reading: 'allowed' | null }
 export function holdFile(env?: Record<string, string | undefined>, home?: string): string;
 /** The hold declared on this Mac in hold.json, or null. A damaged file still counts, with `problem` set. */
 export function macHold(file?: string): MacHold | null;
+/** Whether session histories may be read: no hold, or a whole record (no `problem`) with `reading: "allowed"`. */
+export function holdAllowsReading(hold: MacHold | null): boolean;
 /** What a hand-off request leads with while a hold is on. */
 export function holdNotice(hold: MacHold, opts?: { automatic?: boolean }): string;
 /** Flags over-limit histories, asks for hand-offs, hands off (autoHandoff) a stopped giant nobody can ask, and archives it once its successor has taken a turn. */
@@ -746,7 +749,7 @@ export function decidePlace(input: { local?: boolean; miniOnly?: boolean; mini?:
 export function cloudBlocks(deps: Pick<Deps, 'state' | 'now'>, now?: number): CloudBlock[];
 export function blockCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null; minutes?: number; spent?: boolean }): CloudBlock;
 export function clearCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null }): CloudBlock[];
-/** Before it answers, records a block for each cloud start (`probes.starts`, by default the app's create_session calls in this Mac's recent histories) that was refused or found the included compute spent. A start that never answers is not judged. Starts are read only for a lane that may go to the cloud, and not while a hold (`macHold`) is on. */
+/** Before it answers, records a block for each cloud start (`probes.starts`, by default the app's create_session calls in this Mac's recent histories) that was refused or found the included compute spent. A start that never answers is not judged. Starts are read only for a lane that may go to the cloud, and, under a hold (`macHold`), only when `holdAllowsReading(hold)` is true: the whole record says `"reading": "allowed"`. */
 export function place(deps: Pick<Deps, 'state' | 'now'> & Partial<Pick<Deps, 'copilotHome' | 'sql'>>, opts?: { repo?: string | null; local?: boolean; miniOnly?: boolean }, probes?: { mini?: () => MiniState | Promise<MiniState>; laptop?: () => Promise<Record<string, any> | null>; starts?: () => Promise<Record<string, any>[]> | Record<string, any>[] }): Promise<PlaceResult>;
 export function placeReport(deps: Pick<Deps, 'sql' | 'historyPath' | 'state' | 'now'>, opts?: { days?: number }): Promise<Record<string, any>>;
 

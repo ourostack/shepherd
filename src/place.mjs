@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { readTail } from './history.mjs';
-import { macHold } from './hold.mjs';
+import { holdAllowsReading, macHold } from './hold.mjs';
 
 export const LIMITS = {
   staleIntervals: 2, defaultIntervalSec: 600, blockMinutes: 60,
@@ -446,9 +446,11 @@ export const liveProbes = (d, freeBytes = (dir) => {
   return bavail * bsize;
 }) => ({ mini: () => miniState(d, freeBytes), laptop: () => laptopBeat(d), starts: () => readCloudStarts(d) });
 
-// Cloud starts are read only for a lane that may go to the cloud, and never while a hold on this Mac (hold.json) asks
-// for its session histories to be left alone. Blocks already recorded, cloud-blocked and cloud-open work either way.
-const HELD = 'a hold is on for this Mac, so its session histories were not read for refused cloud starts; record one with shepherd place cloud-blocked';
+// Cloud starts are read only for a lane that may go to the cloud, and under a hold on this Mac (hold.json) only when the
+// whole record says "reading": "allowed": a plain, incomplete or damaged hold keeps them unread. Blocks already recorded,
+// cloud-blocked and cloud-open work either way.
+const HELD = 'a hold is on for this Mac, so its session histories were not read for refused cloud starts; record one with shepherd place cloud-blocked, or, if reading them is fine, whoever set the hold can add "reading": "allowed" to hold.json';
+const DAMAGED = 'a hold is on for this Mac and its hold.json is incomplete or unreadable, so its session histories were not read for refused cloud starts; record one with shepherd place cloud-blocked';
 
 async function readHosts(d, probes, miniOnly) {
   let beat, state;
@@ -469,7 +471,8 @@ export function placementStatus(d) {
 export async function place(d, { repo = null, local = false, miniOnly = false } = {}, probes = liveProbes(d)) {
   // The cloud starts are recorded first, so a refusal since the last answer closes cloud in this one.
   const cloudCapable = !local && !miniOnly;
-  const held = cloudCapable && probes.starts ? macHold() !== null : false;
+  const hold = cloudCapable && probes.starts ? macHold() : null;
+  const held = !holdAllowsReading(hold);
   const { note } = cloudCapable && probes.starts && !held ? noteCloudStarts(d, await probes.starts(), d.now()) : { note: null };
   let cloud = cloudState(d, repo);
   let hosts = {};
@@ -478,7 +481,7 @@ export async function place(d, { repo = null, local = false, miniOnly = false } 
     if (!local && !miniOnly) cloud = cloudState(d, repo);
   }
   if (!cloud.blocked && note) cloud = { ...cloud, note };
-  if (held) cloud = { ...cloud, unread: HELD };
+  if (held) cloud = { ...cloud, unread: hold.problem ? DAMAGED : HELD };
   const { mini, laptop = { alive: false, eligible: false, why: 'not checked' } } = hosts;
   const answer = decide({ local, miniOnly, mini, laptop, cloud });
   const start = answer.place === 'laptop' || answer.fallback ? { start: laptopStart(d) } : {};
