@@ -16,6 +16,7 @@ import { landedGate } from './landed.mjs';
 import { SEND_WAIT_MS, addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, removeProbe, writeJson } from './store.mjs';
 import { archive } from './socket.mjs';
 import { formatForApp } from './format.mjs';
+import { execFileGroup as execFile } from './group-exec.mjs';
 import { SLOW_SEND_MS, agentLabel, callingRuntime, callingSession, forwardedSession, recordedSend, replayConflict, sendVia, slowSendNotice } from './sender.mjs';
 import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsForWakes, rowsWithArchivedMeta, STATUS_TAIL_BYTES, tailFacts } from './rows.mjs';
 
@@ -1094,11 +1095,52 @@ function repositoryMatches(frame, source) {
   return matches;
 }
 
+// owner/repo from a GitHub.com remote URL, or null for any other remote.
+function githubRemote(url) {
+  const match = /^(?:(?:https?|git):\/\/(?:[^/@]*@)?(?:www\.)?github\.com(?::\d+)?\/|ssh:\/\/(?:[^/@]*@)?(?:ssh\.)?github\.com(?::\d+)?\/|(?:[^/@:]*@)?github\.com:\/?)([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(url);
+  return match && githubSelector(`${match[1]}/${match[2]}`) ? { githubHost: 'github.com', githubOwner: match[1], githubRepo: match[2] } : null;
+}
+
+// The checkout's own origin. --git-dir keeps Git from answering for a repository around the checkout.
+const checkoutOrigin = (root) => new Promise((resolve, reject) => {
+  execFile('git', [`--git-dir=${path.join(root, '.git')}`, 'remote', 'get-url', 'origin'], { timeout: REQUEST_WAIT_MS }, (error, stdout) => {
+    if (!error) resolve(stdout.trim());
+    // Git's own exit code means there is no usable checkout or no origin. Without one, Git never answered.
+    else if (typeof error.code === 'number') resolve(null);
+    else reject(unlisted(`could not read the origin of the checkout at ${root} (${error.code ?? 'git did not answer in time'})`));
+  });
+});
+
+// The app leaves GitHub identity out of a list it has not hydrated. Read what is missing from every checkout, so a second match still shows.
+async function identifyRepositories(repositories) {
+  const identified = [...repositories];
+  const missing = [...repositories.entries()].filter(([, repo]) => !repositoryProblem(repo) && !(repo.githubOwner && repo.githubRepo)
+    && path.isAbsolute(repo.mainRepoPath) && rootScope(repo.workingDirectory) && (repo.containerKind ?? 'repository') === 'repository');
+  const next = async () => {
+    for (let entry = missing.shift(); entry; entry = missing.shift()) {
+      const [index, repo] = entry;
+      const url = await checkoutOrigin(repo.mainRepoPath);
+      identified[index] = { ...repo, ...(url ? githubRemote(url) : null) };
+    }
+  };
+  await Promise.all(Array.from({ length: 6 }, next));
+  return identified;
+}
+
 // Ask for GitHub identity, and never use a broadcast to decide a checkout is missing.
 async function listTargets(d, source) {
-  let listed = await ask(d, { type: 'list_repositories', ...(source ? { prefer_hydrated: true } : {}) }, (reply, requestId) => (
+  const list = (options) => ask(d, { type: 'list_repositories', ...options }, (reply, requestId) => (
     reply.type === 'repository_list' && ((!source && !reply.request_id) || reply.request_id === requestId) ? 'ok' : 'ignore'
   ), REQUEST_WAIT_MS);
+  let listed = await list(source ? { prefer_hydrated: true } : {});
+  // An app that never finishes hydrating never answers that. The list it can give may show a checkout, never that one is missing.
+  if (source && !listed.ok && !listed.frame) {
+    listed = await list({});
+    if (listed.ok) listed.frame = { ...listed.frame, hydration_complete: false };
+  }
+  if (source?.github_owner && listed.ok && listed.frame.hydration_complete === false && Array.isArray(listed.frame.repositories)) {
+    listed.frame = { ...listed.frame, repositories: await identifyRepositories(listed.frame.repositories) };
+  }
   let key = 'repository_id';
   // Only old builds answer with singular project_list. Today's projects_list contains persistent Projects.
   if (!listed.ok && /unknown variant .?list_repositories/i.test(listed.error ?? '')) {
