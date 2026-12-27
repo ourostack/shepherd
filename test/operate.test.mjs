@@ -3419,6 +3419,58 @@ test('archive takes the named session without a creation record and logs the sup
   });
 });
 
+test('archive protects a Desk destination known only to the database and holds if lookup fails', async (t) => {
+  await withCopilot({ workspaces: [lane('w-old', OLD)] }, async ({ d, home, app }) => {
+    process.env.DESK_DRAINS_DIR = home;
+    t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+    const job = { name: 'Builds', session: 'db-alias', everyMinutes: 30, prompt: 'Check' };
+    fs.writeFileSync(path.join(home, 'schedules.json'), JSON.stringify({ schedules: [job] }));
+    d.sql = async q => q.includes('workspace_session_aliases')
+      ? [{ alias_id: 'db-alias-1', project_session_id: 'w-old', session_id: OLD, archived: 0 }] : [];
+    const args = { session_id: OLD, keep_worktree: true };
+    const held = await archiveSession(d, args);
+    assert.equal(held.code, 'desk-schedules');
+    assert.equal(held.desk_schedules[0].name, 'Builds');
+    assert.ok(held.leave_schedules);
+    d.sql = async () => { throw new Error('Private path'); };
+    const unknown = await archiveSession(d, { ...args, leave_schedules: held.leave_schedules });
+    assert.equal(unknown.ok, false);
+    assert.equal(unknown.leave_schedules, undefined);
+    assert.match(unknown.error, /could not verify.*destination/i);
+    assert.doesNotMatch(unknown.error, /Private path/);
+    assert.equal(app.received.some(m => m.type.startsWith('archive_')), false);
+  });
+});
+
+test('archive resolves archived sidebar aliases and rechecks prefix ambiguity when the socket opens', async t => {
+  const workspaces = [lane('w-old', OLD, { archivedAt: '2026-01-01', sessionAliases: ['prior-alias'] }), lane('w-new', NEWER)];
+  await withCopilot({ workspaces }, async ({ d, home, app }) => {
+    process.env.DESK_DRAINS_DIR = home;
+    t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+    d.sleep = async () => {};
+    d.sql = async () => [];
+    writeHistory(home, NEWER, [{ type: 'user.message', data: { content: `Succeeds: ${OLD}` } }, { type: 'assistant.turn_end' }]);
+    const save = session => fs.writeFileSync(path.join(home, 'schedules.json'), JSON.stringify({ schedules: [
+      { session, name: 'Builds', everyMinutes: 30, prompt: 'Check' },
+    ] }));
+    const args = { session_id: NEWER, keep_worktree: true };
+    save('prior-alias');
+    assert.equal((await archiveSession(d, args)).desk_schedules?.[0].effective_session, NEWER);
+    save('w-new');
+    const warning = await archiveSession(d, args);
+    const { exchange } = d;
+    d.exchange = async (frames, options) => {
+      if (frames[0].type === 'archive_workspace') workspaces.push(lane('w-other', IDLE, { sessionAliases: ['w-new'] }));
+      return exchange(frames, options);
+    };
+    d.exchange.supportsBeforeSend = true;
+    const held = await archiveSession(d, { ...args, leave_schedules: warning.leave_schedules });
+    assert.equal(held.ok, false);
+    assert.match(held.error, /ambiguous/i);
+    assert.equal(app.received.some(m => m.type.startsWith('archive_')), false);
+  });
+});
+
 test('archive never suggests a Desk transfer on a claim alone, a rival, a stop or an ambiguous prefix', async (t) => {
   await withCopilot({ workspaces: [lane('w-old', OLD), lane('w-new', NEWER), lane('w-idle', IDLE)] }, async ({ d, home, app }) => {
     process.env.DESK_DRAINS_DIR = home;

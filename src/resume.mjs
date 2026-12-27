@@ -124,14 +124,15 @@ export async function resume(deps, { targets, startedAt, restartedAt, why = null
       const rec = { id: tg.id, title: tg.title, why: tg.why };
       let r;
       try {
-        const warning = scheduleWarning(deps, tg);
+        const warning = await scheduleWarning(deps, tg);
         r = warning ? { ok: false, ...warning } : await runHandoff(tg);
       } catch (e) {
         r = { ok: false, error: e?.message || String(e) };
       }
       if (r?.ok && r.successor_id) {
         log(`${short(tg.id)}${tg.title ? ` "${tg.title}"` : ''}: over cap (${tg.sizeWhy}); handed off to ${short(r.successor_id)}${r.name ? ` "${r.name}"` : ''}`);
-        handoffResults.push({ ...rec, outcome: 'handed off', successor_id: r.successor_id });
+        if (r.note) log(r.note);
+        handoffResults.push({ ...rec, outcome: 'handed off', successor_id: r.successor_id, ...(r.note ? { note: r.note } : {}) });
       } else {
         const err = r?.error || 'no successor created';
         log(`${short(tg.id)}${tg.title ? ` "${tg.title}"` : ''}: NOT resumed: ${tg.sizeWhy}; automatic hand-off failed (${err})`);

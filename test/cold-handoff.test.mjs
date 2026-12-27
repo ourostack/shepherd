@@ -11,6 +11,7 @@ import { readOversize } from '../src/size-watch.mjs';
 import { archiveRow, drainTargets, statePath, writeJson } from '../src/store.mjs';
 import { fakeApp, NOW, row, sessionHistory, sparseHistory, testDeps, working } from './fake-sidebar.mjs';
 import { startFakeApp } from './fake-app.mjs';
+import { CHAT_SESSION, copilotReplies } from './fake-copilot.mjs';
 import { activityReply, retirementDb } from './fake-retire.mjs';
 
 const MB = 1024 ** 2;
@@ -155,6 +156,75 @@ test('coldHandoff is idempotent when a live successor already exists, and does n
   fs.rmSync(home, { recursive: true, force: true });
 });
 
+test('cold hand-off rechecks schedules on socket open before creation and before kickoff', async t => {
+  t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+  for (const boundary of ['create_session', 'send_message']) {
+    const home = tmp('cold-late-');
+    process.env.DESK_DRAINS_DIR = home;
+    const reply = copilotReplies();
+    const sent = [];
+    const d = testDeps(home);
+    d.exchange = async ([frame], options) => {
+      if (frame.type === boundary) writeJson(path.join(home, 'schedules.json'), {
+        schedules: [{ name: 'Just added', session: OLD, everyMinutes: 30, prompt: 'Check' }],
+      });
+      if (options.beforeSend && !await options.beforeSend()) return [];
+      sent.push(frame.type);
+      return reply(frame) ?? [];
+    };
+    d.exchange.supportsBeforeSend = true;
+    const result = await coldHandoff(d, OLD, { listed: [row(OLD, { kind: 'chat' })] });
+    assert.equal(sent.includes(boundary), false, boundary);
+    assert.equal(result.ok, false);
+    assert.match(result.error, /Just added/);
+    if (boundary === 'send_message') assert.match(result.error, new RegExp(CHAT_SESSION));
+    assert.deepEqual(readLineage(d), {});
+    assert.equal(sent.some(type => type.startsWith('archive_')), false);
+  }
+});
+
+test('a schedule added as the archive socket opens is reported even after a successful kickoff', async t => {
+  const home = tmp('cold-late-archive-');
+  process.env.DESK_DRAINS_DIR = home;
+  t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+  const app = fakeApp();
+  const d = testDeps(home);
+  d.exchange = async (frames, options) => {
+    if (frames[0].type === 'archive_workspace') writeJson(path.join(home, 'schedules.json'), {
+      schedules: [{ name: 'At archive', session: OLD, everyMinutes: 30, prompt: 'Check' }],
+    });
+    return await options.beforeSend() ? app.exchange(frames) : [];
+  };
+  d.exchange.supportsBeforeSend = true;
+  const result = await coldHandoff(d, OLD, { listed: [row(OLD)], createSession: async () => ({ ok: true, session_id: NEXT }) });
+  assert.equal(result.successor_id, NEXT);
+  assert.equal(result.archived, false);
+  assert.match(result.note, /At archive/);
+  assert.deepEqual(app.archived, []);
+});
+
+test('a scheduled stopped giant tells the owner once and retries failed notices', async t => {
+  const home = tmp('cold-owner-');
+  process.env.DESK_DRAINS_DIR = home;
+  t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+  sparseHistory(home, OLD, MAX_HISTORY_BYTES + 1);
+  writeJson(path.join(home, 'schedules.json'), { schedules: [{ name: 'Builds', session: OLD, everyMinutes: 30, prompt: 'Check' }] });
+  const notices = [];
+  const d = { ...testDeps(home), tell: async text => { notices.push(text); return { ok: notices.length > 1 }; } };
+  const handoff = t.mock.fn();
+  const watch = () => noticeOversizedSessions([row(OLD)], d, { autoHandoff: true, handoff });
+  await noticeOversizedSessions([row(OLD, working)], d);
+  await watch();
+  await watch();
+  await watch();
+  assert.equal(notices.length, 2);
+  assert.match(notices[1], /Builds.*--dry-run/);
+  assert.equal(handoff.mock.callCount(), 0);
+  writeJson(path.join(home, 'schedules.json'), { schedules: [] });
+  await watch();
+  assert.equal(handoff.mock.callCount(), 1, 'owner notification does not permanently block a hand-off after repair');
+});
+
 test('Desk schedules are named before cold creation, size-watch hand-off or an over-cap resume callback', async (t) => {
   const home = tmp('cold-schedules-');
   process.env.DESK_DRAINS_DIR = home;
@@ -171,8 +241,7 @@ test('Desk schedules are named before cold creation, size-watch hand-off or an o
   assert.match(result.error, /Builds.*schedules\.d\/builds\.json/);
   assert.equal(result.successor_id, undefined);
   const watch = await noticeOversizedSessions(listed, d, { autoHandoff: true, handoff: create });
-  assert.equal(watch.actions.at(-1).reason, 'desk-schedules');
-  assert.match(watch.actions.at(-1).why, /Builds/);
+  assert.match(watch.actions.find(a => a.reason === 'desk-schedules').why, /Builds/);
   const [resumed] = await resume(d, { targets: [{ id: OLD, known: true, oversize: MAX_HISTORY_BYTES + 1 }], startedAt: NOW, restartedAt: NOW, handoff: create });
   assert.match(resumed.outcome, /NOT RESUMED.*Builds/);
   assert.equal(create.mock.callCount(), 0);

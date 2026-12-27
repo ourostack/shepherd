@@ -45,6 +45,7 @@ export interface ResumeResult {
   tries?: number;
   last?: string;
   successor_id?: string;
+  note?: string;
 }
 
 export interface ResumeRecord {
@@ -157,6 +158,8 @@ export interface DeskScheduleDestination {
   session: string;
   source: string;
   unnamed?: true;
+  routing?: 'cutover' | 'handoff';
+  effective_session?: string;
 }
 
 export interface ScheduleReview {
@@ -391,7 +394,7 @@ export function rows(deps: Deps, now?: number): Promise<AppSessionRow[]>;
 export function rowIds(row: Pick<AppSessionRow, 'id' | 'workspaceId' | 'projectSessionId' | 'aliases'>): string[];
 export function rowMatchesId(row: Pick<AppSessionRow, 'id' | 'workspaceId' | 'projectSessionId' | 'aliases'>, value: string, opts?: { prefixMin?: number; exactOnly?: boolean }): boolean;
 export function rowsWithArchivedMeta(deps: Deps, now?: number): Promise<{ live: AppSessionRow[]; archived: Array<Pick<AppSessionRow, 'id' | 'name' | 'kind' | 'workspaceId' | 'projectSessionId' | 'aliases'> & { archived: true }> }>;
-export function lookupSessionIds(deps: Deps, value: string, opts?: { prefixMin?: number; exactOnly?: boolean }): Promise<Array<{ sessionId: string; projectSessionId: string | null; aliasId?: string | null; name: string | null; archived: boolean; matchedBy: 'project-session' | 'alias' | 'session'; exact: boolean }>>;
+export function lookupSessionIds(deps: Deps, value: string, opts?: { prefixMin?: number; exactOnly?: boolean; strict?: boolean }): Promise<Array<{ sessionId: string; projectSessionId: string | null; aliasId?: string | null; name: string | null; archived: boolean; matchedBy: 'project-session' | 'alias' | 'session'; exact: boolean }>>;
 export function retireSupersessionsFile(deps: Pick<Deps, 'state'>): string;
 export function readAutomationSupersessions(deps: Pick<Deps, 'state'>): Record<string, AutomationSupersession>;
 /** State-only compatibility record. It cannot authorize an archive; confirm the current timer with `shepherd retire supersede`. */
@@ -618,7 +621,7 @@ export interface AgentOperation {
   [key: string]: unknown;
 }
 export function findSession(listed: AppSessionRow[], value: string): AppSessionRow;
-export function followSession(deps: Deps | null, listed: AppSessionRow[], value: string, opts?: { archived?: Array<Pick<AppSessionRow, 'id' | 'name' | 'kind' | 'workspaceId' | 'projectSessionId' | 'aliases'>> }): { row: AppSessionRow; from?: string; note?: string };
+export function followSession(deps: Deps | null, listed: AppSessionRow[], value: string, opts?: { archived?: Array<Pick<AppSessionRow, 'id' | 'name' | 'kind' | 'workspaceId' | 'projectSessionId' | 'aliases'>>; write?: boolean }): { row: AppSessionRow; from?: string; note?: string };
 export function resolveSession(deps: Deps, value: string, opts?: { follow?: boolean }): Promise<{ row: AppSessionRow; listed: AppSessionRow[]; from?: string; note?: string }>;
 export function sessions(deps: Deps, opts?: { state?: 'busy' | 'idle' | 'waiting' | 'stuck' }): Promise<{ summary: Record<string, number>; sessions: Record<string, unknown>[] }>;
 export function session(deps: Deps, id: string): Promise<Record<string, unknown>>;

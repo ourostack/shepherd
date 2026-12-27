@@ -2,12 +2,25 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { allSuccessions, liveSuccessorOf, verifySuccessionChain } from './handoff.mjs';
-import { rowMatchesId } from './rows.mjs';
+import { lookupSessionIds, rowMatchesId } from './rows.mjs';
 import { drainsDir } from './store.mjs';
-import { explicitStopReason, stoppedReason } from './wakes.mjs';
+import { connectedCutovers, explicitStopReason, matchingRunnerCutovers, resolveWakeTarget, stoppedReason, wakesConfig } from './wakes.mjs';
 
 const quoted = value => JSON.stringify(value).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ');
+
+// Only the configured poll can select a collection; never inspect paths printed in a wake.
+function pollSource(command, dir) {
+  if (!command.some((arg, i) => arg === 'schedule' && command[i + 1] === 'poll')) return null;
+  const index = command.findIndex(arg => arg === '--config' || arg.startsWith('--config='));
+  if (index === -1) return '*';
+  const file = command[index] === '--config' ? command[index + 1] : command[index].slice('--config='.length);
+  if (!file) return null;
+  const relative = path.relative(dir, file);
+  if (relative === 'schedules.json') return '*';
+  return path.dirname(relative) === 'schedules.d' ? relative : null;
+}
 
 // Desk polls the primary file and visible owner files together. A broken collection is not an empty one.
 export function deskSchedules(dir = drainsDir()) {
@@ -50,7 +63,21 @@ export function deskSchedules(dir = drainsDir()) {
   } catch {
     problems.push('schedules.d');
   }
-  return { entries, problems: [...new Set(problems)] };
+  let runners = [];
+  if (entries.length) {
+    try {
+      const config = wakesConfig();
+      if (config.enabled) {
+        for (const runner of config.runners) {
+          const source = pollSource(runner.command, dir);
+          if (source && runner.cutovers?.length) runners.push({ source, cutovers: runner.cutovers });
+        }
+      }
+    } catch {
+      problems.push('wakes.json');
+    }
+  }
+  return { entries, runners, problems: [...new Set(problems)] };
 }
 
 function confirmedSuccessor(d, row, listed) {
@@ -69,32 +96,104 @@ function confirmedSuccessor(d, row, listed) {
 
 export function scheduleNames(entries) {
   return [...Map.groupBy(entries, s => s.source)].map(([file, jobs]) =>
-    `${jobs.map(s => quoted(s.name)).join(', ')} in ${quoted(file)}`).join('; ');
+    `${jobs.map(s => quoted(s.name) + (s.routing ? ` (${s.routing} to ${quoted(s.effective_session)})` : '')).join(', ')} in ${quoted(file)}`).join('; ');
 }
 
-export function scheduleWarning(d, row, listed = [], { keepWorktree, config = deskSchedules() } = {}) {
-  const current = listed.find(r => r.id === row.id);
-  const schedules = config.entries.filter(s => rowMatchesId(row, s.session) || rowMatchesId(current, s.session));
-  if (!schedules.length && !config.problems.length) return null;
+// Use the same address precedence as delivery. Unlike a best-effort wake lookup, an unreadable
+// alias table cannot certify that archiving an apparently unrelated session is safe.
+async function destinations(d, row, listed, config) {
+  const schedules = [];
+  const addresses = new Map();
+  let uncertain = false, unavailable = false;
+  const lookup = async raw => {
+    if (addresses.has(raw)) return addresses.get(raw);
+    const matches = listed.filter(r => rowMatchesId(r, raw));
+    let ids = matches.map(r => r.id);
+    if (!ids.length) {
+      try {
+        ids = (await lookupSessionIds(d, raw, { strict: true })).map(m => m.sessionId);
+      } catch {
+        unavailable = true;
+      }
+    }
+    const previous = rowMatchesId(row, raw);
+    const address = {
+      id: ids.length === 1 ? ids[0] : raw,
+      ambiguous: ids.length > 1 || (previous && !ids.includes(row.id)),
+      here: ids.includes(row.id) || previous,
+    };
+    addresses.set(raw, address);
+    return address;
+  };
+  for (const entry of config.entries) {
+    const source = await lookup(entry.session);
+    const routes = config.runners.filter(r => r.source === '*' || r.source === entry.source)
+      .map(r => matchingRunnerCutovers(entry, r)).filter(cuts => cuts.length);
+    const targets = new Set();
+    let affected = source.here, ambiguous = source.ambiguous, routing;
+    for (const cuts of routes.length ? routes : [[]]) {
+      const cutovers = [];
+      for (const cut of cuts) {
+        const from = await lookup(cut.from);
+        const to = await lookup(cut.to);
+        cutovers.push({ ...cut, from: from.id, to: to.id, here: to.here, ambiguous: from.ambiguous || to.ambiguous });
+      }
+      const active = connectedCutovers(source.id, cutovers.filter(c => c.schedule), cutovers.filter(c => !c.schedule));
+      ambiguous ||= active.some(c => c.ambiguous);
+      const result = resolveWakeTarget(d, listed, { name: entry.name, session: source.id, cutovers: active }, { write: false });
+      if (result.hold && (active.some(c => c.here) || source.here)) {
+        affected = true;
+        ambiguous = true;
+      } else if (result.row) {
+        targets.add(result.row.id);
+        affected ||= result.row.id === row.id;
+        if (result.cutover) routing = 'cutover';
+        else if (result.row.id !== source.id) routing = 'handoff';
+      }
+    }
+    if (!affected) continue;
+    uncertain ||= ambiguous || targets.size > 1;
+    schedules.push({ ...entry, ...(routing && targets.size === 1 ? { routing, effective_session: [...targets][0] } : {}) });
+  }
+  return { schedules, uncertain, unavailable };
+}
+
+export const wakeConsequence = 'Wakes to this session will stop. They may follow a successor or fallback instead, or fail to reach anyone.';
+export const schedulesChanged = (config) => !isDeepStrictEqual(config, deskSchedules());
+export const changedScheduleWarning = (row) => ({
+  code: 'desk-schedules', desk_schedules: [],
+  error: `Desk schedule destinations changed. Fix: review them again with shepherd archive ${row.id} --dry-run.`,
+});
+
+export async function scheduleWarning(d, row, listed = [row], { keepWorktree, config = deskSchedules(), leaveSchedules } = {}) {
+  if (leaveSchedules !== undefined && !listed.some(r => !r.archived && r.id === row.id)) return changedScheduleWarning(row);
+  let schedules = [], uncertain, unavailable;
+  if (config.entries.length) {
+    ({ schedules, uncertain, unavailable } = await destinations(d, row, listed, config));
+    // The database reads can outlast a concurrent owner edit.
+    if (schedulesChanged(config)) return changedScheduleWarning(row);
+  }
+  if (!schedules.length && !config.problems.length && !unavailable) return leaveSchedules === undefined ? null : changedScheduleWarning(row);
   const details = { code: 'desk-schedules', desk_schedules: schedules };
   const names = schedules.length ? `Desk schedules: ${scheduleNames(schedules)}. ` : '';
   if (config.problems.length) {
     return { ...details, error: `${names}Could not verify Desk schedules in ${config.problems.map(quoted).join(', ')}. Fix: have the owner check the files with Desk's schedule status, then retry.` };
   }
-  const uncertain = schedules.some(s => listed.filter(r => rowMatchesId(r, s.session)).length > 1);
-  const successor = !uncertain && confirmedSuccessor(d, row, listed);
+  if (unavailable) return { ...details, error: `${names}Could not verify Desk schedule destinations. Fix: check the session database and retry the preview.` };
+  if (uncertain) return { ...details, error: `${names}The destination is ambiguous or the cutover is unverified. Fix: check shepherd sessions and the Desk runner, then retry with full IDs.` };
+  const successor = confirmedSuccessor(d, row, listed);
   const move = successor
     ? `To move them, have the owner approve the transfer in Desk and set session to ${successor}.`
     : 'No verified successor yet. Have the owner check or prepare one before changing session in Desk.';
   const preserve = schedules.some(s => s.unnamed) ? ' For unnamed schedules, set name to the old session value first.' : '';
-  const effect = uncertain ? 'Check the ambiguous destination before archiving. Wakes here may stop.' : 'Archiving will stop their wakes to this session.';
+  const route = schedules.some(s => s.routing === 'cutover') ? ' Check the scheduled wake cutover as well as the Desk destination.' : '';
   const warning = { ...details, ...(successor ? { successor_id: successor } : {}) };
-  const problem = `${names}${effect} Fix: ${move}${preserve}`;
+  const problem = `${names}${wakeConsequence} Fix: ${move}${preserve}${route}`;
   // A duty can direct the owner to a preview. Only an explicit archive can leave schedules behind.
   if (keepWorktree === undefined) {
     return { ...warning, error: `${problem} Review the choice with shepherd archive ${row.id} --keep-worktree --dry-run.` };
   }
-  const confirmation = createHash('sha256').update(JSON.stringify([row.id, schedules])).digest('hex').slice(0, 16);
+  const confirmation = createHash('sha256').update(JSON.stringify([row.id, schedules, successor])).digest('hex').slice(0, 16);
   const retry = `shepherd archive ${row.id}${keepWorktree ? ' --keep-worktree' : ''} --leave-schedules ${confirmation} --why "<reason>"`;
   return { ...warning, leave_schedules: confirmation, error: `${problem} Retry after the move. To archive anyway with the owner's approval, run ${retry}.` };
 }

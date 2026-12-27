@@ -141,7 +141,7 @@ export const archiveSession = defineAction({
   input: {
     id: session,
     keepWorktree: field.boolean({ label: "Keep worktree", description: "Archive without deleting the worktree.", optional: true }),
-    leaveSchedules: field.string({ label: "Leave Desk schedules", description: "Only with the owner's approval, use the confirmation from the warning. Wakes to this session stop.", wire: "leave_schedules", optional: true }),
+    leaveSchedules: field.string({ label: "Leave Desk schedules", description: "Use the reviewed confirmation only with owner approval. Wakes may follow a successor or fallback, or fail.", wire: "leave_schedules", optional: true }),
   },
   output: { ok },
   cli: "archive",

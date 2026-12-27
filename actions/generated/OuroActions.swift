@@ -1327,7 +1327,7 @@ public struct ArchiveIntent: AppIntent {
     public var id: String
     @Parameter(title: "Keep worktree", description: "Archive without deleting the worktree.")
     public var keepWorktree: Bool?
-    @Parameter(title: "Leave Desk schedules", description: "Only with the owner's approval, use the confirmation from the warning. Wakes to this session stop.")
+    @Parameter(title: "Leave Desk schedules", description: "Use the reviewed confirmation only with owner approval. Wakes may follow a successor or fallback, or fail.")
     public var leaveSchedules: String?
 
     public init() {}

@@ -241,9 +241,9 @@ export async function deleteWorkspace(deps, row, { waitMs = ARCHIVE_WAIT_MS } = 
 
 export const ALREADY_ARCHIVED = /already archived/i;
 
-export async function archive(deps, row, { keepWorktree = false, waitMs = ARCHIVE_WAIT_MS, compress = true, beforeSend, listed, leaveSchedules } = {}) {
+export async function archive(deps, row, { keepWorktree = false, waitMs = ARCHIVE_WAIT_MS, compress = true, beforeSend, listed, refreshListed, leaveSchedules } = {}) {
   // The wake and succession checks themselves use the socket through sessions.mjs.
-  const { scheduleNames, scheduleWarning } = await import('./desk-schedules.mjs');
+  const { changedScheduleWarning, deskSchedules, scheduleNames, scheduleWarning, schedulesChanged, wakeConsequence } = await import('./desk-schedules.mjs');
   const request_id = randomUUID();
   const workspace = Boolean(row.workspaceId);
   const msg = workspace
@@ -252,10 +252,18 @@ export async function archive(deps, row, { keepWorktree = false, waitMs = ARCHIV
   const okType = workspace ? 'workspace_archived' : 'general_chat_sessions_changed';
   let ready = false, warning;
   const guard = async () => {
+    const config = deskSchedules();
+    if (refreshListed && (config.entries.length || leaveSchedules !== undefined)) listed = await refreshListed();
+    warning = await scheduleWarning(deps, row, listed, { keepWorktree, config, leaveSchedules });
+    if (warning && (!warning.leave_schedules || warning.leave_schedules !== leaveSchedules)) return false;
+    // Nothing asynchronous may intervene between final retirement authorization and dispatch.
     if (beforeSend && await beforeSend() !== true) return false;
-    warning = scheduleWarning(deps, row, listed, { keepWorktree });
-    ready = !warning || Boolean(warning.leave_schedules && warning.leave_schedules === leaveSchedules);
-    return ready;
+    if (schedulesChanged(config)) {
+      warning = await scheduleWarning(deps, row, listed, { keepWorktree }) ?? changedScheduleWarning(row);
+      return false;
+    }
+    ready = true;
+    return true;
   };
   const verdict = (j) => {
     if (j.type === 'socket_error') return 'fail';
@@ -279,7 +287,7 @@ export async function archive(deps, row, { keepWorktree = false, waitMs = ARCHIV
   };
   if (ok && warning) {
     out.desk_schedules = warning.desk_schedules;
-    out.note = `Archived ${row.id}. Desk schedules unchanged: ${scheduleNames(out.desk_schedules)}. Wakes to this session will stop.`;
+    out.note = `Archived ${row.id}. Desk schedules unchanged: ${scheduleNames(out.desk_schedules)}. ${wakeConsequence}`;
   }
   if (ok && compress) {
     await waitForArchive(deps, row.id);

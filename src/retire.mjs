@@ -246,11 +246,13 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
     // The socket may take time to open. On apply run the same checks as a plan
     // at the write boundary, then reread the exact authorization last.
     const check = async () => {
+      // The socket handles its own review before calling this final check.
+      if (!apply || d.archive) schedules = await scheduleWarning(d, row, listed);
+      if (schedules) return false;
       const ok = verify ? await verify(row, { successor, chain, authorization, checkWork, children: childrenOf(row.id),
         orphan: !successor, quietBefore: now - (successor ? HANDOFF_QUIET_MS : FINISHED_IDLE_MS),
         explain: (message) => { holdReason = message; } }) : await checkWork();
-      if (ok) schedules = scheduleWarning(d, row, listed);
-      authorized = ok && !schedules && (superseded != null || stillAuthorized(d, authorization));
+      authorized = ok && (superseded != null || stillAuthorized(d, authorization));
       return authorized;
     };
     try {
@@ -259,7 +261,7 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
       } else {
         attempted.add(row.id);
         if (d.archive ? await check() && await d.archive(row, reason, why) === true
-          : await archiveRow(d, row, reason, why, listed, check)) return true;
+          : await archiveRow(d, row, reason, why, listed, check, warning => { schedules = warning; })) return true;
       }
     } catch { /* Missing evidence or an unanswered archive keeps the session. */ }
     gated.add(row.id);

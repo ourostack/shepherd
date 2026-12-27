@@ -313,7 +313,7 @@
         },
         "leaveSchedules": {
           "label": "Leave Desk schedules",
-          "description": "Only with the owner's approval, use the confirmation from the warning. Wakes to this session stop.",
+          "description": "Use the reviewed confirmation only with owner approval. Wakes may follow a successor or fallback, or fail.",
           "wire": "leave_schedules",
           "optional": true,
           "kind": "string"

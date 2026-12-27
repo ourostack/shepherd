@@ -2608,6 +2608,29 @@ test('plan and apply both leave a newly orphaned child with its live successor c
   assert.deepEqual((await watchRetire(d, { apply: true, retire: true })).retire.filter((e) => e.what === 'archive'), []);
 });
 
+test('retirement rechecks a timer after the async Desk alias lookup', async t => {
+  const { d, db, add, app, home } = inventory(t);
+  process.env.DESK_DRAINS_DIR = home;
+  t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+  add(S, null, `Succeeds: ${P}`);
+  db.prepare("INSERT INTO session_automations (id, session_id) VALUES ('timer', ?)").run(P);
+  await supersedeCurrentAutomation(d, { predecessor: P, successor: S, why: 'moved' });
+  writeJson(path.join(home, 'schedules.json'), { schedules: [{ name: 'Builds', session: 'unlisted', everyMinutes: 30, prompt: 'Check' }] });
+  const { sql } = d;
+  let changed = false;
+  d.sql = async query => {
+    if (query.includes('AS alias_id') && query.includes('unlisted')) {
+      changed = true;
+      db.exec("UPDATE session_automations SET prompt='Replacement duty'");
+    }
+    return sql(query);
+  };
+  const result = await watchRetire(d, { retire: true, apply: true });
+  assert.ok(changed);
+  assert.equal(result.retire[0].what, 'hold');
+  assert.deepEqual(app.archived, []);
+});
+
 test('automation supersession must still cover this timer at dispatch', async (t) => {
   for (const [name, change] of [
     ['revoked', (d) => clearAutomationSupersession(d, P)],

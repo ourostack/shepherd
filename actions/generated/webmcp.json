@@ -272,7 +272,7 @@
           },
           "leave_schedules": {
             "type": "string",
-            "description": "Only with the owner's approval, use the confirmation from the warning. Wakes to this session stop."
+            "description": "Use the reviewed confirmation only with owner approval. Wakes may follow a successor or fallback, or fail."
           }
         },
         "required": [

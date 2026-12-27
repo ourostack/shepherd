@@ -202,8 +202,8 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
   }
   const targetRow = row ?? liveRows?.find((r) => rowMatchesId(r, id)) ?? null;
   const sessionId = targetRow?.id ?? id;
-  const checkSchedules = (workspaceId) => scheduleWarning(d, targetRow ?? { id: sessionId, workspaceId }, liveRows ?? []);
-  const warning = checkSchedules();
+  const checkSchedules = (workspaceId) => scheduleWarning(d, targetRow ?? { id: sessionId, workspaceId }, liveRows?.length ? liveRows : undefined);
+  const warning = await checkSchedules();
   if (warning) return { ok: false, predecessor_id: sessionId, archived: false, ...warning };
   if (liveRows) {
     const liveIds = liveRows.map((r) => r.id);
@@ -257,13 +257,30 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
     },
   };
 
-  let created;
-  const pending = checkSchedules(meta.workspaceId);
+  let created, blocked;
+  const pending = await checkSchedules(meta.workspaceId);
   if (pending) return { ok: false, predecessor_id: sessionId, archived: false, ...pending };
+  // Creating a workspace, configuring a session and sending its kickoff are separate writes.
+  // An owner can add a schedule while any of those sockets is opening.
+  const watched = { ...d, exchange: async (frames, { beforeSend: allow, ...options } = {}) => {
+    const beforeSend = async () => {
+      blocked ??= await checkSchedules(meta.workspaceId);
+      if (blocked) return false;
+      return allow?.() ?? true;
+    };
+    if (d.exchange.supportsBeforeSend) return d.exchange(frames, { ...options, beforeSend });
+    return await beforeSend() ? d.exchange(frames, options) : [];
+  } };
+  watched.exchange.supportsBeforeSend = true;
   try {
-    created = await createSession(d, createArgs);
+    created = await createSession(watched, createArgs);
   } catch (e) {
-    return { ok: false, predecessor_id: sessionId, error: e?.message || String(e) };
+    created = { ok: false, error: e?.message || String(e) };
+  }
+  if (blocked) {
+    const partial = created?.session_id ?? created?.workspace_id;
+    const note = partial ? ` The app already created ${partial}. Check shepherd sessions before retrying; do not create a duplicate.` : '';
+    return { ok: false, predecessor_id: sessionId, archived: false, ...blocked, error: blocked.error + note };
   }
   if (!created?.ok || !created?.session_id) {
     return { ok: false, predecessor_id: sessionId, successor_id: created?.session_id ?? null, error: created?.error || 'could not create successor session' };
@@ -272,7 +289,7 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
   recordHandoffLineage(d, sessionId, created.session_id);
 
   let archived = false;
-  const added = checkSchedules(meta.workspaceId);
+  let added = await checkSchedules(meta.workspaceId);
   if (archive && !added) {
     const archiveTarget = targetRow ?? {
       id: sessionId,
@@ -283,7 +300,7 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
     };
     const note = `handed off to "${nextName}" (${created.session_id.slice(0, 8)}); ${mb(sizeBytes)}; ${where}`;
     try {
-      archived = (await archivePredecessor(d, archiveTarget, 'oversize-handoff', note)) === true;
+      archived = (await archivePredecessor(d, archiveTarget, 'oversize-handoff', note, null, null, warning => { added = warning; })) === true;
     } catch {
       archived = false;
     }
