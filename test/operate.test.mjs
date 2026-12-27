@@ -2272,7 +2272,7 @@ test('only the refusal of this create is definitive, and a keyed retry returns i
   });
 });
 
-test('twelve repeats of one create name the session that still needs its first message, then send it once', async () => {
+test('repeats of one create name the session that still needs its first message, then send it once', async () => {
   const workspaces = [];
   let list;
   await withCopilot({ projects: [{ id: 'p1' }], workspaces, reply(m) {
@@ -2295,9 +2295,14 @@ test('twelve repeats of one create name the session that still needs its first m
     const named = [
       [answer([target], { partial: true }), /list is incomplete/],
       [answer([target, null]), /unreadable entry/],
-      [answer([target, lane('other', IDLE, { sessionAliases: [WORKSPACE_SESSION] })]), /another workspace reports the same session id/],
     ];
+    const rival = lane('other', IDLE, { sessionAliases: [WORKSPACE_SESSION] });
     const unnamed = [
+      [answer([target, rival]), /another workspace reports the same session id/],
+      [answer([target, null, rival], { partial: true }), /another workspace reports the same session id/],
+      [answer([target, null, { ...target }], { partial: true }), /lists 2 entries for workspace/],
+      [answer([{ ...target, archived: true }], { partial: true }), /list is incomplete/],
+      [answer([{ ...target, hostId: 'far' }, null]), /unreadable entry/],
       [() => [], /did not list its workspaces \(the app did not answer in time\)/],
       [answer([]), /does not show workspace/],
       [answer([{ ...target, activeSessionId: IDLE }]), /conflicting session ids/],
@@ -2308,9 +2313,12 @@ test('twelve repeats of one create name the session that still needs its first m
       assert.deepEqual([r.ok, r.created, r.reused, r.workspace_id, r.delivery_state], [false, 'unknown', true, workspace_id, 'not_sent']);
       assert.match(r.error, reason);
       assert.match(r.error, /not sent\. Repeat shepherd create with the same inputs and the same --idempotency-key; do not create another session$/);
-      assert.equal(r.candidate_session_id, named.some(([, x]) => x === reason) ? WORKSPACE_SESSION : undefined);
+      assert.equal(r.candidate_session_id, named.some(([x]) => x === reply) ? WORKSPACE_SESSION : undefined);
       if (r.candidate_session_id) assert.match(r.error, new RegExp(`Session ${WORKSPACE_SESSION} .*still needs its first message`));
     }
+    list = () => [];
+    d.sql = async (query) => (query.includes(workspace_id) && query.includes('FROM workspaces w') ? [{ project_session_id: workspace_id, session_id: WORKSPACE_SESSION, archived: 0 }] : []);
+    assert.equal((await create(d, args)).candidate_session_id, WORKSPACE_SESSION, "the app's records name it when the app cannot list");
     assert.deepEqual([...new Set(waits)], [120_000], 'a busy app gets longer to list its workspaces');
     assert.equal(app.received.some((m) => m.type === 'send_message'), false);
     list = null;
@@ -2333,6 +2341,26 @@ test('a repeat that times out reports the kickoff an overlapping one sent meanwh
       return [];
     } }, args);
     assert.equal(slow.delivery_state, 'accepted');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('a slow repeat never reports an older not_sent after a later one may have sent the kickoff', async () => {
+  const workspaces = [];
+  let answer = (m) => (m.type === 'set_session_mode' ? [{ type: 'socket_error' }] : undefined);
+  await withCopilot({ projects: [{ id: 'p1' }], workspaces, reply: (m) => answer?.(m) }, async ({ d, app }) => {
+    const args = { project_id: 'p1', kickoff: { prompt: 'Go' }, idempotency_key: 'three' };
+    const { workspace_id } = await create(d, args);
+    workspaces.push(lane(workspace_id, WORKSPACE_SESSION));
+    const slow = await create({ ...d, exchange: async (frames, opts) => {
+      if (frames[0].type !== 'list_workspaces') return d.exchange(frames, opts);
+      answer = (m) => (m.type === 'list_workspaces' ? [{ type: 'workspace_list', request_id: m.request_id, workspaces: [] }] : undefined);
+      assert.equal((await create(d, args)).delivery_state, 'not_sent');
+      answer = (m) => (m.type === 'send_message' ? [{ type: 'socket_error' }] : undefined);
+      assert.equal((await create(d, args)).delivery_state, 'unknown');
+      return [];
+    } }, args);
+    assert.equal(slow.delivery_state, 'unknown', slow.error);
     assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
   });
 });

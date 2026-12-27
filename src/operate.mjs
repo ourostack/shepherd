@@ -1381,13 +1381,18 @@ function sessionEvidence(w) {
 }
 
 // A workspace can exist before it has a session, so it is not necessarily in rows() yet. When ownership cannot be confirmed,
-// `problem` says why, and `candidate` is the one session the workspace names. A candidate never gets the first message.
+// `problem` says why, and `candidate` is the one session the workspace names when nothing listed contradicts it. A candidate
+// never gets the first message.
 async function lateWorkspace(d, request, workspaceId) {
   if (!workspaceId && !recoverableBranch(request)) return { problem: 'nothing identifies the workspace the app may have made' };
   const listed = await ask(d, { type: 'list_workspaces' }, (reply, id) => (
     reply.type === 'workspace_list' && (!reply.request_id || reply.request_id === id) ? 'ok' : 'ignore'
   ), RECOVER_WAIT_MS);
-  if (!listed.ok) return { problem: `the app did not list its workspaces (${listed.error})` };
+  if (!listed.ok) {
+    // The app's own records can still name the session to look at. They are not proof enough to write to it.
+    const known = workspaceId ? await lookupSessionIds(d, workspaceId, { exactOnly: true }) : [];
+    return { candidate: known.length === 1 && !known[0].archived ? known[0].sessionId : undefined, problem: `the app did not list its workspaces (${listed.error})` };
+  }
   if (!Array.isArray(listed.frame.workspaces)) return { problem: 'the app sent an unusable list of workspaces' };
   const matches = listed.frame.workspaces.filter((w) => isRecord(w) && (workspaceId ? w.id === workspaceId
     : w.branch === request.branch_name && (w.repositoryId ?? w.projectId) === request.project_id && w.workspaceType === 'worktree'));
@@ -1397,16 +1402,19 @@ async function lateWorkspace(d, request, workspaceId) {
   const [workspace] = matches;
   const evidence = sessionEvidence(workspace);
   if (evidence.conflict) return { problem: 'the workspace reports conflicting session ids' };
-  const candidate = SESSION_ID.test(evidence.id ?? '') ? evidence.id : undefined;
-  if (listed.frame.partial || listed.frame.has_more || listed.frame.next_cursor) return { candidate, problem: "the app's list is incomplete, so another workspace could claim the same session" };
+  // Read every entry before naming a session: a later one can show that it is a duplicate or belongs elsewhere.
   const others = new Set();
+  let unreadable = false;
   for (const row of listed.frame.workspaces) {
     if (row === workspace) continue;
-    if (row?.id === workspace.id) return { problem: `the app lists more than one entry for workspace ${workspace.id}` };
-    if (!isRecord(row)) return { candidate, problem: "the app's list has an unreadable entry, so another workspace could claim the same session" };
+    if (!isRecord(row)) { unreadable = true; continue; }
+    if (row.id === workspace.id) return { problem: `the app lists more than one entry for workspace ${workspace.id}` };
     for (const id of sessionEvidence(row).ids) others.add(id.toLowerCase());
   }
-  if (evidence.id && others.has(evidence.id.toLowerCase())) return { candidate, problem: 'another workspace reports the same session id' };
+  if (evidence.id && others.has(evidence.id.toLowerCase())) return { problem: 'another workspace reports the same session id' };
+  const candidate = SESSION_ID.test(evidence.id ?? '') && matchesCreate(workspace, request, true) ? evidence.id : undefined;
+  if (listed.frame.partial || listed.frame.has_more || listed.frame.next_cursor) return { candidate, problem: "the app's list is incomplete, so another workspace could claim the same session" };
+  if (unreadable) return { candidate, problem: "the app's list has an unreadable entry, so another workspace could claim the same session" };
   return { workspace, evidence, others };
 }
 
@@ -1503,7 +1511,8 @@ export async function create(d, args) {
     // The app can echo the prompt in an error. Keep the dispatch reservation, not its error text.
     if (result.delivery_state === 'unknown') return { ...result, ...(reused ? { reused: true } : {}) };
     const existing = receipt.claim(result.delivery_state === 'not_sent' ? receipt.kickoffStage : 'result', result);
-    if (existing) return { ...(receipt.read('result') ?? existing), reused: true };
+    // Another caller may have started a later attempt since this one read the receipt. Report that, never an older "not sent".
+    if (existing) return { ...(createReceipt(d, args, args.idempotency_key).previous ?? receipt.read('result') ?? existing), reused: true };
     return reused ? { ...result, reused: true } : result;
   };
   const failed = (reply, requestId) => {
