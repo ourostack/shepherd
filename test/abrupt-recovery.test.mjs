@@ -1221,6 +1221,27 @@ test('a failed parent directory sync prevents creation in a new recovery locatio
   assert.equal(creates, 0);
 });
 
+test('retrying a fresh writer check cannot bypass a failed sync while creating the identity', async (t) => {
+  const c = await candidateCase(t);
+  const parent = fs.statSync(c.home);
+  const { fsyncSync } = fs;
+  t.mock.method(fs, 'fsyncSync', (fd) => {
+    const info = fs.fstatSync(fd);
+    if (info.dev === parent.dev && info.ino === parent.ino) throw new Error('identity parent sync failed');
+    fsyncSync(fd);
+  });
+  let creates = 0;
+  const opts = {
+    ...candidateOptions(c), receipt: undefined, stateDir: path.join(c.home, 'new', 'state'),
+    writer: { pid: 55100, processGroup: 55100, processStartedAt: new Date(NOW - 120_000).toISOString(), host: LOCAL_HOST, exitSignal: 'SIGKILL' },
+    listProcesses: async () => [], openBy: async () => [],
+    createSession: async () => { creates++; },
+  };
+  await assert.rejects(applyAbruptRecovery(c.d, opts), /identity parent sync failed/);
+  await assert.rejects(applyAbruptRecovery(c.d, opts), /identity parent sync failed/);
+  assert.equal(creates, 0);
+});
+
 for (const [fault, sql] of [
   ['truncated authority', "UPDATE authority SET id = id || char(0) || 'extra'"],
   ['misfiled debit', "UPDATE attempts SET card = 'different/card'"],

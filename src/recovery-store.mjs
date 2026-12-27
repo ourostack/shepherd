@@ -31,13 +31,25 @@ function syncDirectory(dir) {
 }
 
 export function ensureRecoveryDirectory(dir) {
-  const first = fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (!first) return false;
-  // Sync each new name in its parent, including the first missing ancestor.
-  const existing = path.dirname(path.resolve(first));
-  for (let current = path.resolve(dir); current !== existing; current = path.dirname(current)) {
-    if (current === path.dirname(current)) throw new Error('cannot verify recovery directory ancestry');
-    syncDirectory(path.dirname(current));
+  const missing = [];
+  let current = path.resolve(dir);
+  while (!stat(current)) {
+    missing.push(current);
+    const parent = path.dirname(current);
+    if (current === parent) throw new Error('cannot verify recovery directory ancestry');
+    current = parent;
+  }
+  if (!missing.length) return false;
+  // A failed sync can leave a visible name. Recheck that last name on retry,
+  // then make each new ancestor durable before creating anything beneath it.
+  syncDirectory(path.dirname(current));
+  for (const child of missing.reverse()) {
+    try { fs.mkdirSync(child, { mode: 0o700 }); }
+    catch (error) {
+      if (error.code !== 'EEXIST' || !stat(child)?.isDirectory()) throw error;
+      if (child === path.resolve(dir)) return false;
+    }
+    syncDirectory(path.dirname(child));
   }
   return true;
 }
@@ -134,8 +146,7 @@ function withLedger(dir, mode, work) {
   if (fresh) {
     if (!write) return work(null);
     if (mode === 'finish') throw new Error('the recovery store disappeared during the attempt');
-    // Create the fence before syncing its ancestors. Even a failed sync must
-    // leave a visibly incomplete store, not a fresh location on the next try.
+    // Only the process that creates the fence can seal the ledger.
     if (!ensureRecoveryDirectory(fence)) throw new Error(`recovery initialization already started in ${dir}`);
     fs.closeSync(fs.openSync(file, 'wx', 0o600));
   }
