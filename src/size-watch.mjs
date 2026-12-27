@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
+import { scheduleHold, scheduleWarning } from './desk-schedules.mjs';
 import { retireSessions } from './retire.mjs';
 import { readTail } from './history.mjs';
 import { MAX_HISTORY_BYTES } from './sessions.mjs';
@@ -123,6 +124,12 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     return { reached, misses };
   };
   const actions = [];
+  const handoffAdvice = (row) => {
+    const warning = scheduleWarning(d, row, listed);
+    if (!warning) return '';
+    actions.push(scheduleHold(row, warning, apply));
+    return `\nBefore handing off: ${warning.error} Do not change Desk or archive the predecessor automatically.`;
+  };
   for (const row of big) {
     const entry = next[row.id];
     actions.push({ what: 'flag', id: row.id, name: row.name, done: apply, why: `its history is ${mb(entry.bytes)}, over the ${mb(OVERSIZE_BYTES)} resume cap` });
@@ -141,7 +148,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     const boss = reachable(row);
     if (row.identityHold) continue;
     const to = [...(boss && boss.id !== row.id ? [boss.id] : []), row.id];
-    const text = softRotateNudge(row.name, bytes, row.id);
+    const text = softRotateNudge(row.name, bytes, row.id) + handoffAdvice(row);
     if (!apply) {
       actions.push({ what: 'soft-ask', id: row.id, name: row.name, done: false, to, why: `history is ${mb(bytes)}, approaching the ${mb(OVERSIZE_BYTES)} cap: asks ${to.map((id) => id.slice(0, 8)).join(', ')} to rotate` });
       continue;
@@ -188,7 +195,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     if (!to.length) { ownerRows.push(row); continue; }
     // An entry from before asks were counted had one ask.
     const asked = entry.nudges ?? (entry.nudgedAt ? 1 : 0);
-    const text = handoffNudge(row.name, entry.bytes, asked, entry.nudgedBytes, row.id);
+    const text = handoffNudge(row.name, entry.bytes, asked, entry.nudgedBytes, row.id) + handoffAdvice(row);
     if (!apply) { actions.push({ what: 'ask', id: row.id, name: row.name, done: false, to, why: `asks ${to.map((id) => id.slice(0, 8)).join(', ')} to hand off` }); continue; }
     const { reached, misses } = await ask(row, to, text);
     if (!reached.length) {
@@ -221,6 +228,11 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
         }
         continue;
       }
+      const warning = scheduleWarning(d, row, listed);
+      if (warning) {
+        actions.push(scheduleHold(row, warning, apply));
+        continue;
+      }
       if (!apply) {
         actions.push({ what: 'handoff', id: row.id, name: row.name, done: false, why: `history is ${mb(entry.bytes)} with no coordinator that can take it: would cold-hand-off to a fresh successor` });
         continue;
@@ -244,7 +256,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
   }
 
   if (fallbackOwnerRows.length) {
-    const lines = fallbackOwnerRows.map((row) => `- "${plain(row.name, 60)}" (${mb(next[row.id].bytes)})${unverified.has(row.id) ? ': check its activity before handing it off' : ''}`);
+    const lines = fallbackOwnerRows.map((row) => `- "${plain(row.name, 60)}" (${mb(next[row.id].bytes)})${unverified.has(row.id) ? ': check its activity before handing it off' : ''}${handoffAdvice(row)}`);
     const text = `These sessions have histories over ${mb(OVERSIZE_BYTES)} and cannot be nudged without reloading them. They need a hand-off to a fresh successor session (checkpoint, tail, archive); keep images out of chat:\n${lines.join('\n')}`;
     let told = false;
     let error = null;

@@ -7,7 +7,8 @@ import { defineCommand } from '../lib/ouro-ui/registry/ouro/ax/ax-command.ts';
 import { AxError, errorLine } from '../lib/ouro-ui/registry/ouro/ax/problem.ts';
 import { outcome } from '../lib/ouro-ui/registry/ouro/ax/outcome.ts';
 import { deps } from './sessions.mjs';
-import { LOCAL_SENDER_NOTE, SEND_GUIDANCE, SESSION_STATES, runOperation } from './operate.mjs';
+import { LOCAL_SENDER_NOTE, SEND_GUIDANCE, SESSION_STATES, resolveSession, runOperation } from './operate.mjs';
+import { deskSchedules, scheduleWarning } from './desk-schedules.mjs';
 import { readViaWatch } from './serve.mjs';
 import { parseDuration } from '../lib/ouro-ui/registry/ouro/ax/wait.ts';
 import { farCommand } from './far.mjs';
@@ -15,7 +16,7 @@ import { farCommand } from './far.mjs';
 const ENUM = (values) => ({ kind: 'enum', values });
 const TYPES = {
   state: ENUM(SESSION_STATES), count: { kind: 'int' }, session_id: { kind: 'string' }, id: { kind: 'string' }, message: { kind: 'string' },
-  delivery_mode: ENUM(['immediate', 'enqueue']), name: { kind: 'string' }, project_id: { kind: 'string' }, session_kind: ENUM(['chat', 'project']),
+  delivery_mode: ENUM(['immediate', 'enqueue']), name: { kind: 'string' }, project_id: { kind: 'string' }, session_kind: ENUM(['chat', 'project']), leave_schedules: { kind: 'string' },
   workspace_type: ENUM(['worktree', 'branch']), branch_name: { kind: 'string' }, answer: { kind: 'string' }, approved: { kind: 'bool' },
   selected_action: { kind: 'string' }, feedback: { kind: 'string' }, keep_worktree: { kind: 'bool' }, as_user: { kind: 'bool' }, clear: { kind: 'bool' }, prompt: { kind: 'string' },
   wait: { kind: 'bool' }, add: { kind: 'bool' }, timeout_ms: { kind: 'duration' }, idempotency_key: { kind: 'string' }, via: { kind: 'string' }, sent: { kind: 'string' }, request_id: { kind: 'string' },
@@ -59,7 +60,11 @@ export const AGENT_VERBS = {
     summary: 'Approve or reject a plan this watch heard a session offer.', positional: 'session_id', required: ['approved'],
     options: [['approved', 'approved', 'true to approve, false to reject.'], ['action', 'selected_action', 'The option to take, when the plan offers several.'], ['feedback', 'feedback', 'What to tell the session.']], switches: [AS_USER],
   },
-  archive: { summary: 'Archive the named session.', positional: 'session_id', switches: [['keep-worktree', 'keep_worktree', 'Archive without deleting the worktree.']] },
+  archive: {
+    summary: 'Archive the named session. Review any Desk schedules first.', positional: 'session_id',
+    options: [['leave-schedules', 'leave_schedules', 'Archive anyway using the confirmation from the warning. Desk stays unchanged; wakes to this session stop.']],
+    switches: [['keep-worktree', 'keep_worktree', 'Archive without deleting the worktree.']],
+  },
   automation: {
     summary: 'A session\'s automations (no fields), replace one, or clear it.', positional: 'session_id',
     options: [['prompt', 'prompt', 'What the automation sends.'], ['interval', 'interval', 'once, minutes, daily, weekly or cron.'], ['run-at', 'run_at', 'When a once automation runs.'], ['every-minutes', 'every_minutes', 'The gap for a minutes automation.'], ['schedule-hour', 'schedule_hour', 'The hour for a daily or weekly automation.'], ['schedule-minute', 'schedule_minute', 'The minute.'], ['schedule-day', 'schedule_day', 'The day for a weekly automation.'], ['cron-expression', 'cron_expression', 'The expression for a cron automation.'], NAME],
@@ -106,6 +111,7 @@ function coerce(key, value) {
 const flagSpec = (key, description) => {
   const t = TYPES[key];
   if (key === 'request_id') return { type: 'string', placeholder: '<request-id>', description };
+  if (key === 'leave_schedules') return { type: 'string', placeholder: '<confirmation>', description };
   if (key === 'via' || key === 'sent') return { type: 'string', placeholder: key === 'via' ? '<ssh-host>' : '<send-id>', description };
   if (t.kind === 'enum') return { type: 'enum', values: t.values, description };
   if (t.kind === 'bool') return { type: 'enum', values: ['true', 'false'], description };
@@ -171,6 +177,7 @@ export function toolArgs(verb, input) {
 
 // The text form: one line per session or message, otherwise the result as indented JSON.
 export function renderText(verb, result) {
+  if (verb === 'archive' && result.desk_schedules) return result.note ?? `Not archived. ${result.error}`;
   if (result.note && result.followed_from && verb === 'send') return `${result.note}\n${JSON.stringify(result, null, 2)}`;
   if (verb === 'sessions' && result.sessions) return result.sessions.map((s) => `${s.id.slice(0, 8)}  ${s.name}  ${s.activity.status} (${s.activity.why})`).join('\n') || 'no sessions';
   if (verb === 'session' && result.id) return `${result.id.slice(0, 8)}  ${result.name}  ${result.activity.status} (${result.activity.why})`;
@@ -201,18 +208,29 @@ export function agentCommands({ guard, copilotHome }) {
       flags,
       output: verb === 'messages' ? '{ session_id, messages: [{ role, text, request_id?, message_id?, prompt_sha256? }], unlisted?, note?, … }; unlisted: true means the app did not return its session list, so Shepherd did not check for a successor and session state is unknown. Retry the same read later. --request-id: { ok, receipt_state: received|queued|not_observed|ambiguous|unavailable, sent_at?, checked_at?, ahead?, history_activity?, receipt_note?, error? }; --sent: { ok, evidence: recorded_intent|recorded_send|unverifiable, requested_session_id?, to?, followed_from?, via?, prompt_sha256?, delivery_state?, reply_state?, error? }'
         : verb === 'send' ? '{ ok, session_id, requested_session_id?, resolved_session_id?, followed_from?, status, delivery_state, effective_delivery_mode?, receipt_state?, sent_at?, checked_at?, ahead?, history_activity?, receipt_note?, sender?, sender_note?, via?, request_id?, message_id?, prompt_sha256?, reply?, next?, error? }'
+        : verb === 'archive' ? '{ ok, session_id, code?, error?, note?, desk_schedules?: [{ name, session, source, unnamed? }], successor_id?, leave_schedules? }'
         : '{ ok, … } as the operation answers; { ok: false, code, error } with the reason when the app refused or did not answer',
       exit: (r) => (failed(r) ? 'error' : 'ok'),
       text: (r) => renderText(verb, r),
-      plan: (input) => {
-        const send = verb === 'send' ? toolArgs(verb, input) : null;
-        const id = send?.session_id ?? input.id;
+      plan: async (input) => {
+        const args = verb === 'send' || verb === 'archive' ? toolArgs(verb, input) : null;
+        const id = args?.session_id ?? input.id;
+        let summary;
+        if (verb === 'archive' && id) {
+          const config = deskSchedules();
+          if (config.entries.length || config.problems.length) {
+            const d = deps({ copilotHome: copilotHome(input) });
+            const { row, listed } = await guard(verb, () => resolveSession(d, id, { follow: false }));
+            const warning = scheduleWarning(d, row, listed, { config, keepWorktree: args.keep_worktree === true });
+            if (warning) summary = `Nothing was archived. ${warning.error}`;
+          }
+        }
         return outcome({
           action: verb,
           state: 'planned',
           effect: 'others',
           audience: { only: false, who: AUDIENCE },
-          summary: `Would run shepherd ${verb}${id ? ` on ${id}` : ''}${send?.via ? ` via SSH to ${send.via}` : ''}: ${spec.summary}${verb === 'create' && toolArgs(verb, input).add ? ' If missing, register the directory or clone the repository from GitHub.com.' : ''} Nothing was sent. ${AUDIENCE[0].toUpperCase()}${AUDIENCE.slice(1)} will see it.`,
+          summary: summary ?? `Would run shepherd ${verb}${id ? ` on ${id}` : ''}${args?.via ? ` via SSH to ${args.via}` : ''}: ${spec.summary}${verb === 'create' && toolArgs(verb, input).add ? ' If missing, register the directory or clone the repository from GitHub.com.' : ''} Nothing was sent. ${AUDIENCE[0].toUpperCase()}${AUDIENCE.slice(1)} will see it.`,
         });
       },
       async run(input, ctx) {
@@ -235,6 +253,7 @@ export function agentCommands({ guard, copilotHome }) {
           if (verb === 'messages' && (args.sent !== undefined || args.request_id !== undefined)) return await guard(verb, () => runOperation(verb, args, deps({ copilotHome: home })));
           // A resident watch answers the reads over its one held app connection; without one, the read opens its own.
           const result = await guard(verb, async () => (await readViaWatch(home, verb, args)) ?? runOperation(verb, args, deps({ copilotHome: home })));
+          if (verb === 'archive' && result.code === 'desk-schedules' && ctx?.json) process.stderr.write(`shepherd: ${result.code}: ${result.error}\n`);
           // A JSON filter can drop sender_note. Text callers need to see the warning only once.
           if (verb === 'send' && args.via === undefined && result.sender_note === LOCAL_SENDER_NOTE) {
             const { sender_note, ...delivery } = result;

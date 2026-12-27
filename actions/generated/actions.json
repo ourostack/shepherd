@@ -310,6 +310,13 @@
           "description": "Archive without deleting the worktree.",
           "optional": true,
           "kind": "boolean"
+        },
+        "leaveSchedules": {
+          "label": "Leave Desk schedules",
+          "description": "Only with the owner's approval, use the confirmation from the warning. Wakes to this session stop.",
+          "wire": "leave_schedules",
+          "optional": true,
+          "kind": "string"
         }
       },
       "output": {

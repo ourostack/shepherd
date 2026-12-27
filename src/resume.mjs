@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { recentHistoryFacts } from './delivery.mjs';
+import { scheduleWarning } from './desk-schedules.mjs';
 import { deadWork, loopState, tookTurnSince } from './history.mjs';
 import { parseLines } from './rows.mjs';
 import { sendTo } from './socket.mjs';
@@ -123,7 +124,8 @@ export async function resume(deps, { targets, startedAt, restartedAt, why = null
       const rec = { id: tg.id, title: tg.title, why: tg.why };
       let r;
       try {
-        r = await runHandoff(tg);
+        const warning = scheduleWarning(deps, tg);
+        r = warning ? { ok: false, ...warning } : await runHandoff(tg);
       } catch (e) {
         r = { ok: false, error: e?.message || String(e) };
       }

@@ -155,6 +155,35 @@ test('coldHandoff is idempotent when a live successor already exists, and does n
   fs.rmSync(home, { recursive: true, force: true });
 });
 
+test('Desk schedules are named before cold creation, size-watch hand-off or an over-cap resume callback', async (t) => {
+  const home = tmp('cold-schedules-');
+  process.env.DESK_DRAINS_DIR = home;
+  t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+  const scheduled = { name: 'Builds', session: OLD, prompt: 'Private text', everyMinutes: 30 };
+  writeJson(path.join(home, 'schedules.d', 'builds.json'), { schedules: [scheduled] });
+  sparseHistory(home, OLD, MAX_HISTORY_BYTES + 1);
+  const app = fakeApp();
+  const d = testDeps(home, { app });
+  const listed = [row(OLD)];
+  const create = t.mock.fn();
+  const result = await coldHandoff(d, OLD, { listed, archive: false, createSession: create });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /Builds.*schedules\.d\/builds\.json/);
+  assert.equal(result.successor_id, undefined);
+  const watch = await noticeOversizedSessions(listed, d, { autoHandoff: true, handoff: create });
+  assert.equal(watch.actions.at(-1).reason, 'desk-schedules');
+  assert.match(watch.actions.at(-1).why, /Builds/);
+  const [resumed] = await resume(d, { targets: [{ id: OLD, known: true, oversize: MAX_HISTORY_BYTES + 1 }], startedAt: NOW, restartedAt: NOW, handoff: create });
+  assert.match(resumed.outcome, /NOT RESUMED.*Builds/);
+  assert.equal(create.mock.callCount(), 0);
+  assert.deepEqual([app.archived, app.sent], [[], []]);
+  assert.deepEqual(readLineage(d), {});
+  const ask = await noticeOversizedSessions([row(OLD, working)], d);
+  assert.equal(ask.nudged, 1, 'a running session still gets its checkpoint reminder');
+  assert.match(app.sent[0].text, /checkpoint.*\nBefore handing off: .*Builds/);
+  assert.doesNotMatch(app.sent[0].text, /Private text|--leave-schedules/);
+});
+
 test('size-watch proactively nudges running sessions past 300 MB once, and autoHandoff hands off stopped giants without idle-archiving when archive=false', async () => {
   const home = tmp('size-soft-');
   sparseHistory(home, SOFT, SOFT_ROTATE_BYTES + 20 * MB);

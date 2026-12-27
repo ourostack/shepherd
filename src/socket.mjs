@@ -241,15 +241,22 @@ export async function deleteWorkspace(deps, row, { waitMs = ARCHIVE_WAIT_MS } = 
 
 export const ALREADY_ARCHIVED = /already archived/i;
 
-export async function archive(deps, row, { keepWorktree = false, waitMs = ARCHIVE_WAIT_MS, compress = true, beforeSend } = {}) {
+export async function archive(deps, row, { keepWorktree = false, waitMs = ARCHIVE_WAIT_MS, compress = true, beforeSend, listed, leaveSchedules } = {}) {
+  // The wake and succession checks themselves use the socket through sessions.mjs.
+  const { scheduleNames, scheduleWarning } = await import('./desk-schedules.mjs');
   const request_id = randomUUID();
   const workspace = Boolean(row.workspaceId);
   const msg = workspace
     ? { type: 'archive_workspace', workspace_id: row.workspaceId, delete_worktree: row.workspaceType === 'worktree' && !keepWorktree, request_id }
     : { type: 'archive_session', session_id: row.id, request_id };
   const okType = workspace ? 'workspace_archived' : 'general_chat_sessions_changed';
-  let ready = !beforeSend;
-  const guard = async () => (ready = await beforeSend() === true);
+  let ready = false, warning;
+  const guard = async () => {
+    if (beforeSend && await beforeSend() !== true) return false;
+    warning = scheduleWarning(deps, row, listed, { keepWorktree });
+    ready = !warning || Boolean(warning.leave_schedules && warning.leave_schedules === leaveSchedules);
+    return ready;
+  };
   const verdict = (j) => {
     if (j.type === 'socket_error') return 'fail';
     if (!ready) return 'ignore';
@@ -257,9 +264,11 @@ export async function archive(deps, row, { keepWorktree = false, waitMs = ARCHIV
     return j.request_id === request_id ? 'fail' : 'ignore';
   };
   const options = { keep: (j) => verdict(j) !== 'ignore', done: (j) => verdict(j) !== 'ignore', waitMs };
-  if (beforeSend && deps.exchange.supportsBeforeSend) options.beforeSend = guard;
-  else if (beforeSend && !await guard()) return { ok: false, session_id: row.id, error: 'archive check failed', compressed: null };
+  if (deps.exchange.supportsBeforeSend) options.beforeSend = guard;
+  const held = () => ({ ok: false, session_id: row.id, compressed: null, ...(warning ?? { error: 'archive check failed' }) });
+  if (!options.beforeSend && !await guard()) return held();
   const got = await deps.exchange([msg], options);
+  if (!ready && warning) return held();
   const hit = got.find((j) => verdict(j) !== 'ignore');
   const ok = hit !== undefined && verdict(hit) === 'ok';
   const out = {
@@ -268,6 +277,10 @@ export async function archive(deps, row, { keepWorktree = false, waitMs = ARCHIV
     error: ok ? null : hit ? String(hit.message || hit.type).slice(0, 200) : `the app did not confirm the archive within ${Math.round(waitMs / 1000)} s. Fix: check the session with shepherd status, then try again.`,
     compressed: null,
   };
+  if (ok && warning) {
+    out.desk_schedules = warning.desk_schedules;
+    out.note = `Archived ${row.id}. Desk schedules unchanged: ${scheduleNames(out.desk_schedules)}. Wakes to this session will stop.`;
+  }
   if (ok && compress) {
     await waitForArchive(deps, row.id);
     out.compressed = await compressHistory(deps, row.id);

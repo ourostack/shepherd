@@ -60,7 +60,7 @@ export const controls = {
 export const cliInput: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   "send": { "idempotency-key": "idempotencyKey" },
   "create": { "idempotency-key": "idempotencyKey" },
-  "archive": { "keep-worktree": "keepWorktree" },
+  "archive": { "keep-worktree": "keepWorktree", "leave-schedules": "leaveSchedules" },
 };
 
 // A list, group or one-of field comes in on the CLI as one JSON string; fromCli parses it.

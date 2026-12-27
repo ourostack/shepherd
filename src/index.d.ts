@@ -146,8 +146,25 @@ export interface RestoreResult {
 export interface ArchiveRow {
   id: string;
   workspaceId?: string | null;
+  projectSessionId?: string | null;
+  aliases?: string[];
   /** Only "worktree" deletes the worktree; left unset, archive keeps it. */
   workspaceType?: string | null;
+}
+
+export interface DeskScheduleDestination {
+  name: string;
+  session: string;
+  source: string;
+  unnamed?: true;
+}
+
+export interface ScheduleReview {
+  desk_schedules?: DeskScheduleDestination[];
+  /** Pass back only after the owner agrees to leave these destinations unchanged. */
+  leave_schedules?: string;
+  successor_id?: string | null;
+  note?: string;
 }
 
 export function readTail(file: string, bytes?: number, opts?: { keepPartial?: boolean }): string[];
@@ -170,7 +187,7 @@ export function exchange(copilotHome: string, messages: object[], opts?: { done?
 export function appReady(deps: Deps): Promise<boolean>;
 export function sendTo(deps: Deps, id: string, prompt: string, waitMs?: number, delivery?: 'immediate' | 'enqueue'): Promise<{ ok: boolean; reply: string; error: string | null; held?: boolean }>;
 /** Once the app confirms, compresses the session's history (unless compress is false); compressed is null otherwise. */
-export function archive(deps: Deps, row: ArchiveRow, opts?: { keepWorktree?: boolean; waitMs?: number; compress?: boolean }): Promise<{ ok: boolean; session_id: string; error: string | null; compressed: CompressResult | null }>;
+export function archive(deps: Deps, row: ArchiveRow, opts?: { keepWorktree?: boolean; waitMs?: number; compress?: boolean; listed?: AppSessionRow[]; leaveSchedules?: string }): Promise<ScheduleReview & { ok: boolean; session_id: string; code?: string; error: string | null; compressed: CompressResult | null }>;
 export function compressHistory(deps: Deps, id: string, opts?: { dryRun?: boolean }): Promise<CompressResult>;
 export function restoreHistory(deps: Deps, id: string): Promise<RestoreResult>;
 
@@ -248,7 +265,7 @@ export function coldHandoff(
   deps: Deps,
   id: string,
   opts?: { row?: AppSessionRow | null; why?: string | null; name?: string | null; bytes?: number | null; archive?: boolean; listed?: AppSessionRow[] | null },
-): Promise<{ ok: boolean; alreadyHandedOff?: boolean; predecessor_id?: string; successor_id?: string | null; name?: string | null; archived?: boolean; error?: string }>;
+): Promise<ScheduleReview & { ok: boolean; code?: string; alreadyHandedOff?: boolean; predecessor_id?: string; name?: string | null; archived?: boolean; error?: string }>;
 
 /** The sidebar tidy's settings, from sidebar.json (off unless "enabled": true). */
 export interface SidebarConfig {
@@ -317,7 +334,9 @@ export interface RetireAction {
   what: 'archive' | 'hold' | 'flag' | 'ask' | 'soft-ask' | 'handoff' | 'owner';
   id: string;
   name?: string;
-  reason?: 'handed-off' | 'finished' | 'oversize-handoff' | 'drain-target' | 'unlanded' | 'automation' | 'stopped' | 'successor-stopped' | 'unverified' | 'ambiguous-identity';
+  reason?: 'handed-off' | 'finished' | 'oversize-handoff' | 'drain-target' | 'desk-schedules' | 'unlanded' | 'automation' | 'stopped' | 'successor-stopped' | 'unverified' | 'ambiguous-identity';
+  desk_schedules?: DeskScheduleDestination[];
+  successorId?: string;
   /** Conflicting identifier, SQL row count and distinct matches, without session content. */
   identity?: { keys: string[]; rowCount: number; sources: Array<{ kind: 'chat' | 'workspace'; sessionId: string; workspaceId: string | null; matches: Record<string, string[]> }> };
   /** Earlier safety decisions retained when a later check discovers an identity conflict. */
@@ -612,7 +631,7 @@ export function createConfig(deps?: Partial<Deps> & { home?: string; createConfi
 export function create(deps: Deps, args: { name?: string; project_id?: string; add?: boolean; session_kind?: 'chat' | 'project'; workspace_type?: 'worktree' | 'branch'; branch_name?: string; idempotency_key?: string; as_user?: boolean; allow_blocked_model?: boolean; kickoff?: { prompt?: string; mode?: 'interactive' | 'plan' | 'autopilot'; model?: string; agent?: string; reasoning_effort?: string; context_tier?: string; permission_mode?: 'allow-all' | 'manual' }; }): Promise<AgentOperation>;
 export function answer(deps: Deps, args: { session_id: string; answer: string }): Promise<AgentOperation>;
 export function plan(deps: Deps, args: { session_id: string; approved: boolean; selected_action?: string; feedback?: string }): Promise<AgentOperation>;
-export function archiveSession(deps: Deps, args: { session_id: string; keep_worktree?: boolean; why?: string }): Promise<AgentOperation>;
+export function archiveSession(deps: Deps, args: { session_id: string; keep_worktree?: boolean; why?: string; leave_schedules?: string }): Promise<AgentOperation & ScheduleReview>;
 export function show(deps: Deps, id: string): Promise<AgentOperation>;
 export function automation(deps: Deps, args: { session_id: string; clear?: boolean; prompt?: string; interval?: string; run_at?: string; every_minutes?: number; schedule_hour?: number; schedule_minute?: number; schedule_day?: number; cron_expression?: string; name?: string }): Promise<AgentOperation>;
 export function automationOf(deps: Deps, id: string): Promise<AgentOperation>;

@@ -3419,6 +3419,41 @@ test('archive takes the named session without a creation record and logs the sup
   });
 });
 
+test('archive never suggests a Desk transfer on a claim alone, a rival, a stop or an ambiguous prefix', async (t) => {
+  await withCopilot({ workspaces: [lane('w-old', OLD), lane('w-new', NEWER), lane('w-idle', IDLE)] }, async ({ d, home, app }) => {
+    process.env.DESK_DRAINS_DIR = home;
+    t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+    const save = session => fs.writeFileSync(path.join(home, 'schedules.json'), JSON.stringify({
+      schedules: [{ name: 'Daily report', session, prompt: 'Check', everyMinutes: 30 }],
+    }));
+    const claim = { type: 'user.message', data: { content: `Succeeds: ${OLD}` } };
+    const turn = { type: 'assistant.turn_end' };
+    const stop = { type: 'abort', data: { reason: 'user_initiated' } };
+    const check = async () => {
+      const result = await archiveSession(d, { session_id: OLD, keep_worktree: true });
+      assert.equal(result.code, 'desk-schedules');
+      assert.match(result.error, /Daily report/);
+      return result.successor_id;
+    };
+    save(OLD);
+    writeHistory(home, NEWER, [claim]);
+    assert.equal(await check(), undefined);
+    writeHistory(home, NEWER, [claim, turn, stop]);
+    assert.equal(await check(), undefined);
+    writeHistory(home, NEWER, [claim, turn]);
+    assert.equal(await check(), NEWER);
+    writeHistory(home, IDLE, [claim, turn]);
+    assert.equal(await check(), undefined);
+    writeHistory(home, IDLE, [turn]);
+    save(OLD.slice(0, 8));
+    assert.equal(await check(), undefined);
+    save(OLD);
+    writeHistory(home, OLD, [stop]);
+    assert.equal(await check(), undefined);
+    assert.equal(app.received.some(m => m.type.startsWith('archive_')), false);
+  });
+});
+
 test('archive reports running turns and worktree changes before dispatch, and can keep the worktree', async () => {
   await withCopilot({ workspaces: [lane('w-old', OLD), lane('w-working', WORKING, { session: { sessionId: WORKING, isRunning: true } })] }, async ({ d, app }) => {
     await assert.rejects(archiveSession(d, { session_id: WORKING, keep_worktree: true }), (e) => e.code === 'session-running' && /let the turn finish/.test(e.fix));

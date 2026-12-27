@@ -70,6 +70,36 @@ test('archive: a row with no workspace archives the session; a refusal says why,
   });
 });
 
+test('archive rechecks Desk at dispatch and never reports a stopped wake on an app refusal', { skip }, async (t) => {
+  await withApp({ refuse: [SESS] }, async ({ home, app, d }) => {
+    process.env.DESK_DRAINS_DIR = home;
+    t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+    d.exchange.supportsBeforeSend = true;
+    const file = path.join(home, 'schedules.json');
+    const row = { id: SESS };
+    const job = { session: SESS.toUpperCase(), name: 'Daily reports', everyMinutes: 30, prompt: 'Private' };
+    const warning = await archive(d, row, { beforeSend: () => {
+      fs.writeFileSync(file, JSON.stringify({ schedules: [job] }));
+      return true;
+    } });
+    assert.equal(warning.ok, false);
+    assert.match(warning.error, /Daily reports/);
+    assert.deepEqual(app.received, []);
+    fs.writeFileSync(file, '{"schedules": [Private');
+    const broken = await archive(d, row, { leaveSchedules: warning.leave_schedules });
+    assert.match(broken.error, /Could not verify.*schedules\.json/);
+    assert.doesNotMatch(broken.error, /Private/);
+    assert.equal(broken.leave_schedules, undefined);
+    assert.deepEqual(app.received, []);
+    fs.writeFileSync(file, JSON.stringify({ schedules: [job] }));
+    const refused = await archive(d, row, { leaveSchedules: warning.leave_schedules });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.error, `${SESS} is archived`);
+    assert.equal(refused.note, undefined);
+    assert.deepEqual(app.received.map(m => m.type), ['archive_session']);
+  });
+});
+
 test('an asynchronous archive check that finishes after the socket times out cannot dispatch', { skip }, async () => {
   await withApp({}, async ({ app, d }) => {
     d.exchange.supportsBeforeSend = true;

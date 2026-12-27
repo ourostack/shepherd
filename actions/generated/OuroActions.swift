@@ -1266,9 +1266,11 @@ extension PlanButton where Label == Text {
 public struct ArchiveInput: Codable, Sendable, Hashable {
     public var id: String
     public var keepWorktree: Bool?
-    public init(id: String, keepWorktree: Bool? = nil) {
+    public var leaveSchedules: String?
+    public init(id: String, keepWorktree: Bool? = nil, leaveSchedules: String? = nil) {
         self.id = id
         self.keepWorktree = keepWorktree
+        self.leaveSchedules = leaveSchedules
     }
 }
 
@@ -1325,6 +1327,8 @@ public struct ArchiveIntent: AppIntent {
     public var id: String
     @Parameter(title: "Keep worktree", description: "Archive without deleting the worktree.")
     public var keepWorktree: Bool?
+    @Parameter(title: "Leave Desk schedules", description: "Only with the owner's approval, use the confirmation from the warning. Wakes to this session stop.")
+    public var leaveSchedules: String?
 
     public init() {}
 
@@ -1332,10 +1336,11 @@ public struct ArchiveIntent: AppIntent {
         self.init()
         self.id = input.id
         self.keepWorktree = input.keepWorktree
+        self.leaveSchedules = input.leaveSchedules
     }
 
     public var input: ArchiveInput {
-        ArchiveInput(id: id, keepWorktree: keepWorktree)
+        ArchiveInput(id: id, keepWorktree: keepWorktree, leaveSchedules: leaveSchedules)
     }
 
     @MainActor

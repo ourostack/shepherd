@@ -205,6 +205,10 @@
         "keep-worktree": {
           "type": "boolean",
           "description": "Archive without deleting the worktree."
+        },
+        "leave-schedules": {
+          "type": "string",
+          "description": "Only with the owner's approval, use the confirmation from the warning. Wakes to this session stop."
         }
       },
       "output": "{ ok }"

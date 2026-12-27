@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { allSuccessions, liveSuccessorOf, readLineage, readSuccessions } from './handoff.mjs';
+import { scheduleWarning } from './desk-schedules.mjs';
 import { readTail } from './history.mjs';
 import { mb, plain } from './notice.mjs';
 import { create } from './operate.mjs';
@@ -175,7 +176,7 @@ export function coldHandoffPrompt({ id, name, nextName, bytes, where, checkpoint
       lines.push(a.prompt.split('\n').map((l) => `  > ${l}`).join('\n'));
     }
   }
-  lines.push('', 'Pick up the open work cleanly from the checkpoint and recent tail above. Shepherd\'s `Succeeds:` lineage routes messages and wakes addressed to the predecessor to you.');
+  lines.push('', 'Pick up the open work cleanly from the checkpoint and recent tail above. The `Succeeds:` line alone does not transfer Desk schedules.');
   return lines.join('\n');
 }
 
@@ -201,6 +202,9 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
   }
   const targetRow = row ?? liveRows?.find((r) => rowMatchesId(r, id)) ?? null;
   const sessionId = targetRow?.id ?? id;
+  const checkSchedules = (workspaceId) => scheduleWarning(d, targetRow ?? { id: sessionId, workspaceId }, liveRows ?? []);
+  const warning = checkSchedules();
+  if (warning) return { ok: false, predecessor_id: sessionId, archived: false, ...warning };
   if (liveRows) {
     const liveIds = liveRows.map((r) => r.id);
     const successions = allSuccessions(d, liveIds, { write: false });
@@ -254,6 +258,8 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
   };
 
   let created;
+  const pending = checkSchedules(meta.workspaceId);
+  if (pending) return { ok: false, predecessor_id: sessionId, archived: false, ...pending };
   try {
     created = await createSession(d, createArgs);
   } catch (e) {
@@ -266,7 +272,8 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
   recordHandoffLineage(d, sessionId, created.session_id);
 
   let archived = false;
-  if (archive) {
+  const added = checkSchedules(meta.workspaceId);
+  if (archive && !added) {
     const archiveTarget = targetRow ?? {
       id: sessionId,
       name: oldName,
@@ -289,6 +296,7 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
     successor_id: created.session_id,
     name: nextName,
     archived,
+    ...(added ? { desk_schedules: added.desk_schedules, note: added.error } : {}),
     checkpoint: checkpointPath,
     automations: meta.automations.length,
   };
