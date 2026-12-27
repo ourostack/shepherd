@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url';
 const Q = await import('../src/quota.mjs');
 import { tookTurnSince } from '../src/history.mjs';
 import { deps as realDeps } from '../src/sessions.mjs';
+import { exchange } from '../src/socket.mjs';
+import { startFakeApp } from './fake-app.mjs';
 
 // Every file the balancer reads or writes goes to a temp folder: nothing here touches the real config, state or app.
 const SANDBOX = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-quota-test-'));
@@ -557,6 +559,151 @@ test('an applied tick moves a project off a spent account, messages the session 
   const lines = fs.readFileSync(process.env.SHEPHERD_QUOTA_LOG, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.deepEqual(lines.map((l) => [l.act, l.act === 'resume' ? l.session : l.to]), [['move', 'other@github.com'], ['resume', S]]);
   assert.equal(Q.status().applied, true);
+});
+
+// A new set of deps on every pass: only the saved balancer state survives a restart.
+function resumePasses(t, send, { evicted = false } = {}) {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW });
+  const home = fs.mkdtempSync(path.join(SANDBOX, 'passes-'));
+  const previous = process.env.SHEPHERD_QUOTA_STATE;
+  process.env.SHEPHERD_QUOTA_STATE = path.join(home, 'state.json');
+  t.after(() => { process.env.SHEPHERD_QUOTA_STATE = previous; });
+  const pins = { app: 'm' };
+  const lines = [evUser(10), ev402(5)];
+  if (evicted) {
+    lines.splice(1, 1, ev('assistant.turn_start', iso(9)), ev('session.shutdown', iso(1)));
+    fs.mkdirSync(path.join(home, 'logs'));
+    fs.writeFileSync(path.join(home, 'logs', 'github-app.1.log'), `${LOGLINE(iso(1), SID)}\n`);
+  }
+  const pass = (elapsed = 0, apply = true) => {
+    t.mock.timers.tick(elapsed);
+    const d = fakeDeps({
+      copilotHome: home, accounts: [A.ghe, A.two], projects: [proj('app', 'm')], pins,
+      sessions: [{ id: SID, name: 'work', updated_at: iso(1), project_id: 'app' }],
+      histories: { [SID]: lines },
+      exchange: async ([m], opts) => {
+        if (m.type === 'set_project_copilot_account') {
+          pins[m.project_id] = m.account_id;
+          return [{ type: 'project_updated', project: { id: m.project_id } }];
+        }
+        assert.equal(m.type, 'send_message');
+        return send(m, opts);
+      },
+    });
+    d.now = () => Date.now();
+    return Q.tick(d, { apply, cfg: { ...cfg, enabled: true }, fetchDirect: async (a) => reading(a.id === 'm' ? 99 : 0) });
+  };
+  return { home, pins, lines, pass };
+}
+
+test('one quota stop reaches a silent app just once, even across restarts and account moves', async (t) => {
+  const { home, pins, pass, lines } = resumePasses(t, (m, opts) => exchange(home, [m], { ...opts, waitMs: 500 }));
+  const app = await startFakeApp(home, { silent: [SID] });
+  t.after(() => app.close());
+  pins.app = 'g';
+  assert.equal((await pass()).done.moved.length, 1);
+  await pass(cfg.resume_retry_ms);
+  pins.app = 'g';
+  await pass(cfg.resume_retry_ms);
+  assert.deepEqual(app.received.map((m) => m.session_id), [SID]);
+  assert.match(app.received[0].prompt, /^\[quota-balance\]/);
+  assert.deepEqual((await pass(0, false)).resumes, []);
+  lines.push(ev402(2));
+  await pass();
+  assert.equal(app.received.length, 2, 'a different quota error is a new stop');
+});
+
+for (const [kind, frame] of [
+  ['socket dropped', { type: 'socket_error' }],
+  ['delivery unknown', { type: 'session_message_delivery_unknown' }],
+  ['ambiguous error', { type: 'error', message: 'failed after dispatch' }],
+  ['accepted without a turn', { type: 'session_message_queued' }],
+]) test(`quota: no replay for the same error (${kind})`, async (t) => {
+  const received = [];
+  const { pass } = resumePasses(t, (m) => {
+    received.push(m);
+    return [{ ...frame, request_id: m.request_id }];
+  });
+  await pass();
+  await pass(cfg.resume_retry_ms);
+  await pass(cfg.resume_retry_ms);
+  assert.equal(received.length, 1);
+});
+
+for (const kind of ['refused', 'not written']) test(`quota: ${kind} gets exactly one delayed second try`, async (t) => {
+  let attempts = 0;
+  const { home, pass, pins } = resumePasses(t, (m, opts) => {
+    attempts++;
+    return exchange(home, [m], { ...opts, waitMs: 2000 });
+  });
+  let app;
+  t.after(() => app?.close());
+  if (kind === 'refused') app = await startFakeApp(home, { refuse: [SID] });
+  await pass();
+  await pass(cfg.resume_retry_ms - 1);
+  assert.equal(attempts, 1);
+  if (!app) { app = await startFakeApp(home); pins.app = 'g'; }
+  await pass(1);
+  assert.equal(attempts, 2);
+  if (kind === 'refused') pins.app = 'g';
+  await pass(cfg.resume_retry_ms);
+  assert.equal(attempts, 2, 'a move does not reset the allowance');
+  assert.equal(app.received.length, kind === 'refused' ? 2 : 1);
+});
+
+test('a legacy failed send is not evidence of refusal, even when the app logs another eviction', async (t) => {
+  const { home, pass } = resumePasses(t, () => assert.fail('replayed without evidence'));
+  const prior = { at: iso(4), error_id: 'e5', ok: false, tries: 1, why: 'quota', verify: false };
+  fs.writeFileSync(Q.paths().state, JSON.stringify({ resumed: { [SID]: prior } }));
+  fs.mkdirSync(path.join(home, 'logs'));
+  fs.writeFileSync(path.join(home, 'logs', 'github-app.1.log'), `${LOGLINE(iso(1), SID)}\n`);
+  await pass();
+  for (const corrupt of ['{partial', '{"resumed":[]}']) {
+    fs.writeFileSync(Q.paths().state, corrupt);
+    await assert.rejects(pass(), { code: 'quota-state' });
+  }
+});
+
+test('a restart during an unconfirmed quota send does not repeat it', async (t) => {
+  let received = 0;
+  const { pass } = resumePasses(t, () => { received++; throw new Error('interrupted after write'); });
+  await assert.rejects(pass(), /interrupted after write/);
+  await pass(cfg.resume_retry_ms);
+  assert.equal(received, 1);
+});
+
+for (const kind of ['unknown', 'accepted', 'turn before reply']) test(`eviction verification: ${kind}`, async (t) => {
+  let received = 0;
+  const { pass, lines } = resumePasses(t, (m) => {
+    received++;
+    if (kind === 'unknown') return [];
+    if (kind === 'turn before reply') {
+      t.mock.timers.tick(10);
+      lines.push(ev('assistant.turn_start', new Date().toISOString()));
+      t.mock.timers.tick(10);
+    }
+    return [{ type: 'session_message_sent', request_id: m.request_id }];
+  }, { evicted: true });
+  await pass();
+  await pass(cfg.resume_retry_ms - 1);
+  assert.equal(received, 1);
+  await pass(1);
+  await pass(cfg.resume_retry_ms);
+  assert.equal(received, kind === 'accepted' ? 2 : 1);
+});
+
+test('another eviction after an uncertain resume needs new work, not just another log line', async (t) => {
+  let received = 0;
+  const { home, pass, lines } = resumePasses(t, () => { received++; return []; }, { evicted: true });
+  const evict = (min) => fs.appendFileSync(path.join(home, 'logs', 'github-app.1.log'), `${LOGLINE(iso(min), SID)}\n`);
+  await pass();
+  evict(-1);
+  await pass(cfg.resume_retry_ms);
+  assert.equal(received, 1);
+  lines.push(ev('assistant.turn_start', iso(-4)));
+  evict(-5);
+  await pass(cfg.resume_retry_ms);
+  assert.equal(received, 2);
 });
 
 test('burn is known for a stale account and an unlimited one, and projects the date it runs dry against the reset', () => {
