@@ -58,6 +58,10 @@ function initialize(db, dir, fence, marker) {
 }
 
 function checkPaths(dir) {
+  // A legacy creator could die after staging its first debit but before rename.
+  if (stat(dir) && fs.readdirSync(dir).some((name) => /^\.abrupt-recovery\.json\.\d+\.[0-9a-f]{8}\.tmp$/i.test(name))) {
+    throw new Error(`unfinished legacy recovery update in ${dir}`);
+  }
   if (stat(path.join(dir, 'recovery-deliveries'))) throw new Error(`legacy delivery journal in ${dir}`);
   if (stat(`${ledgerFile(dir)}-wal`) || stat(`${ledgerFile(dir)}-shm`)) throw new Error(`unexpected recovery WAL in ${dir}`);
   const fence = stat(abruptRecoveryStateFile(dir));
@@ -68,6 +72,18 @@ function checkPaths(dir) {
   }
   if (!fence?.isDirectory() || !file?.isFile()) throw new Error(`legacy or incomplete recovery state in ${dir}`);
   return true;
+}
+
+function checkJournalFormat(file) {
+  // SQLite can create sidecars even on a read-only open. Check the on-disk
+  // write/read versions (header bytes 18 and 19) before SQLite sees the file.
+  const versions = Buffer.alloc(2);
+  const fd = fs.openSync(file, 'r');
+  try {
+    if (fs.readSync(fd, versions, 0, 2, 18) !== 2 || versions[0] !== 1 || versions[1] !== 1) {
+      throw new Error('unsupported recovery journal mode');
+    }
+  } finally { fs.closeSync(fd); }
 }
 
 // Only synchronous ledger work runs in a transaction. Neither the app nor the
@@ -87,7 +103,10 @@ function withLedger(dir, mode, work) {
     syncDirectory(dir);
     fs.closeSync(fs.openSync(file, 'wx', 0o600));
   }
-  if (!fresh && !stat(marker)?.isFile()) throw new Error(`missing recovery authority in ${dir}`);
+  if (!fresh) {
+    if (!stat(marker)?.isFile()) throw new Error(`missing recovery authority in ${dir}`);
+    checkJournalFormat(file);
+  }
   // After a process dies inside a transaction SQLite must roll it back before
   // the first read. Only apply may do that, and only for an existing store.
   const rollback = mode === 'inspect' && stat(`${file}-journal`)?.isFile();

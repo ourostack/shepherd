@@ -138,11 +138,13 @@ function matchesProcessStart(observedStartMs, recordedStartMs) {
   return Math.abs(observedStartMs - recordedStartMs) <= START_TIME_TOLERANCE_MS;
 }
 
+const validLedgerName = (name) => name.isWellFormed() && !name.includes('\0');
+
 function validateCard(raw, label = 'card') {
   if (raw === undefined || raw === null) return { ok: true, value: null };
   if (typeof raw !== 'string') return { ok: false, error: `${label} must be a non-empty "<track>/<task>" string` };
   const trimmed = raw.trim();
-  if (!trimmed.isWellFormed() || trimmed.includes('\0') || !CARD_RE.test(trimmed)) {
+  if (!validLedgerName(trimmed) || !CARD_RE.test(trimmed)) {
     return { ok: false, error: `${label} must match "<track>/<task>", got "${trimmed}"` };
   }
   return { ok: true, value: trimmed };
@@ -281,6 +283,7 @@ export function abruptRecoveryConfig(file = abruptRecoveryFile()) {
     if (!isRecord(raw.scopes)) throw bad('scopes must be an object keyed by scope name');
     for (const [name, entry] of Object.entries(raw.scopes)) {
       if (!name.trim()) throw bad('scope name must be non-empty');
+      if (!validLedgerName(name)) throw bad('scope name must be valid Unicode without NUL characters');
       if (!isRecord(entry)) throw bad(`scopes.${name} must be an object`);
       if (entry.maxAttempts !== undefined && (!Number.isInteger(entry.maxAttempts) || entry.maxAttempts < 1)) {
         throw bad(`scopes.${name}.maxAttempts must be a whole number, 1 or more`);
@@ -2615,6 +2618,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   });
 
   // Gate 0: Validate scoped identifiers if supplied.
+  if (!validLedgerName(scopeKey)) return held('invalid-scope', 'use a scope name with valid Unicode and no NUL characters');
   if (!cardCheck.ok) return held('invalid-card', cardCheck.error);
   if (!leaseCheck.ok) return held('invalid-lease-token', leaseCheck.error);
   if (!fromTokenCheck.ok) return held('invalid-lease-token', fromTokenCheck.error);

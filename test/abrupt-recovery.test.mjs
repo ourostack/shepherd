@@ -1177,8 +1177,46 @@ test('lossy card identifiers never give back a recovery attempt', async (t) => {
   }
 });
 
+test('scope names that cannot round-trip through the ledger are refused before creation', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c);
+  const config = path.join(c.home, 'config.json');
+  let creates = 0;
+  for (const name of ['worker\0a', 'worker\0b', 'worker\ud800']) {
+    const scope = { ...opts.scope, name };
+    for (const run of [planAbruptRecovery, applyAbruptRecovery]) {
+      const result = await run(c.d, { ...opts, scope, createSession: async () => { creates++; } });
+      assert.equal(result.code, 'invalid-scope', result.why);
+    }
+    fs.writeFileSync(config, JSON.stringify({ scopes: { [name]: scope } }));
+    assert.throws(() => abruptRecoveryConfig(config), /scope name/);
+  }
+  assert.equal(creates, 0);
+  assert.deepEqual(readAbruptRecoveryState(c.state), { scopes: {} });
+});
+
 const authorityPath = (state) => path.join(abruptRecoveryStateFile(state), 'authority');
 const ledgerPath = (state) => path.join(state, 'recovery.sqlite');
+
+test('a plan refuses a closed WAL ledger without creating sidecar files', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c);
+  const first = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => ({ ok: false }) });
+  assert.equal(first.code, 'spawn-failed');
+  const file = ledgerPath(c.state);
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  const db = new DatabaseSync(file);
+  try { assert.equal(db.prepare('PRAGMA journal_mode=WAL').get().journal_mode, 'wal'); }
+  finally { db.close(); }
+  const before = fs.readFileSync(file);
+  const files = fs.readdirSync(c.state).sort();
+  assert.equal(files.some((name) => /-(wal|shm)$/.test(name)), false);
+  const result = await planAbruptRecovery(c.d, opts);
+  assert.equal(result.code, 'delivery-state-unavailable', result.why);
+  assert.throws(() => readAbruptRecoveryState(c.state), /journal mode|WAL/);
+  assert.deepEqual(fs.readdirSync(c.state).sort(), files);
+  assert.deepEqual(fs.readFileSync(file), before);
+});
 
 test('only apply rolls back a crashed ledger transaction, without losing the last debit', async (t) => {
   const c = await candidateCase(t);
@@ -1399,6 +1437,25 @@ test('recovery refuses old facts in the configured directory but the public read
   assert.equal((await applyAbruptRecovery(c.d, { ...opts, stateDir: journalOnly })).code, 'delivery-state-unavailable');
   assert.equal(creates, 0);
   for (const dir of [c.state, state, journalOnly]) assert.equal(fs.existsSync(ledgerPath(dir)), false);
+});
+
+test('an interrupted legacy JSON replacement holds recovery before and after initialization', async (t) => {
+  for (const initialized of [false, true]) {
+    const c = await candidateCase(t);
+    let creates = 0;
+    const opts = { ...candidateOptions(c, 2), createSession: async () => { creates++; return { ok: false }; } };
+    if (initialized) assert.equal((await applyAbruptRecovery(c.d, opts)).code, 'spawn-failed');
+    const file = path.join(c.state, '.abrupt-recovery.json.12345.89abcdef.tmp');
+    const staged = JSON.stringify({ scopes: { worker: { attempts: 1, records: [{ card: CARD_1, outcome: 'recovered' }] } } });
+    fs.writeFileSync(file, staged);
+    for (const run of [planAbruptRecovery, applyAbruptRecovery]) {
+      const result = await run(c.d, opts);
+      assert.equal(result.code, 'delivery-state-unavailable', result.why);
+    }
+    assert.equal(creates, initialized ? 1 : 0);
+    assert.equal(fs.existsSync(ledgerPath(c.state)), initialized);
+    assert.equal(fs.readFileSync(file, 'utf8'), staged);
+  }
 });
 
 test('a legacy writer cannot replace the ledger, but its create before accounting makes mixed versions unsupported', async (t) => {
