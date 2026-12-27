@@ -3391,20 +3391,56 @@ test('recovery takes no caller\'s word that a worker may write', async (t) => {
 });
 
 test('recovery holds on a read-only row or a read-only mark mid-history, whatever the app\'s record says', async (t) => {
-  for (const over of [{ readOnly: true }, { permission_mode: 'read-only' }, { permissionMode: 'manual' }, { mode: 'plan' }]) {
+  for (const over of [{ readOnly: true }, { readOnly: 'true' }, { read_only: 1 }, { permission_mode: 'read-only' }, { permissionMode: 'manual' }, { mode: 'plan' }]) {
     const c = writerCase(t, MAY_WRITE);
     c.opts.listed = [row(SESSION_C, over)];
     const r = await applyAbruptRecovery(c.d, c.opts);
     assert.deepEqual([r.decision, r.code], ['held', 'selected-worker-read-only'], `${JSON.stringify(over)}: ${r.why}`);
     assert.deepEqual(c.sent, []);
   }
-  const c = writerCase(t, MAY_WRITE);
   const line = (type, data) => `${JSON.stringify({ type, data, timestamp: new Date().toISOString() })}\n`;
   const output = line('tool.execution_complete', { toolCallId: 'x', result: 'x'.repeat(MB) });
-  fs.appendFileSync(c.d.historyPath(SESSION_C), output + line('user.message', { content: '### Authority boundary: READ-ONLY CANDIDATE' }) + output.repeat(5));
+  const mark = line('user.message', { content: '### Authority boundary: READ-ONLY CANDIDATE' });
+  for (const written of [mark, `${mark.slice(0, mark.indexOf('CANDIDATE') + 9)}\n`]) {
+    const c = writerCase(t, MAY_WRITE);
+    fs.appendFileSync(c.d.historyPath(SESSION_C), output + written + output.repeat(5));
+    const r = await applyAbruptRecovery(c.d, c.opts);
+    assert.deepEqual([r.decision, r.code], ['held', 'selected-worker-read-only'], r.why);
+    assert.deepEqual(c.sent, []);
+  }
+});
+
+test('recovery outlasts one failed read of the app\'s record', async (t) => {
+  const c = writerCase(t, MAY_WRITE);
+  const { sql } = c.d;
+  let failed = false;
+  c.d.sql = async (query) => {
+    if (!failed && query.startsWith('SELECT s.mode, s.permission_mode')) { failed = true; throw new Error('database is locked'); }
+    return sql(query);
+  };
   const r = await applyAbruptRecovery(c.d, c.opts);
+  assert.equal(r.code, 'recovered', r.why);
+  assert.equal(failed, true);
+});
+
+test('a last check that outlasts the send says nothing was sent', async (t) => {
+  const c = writerCase(t, MAY_WRITE);
+  delete c.opts.deliver;
+  const exchange = async (_messages, { beforeSend } = {}) => { beforeSend?.(); return []; };
+  exchange.supportsBeforeSend = true;
+  const r = await applyAbruptRecovery({ ...c.d, exchange }, c.opts);
+  assert.deepEqual([r.decision, r.code, r.deliveryState], ['held', 'delivery-failed', 'not_sent'], r.why);
+  assert.equal(fs.existsSync(journalPath(c.state, c.key)), false, 'nothing left, so nothing is uncertain');
+});
+
+test('shepherd recover refuses a writer the app\'s own database records as manual', (t) => {
+  const c = deliveryCase(t);
+  writeSessionsDb(c.home, [{ id: SESSION_C, mode: 'autopilot', permissionMode: 'manual' }]);
+  const run = runCli(['recover', 'plan', '--json', '--state', c.state, '--copilot-home', c.home,
+    '--input', JSON.stringify({ ...c.opts, localHost: LOCAL_HOST })], { SHEPHERD_NO_SERVE: '1' });
+  const r = JSON.parse(run.stdout);
   assert.deepEqual([r.decision, r.code], ['held', 'selected-worker-read-only'], r.why);
-  assert.deepEqual(c.sent, []);
+  assert.match(r.why, /manual/);
 });
 
 test('recovery holds when the worker becomes read-only while it is being checked or as the continuation leaves', async (t) => {

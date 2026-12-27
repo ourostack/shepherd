@@ -2170,7 +2170,8 @@ function readSessionHistoryLines(d, id) {
 function readOnlyMarkAfter(marked, line) {
   if (marked || !line.toUpperCase().includes(READ_ONLY_MARKER)) return marked;
   let event;
-  try { event = JSON.parse(line); } catch { return marked; }
+  // A line cut short still counts, since what is left holds the mark.
+  try { event = JSON.parse(line); } catch { return line.includes('"user.message"'); }
   return isRecord(event) && event.agentId === undefined && event.type === 'user.message'
     && typeof event.data?.content === 'string' && event.data.content.toUpperCase().includes(READ_ONLY_MARKER);
 }
@@ -2181,14 +2182,16 @@ const WRITER_MODES = new Set(['autopilot', 'interactive']);
 const WRITER_PERMISSIONS = new Set(['allow-all', 'on']);
 async function writeRefusal(d, row, marks) {
   const says = (allowed, value) => allowed.has(String(value).trim().toLowerCase());
-  if (row.readOnly === true || row.read_only === true) return 'its row says it is read-only';
+  if ([row.readOnly, row.read_only].some((flag) => flag && flag !== 'false')) return 'its row says it is read-only';
   for (const [allowed, value] of [[WRITER_MODES, row.mode], [WRITER_PERMISSIONS, row.permissionMode], [WRITER_PERMISSIONS, row.permission_mode]]) {
     if (value !== undefined && value !== null && !says(allowed, value)) return `its row says ${JSON.stringify(value)}`;
   }
   let record;
+  const read = () => d.sql(`SELECT s.mode, s.permission_mode, s.auto_approve FROM sessions s WHERE s.id = '${row.id}' LIMIT 1`);
   try {
     if (!SAFE_ID.test(row.id)) throw new Error('its id is not a session id');
-    [record] = await d.sql(`SELECT s.mode, s.permission_mode, s.auto_approve FROM sessions s WHERE s.id = '${row.id}' LIMIT 1`);
+    // The app may hold its database for a moment. Try once more before spending a recovery attempt on that.
+    [record] = await read().catch(() => new Promise((done) => { setTimeout(done, 250); }).then(read));
   } catch (error) { return `the app's record of it could not be read (${error?.message || String(error)})`; }
   if (!isRecord(record)) return 'the app has no record of it';
   if (!says(WRITER_MODES, record.mode)) return `the app records its mode as ${JSON.stringify(record.mode ?? null)}`;
@@ -2360,6 +2363,7 @@ async function deliverContinuation(d, targetId, prompt, deliveryMode, { deliver 
   const effectiveWait = Number.isFinite(waitMs) ? waitMs : (Number.isFinite(d.sendWaitMs) ? d.sendWaitMs : DELIVERY_WAIT_MS);
   if (!await clear()) return notSent();
   try {
+    let checking = false;
     const got = await d.exchange(
       [{ type: 'send_message', session_id: targetId, prompt, delivery_mode: deliveryMode, request_id: requestId }],
       {
@@ -2378,10 +2382,12 @@ async function deliverContinuation(d, targetId, prompt, deliveryMode, { deliver 
           return !reply.request_id && reply.session_id === targetId && /^session_(message_sent|message_queued|message_delivery_unknown|resume_failed)$/.test(String(reply.type));
         },
         waitMs: effectiveWait,
-        ...(d.exchange.supportsBeforeSend ? { beforeSend: clear } : {}),
+        ...(d.exchange.supportsBeforeSend ? { beforeSend: async () => { checking = true; const ok = await clear(); checking = !ok; return ok; } } : {}),
       },
     );
     if (hold) return notSent();
+    // The exchange ended before the last check did, so it wrote nothing.
+    if (checking) return { ok: false, deliveryState: 'not_sent', messageId: null, error: 'the last check took too long, so nothing was sent' };
     return classifyDeliveryReply(got, requestId, dispatchMayHaveStarted);
   } catch (error) {
     return { ok: false, deliveryState: 'unknown', messageId: null, error: error?.message || String(error) };
