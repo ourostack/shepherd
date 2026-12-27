@@ -1151,8 +1151,59 @@ test('card moves and merges carry each attempt once, including an exhausted move
   assert.equal((await send('unrelated/work')).budget.attempts, 1);
 });
 
+test('a configured scope cannot drop an inline move or apply its moves to a different card', async (t) => {
+  const c = await candidateCase(t);
+  const failed = await applyAbruptRecovery(c.d, { ...candidateOptions(c), createSession: async () => ({ ok: false }) });
+  assert.equal(failed.code, 'spawn-failed');
+  const { provenance, ...payload } = c.receipt;
+  const moved = candidateOptions({ ...c, receipt: signTestReceipt(c.state, { ...payload, card: CARD_2 }) });
+  const configured = { card: CARD_2, previousCards: [] };
+  const config = { enabled: true, scopes: { worker: configured } };
+  const plan = await planAbruptRecovery(c.d, { ...moved, config, scope: { ...moved.scope, previousCards: [CARD_1] } });
+  assert.equal(plan.code, 'budget-exhausted', plan.why);
+  configured.previousCards = [CARD_1];
+  configured.card = 'another/task';
+  const conflict = await planAbruptRecovery(c.d, { ...moved, config });
+  assert.equal(conflict.code, 'unarmed', conflict.why);
+});
+
+test('lossy card identifiers never give back a recovery attempt', async (t) => {
+  const c = await candidateCase(t);
+  for (const name of ['track/\ud800', 'track/\0task']) {
+    const opts = candidateOptions(c);
+    for (const scope of [{ ...opts.scope, card: name }, { ...opts.scope, previousCards: [name] }]) {
+      assert.equal((await planAbruptRecovery(c.d, { ...opts, scope })).code, 'invalid-card');
+    }
+  }
+});
+
 const authorityPath = (state) => path.join(abruptRecoveryStateFile(state), 'authority');
 const ledgerPath = (state) => path.join(state, 'recovery.sqlite');
+
+test('only apply rolls back a crashed ledger transaction, without losing the last debit', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c);
+  const first = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => ({ ok: false }) });
+  assert.equal(first.code, 'spawn-failed');
+  const file = ledgerPath(c.state);
+  const aborted = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { DatabaseSync } from 'node:sqlite';
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec("PRAGMA cache_size=1; BEGIN IMMEDIATE; UPDATE attempts SET record=json_set(record, '$.error', hex(zeroblob(65536)))");
+    process.exit(75);
+  `, file], { encoding: 'utf8' });
+  assert.equal(aborted.status, 75, aborted.stderr);
+  const journal = fs.readFileSync(`${file}-journal`);
+  const plan = await planAbruptRecovery(c.d, opts);
+  assert.equal(plan.code, 'delivery-state-unavailable', plan.why);
+  assert.deepEqual(fs.readFileSync(`${file}-journal`), journal);
+  let creates = 0;
+  const retry = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => { creates++; } });
+  assert.equal(retry.code, 'budget-exhausted', retry.why);
+  assert.equal(creates, 0);
+  assert.equal(readAbruptRecoveryState(c.state).scopes.worker.attempts, 1);
+  assert.equal(fs.existsSync(`${file}-journal`), false);
+});
 
 function exitDuringRecovery({ home, state, opts, key }, point) {
   // Interrupt the real writes in a disposable sender, never the test runner.

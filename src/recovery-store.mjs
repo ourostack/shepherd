@@ -74,7 +74,7 @@ function checkPaths(dir) {
 // delivery transport is called with a transaction open. Plans never initialize.
 function withLedger(dir, mode, work) {
   if (!dir) throw new Error('recovery needs a persistent state directory');
-  const write = mode !== 'read';
+  const write = mode !== 'read' && mode !== 'inspect';
   const fence = abruptRecoveryStateFile(dir);
   const marker = path.join(fence, 'authority');
   const file = ledgerFile(dir);
@@ -87,8 +87,12 @@ function withLedger(dir, mode, work) {
     syncDirectory(dir);
     fs.closeSync(fs.openSync(file, 'wx', 0o600));
   }
+  if (!fresh && !stat(marker)?.isFile()) throw new Error(`missing recovery authority in ${dir}`);
+  // After a process dies inside a transaction SQLite must roll it back before
+  // the first read. Only apply may do that, and only for an existing store.
+  const rollback = mode === 'inspect' && stat(`${file}-journal`)?.isFile();
   const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
-  const db = new DatabaseSync(file, { readOnly: !write });
+  const db = new DatabaseSync(file, { readOnly: !write && !rollback });
   try {
     db.exec('PRAGMA busy_timeout=5000');
     if (db.prepare('PRAGMA journal_mode').get().journal_mode !== 'delete') throw new Error('unsupported recovery journal mode');
@@ -128,9 +132,9 @@ function prior(db, key) {
   return entry.outcome === 'failed' ? null : { id: row.id, entry };
 }
 
-export function recoveryFacts(dir, scope, key = null, apply = false) {
-  const join = apply && scope.previousCards.length > 0;
-  return withLedger(dir, join ? 'link' : 'read', (db) => {
+export function recoveryFacts(dir, scope, { key = null, apply, link = false }) {
+  const join = apply && link && scope.previousCards.length > 0;
+  return withLedger(dir, join ? 'link' : apply ? 'inspect' : 'read', (db) => {
     if (join) {
       const link = db.prepare('INSERT INTO links VALUES (?, ?) ON CONFLICT DO NOTHING');
       for (const previous of scope.previousCards) link.run(scope.card, previous);

@@ -142,13 +142,15 @@ function validateCard(raw, label = 'card') {
   if (raw === undefined || raw === null) return { ok: true, value: null };
   if (typeof raw !== 'string') return { ok: false, error: `${label} must be a non-empty "<track>/<task>" string` };
   const trimmed = raw.trim();
-  if (!CARD_RE.test(trimmed)) return { ok: false, error: `${label} must match "<track>/<task>", got "${trimmed}"` };
+  if (!trimmed.isWellFormed() || trimmed.includes('\0') || !CARD_RE.test(trimmed)) {
+    return { ok: false, error: `${label} must match "<track>/<task>", got "${trimmed}"` };
+  }
   return { ok: true, value: trimmed };
 }
 
 function validPreviousCards(cards, card) {
   return Array.isArray(cards) && new Set(cards).size === cards.length
-    && cards.every((name) => card && isExactTrimmed(name) && name !== card && CARD_RE.test(name));
+    && cards.every((name) => card && isExactTrimmed(name) && name !== card && validateCard(name).ok);
 }
 
 function validateLeaseToken(raw, label = 'leaseToken') {
@@ -2553,13 +2555,18 @@ function resolveScopeSettings(opts) {
   }
 
   const card = str(opts.card ?? inlineScope?.card ?? cfgScope?.card);
+  if (armed && cfgScope?.card && card !== cfgScope.card) {
+    armed = false;
+    disarmReason = `scope "${scopeKey}" is armed for card "${cfgScope.card}", not "${card}"`;
+  }
   const leaseToken = str(opts.leaseToken ?? inlineScope?.leaseToken ?? cfgScope?.leaseToken);
   const schedule = str(opts.schedule ?? inlineScope?.schedule ?? cfgScope?.schedule);
   const authorityMode = opts.authorityMode ?? inlineScope?.authorityMode ?? cfgScope?.authorityMode ?? 'write-resumption';
   const authorityRepo = str(opts.authorityRepo ?? inlineScope?.authorityRepo ?? cfgScope?.authorityRepo);
   const selectedWorkerId = str(opts.selectedWorkerId ?? opts.selectedWorker ?? inlineScope?.selectedWorkerId ?? cfgScope?.selectedWorkerId);
 
-  const previousCards = cfgScope?.previousCards ?? inlineScope?.previousCards ?? [];
+  const histories = [cfgScope?.previousCards, inlineScope?.previousCards].filter((names) => names !== undefined);
+  const previousCards = histories.every((names) => validPreviousCards(names, card)) ? [...new Set(histories.flat())] : null;
   return { scopeKey, sessionId, armed, disarmed, disarmReason, maxAttempts, card, previousCards, leaseToken, schedule, authorityMode, authorityRepo, selectedWorkerId };
 }
 
@@ -2627,11 +2634,11 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     );
   }
   if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) return held('invalid-budget', 'set maxAttempts to a positive whole number');
-  if (!validPreviousCards(scope.previousCards, card)) return held('invalid-card', 'use distinct former <track>/<task> names in previousCards and set the current card');
+  if (!scope.previousCards) return held('invalid-card', 'use distinct former <track>/<task> names in previousCards and set the current card');
   const unavailable = (error, extra = {}) => held('delivery-state-unavailable',
     `cannot verify recovery state: ${error.message}; keep recovery off and inspect the configured state directory before retrying`, extra);
   if (card) {
-    try { budget = recoveryFacts(stateDir, scope).budget; } catch (error) { return unavailable(error, { budget: null }); }
+    try { budget = recoveryFacts(stateDir, scope, { apply }).budget; } catch (error) { return unavailable(error, { budget: null }); }
   }
 
   const localHostName = str(opts.localHost ?? d?.hostname?.() ?? os.hostname()) ?? 'local';
@@ -2876,7 +2883,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     const dKey = deliveryStateKey(auth.card, auth.leaseToken, selectedWorker.id);
     let prior;
     try {
-      ({ budget, prior } = recoveryFacts(stateDir, scope, dKey, apply && !stopSince && !receiptHold));
+      ({ budget, prior } = recoveryFacts(stateDir, scope, { key: dKey, apply, link: !stopSince && !receiptHold }));
     } catch (error) { return unavailable(error); }
     const prevDelivery = prior?.entry;
 
@@ -3163,7 +3170,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   const stopBefore = stopOnWork();
   if (stopBefore?.code === 'explicit-stop') return heldFor(stopBefore);
   if (scope.previousCards.length && !stopBefore && !receiptHold) {
-    try { ({ budget } = recoveryFacts(stateDir, scope, null, apply)); }
+    try { ({ budget } = recoveryFacts(stateDir, scope, { apply, link: true })); }
     catch (error) { return unavailable(error); }
   }
   let existingSuccessorId = null;
