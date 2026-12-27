@@ -3314,6 +3314,21 @@ test('a message Shepherd sent itself, whatever it says, does not lift the person
   assert.deepEqual([unknown.decision, unknown.code], ['held', 'stop-unverified'], unknown.why);
 });
 
+test('recovery\'s own continuation does not lift a stop, wherever its state was kept and after a note cut short', async (t) => {
+  const c = stopCase(t);
+  let prompt;
+  c.opts.deliver = async (_d, id, text) => { prompt = text; c.sent.push(id); return { ok: true, deliveryState: 'accepted' }; };
+  fs.mkdirSync(c.state, { recursive: true });
+  fs.writeFileSync(path.join(c.state, 'automatic-messages.txt'), 'abc123');
+  assert.equal((await applyAbruptRecovery(c.d, c.opts)).code, 'recovered');
+  appendHistory(c.d, SESSION_B, PERSON_STOP, { type: 'user.message', data: { content: prompt } });
+  const elsewhere = path.join(c.home, 'other-state');
+  fs.cpSync(path.join(c.state, 'recovery-identity'), path.join(elsewhere, 'recovery-identity'), { recursive: true });
+  const r = await applyAbruptRecovery(c.d, { ...c.opts, stateDir: elsewhere });
+  assert.deepEqual([r.decision, r.code], ['held', 'explicit-stop'], r.why);
+  assert.equal(c.sent.length, 1);
+});
+
 test('repeating a finished or uncertain recovery still says what became of it once the old history is compressed', async (t) => {
   for (const [route, extra] of Object.entries(ROUTES).filter(([name]) => name !== 'a read-only candidate')) {
     for (const [deliveryState, code] of [['accepted', 'already-delivered'], ['unknown', 'delivery-uncertain']]) {
