@@ -680,7 +680,12 @@ export const PLACE_LIMITS: {
 export interface MiniState { open: boolean; why: string }
 /** A connected laptop can still be ineligible for a new lane. */
 export interface LaptopState { alive: boolean; eligible: boolean; why: string; ageMin?: number }
-export interface CloudState { blocked: boolean; until?: number; minutesLeft?: number }
+/** Why cloud is closed: by hand, a start it refused, or spent included compute (until the 1st, UTC). */
+export type CloudBlockReason = 'manual' | 'refused' | 'spent';
+/** A cloud block: repo null and no owner holds every repository; owner holds that owner's repositories (and lanes that name none). */
+export interface CloudBlock { until: number; repo: string | null; owner?: string; reason?: CloudBlockReason; at?: number; start?: string }
+/** `why` is built from the reason, scope and times, never a failure's words. `note`: the last cloud start failed in the last hour but was not refused, so cloud stays open. */
+export interface CloudState { blocked: boolean; until?: number; minutesLeft?: number; reason?: CloudBlockReason; why?: string; at?: number; owner?: string; note?: string }
 export type PlaceDecision =
   | { place: 'cloud' | 'laptop'; why: string; reason?: never; fallback?: never }
   | { place: 'mini'; why: string; reason?: never; fallback?: 'laptop' }
@@ -688,10 +693,11 @@ export type PlaceDecision =
 export type PlaceResult = PlaceDecision & { repo: string | null; local: boolean; miniOnly: boolean; mini?: MiniState; laptop: LaptopState; cloud: CloudState; start?: { route: string; hub: string | null; command: string } };
 export function laptopState(beat: Record<string, any> | null | undefined, now: number): LaptopState;
 export function decidePlace(input: { local?: boolean; miniOnly?: boolean; mini?: MiniState; laptop?: LaptopState; cloud: CloudState }): PlaceDecision;
-export function cloudBlocks(deps: Pick<Deps, 'state' | 'now'>, now?: number): { until: number; repo: string | null }[];
-export function blockCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null; minutes?: number }): { until: number; repo: string | null };
-export function clearCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null }): { until: number; repo: string | null }[];
-export function place(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null; local?: boolean; miniOnly?: boolean }, probes?: { mini?: () => MiniState | Promise<MiniState>; laptop?: () => Promise<Record<string, any> | null> }): Promise<PlaceResult>;
+export function cloudBlocks(deps: Pick<Deps, 'state' | 'now'>, now?: number): CloudBlock[];
+export function blockCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null; minutes?: number; spent?: boolean }): CloudBlock;
+export function clearCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null }): CloudBlock[];
+/** Before it answers, records a block for each cloud start (`probes.starts`, by default the app's create_session calls in this Mac's recent histories) that was refused or found the included compute spent. A start that never answers is not judged. */
+export function place(deps: Pick<Deps, 'state' | 'now'> & Partial<Pick<Deps, 'copilotHome' | 'sql'>>, opts?: { repo?: string | null; local?: boolean; miniOnly?: boolean }, probes?: { mini?: () => MiniState | Promise<MiniState>; laptop?: () => Promise<Record<string, any> | null>; starts?: () => Promise<Record<string, any>[]> | Record<string, any>[] }): Promise<PlaceResult>;
 export function placeReport(deps: Pick<Deps, 'sql' | 'historyPath' | 'state' | 'now'>, opts?: { days?: number }): Promise<Record<string, any>>;
 
 export type HostReleaseState = 'released' | 'incomplete' | 'unknown';
