@@ -386,6 +386,12 @@ export function retireDeps(opts?: { copilotHome?: string; base?: Deps }): Deps &
 export function retireSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean; superseded?: AutomationSupersession[] | Record<string, AutomationSupersession> | null }): Promise<RetireAction[]>;
 /** One pass of the size watch and, with retire, hand-off and orphan retirement. apply false is a plan. */
 export function watchRetire(deps: Deps, opts?: { apply?: boolean; retire?: boolean; autoHandoff?: boolean }): Promise<RetireResult>;
+export interface MacHold { what: string | null; why: string | null; who: string | null; problem: string | null }
+export function holdFile(env?: Record<string, string | undefined>, home?: string): string;
+/** The hold declared on this Mac in hold.json, or null. A damaged file still counts, with `problem` set. */
+export function macHold(file?: string): MacHold | null;
+/** What a hand-off request leads with while a hold is on. */
+export function holdNotice(hold: MacHold): string;
 /** Flags over-limit histories, asks for hand-offs, hands off (autoHandoff) a stopped giant nobody can ask, and archives it once its successor has taken a turn. */
 export function noticeOversizedSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean; autoHandoff?: boolean }): Promise<{ nudged: number; archived: number; handedOff: number; actions: RetireAction[] }>;
 export function whereItLeftOff(row: { id: string; branch?: string | null; projectRepo?: string | null }, deps: Deps): string;
