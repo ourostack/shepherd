@@ -442,6 +442,8 @@ A session with work waiting is sent one message to carry on, once per stop, ever
 
 No session stops on "You have exceeded your monthly quota" while a signed-in Copilot account still has premium requests left. The balancer reads each account's quota, moves a project off a spent account (or to the next account in a tranche order) by re-pinning it in the app, and messages the sessions that a quota error or the re-pin stopped mid-work. A project that is busy is never moved off a healthy account.
 
+For the same quota error, the balancer tries once more after `resume_retry_ms` (three minutes by default) only if the first message was never written or the app clearly refused it. If delivery is uncertain, even restarting the watch or moving the project again does not repeat the message. Separately, when the app logs a mid-work eviction and accepts the resume message, the balancer follows up once after the same wait if no turn started.
+
 It is off until you configure it. Write `~/.config/shepherd/quota.json`:
 
 ```json
