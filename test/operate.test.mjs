@@ -3,7 +3,7 @@
 import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -3429,6 +3429,64 @@ test('create reuses a unique checkout even when hydration is incomplete or unrel
         assert.equal(sent[1].repository_id, repo.id);
       }
     }
+  });
+});
+
+// An app that has not finished hydrating: it answers the plain list without GitHub names, and never the hydrated one.
+async function withUnhydratedApp(checkouts, fn) {
+  const repositories = [];
+  await withCopilot({ reply: (m) => (m.type !== 'list_repositories' ? null
+    : m.prefer_hydrated ? [{ type: 'unrelated_broadcast' }] : [{ type: 'repository_list', request_id: m.request_id, repositories, hydration_complete: false }]) }, async (context) => {
+    for (const [id, origin] of Object.entries(checkouts)) {
+      const mainRepoPath = path.join(context.root, id);
+      if (origin !== undefined) {
+        execFileSync('git', ['init', '--quiet', mainRepoPath]);
+        if (origin) execFileSync('git', ['-C', mainRepoPath, 'remote', 'add', 'origin', origin]);
+      }
+      repositories.push({ id, name: id, containerKind: 'repository', mainRepoPath, githubOwner: null, githubRepo: null });
+    }
+    const { exchange } = context.d;
+    // The broadcast stands in for the end of the wait, so a slow connection cannot decide the test.
+    context.d.exchange = async (frames, options) => (frames[0].prefer_hydrated
+      ? (await exchange(frames, { ...options, keep: () => true, done: (m) => m.type === 'unrelated_broadcast' })).filter(options.keep) : exchange(frames, options));
+    await fn({ ...context, repositories, asked: () => context.app.received.map((m) => m.type) });
+  });
+}
+
+test('create finds the checkout by its own origin when the app never answers with hydrated repositories', async () => {
+  for (const origin of ['https://github.com/Example/Orchard.git', 'https://user@github.com/example/orchard', 'git@github.com:example/orchard.git', 'ssh://git@github.com/example/orchard.git']) {
+    await withUnhydratedApp({ gone: undefined, bare: null, pear: 'https://github.com/example/pear.git', mirror: 'https://git.example.com/example/orchard.git', orchard: origin }, async ({ d, app, asked }) => {
+      const made = await create(d, { project_id: 'example/orchard' });
+      assert.equal(made.session_id, WORKSPACE_SESSION);
+      assert.equal(made.repository_id, 'orchard');
+      assert.deepEqual(asked(), ['list_repositories', 'list_repositories', 'create_worktree_workspace', 'create_session']);
+      assert.equal(app.received[2].repository_id, 'orchard');
+    });
+  }
+});
+
+test('create finds a path in the plain list when the app never answers with hydrated repositories', async () => {
+  await withUnhydratedApp({ orchard: null }, async ({ d, repositories }) => {
+    assert.equal((await create(d, { project_id: repositories[0].mainRepoPath })).repository_id, 'orchard');
+  });
+});
+
+test('an app that never hydrates still gets no create for an ambiguous, missing or unreadable checkout', async () => {
+  const orchard = 'https://github.com/example/orchard.git';
+  await withUnhydratedApp({ one: orchard, two: 'git@github.com:example/orchard.git' }, async ({ d, asked }) => {
+    await assert.rejects(create(d, { project_id: 'example/orchard', add: true }), { code: 'ambiguous-project' });
+    assert.deepEqual(asked(), ['list_repositories', 'list_repositories']);
+  });
+  await withUnhydratedApp({ pear: 'https://github.com/example/pear.git' }, async ({ d, asked }) => {
+    await assert.rejects(create(d, { project_id: 'example/orchard', add: true }), (e) => e.code === 'projects-unlisted' && /hydrat/.test(e.problem));
+    assert.deepEqual(asked(), ['list_repositories', 'list_repositories']);
+  });
+  await withUnhydratedApp({ orchard, pear: 'https://github.com/example/pear.git' }, async ({ d, root, asked }) => {
+    const saved = process.env.PATH;
+    process.env.PATH = path.join(root, 'no-git-here');
+    try { await assert.rejects(create(d, { project_id: 'example/orchard', add: true }), (e) => e.code === 'projects-unlisted' && /could not read the origin/.test(e.problem)); }
+    finally { process.env.PATH = saved; }
+    assert.deepEqual(asked(), ['list_repositories', 'list_repositories']);
   });
 });
 
