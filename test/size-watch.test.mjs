@@ -158,10 +158,15 @@ test('the size watch\'s own hand-off starts a successor and leaves the giant in 
   const home = tmp('size-cold-');
   sparseHistory(home, COLD, 640 * MB);
   const frames = [];
-  const replies = copilotReplies();
-  const d = { ...testDeps(home), exchange: async (messages) => { frames.push(...messages); return messages.flatMap((m) => replies(m) ?? []); } };
+  const replies = copilotReplies({ chats: [{ id: COLD, permissionMode: 'manual' }] });
+  const d = {
+    ...testDeps(home),
+    sql: async (q) => q.includes('FROM sessions s') ? [{ permission_mode: null, auto_approve: 1 }] : [],
+    exchange: async (messages) => { frames.push(...messages); return messages.flatMap((m) => replies(m) ?? []); },
+  };
   const r = await noticeOversizedSessions([row(COLD, { name: 'Lane', projectRepo: null })], d, { autoHandoff: true });
   assert.equal(r.handedOff, 1);
+  assert.equal(frames.find((m) => m.type === 'create_session').permission_mode, 'manual');
   assert.deepEqual([readOversize(d)[COLD].to, readOversize(d)[COLD].successorId], ['handoff', CHAT_SESSION]);
   assert.match(frames.find((m) => m.type === 'send_message' && m.session_id === CHAT_SESSION).prompt, new RegExp(`Succeeds: ${COLD}`));
   assert.deepEqual(frames.filter((m) => /^archive_/.test(m.type)), [], 'not archived in the pass that handed it off');
