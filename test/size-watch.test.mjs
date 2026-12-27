@@ -251,7 +251,9 @@ test('a hold on this Mac leads the owner\'s message, which then asks for no arch
   await noticeOversizedSessions(rows, d);
   await underHold(HOLD, () => noticeOversizedSessions(rows, d));
   await noticeOversizedSessions(rows, d);
+  await underHold({ ...HOLD, reading: 'allowed' }, () => noticeOversizedSessions(rows, d));
   assert.deepEqual([told[0], told[2]], [OWNER_TODAY, OWNER_TODAY]);
+  assert.equal(told[3], told[1], 'a hold that allows reading tells the owner the same');
   assert.ok(told[1].startsWith('A hold is on for this Mac: archive, read or delete no session history. Why: a sign-in incident is being looked into (example/repo#12). Who lifts it: the incident lead. Until it is lifted, leave every session named below, and its history, as it is. A fresh'), told[1]);
   assert.match(told[1], /A fresh session can still start[\s\S]*leave out the usual line that starts with `Succeeds:`[\s\S]*"Lane" \(614 MB\), session 77777777-/);
   assert.doesNotMatch(told[1], /checkpoint, tail, archive/);
@@ -285,7 +287,8 @@ test('a damaged or half-filled hold still counts as one, and the message says wh
     assert.ok(holdNotice(macHold()).includes(`(${file} is not valid JSON; find out from whoever set it.)`));
   });
   await underHold({ what: 'archive nothing', who: ' ' }, () => assert.match(holdNotice(macHold()), /archive nothing\. \([^)]*does not say "why", "who"; find out/));
-  await underHold('\uFEFF{"what":"a","why":"b","who":"c"}', () => assert.deepEqual(macHold(), { what: 'a', why: 'b', who: 'c', problem: null }));
+  await underHold('\uFEFF{"what":"a","why":"b","who":"c"}', () => assert.deepEqual(macHold(), { what: 'a', why: 'b', who: 'c', problem: null, reading: null }));
+  await underHold({ what: 'a', why: 'b', who: 'c', reading: 'allowed' }, () => assert.equal(macHold().reading, 'allowed'));
   const dir = tmp('size-hold-dir-');
   assert.match(macHold(dir).problem, /could not be read/);
   assert.match(holdNotice(macHold(dir)), /do not archive, delete or open it/);

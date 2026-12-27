@@ -570,6 +570,10 @@ test('shepherd place records spent compute from the app\'s own history, end to e
   const held = spawnSync(process.execPath, [bin, 'place', '--repo', 'example/project', '--copilot-home', home, '--json'], { encoding: 'utf8', env: { ...process.env, SHEPHERD_HOLD_CONFIG: holdFile } });
   assert.equal(held.status, 0, held.stderr);
   assert.deepEqual([JSON.parse(held.stdout).place, JSON.parse(held.stdout).cloud.unread !== undefined], ['cloud', true], 'under a hold the history is not read');
+  fs.writeFileSync(holdFile, '{"what":"delete nothing","why":"evidence","who":"its owner","reading":"allowed"}');
+  const allowed = spawnSync(process.execPath, [bin, 'place', '--repo', 'example/project', '--copilot-home', home, '--json'], { encoding: 'utf8', env: { ...process.env, SHEPHERD_HOLD_CONFIG: holdFile } });
+  assert.equal(allowed.status, 3, allowed.stderr);
+  assert.deepEqual([JSON.parse(allowed.stdout).cloud.reason, JSON.parse(allowed.stdout).cloud.unread], ['spent', undefined], 'a hold that allows reading reads the history');
   const first = run('--repo', 'example/project');
   assert.equal(first.status, 3, first.stderr);
   const answer = JSON.parse(first.stdout);
@@ -646,8 +650,8 @@ test('no history is read for --local or --mini-only, or while a hold is on; reco
       fs.writeFileSync(holdFile, hold);
       const r = await place(d, { repo: 'example/project' }, counted(d));
       assert.deepEqual([r.place, r.cloud.blocked, reads], ['cloud', false, 0], `${hold}: no history is read under a hold, and nothing is recorded from it`);
-      assert.match(r.cloud.unread, /^a hold is on for this Mac, so its session histories were not read/);
-      assert.match(renderPlace(r), /\n  a hold is on for this Mac, .*record one with shepherd place cloud-blocked$/);
+      assert.match(r.cloud.unread, /^a hold is on for this Mac.*, so its session histories were not read for refused cloud starts; record one with shepherd place cloud-blocked/);
+      assert.match(renderPlace(r), /\n  a hold is on for this Mac.*record one with shepherd place cloud-blocked/);
     }
     assert.equal(fs.existsSync(path.join(d.state, 'cloud-starts.json')), false);
     blockCloud(d, { spent: true });
@@ -662,4 +666,36 @@ test('no history is read for --local or --mini-only, or while a hold is on; reco
   coordinator(e.copilotHome, 'coord', { starts: [{ call: 'h2', asked: NOW - 3 * MIN, end: failed('403 Forbidden', NOW - 2 * MIN) }] });
   const lifted = await ask(e);
   assert.deepEqual([lifted.place, lifted.cloud.reason, lifted.cloud.unread], ['mini', 'refused', undefined], 'with no hold, the refusal is recorded');
+});
+
+test('under a hold, a 402 for spent compute is read only when the whole record says "reading": "allowed"', async () => {
+  const now = Date.parse('2026-12-27T14:41:00Z');
+  const holdFile = path.join(tmp('place-hold-reading-'), 'hold.json');
+  const saved = process.env.SHEPHERD_HOLD_CONFIG;
+  process.env.SHEPHERD_HOLD_CONFIG = holdFile;
+  const under = async (hold) => {
+    const d = withHome(now);
+    coordinator(d.copilotHome, 'coord', { starts: [{ call: 'r1', asked: now - 3 * MIN, end: failed('402 Payment Required: budget limit reached', now - 2 * MIN) }] });
+    fs.writeFileSync(holdFile, typeof hold === 'string' ? hold : JSON.stringify(hold));
+    return ask(d);
+  };
+  const DELETE_ONLY = { what: 'delete no session or history', why: 'records are being kept', who: 'the owner' };
+  try {
+    const allowed = await under({ ...DELETE_ONLY, reading: 'allowed' });
+    assert.deepEqual([allowed.place, allowed.cloud.reason, allowed.cloud.until, allowed.cloud.unread], ['mini', 'spent', Date.parse('2027-01-01T00:00:00Z'), undefined], 'a delete-only hold that allows reading closes cloud until the reset');
+    const plain = await under(DELETE_ONLY);
+    assert.deepEqual([plain.place, plain.cloud.blocked], ['cloud', false], 'a plain hold gives today\'s answer');
+    assert.equal(plain.cloud.unread, 'a hold is on for this Mac, so its session histories were not read for refused cloud starts; record one with shepherd place cloud-blocked, or, if reading them is fine, whoever set the hold can add "reading": "allowed" to hold.json');
+    for (const reading of [true, 'Allowed', 'allowed ', 'yes', null]) {
+      const r = await under({ ...DELETE_ONLY, reading });
+      assert.deepEqual([r.place, r.cloud.blocked, r.cloud.unread === plain.cloud.unread], ['cloud', false, true], `reading: ${JSON.stringify(reading)} does not allow reading`);
+    }
+    for (const damaged of ['{"what":"delete nothing","reading":"allowed"', JSON.stringify({ what: 'delete nothing', why: 'kept', reading: 'allowed' }), JSON.stringify(['reading', 'allowed']), 'null']) {
+      const r = await under(damaged);
+      assert.deepEqual([r.place, r.cloud.blocked], ['cloud', false], `${damaged}: a damaged or incomplete hold keeps reading off`);
+      assert.equal(r.cloud.unread, 'a hold is on for this Mac and its hold.json is incomplete or unreadable, so its session histories were not read for refused cloud starts; record one with shepherd place cloud-blocked');
+    }
+  } finally {
+    if (saved === undefined) delete process.env.SHEPHERD_HOLD_CONFIG; else process.env.SHEPHERD_HOLD_CONFIG = saved;
+  }
 });

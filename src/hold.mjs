@@ -1,7 +1,9 @@
 // A hold on this Mac, declared by whoever set it in ~/.config/shepherd/hold.json (or SHEPHERD_HOLD_CONFIG):
-// { "what": "<what to leave alone>", "why": "<why>", "who": "<who lifts it>" }. No file: no hold. It is read afresh each time,
-// so writing the file starts the notice and deleting it ends it, with no restart. It only informs: nothing in Shepherd is
-// refused or switched off by it, and Shepherd never works out for itself that a hold is on.
+// { "what": "<what to leave alone>", "why": "<why>", "who": "<who lifts it>", "reading": "allowed" }. No file: no hold. It
+// is read afresh each time, so writing the file starts the notice and deleting it ends it, with no restart. The size watch's
+// requests lead with it, and `shepherd place` reads no session history under it unless the whole record is there and says
+// "reading": "allowed". Nothing else in Shepherd is refused or switched off by it, and Shepherd never works out for itself
+// that a hold is on.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,22 +19,26 @@ function line(value) {
   return chars.length <= 400 ? flat : `${chars.slice(0, 399).join('').trimEnd()}…`;
 }
 
-// The hold on this Mac, or null: { what, why, who, problem }, each null when absent. A file that cannot be read still counts
-// as a hold, with `problem` saying so: someone put it there, and a typo must not pass for "no hold".
+// The hold on this Mac, or null: { what, why, who, problem, reading }, each null when absent. A file that cannot be read
+// still counts as a hold, with `problem` saying so: someone put it there, and a typo must not pass for "no hold". `reading`
+// is "allowed" only when the file says exactly that; any other value reads as not allowed.
 export function macHold(file = holdFile()) {
   let text;
   try {
     text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
   } catch (e) {
     if (e.code === 'ENOENT') return null;
-    return { what: null, why: null, who: null, problem: `${file} could not be read (${line(e.message)})` };
+    return { what: null, why: null, who: null, problem: `${file} could not be read (${line(e.message)})`, reading: null };
   }
   let obj;
-  try { obj = JSON.parse(text); } catch { return { what: null, why: null, who: null, problem: `${file} is not valid JSON` }; }
+  try { obj = JSON.parse(text); } catch { return { what: null, why: null, who: null, problem: `${file} is not valid JSON`, reading: null }; }
   const hold = { what: line(obj?.what), why: line(obj?.why), who: line(obj?.who) };
   const missing = Object.keys(hold).filter((key) => !hold[key]);
-  return { ...hold, problem: missing.length ? `${file} does not say ${missing.map((key) => `"${key}"`).join(', ')}` : null };
+  return { ...hold, problem: missing.length ? `${file} does not say ${missing.map((key) => `"${key}"`).join(', ')}` : null, reading: obj?.reading === 'allowed' ? 'allowed' : null };
 }
+
+// Whether session histories may be read under this hold: no hold, or a whole record that says "reading": "allowed".
+export const holdAllowsReading = (hold) => hold === null || (hold.problem === null && hold.reading === 'allowed');
 
 // An automatic hand-off names the new session too. Only the old one is to be left alone.
 export function holdNotice(hold, { automatic = false } = {}) {
