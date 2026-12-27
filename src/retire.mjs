@@ -29,7 +29,7 @@ import { explicitStopReason, stoppedReason } from './wakes.mjs';
 
 export { drainTargets, drainsDir };
 
-import { noticeOversizedSessions, readOversize, whereItLeftOff } from './size-watch.mjs';
+import { noticeOversizedSessions, OVERSIZE_BYTES, queueArchiveNotice, readOversize, whereItLeftOff } from './size-watch.mjs';
 
 export const HANDOFF_QUIET_MS = 5 * 60_000;
 /** A day: an orphan quiet this long has had a full day for its coordinator's successor to pick it up. */
@@ -218,7 +218,7 @@ export function retirementTargets(d, listed) {
 
 // Archives the handed-off and the finished sessions among `listed`. Returns one entry per decision: { what: 'archive' |
 // 'hold', id, name, reason, why, done }. apply: false decides the same and changes nothing.
-export async function retireSessions(listed, d, { apply = false, superseded = null, verify = null, orphanBlocker, oversize = null, attempted = new Set(), plan = null } = {}) {
+export async function retireSessions(listed, d, { apply = false, superseded = null, verify = null, orphanBlocker, oversize = null, attempted = new Set(), plan = null, watched = null } = {}) {
   const now = d.now();
   if (plan) plan.now = now;
   const successions = refreshSuccessions(d, listed.map((row) => row.id), { write: apply });
@@ -353,7 +353,10 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
       ? `succeeded by "${plain(heir.name, 60)}" (${short(successor)}); automation superseded (${plain(matchedSupersession.why, 160)}); ${whereItLeftOff(row, d)}`
       : `succeeded by "${plain(heir.name, 60)}" (${short(successor)}); ${whereItLeftOff(row, d)}`;
     const reason = oversize ? 'oversize-handoff' : 'handed-off';
+    // The watch may still be handing off another session. Check size before compression, even without a saved flag.
+    const notify = apply && (oversize || (watched && (watched[row.id]?.handedOffAt || d.historySize(row.id) > OVERSIZE_BYTES)));
     if (!await archiveIfSafe(row, reason, why, heir, matchedSupersession, chain?.chain)) continue;
+    if (notify) queueArchiveNotice(d, row, successor);
     if (apply && matchedSupersession && d?.state && stillAuthorized(d, matchedSupersession)) {
       try { clearAutomationSupersession(d, row.id); } catch { /* best effort cleanup */ }
     }
@@ -424,12 +427,12 @@ export async function watchRetire(d, { apply = false, retire = false, autoHandof
   const { listed, verify, orphanBlocker } = inventory;
   const attempted = new Set();
   // Compression can clear the size flag on a concurrent watch pass before retirement returns.
-  const watched = retire && apply ? readOversize(d) : {};
+  const watched = retire && apply ? readOversize(d) : null;
   if (retire) {
-    try { out.retire = await retireSessions(listed, d, { apply, verify, orphanBlocker, attempted, plan }); } catch (e) { out.errors.push(`retire: ${e.message}`); }
+    try { out.retire = await retireSessions(listed, d, { apply, verify, orphanBlocker, attempted, plan, watched }); } catch (e) { out.errors.push(`retire: ${e.message}`); }
   }
   const removed = new Set(out.retire.filter((e) => e.what === 'archive').map((e) => e.id));
-  const retired = out.retire.filter((e) => e.what === 'archive' && e.done && e.reason === 'handed-off' && watched[e.id]?.handedOffAt && !watched[e.id].archivedAt);
+  const retired = out.retire.filter((e) => e.what === 'archive' && e.done && e.reason === 'handed-off');
   try { out.size = (await noticeOversizedSessions(listed.filter((r) => !removed.has(r.id)), d, { apply, autoHandoff, verify, attempted, retired })).actions; } catch (e) { out.errors.push(`size watch: ${e.message}`); }
   // A later probe can dispute a session already held by either duty. Keep
   // one decision with all reasons, without copying titles or work details.

@@ -2565,6 +2565,26 @@ test('the owner still learns where the history went when retirement archives a s
   assert.ok(told[0].includes(`shepherd restore-history ${P}`));
 });
 
+test('retirement saves the archive notice before the first size flag or a later size check can fail', async (t) => {
+  const { d, add } = inventory(t);
+  add(S, null, `Succeeds: ${P}`);
+  let archived = false;
+  d.historySize = (id) => {
+    if (archived) throw new Error('size check failed');
+    return id === P ? 501 * 1024 * 1024 : 1;
+  };
+  d.archive = async () => { archived = true; return true; };
+  const told = [];
+  d.tell = async (text) => { told.push(text); return { ok: true }; };
+  const result = await watchRetire(d, { retire: true, apply: true });
+  assert.ok(result.retire.some((a) => a.what === 'archive' && a.id === P && a.done));
+  assert.match(result.errors[0], /size check failed/);
+  d.historySize = () => 0;
+  await watchRetire(d, { apply: true, autoHandoff: true });
+  assert.equal(told.length, 1);
+  assert.ok(told[0].includes(`shepherd restore-history ${P}`));
+});
+
 test('the size watch rechecks the original work, successor and liveness before an automatic archive', async (t) => {
   let answer = false;
   const { home, db, d, app, frames, add } = inventory(t, {

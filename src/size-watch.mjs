@@ -101,7 +101,15 @@ async function reportSchedules(d, leftBehind, next, actions) {
 }
 
 // A resident pass and retire apply can overlap. Each archive owns its notice until delivery, independently of size flags.
-async function reportArchives(d, dir, listed, actions) {
+const archiveNotices = (d) => path.join(d.state, 'archive-notices');
+
+export function queueArchiveNotice(d, row, successorId) {
+  const file = path.join(archiveNotices(d), `${randomUUID()}.json`);
+  writeJson(file, { id: row.id, name: row.name, successorId, home: path.resolve(d.copilotHome) }, { strict: true });
+}
+
+async function reportArchives(d, listed, actions) {
+  const dir = archiveNotices(d);
   if (!fs.existsSync(dir)) return;
   const lock = path.join(dir, 'sending.lock');
   let marker;
@@ -141,11 +149,6 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
   const sizes = localLogSizes(d);
   const listedById = new Map(listed.filter((row) => !row.remote).map((row) => [row.id, row]));
   const next = {};
-  const notices = path.join(d.state, 'archive-notices');
-  const recordArchive = (id, name, successorId) => {
-    writeJson(path.join(notices, `${randomUUID()}.json`), { id, name, successorId, home: path.resolve(d.copilotHome) }, { strict: true });
-    if (next[id]) Object.assign(next[id], { archivedAt: at, successorId });
-  };
   const held = new Set(listed.filter((row) => row.identityHold).map((row) => row.id));
   for (const id of held) if (before[id]) next[id] = before[id];
   for (const [id, bytes] of sizes) {
@@ -314,7 +317,10 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
         delete entry.handoffError;
         Object.assign(entry, { handedOffAt: at, successorId: res.successor_id, to: 'handoff' });
         if (res.desk_schedules) leftBehind.set(row.id, { desk_schedules: res.desk_schedules, unchecked: res.unchecked, why: res.note });
-        if (res.archived === true) recordArchive(row.id, entry.name, res.successor_id);
+        if (res.archived === true) {
+          entry.archivedAt = at;
+          queueArchiveNotice(d, row, res.successor_id);
+        }
         const outcome = res.alreadyHandedOff ? 'found existing successor' : 'handed off to';
         const archive = res.archived === true ? 'predecessor archived' : res.note || 'may archive after its first turn and retirement checks';
         actions.push({ what: 'handoff', id: row.id, name: row.name, successorId: res.successor_id, done: true, why: `${outcome} ${res.name ? `"${plain(res.name, 60)}" ` : ''}(${res.successor_id.slice(0, 8)}); ${archive}` });
@@ -373,7 +379,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
         actions.push(action);
         if (action.what === 'hold' && action.reason === 'desk-schedules') leftBehind.set(action.id, { desk_schedules: action.desk_schedules, unchecked: action.unchecked, why: action.why });
         if (action.what === 'archive' && action.done) {
-          recordArchive(action.id, action.name, action.successorId);
+          next[action.id].archivedAt = at;
           archived += 1;
         }
       }
@@ -382,9 +388,11 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
   for (const { id } of big) if (next[id].leftSchedules && next[id].handedOffAt && !next[id].archivedAt && !leftBehind.has(id)) leftBehind.set(id, next[id].leftSchedules);
   if (apply && leftBehind.size) await reportSchedules(d, leftBehind, next, actions);
   if (apply) {
-    for (const { id, name, successorId } of retired) recordArchive(id, name, successorId);
+    for (const { id, successorId } of retired) {
+      if (next[id]) Object.assign(next[id], { archivedAt: at, successorId });
+    }
     writeJson(statePath(d, 'oversize'), { sessions: next });
-    await reportArchives(d, notices, listed, actions);
+    await reportArchives(d, listed, actions);
   }
   return { nudged, archived, handedOff, actions };
 }
