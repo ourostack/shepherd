@@ -20,7 +20,7 @@ import { plain } from './notice.mjs';
 import { rowIds } from './rows.mjs';
 import { identityHold, retirementInventory, timerFingerprint } from './retire-inventory.mjs';
 import { childReason, failedPlan, planReport, primaryClassifier, reportLines } from './retire-report.mjs';
-import { DELIVER_MS, archiveRow, drainTargets, drainsDir, isDrainProtected, isOversizeSession, readJson, statePath, writeJson } from './store.mjs';
+import { SEND_WAIT_MS, archiveRow, drainTargets, drainsDir, isDrainProtected, isOversizeSession, readJson, statePath, writeJson } from './store.mjs';
 import { deps } from './sessions.mjs';
 import { sendOnce } from './socket.mjs';
 import { landedGate } from './landed.mjs';
@@ -205,7 +205,7 @@ export function retireDeps({ copilotHome, base = deps({ copilotHome }) } = {}) {
   return { ...base, tell: tellAgent({ state: base.state }) };
 }
 
-const doSend = async (d, id, text) => (d.send ? d.send(id, text) : sendOnce(d, id, text, DELIVER_MS, 'immediate'));
+const doSend = async (d, id, text) => (d.send ? d.send(id, text) : sendOnce(d, id, text, SEND_WAIT_MS, 'immediate'));
 const stillAuthorized = (d, authorization) => !authorization ||
   JSON.stringify(findSupersession(readAutomationSupersessions(d), authorization.predecessor)) === JSON.stringify(authorization);
 

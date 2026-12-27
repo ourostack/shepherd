@@ -54,7 +54,7 @@ import { isIssuePoll, issueWakeCheck, reserveIssueBatch } from './issue-wake.mjs
 import { hostOverload } from './place.mjs';
 import { followSession, resolveListed, resolveRoleSession } from './operate.mjs';
 import { listedForDrain, lookupSessionIds, rowMatchesId, rowsForWakes, rowsWithArchivedMeta } from './rows.mjs';
-import { isOversizeSession, readJson, writeJson } from './store.mjs';
+import { SEND_WAIT_MS, isOversizeSession, readJson, writeJson } from './store.mjs';
 import { bindScheduleOccurrence, callRemote, judgeRemote, payloadDigest, readRecord, readRecords, remoteConfig, scheduleBound, updateRecord, wakeId, wireOccurrence } from './remote-wakes.mjs';
 import { OLD_SCHEDULE, conflictingSchedules, missingScheduleProof, oldSchedule, sameScheduleSend, scheduleHold, scheduleReceipt } from './schedule-receipt.mjs';
 
@@ -62,7 +62,7 @@ export const WAKE_DEFAULT_SECONDS = 300;
 export const WAKE_TIMEOUT_MS = 2 * 60000;
 const BUSY_ISSUE_POLL_MS = 4 * 60000;
 export const WAKE_HOLD_MS = 30 * 60000;
-export const WAKE_SEND_MS = 120000;
+export const WAKE_SEND_MS = SEND_WAIT_MS;
 export const MAX_WAKE_DECISIONS = 500;
 export const WAKE_DECISIONS = ['counted', 'infra', 'below_threshold', 'delivered', 'acknowledged', 'fallback', 'held', 'undeliverable'];
 const DECISION_ALIASES = { 'below threshold': 'below_threshold', 'below-threshold': 'below_threshold' };

@@ -77,9 +77,9 @@ import path from 'node:path';
 import { ShepherdError } from './error.mjs';
 import { continuedSince, derivedFromHistory, linesUntil, linesUntilWindow, loopState, tookTurnSince } from './history.mjs';
 import { sendTo, socketUrl } from './socket.mjs';
+import { SEND_WAIT_MS } from './store.mjs';
 
 const PATHS = `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || ''}`;
-const SEND_WAIT_MS = 120000;
 const GIST_TTL_MS = 5 * 60000;
 
 // Where the balancer keeps its files: Shepherd's own folders, each overridable by a SHEPHERD_QUOTA_* variable. Read at

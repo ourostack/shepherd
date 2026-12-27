@@ -13,11 +13,11 @@ import { allSuccessions, liveSuccessorOf, verifySuccessionChain } from './handof
 import { deadWork, loopState, unanswered } from './history.mjs';
 import { deadNote } from './resume.mjs';
 import { sendTo } from './socket.mjs';
-import { readJson, writeJson } from './store.mjs';
+import { SEND_WAIT_MS, readJson, writeJson } from './store.mjs';
 
 export const RESUME_MAX_IDLE_MS = 24 * 3600000;
 export const RESUME_MAX_LOG_BYTES = 500 * 1024 * 1024;
-export const RESUME_SEND_MS = 120000;
+export const RESUME_SEND_MS = SEND_WAIT_MS;
 export const RESUME_TEXT = 'Your loop stopped: your last turn ended without finishing and no next turn started. Carry on where you left off. Re-check anything that was in flight (a shell command, a subagent, a send or a push) before relying on it.';
 export const INTERRUPTED_TEXT = 'The app stopped while you were working (a restart or a crash) and flagged this session as interrupted: nobody has to press Resume, carry on where you left off. Anything that was in flight when it stopped (a shell command, a subagent, a send or a push) was interrupted: re-check its real state before relying on it, and redo it if it did not finish.';
 const DAY = 24 * 3600000;

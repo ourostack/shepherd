@@ -13,7 +13,7 @@ import { messagesIn, promptHash, readFrom, readTail, readTailFrom, TAIL_BYTES } 
 import { restoreHistory } from './compress.mjs';
 import { prepareSend } from './model-fallback.mjs';
 import { landedGate } from './landed.mjs';
-import { addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, removeProbe, writeJson } from './store.mjs';
+import { SEND_WAIT_MS, addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, removeProbe, writeJson } from './store.mjs';
 import { archive } from './socket.mjs';
 import { formatForApp } from './format.mjs';
 import { agentLabel, callingRuntime, callingSession, forwardedSession, recordedSend, replayConflict, sendVia } from './sender.mjs';
@@ -23,7 +23,9 @@ const REQUEST_WAIT_MS = 30000;
 const CREATE_WAIT_MS = 300000;
 const ARCHIVE_WAIT_MS = 60000;
 const ANSWER_WAIT_MS = 15000;
-export const SEND_WAIT_MS = 120000;
+// With --wait and no --timeout, how long the session has to answer once the app has taken the message.
+const REPLY_WAIT_MS = 120_000;
+const SLOW_SEND_MS = 20_000;
 export const PREFIX_MIN = 8;
 const SESSION_ID = /^[A-Za-z0-9-]+$/;
 const FULL_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -592,6 +594,9 @@ export async function deliver(d, id, message, mode, request_id) {
   const error = await prepareSend(d, id);
   if (error) return { ok: false, frame: null, delivery_state: 'not_sent', error };
   let interim = false;
+  const started = d.now();
+  const waitMs = d.sendWaitMs ?? SEND_WAIT_MS;
+  const slow = d.notice && setTimeout(() => d.notice(`still waiting for the app to take the message. A sleeping session loads first, which can take minutes on a busy Mac, so this can wait up to ${Math.ceil(waitMs / 1000)}s in all. If you stop it now, nobody can say whether the message arrives`), SLOW_SEND_MS);
   const sent = await ask(d, { type: 'send_message', session_id: id, prompt: message, delivery_mode: mode, request_id }, (reply, requestId) => {
     if (reply.session_id && reply.session_id !== id) return 'ignore';
     if (/^session_message_(sent|queued)$/.test(String(reply.type)) && reply.request_id === requestId) return 'ok';
@@ -600,13 +605,17 @@ export async function deliver(d, id, message, mode, request_id) {
       return 'wait';
     }
     return reply.request_id === requestId ? 'fail' : 'ignore';
-  }, d.sendWaitMs ?? SEND_WAIT_MS);
+  }, waitMs).finally(() => clearTimeout(slow));
   if (!sent.ok && [sent.error, sent.frame?.code, sent.frame?.reason, sent.frame?.error?.code].includes('history_preserved')) {
     const detail = sent.error === 'history_preserved' ? '' : `: ${sent.error}`;
     return { ...sent, delivery_state: 'unknown', error: `the app reported history_preserved for session ${id}${detail}; delivery is unknown. Run shepherd messages ${id}, then shepherd open ${id} to inspect the conversation and the app's resume error before retrying. Confirm whether the request ran before sending it again; no automatic retry was made` };
   }
   const unconfirmed = !sent.ok && interim && sent.frame?.type === 'session_dispatch_state';
-  return { ...sent, delivery_state: sent.ok ? 'accepted' : 'unknown', ...(!sent.ok ? { error: `${unconfirmed ? 'the app began delivering the message but had not confirmed it in time' : sent.error}; delivery is unknown. Run shepherd messages ${id} before sending it again` } : {}) };
+  if (!sent.ok && (unconfirmed || !sent.frame)) {
+    const after = `after ${Math.round((d.now() - started) / 1000)}s`;
+    return { ...sent, delivery_state: 'unknown', error: `${unconfirmed ? `the app began delivering the message but had not confirmed it ${after}` : `the app had not said it took the message ${after}`}, so Shepherd stopped waiting. The app may have cancelled it then, but Shepherd cannot tell; delivery is unknown. It may have arrived, may still arrive or may never arrive. Run shepherd messages ${id} to look for it. Not finding it there does not make sending again safe` };
+  }
+  return { ...sent, delivery_state: sent.ok ? 'accepted' : 'unknown', ...(!sent.ok ? { error: `${sent.error}; delivery is unknown. Run shepherd messages ${id} before sending it again` } : {}) };
 }
 
 const deliveryResult = (row, sent) => compact({
@@ -799,12 +808,15 @@ export async function send(d, args) {
   const message = typeof args.message === 'string' ? args.message : '';
   if (!message.trim()) throw new ShepherdError({ code: 'no-message', problem: 'the message is empty', fix: 'pass --message <text>' });
   const wait = args.wait === true;
-  const timeoutMs = args.timeout_ms ?? 120_000;
+  // An explicit --timeout covers everything. Without one, the app gets as long as any send to take the message, and the
+  // session then gets REPLY_WAIT_MS to answer, so waiting for an answer never cuts a slow wake short.
+  const timed = args.timeout_ms !== undefined;
+  let timeoutMs = args.timeout_ms ?? d.sendWaitMs ?? SEND_WAIT_MS;
   if ((args.timeout_ms !== undefined && !wait) || (wait && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647))) {
     throw new ShepherdError({ code: 'bad-wait', problem: '--timeout needs --wait and a positive duration of at most 2147483647 ms', fix: 'shepherd send <id> --message <text> --wait --timeout 2m' });
   }
   const mode = args.delivery_mode === 'enqueue' ? 'enqueue' : 'immediate';
-  if (args.via !== undefined) return sendVia(d, args, timeoutMs);
+  if (args.via !== undefined) return sendVia(d, args, wait && !timed ? timeoutMs + REPLY_WAIT_MS : timeoutMs);
   const forwarded = args.forwarded === undefined ? undefined : forwardedSession(args.forwarded);
   if (forwarded && args.as_user === true) throw new ShepherdError({ code: 'bad-handoff', problem: 'a forwarded session cannot stand in for the owner', fix: 'omit --as-user for an agent message' });
   const receipt = sendReceipt(d, args, mode);
@@ -916,6 +928,10 @@ export async function send(d, args) {
       if (concurrent) return finish(concurrent, forwarded ?? runtime);
     }
     sent = { ok: false, delivery_state: requestId ? 'unknown' : 'not_sent', error: `${error.code ?? error.message}; run shepherd messages ${row.id} before retrying; no automatic resend was made` };
+  }
+  if (wait && !timed && sent.ok) {
+    timeoutMs = d.now() - since + REPLY_WAIT_MS;
+    cursor.timeoutMs = timeoutMs;
   }
   const result = { ...deliveryResult(row, sent), ...context, ...(requestId ? { request_id: requestId } : {}) };
   const timedOut = requestId && (sent.frame === null || sent.frame?.type === 'session_dispatch_state');

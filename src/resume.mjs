@@ -7,9 +7,10 @@ import { deadWork, loopState, tookTurnSince } from './history.mjs';
 import { parseLines } from './rows.mjs';
 import { sendTo } from './socket.mjs';
 import { stateDir } from './sessions.mjs';
+import { SEND_WAIT_MS } from './store.mjs';
 
 // grace: the wait the caller takes after the app is back, before its snapshot. The rest are used by resume().
-export const RESUME_T = { grace: 25000, delivery: 120000, retry: 90000, tries: 3, concurrency: 4, backoff: [2000, 6000, 15000] };
+export const RESUME_T = { grace: 25000, delivery: SEND_WAIT_MS, retry: 90000, tries: 3, concurrency: 4, backoff: [2000, 6000, 15000] };
 
 export const hhmm = (ms) => new Date(ms).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
 export const short = (id) => String(id).slice(0, 8);
@@ -170,6 +171,14 @@ export async function resume(deps, { targets, startedAt, restartedAt, why = null
       if (!s.ok) {
         if (s.held) return { ...rec, outcome: `NOT RESUMED (${s.error})` };
         rec.last = s.error || s.reply;
+        // Nobody can say whether a send the app never answered arrives, so it is not sent a second time: only its turn counts.
+        if (s.reply === 'no reply') {
+          for (const end = deps.now() + tt.retry; deps.now() < end;) {
+            if (tookTurnSince(deps.history(tg.id).lines, at)) return { ...rec, outcome: 'resumed', tries };
+            await deps.sleep(3000);
+          }
+          return { ...rec, outcome: 'NOT RESUMED (the app did not confirm the message, so whether it arrived is unknown; not sent again)' };
+        }
         if (/archived|not found|unknown session/i.test(rec.last)) return { ...rec, outcome: `gone: ${rec.last}` };
         if (tries < tt.tries) await deps.sleep((tt.backoff || [])[Math.min(tries - 1, (tt.backoff || []).length - 1)] ?? 0);
         continue;
