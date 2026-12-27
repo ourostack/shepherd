@@ -93,14 +93,17 @@ async function tellOwner(d, text, why) {
 }
 
 function handoffReport(id, entry) {
+  const session = `"${plain(entry.name, 60)}" (${mb(entry.bytes)}, session ${id})`;
+  if (entry.archivedAt) {
+    return `- The size watch archived ${session} after the hand-off to ${entry.successorId}. If the history was compressed, \`shepherd restore-history ${id}\` brings it back when the hold allows. It does not unarchive the session.`;
+  }
   const successor = `successor ${entry.successorId}`;
   const change = entry.holdNotice === 'started' ? `started a new ${successor}`
     : entry.holdNotice === 'found' ? `found an existing ${successor} and sent it no new message`
     : `previously recorded ${successor}`;
-  const archive = entry.archivedAt ? 'The watch archived the old session.'
-    : entry.handedOffAt ? 'Even during this hold the watch can archive the old session after the successor finishes its first turn if retirement checks pass.'
+  const archive = entry.handedOffAt ? 'Even during this hold the watch can archive the old session after the successor finishes its first turn if retirement checks pass.'
     : 'The watch did not schedule an archive. A separate retirement pass can still archive the old session during this hold.';
-  return `- "${plain(entry.name, 60)}" (${mb(entry.bytes)}, session ${id}): the size watch ${change}. ${archive}`;
+  return `- ${session}: the size watch ${change}. ${archive}`;
 }
 
 async function reportHandoffs(d, hold, big, listedIds, before, next, actions) {
@@ -119,8 +122,9 @@ async function reportHandoffs(d, hold, big, listedIds, before, next, actions) {
   for (const [id, entry] of reports) {
     if (error) next[id] ??= { ...entry, unlisted: true };
     else entry.holdNotice = 'sent';
+    const event = entry.archivedAt ? 'archive' : 'hand-off';
     actions.push({ what: 'owner', id, name: entry.name, done: !error, ...(error ? { error } : {}),
-      why: error ? `could not tell the owner about the hand-off during a hold (${error}); tried again next pass` : 'told the owner about the hand-off during a hold' });
+      why: error ? `could not tell the owner about the ${event} during a hold (${error}); tried again next pass` : `told the owner about the ${event} during a hold` });
   }
 }
 
@@ -337,12 +341,13 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
         actions.push(action);
         if (action.what === 'archive' && action.done) {
           next[action.id].archivedAt = at;
+          if (hold) next[action.id].holdNotice = 'archived';
           archived += 1;
         }
       }
     }
   }
-  // A successful advance warning covers the archive too. A late hold reports the actual outcome.
+  // A confirmed archive replaces any undelivered advance notice for the same session.
   if (apply && autoHandoff && hold) await reportHandoffs(d, hold, big, listedIds, before, next, actions);
   if (apply) writeJson(statePath(d, 'oversize'), { sessions: next });
   return { nudged, archived, handedOff, actions };

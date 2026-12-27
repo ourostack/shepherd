@@ -317,7 +317,7 @@ function stoppedGiant(t, { existing = false, automation = false } = {}) {
 }
 
 for (const existing of [false, true]) {
-  test(`a stopped 614 MB session with a ${existing ? 'pre-existing' : 'new'} successor: the hold leads the first message and the owner hears once`, async (t) => {
+  test(`a stopped 614 MB session with a ${existing ? 'pre-existing' : 'new'} successor: one hand-off notice and one archive receipt under a hold`, async (t) => {
     for (const held of [true, false]) {
       const { d, frames, told, archived, listSuccessor, pass } = stoppedGiant(t, { existing });
       const run = async () => {
@@ -349,12 +349,18 @@ for (const existing of [false, true]) {
           assert.match(told[0], /"Lane".*614 MB/);
           assert.match(told[0], existing ? /existing successor.*no new message/i : /started .*successor/i);
           assert.match(told[0], /can archive.*first turn.*checks/i);
-          assert.doesNotMatch(told[0], /is being archived|needs a fresh session|was archived/i);
+          assert.doesNotMatch(told[0], /is being archived|needs a fresh session|was archived|restore-history/i);
         }
         assert.equal(readOversize(d)[COLD].to, 'handoff');
         assert.equal((await pass()).archived, 1);
         assert.deepEqual(archived.map((a) => a.id), [COLD]);
-        assert.equal(told.length, held ? 1 : 0);
+        if (held) {
+          assert.match(told[1], /^A hold is on[\s\S]*archived "Lane"/);
+          assert.ok(told[1].includes(`shepherd restore-history ${COLD}`));
+          assert.doesNotMatch(told[1], /started a new successor|can archive/);
+        }
+        await pass();
+        assert.equal(told.length, held ? 2 : 0);
         assert.equal(frames.filter((m) => m.type === 'send_message').length, sends.length);
       };
       if (held) await underHold(HOLD, run);
@@ -385,7 +391,8 @@ test('a new hold at archive or an undelivered notice reports the confirmed archi
     await underHold(HOLD, async () => {
       const second = await pass();
       assert.deepEqual([second.handedOff, second.archived], [0, 1]);
-      assert.match(told[0], /^A hold is on[\s\S]*archived the old session/);
+      assert.match(told[0], /^A hold is on[\s\S]*archived "Lane"/);
+      assert.ok(told[0].includes(`shepherd restore-history ${COLD}`));
       await pass();
       assert.equal(told.length, 1);
     });
@@ -437,8 +444,20 @@ test('a failed archive report can reach the owner even after the predecessor and
     await pass();
     await pass();
     assert.equal(told.length, 1);
-    assert.match(told[0], /archived the old session/);
+    assert.ok(told[0].includes(`shepherd restore-history ${COLD}`));
     assert.equal(archived.length, 1);
     assert.equal(readOversize(d)[COLD], undefined);
+  });
+});
+
+test('an unconfirmed archive never produces a receipt or restore instruction', async (t) => {
+  const { d, pass, told } = stoppedGiant(t, { existing: true });
+  d.archive = async () => false;
+  await underHold(HOLD, async () => {
+    await pass();
+    const second = await pass();
+    assert.ok(second.actions.some((a) => a.what === 'hold' && /did not confirm/.test(a.why)));
+    assert.equal(told.length, 1);
+    assert.doesNotMatch(told[0], /archived "Lane"|restore-history/);
   });
 });
