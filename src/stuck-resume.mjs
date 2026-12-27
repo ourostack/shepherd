@@ -10,14 +10,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { ShepherdError } from './error.mjs';
 import { allSuccessions, liveSuccessorOf, verifySuccessionChain } from './handoff.mjs';
-import { deadWork, loopState, unanswered } from './history.mjs';
+import { deadWork, loopState, tookTurnSince, unanswered } from './history.mjs';
 import { deadNote } from './resume.mjs';
 import { sendTo } from './socket.mjs';
-import { readJson, writeJson } from './store.mjs';
+import { SEND_WAIT_MS, readJson, writeJson } from './store.mjs';
 
 export const RESUME_MAX_IDLE_MS = 24 * 3600000;
 export const RESUME_MAX_LOG_BYTES = 500 * 1024 * 1024;
-export const RESUME_SEND_MS = 120000;
+export const RESUME_SEND_MS = SEND_WAIT_MS;
 export const RESUME_TEXT = 'Your loop stopped: your last turn ended without finishing and no next turn started. Carry on where you left off. Re-check anything that was in flight (a shell command, a subagent, a send or a push) before relying on it.';
 export const INTERRUPTED_TEXT = 'The app stopped while you were working (a restart or a crash) and flagged this session as interrupted: nobody has to press Resume, carry on where you left off. Anything that was in flight when it stopped (a shell command, a subagent, a send or a push) was interrupted: re-check its real state before relying on it, and redo it if it did not finish.';
 const DAY = 24 * 3600000;
@@ -104,12 +104,19 @@ export async function resumeStuck(rows, d, now = d.now(), { send = (id, text) =>
   const resumed = pruned(readJson(statePath(d), {}), now);
   const successor = successors(rows, d);
   let count = 0;
+  let tried = 0;
   for (const row of rows) {
     if (!needs(row, d) || holdReason(row, resumed, now, d, successor) !== null) continue;
-    const asked = await send(row.id, textFor(row, d)).catch((error) => ({ ok: false, error: error.message }));
+    // A slow session before this one can take minutes, so check that this one has not carried on since it was listed.
+    if (tried > 0 && tookTurnSince(d.history(row.id).lines, now)) continue;
+    tried += 1;
     const at = new Date(now).toISOString();
     const times = [...(resumed[row.id]?.times ?? []), at];
-    resumed[row.id] = { name: row.name, lastActivity: row.lastActivity, at, ok: asked.ok, times };
+    // Written before the send too: if Shepherd stops while the app is loading the session, the next run still counts this try.
+    resumed[row.id] = { name: row.name, lastActivity: row.lastActivity, at, ok: false, times };
+    writeJson(statePath(d), { resumed });
+    const asked = await send(row.id, textFor(row, d)).catch((error) => ({ ok: false, error: error.message }));
+    resumed[row.id].ok = asked.ok;
     if (asked.ok) count += 1;
   }
   writeJson(statePath(d), { resumed });

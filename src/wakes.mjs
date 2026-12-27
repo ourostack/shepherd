@@ -54,7 +54,7 @@ import { isIssuePoll, issueWakeCheck, reserveIssueBatch } from './issue-wake.mjs
 import { hostOverload } from './place.mjs';
 import { followSession, resolveListed, resolveRoleSession } from './operate.mjs';
 import { listedForDrain, lookupSessionIds, rowMatchesId, rowsForWakes, rowsWithArchivedMeta } from './rows.mjs';
-import { isOversizeSession, readJson, writeJson } from './store.mjs';
+import { SEND_WAIT_MS, isOversizeSession, readJson, writeJson } from './store.mjs';
 import { bindScheduleOccurrence, callRemote, judgeRemote, payloadDigest, readRecord, readRecords, remoteConfig, scheduleBound, updateRecord, wakeId, wireOccurrence } from './remote-wakes.mjs';
 import { OLD_SCHEDULE, conflictingSchedules, missingScheduleProof, oldSchedule, sameScheduleSend, scheduleHold, scheduleReceipt } from './schedule-receipt.mjs';
 
@@ -62,7 +62,9 @@ export const WAKE_DEFAULT_SECONDS = 300;
 export const WAKE_TIMEOUT_MS = 2 * 60000;
 const BUSY_ISSUE_POLL_MS = 4 * 60000;
 export const WAKE_HOLD_MS = 30 * 60000;
-export const WAKE_SEND_MS = 120000;
+export const WAKE_SEND_MS = SEND_WAIT_MS;
+// Reading or changing a queue loads no session, so it never gets a send's long wait.
+const QUEUE_WAIT_MS = 120000;
 export const MAX_WAKE_DECISIONS = 500;
 export const WAKE_DECISIONS = ['counted', 'infra', 'below_threshold', 'delivered', 'acknowledged', 'fallback', 'held', 'undeliverable'];
 const DECISION_ALIASES = { 'below threshold': 'below_threshold', 'below-threshold': 'below_threshold' };
@@ -351,7 +353,7 @@ async function request(d, frame) {
   const got = await d.exchange([{ ...frame, request_id: requestId }], {
     keep: (j) => j.request_id === requestId || j.type === 'socket_error',
     done: (j) => j.request_id === requestId || j.type === 'socket_error',
-    waitMs: WAKE_SEND_MS,
+    waitMs: QUEUE_WAIT_MS,
   });
   return { requestId, last: got.at(-1) };
 }
@@ -1766,7 +1768,7 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
         const ran = await (remote.call ?? callRemote)(remote.ssh, rec, remote.config?.hosts, { check, ...(remote.timeoutMs ? { timeoutMs: remote.timeoutMs } : {}) });
         verdict = judgeRemote(ran, rec, { check });
       } else if (check) {
-        if (rec.phase === 'pending') return hold(where, rejection ?? 'the local send is unconfirmed; check the session before retrying', wake, rec);
+        if (rec.phase === 'pending') return hold(where, rejection ?? 'the local send is unconfirmed; check the session, but not finding it there does not make sending again safe', wake, rec);
         verdict = { state: 'present' };
       } else {
         const sent = await deps.send(rec.session, rec.message, rec.delivery, wake.replaces, { resolved: true });

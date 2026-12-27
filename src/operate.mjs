@@ -13,17 +13,18 @@ import { messagesIn, promptHash, readFrom, readTail, readTailFrom, TAIL_BYTES } 
 import { restoreHistory } from './compress.mjs';
 import { prepareSend } from './model-fallback.mjs';
 import { landedGate } from './landed.mjs';
-import { addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, removeProbe, writeJson } from './store.mjs';
+import { SEND_WAIT_MS, addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, removeProbe, writeJson } from './store.mjs';
 import { archive } from './socket.mjs';
 import { formatForApp } from './format.mjs';
-import { agentLabel, callingRuntime, callingSession, forwardedSession, recordedSend, replayConflict, sendVia } from './sender.mjs';
+import { SLOW_SEND_MS, agentLabel, callingRuntime, callingSession, forwardedSession, recordedSend, replayConflict, sendVia, slowSendNotice } from './sender.mjs';
 import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsForWakes, rowsWithArchivedMeta, STATUS_TAIL_BYTES, tailFacts } from './rows.mjs';
 
 const REQUEST_WAIT_MS = 30000;
 const CREATE_WAIT_MS = 300000;
 const ARCHIVE_WAIT_MS = 60000;
 const ANSWER_WAIT_MS = 15000;
-export const SEND_WAIT_MS = 120000;
+// With --wait and no --timeout, how long the session has to answer once the app has taken the message.
+const REPLY_WAIT_MS = 120_000;
 export const PREFIX_MIN = 8;
 const SESSION_ID = /^[A-Za-z0-9-]+$/;
 const FULL_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -592,6 +593,9 @@ export async function deliver(d, id, message, mode, request_id) {
   const error = await prepareSend(d, id);
   if (error) return { ok: false, frame: null, delivery_state: 'not_sent', error };
   let interim = false;
+  const started = d.now();
+  const waitMs = d.sendWaitMs ?? SEND_WAIT_MS;
+  const slow = d.notice && setTimeout(() => d.notice(slowSendNotice()), SLOW_SEND_MS);
   const sent = await ask(d, { type: 'send_message', session_id: id, prompt: message, delivery_mode: mode, request_id }, (reply, requestId) => {
     if (reply.session_id && reply.session_id !== id) return 'ignore';
     if (/^session_message_(sent|queued)$/.test(String(reply.type)) && reply.request_id === requestId) return 'ok';
@@ -600,13 +604,17 @@ export async function deliver(d, id, message, mode, request_id) {
       return 'wait';
     }
     return reply.request_id === requestId ? 'fail' : 'ignore';
-  }, d.sendWaitMs ?? SEND_WAIT_MS);
+  }, waitMs).finally(() => clearTimeout(slow));
   if (!sent.ok && [sent.error, sent.frame?.code, sent.frame?.reason, sent.frame?.error?.code].includes('history_preserved')) {
     const detail = sent.error === 'history_preserved' ? '' : `: ${sent.error}`;
-    return { ...sent, delivery_state: 'unknown', error: `the app reported history_preserved for session ${id}${detail}; delivery is unknown. Run shepherd messages ${id}, then shepherd open ${id} to inspect the conversation and the app's resume error before retrying. Confirm whether the request ran before sending it again; no automatic retry was made` };
+    return { ...sent, delivery_state: 'unknown', error: `the app reported history_preserved for session ${id}${detail}; delivery is unknown. Run shepherd messages ${id}, then shepherd open ${id} to inspect the conversation and the app's resume error. Not finding the request there does not make sending again safe; no automatic retry was made` };
   }
   const unconfirmed = !sent.ok && interim && sent.frame?.type === 'session_dispatch_state';
-  return { ...sent, delivery_state: sent.ok ? 'accepted' : 'unknown', ...(!sent.ok ? { error: `${unconfirmed ? 'the app began delivering the message but had not confirmed it in time' : sent.error}; delivery is unknown. Run shepherd messages ${id} before sending it again` } : {}) };
+  if (!sent.ok && (unconfirmed || !sent.frame)) {
+    const after = `after ${Math.round((d.now() - started) / 1000)}s`;
+    return { ...sent, delivery_state: 'unknown', error: `${unconfirmed ? `the app began delivering the message but had not confirmed it ${after}` : `the app had not said it took the message ${after}`}, so Shepherd stopped waiting. The app may have cancelled it then, but Shepherd cannot tell; delivery is unknown. It may have arrived, may still arrive or may never arrive. Run shepherd messages ${id} to look for it. Not finding it there does not make sending again safe` };
+  }
+  return { ...sent, delivery_state: sent.ok ? 'accepted' : 'unknown', ...(!sent.ok ? { error: `${sent.error}; delivery is unknown. Run shepherd messages ${id} to look for it. Not finding it there does not make sending again safe` } : {}) };
 }
 
 const deliveryResult = (row, sent) => compact({
@@ -718,7 +726,7 @@ async function waitForReply(d, row, result, cursor, since, timeoutMs, answerIn, 
   let offset = cursor.offset, identity = cursor.identity, snapshotEnd = null;
   const fail = (state, error) => ({
     ...result, ok: false, reply_state: state,
-    error: `${error}; delivery remains ${result.delivery_state}. A later answer will be in shepherd messages ${row.id}; read it before sending again. No automatic resend was made`,
+    error: `${error}; delivery remains ${result.delivery_state}. A later answer will be in shepherd messages ${row.id}; read it there. Not finding it does not make sending again safe. No automatic resend was made`,
   });
   while (true) {
     try {
@@ -785,7 +793,7 @@ function sendReceipt(d, args, mode) {
       if (!saved?.fingerprint || !saved.result?.request_id || !saved.result.session_id) throw new Error('incomplete receipt');
     } catch (error) {
       if (error.code === 'ENOENT') return null;
-      return failure('unknown', `delivery is unknown: could not read ${file}. Run shepherd messages ${args.session_id} before retrying with the same key`);
+      return failure('unknown', `delivery is unknown: could not read ${file}. Run shepherd messages ${args.session_id} to look for it. Not finding it there does not make sending again safe`);
     }
     if (saved.fingerprint !== fingerprint) return failure('not_sent', 'not sent: this key belongs to a different request. Repeat the original inputs or use a new key for a new send');
     return { ...saved, result: { ...saved.result, reused: true } };
@@ -799,12 +807,15 @@ export async function send(d, args) {
   const message = typeof args.message === 'string' ? args.message : '';
   if (!message.trim()) throw new ShepherdError({ code: 'no-message', problem: 'the message is empty', fix: 'pass --message <text>' });
   const wait = args.wait === true;
-  const timeoutMs = args.timeout_ms ?? 120_000;
+  // An explicit --timeout covers everything. Without one, the app gets as long as any send to take the message, and the
+  // session then gets REPLY_WAIT_MS to answer, so waiting for an answer never cuts a slow wake short.
+  const timed = args.timeout_ms !== undefined;
+  let timeoutMs = args.timeout_ms ?? d.sendWaitMs ?? SEND_WAIT_MS;
   if ((args.timeout_ms !== undefined && !wait) || (wait && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647))) {
     throw new ShepherdError({ code: 'bad-wait', problem: '--timeout needs --wait and a positive duration of at most 2147483647 ms', fix: 'shepherd send <id> --message <text> --wait --timeout 2m' });
   }
   const mode = args.delivery_mode === 'enqueue' ? 'enqueue' : 'immediate';
-  if (args.via !== undefined) return sendVia(d, args, timeoutMs);
+  if (args.via !== undefined) return sendVia(d, args, wait && !timed ? timeoutMs + REPLY_WAIT_MS : timeoutMs);
   const forwarded = args.forwarded === undefined ? undefined : forwardedSession(args.forwarded);
   if (forwarded && args.as_user === true) throw new ShepherdError({ code: 'bad-handoff', problem: 'a forwarded session cannot stand in for the owner', fix: 'omit --as-user for an agent message' });
   const receipt = sendReceipt(d, args, mode);
@@ -915,7 +926,11 @@ export async function send(d, args) {
       const concurrent = receipt?.read();
       if (concurrent) return finish(concurrent, forwarded ?? runtime);
     }
-    sent = { ok: false, delivery_state: requestId ? 'unknown' : 'not_sent', error: `${error.code ?? error.message}; run shepherd messages ${row.id} before retrying; no automatic resend was made` };
+    sent = { ok: false, delivery_state: requestId ? 'unknown' : 'not_sent', error: `${error.code ?? error.message}; run shepherd messages ${row.id} to look for it; not finding it there does not make sending again safe, and Shepherd did not send it again` };
+  }
+  if (wait && !timed && sent.ok) {
+    timeoutMs = d.now() - since + REPLY_WAIT_MS;
+    cursor.timeoutMs = timeoutMs;
   }
   const result = { ...deliveryResult(row, sent), ...context, ...(requestId ? { request_id: requestId } : {}) };
   const timedOut = requestId && (sent.frame === null || sent.frame?.type === 'session_dispatch_state');
@@ -940,15 +955,22 @@ export async function send(d, args) {
   };
   if (receipt && requestId) {
     try { receipt.save(result, cursor, check); }
-    catch (error) { return forCaller({ ...result, ok: false, error: `delivery is ${result.delivery_state}; could not save the receipt (${error.message}). Run shepherd messages ${row.id} before sending again` }); }
+    catch (error) { return forCaller({ ...result, ok: false, error: `delivery is ${result.delivery_state}; could not save the receipt (${error.message}). Run shepherd messages ${row.id} to look for it. Not finding it there does not make sending again safe` }); }
   }
   return forCaller(await finish({ result, cursor, check }));
 }
 
 const badRepository = (problem) => new ShepherdError({ code: 'bad-repository', problem, fix: 'use shepherd create --project with an existing absolute path, ./directory or GitHub owner/repo; use --add only with permission to register or clone it' });
 
+const directorySelector = (value) => path.isAbsolute(value) || /^\.\.?(?:\/|$)/.test(value);
+
+function githubSelector(value) {
+  const match = /^([a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?)\/([a-z0-9._-]{1,100})$/i.exec(value);
+  return match && !/^\.{1,2}$|\.git$/i.test(match[2]) ? match : null;
+}
+
 function repositorySource(value) {
-  if (path.isAbsolute(value) || /^\.\.?(?:\/|$)/.test(value)) {
+  if (directorySelector(value)) {
     try {
       const directory = fs.realpathSync.native(value);
       if (fs.statSync(directory).isDirectory()) return { type: 'create_repository_from_path', path: directory };
@@ -957,14 +979,23 @@ function repositorySource(value) {
     }
     throw badRepository(`'${value}' is not a directory`);
   }
-  const match = /^([a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?)\/([a-z0-9._-]{1,100})$/i.exec(value);
-  if (!match || /^\.{1,2}$|\.git$/i.test(match[2])) return null;
+  const match = githubSelector(value);
+  if (!match) return null;
   return { type: 'create_repository_from_clone', url: `https://github.com/${value}.git`, github_owner: match[1], github_repo: match[2] };
 }
 
-function validRepository(repo) {
-  return isRecord(repo) && str(repo.id)?.trim() && str(repo.mainRepoPath)
-    && ['githubOwner', 'githubRepo', 'githubHost', 'workingDirectory'].every((key) => repo[key] == null || typeof repo[key] === 'string');
+const invalidScope = (scope) => scope != null && (typeof scope !== 'string' || path.isAbsolute(scope) || scope.split(path.sep).includes('..'));
+const rootScope = (scope) => !scope || (!invalidScope(scope) && scope.split(path.sep).every((part) => !part || part === '.'));
+
+function repositoryProblem(repo) {
+  if (!isRecord(repo)) return 'not a repository';
+  if (!str(repo.id)?.trim()) return 'missing or invalid id';
+  if (!str(repo.mainRepoPath) || (!path.isAbsolute(repo.mainRepoPath) && !repo.mainRepoPath.startsWith('remote://'))) return 'missing or invalid checkout path (mainRepoPath)';
+  if (invalidScope(repo.workingDirectory)) return 'invalid workingDirectory';
+  for (const key of ['githubOwner', 'githubRepo', 'githubHost']) {
+    if (repo[key] != null && typeof repo[key] !== 'string') return `invalid ${key}`;
+  }
+  return null;
 }
 
 function canonicalDirectory(directory) {
@@ -977,29 +1008,88 @@ function canonicalDirectory(directory) {
 }
 
 function registeredDirectory(repo, root = canonicalDirectory(repo.mainRepoPath)) {
-  if (!root || !repo.workingDirectory) return root;
-  const scope = str(repo.workingDirectory);
-  if (!scope || path.isAbsolute(scope) || scope.split(path.sep).includes('..')) return null;
+  if (!root || rootScope(repo.workingDirectory)) return root;
+  const scope = repo.workingDirectory;
+  if (invalidScope(scope)) return null;
   const directory = canonicalDirectory(path.join(root, scope));
   return directory?.startsWith(root + path.sep) ? directory : null;
 }
 
 function matchesRepository(repo, source) {
   if (source.path) return registeredDirectory(repo) === source.path;
-  return !repo.workingDirectory && (repo.githubHost ?? 'github.com').toLowerCase() === 'github.com'
+  return rootScope(repo.workingDirectory) && (repo.githubHost ?? 'github.com').toLowerCase() === 'github.com'
     && str(repo.githubOwner)?.toLowerCase() === source.github_owner.toLowerCase()
     && str(repo.githubRepo)?.toLowerCase() === source.github_repo.toLowerCase();
 }
 
 function readyRepository(repo, source) {
-  if (repo.isPending || !path.isAbsolute(repo.mainRepoPath)) return false;
+  // A missing path fails repositoryProblem, but the id can still help the user check the checkout.
+  if (repo.isPending || (str(repo.mainRepoPath) && !path.isAbsolute(repo.mainRepoPath))) return false;
   if (repo.containerKind === 'folder') return Boolean(source.path);
   if (repo.containerKind && repo.containerKind !== 'repository') return false;
   if (repo.checkoutHealth && repo.checkoutHealth !== 'healthy') return false;
   return Boolean(source.path) || !repo.originHealth || repo.originHealth.status === 'healthy';
 }
 
-// A persisted snapshot can omit GitHub identity. Never use one, or a broadcast, to decide a checkout is missing.
+const validProjectIds = (projects) => projects.every((p) => isRecord(p) && str(p.id)) && new Set(projects.map((p) => p.id)).size === projects.length;
+
+function repositoryFix(matches = [], source, projects = matches) {
+  if (!validProjectIds(projects)) return 'repair the missing or duplicate repository ids in the app before retrying shepherd create; exact id lookup also needs a valid list';
+  const ids = matches.filter((repo) => repo.id.trim() && !directorySelector(repo.id) && !githubSelector(repo.id)
+    && (!source || readyRepository(repo, source))).map((repo) => repo.id);
+  if (matches.length && !ids.length) return 'check the checkout and its id in the app before retrying shepherd create; no matching id can be used safely';
+  const hint = ids.length ? ` (matching: ${ids.join(', ')})` : ' (use project_id from shepherd sessions --json if present)';
+  return `verify the checkout in the app. In the same shepherd create command, set --project to the exact repository id${hint} and omit --add`;
+}
+
+const unlisted = (problem, fix = repositoryFix()) => new ShepherdError({ code: 'projects-unlisted', problem, fix });
+
+function repositoryLabel(repo, index) {
+  const github = str(repo?.githubOwner) && str(repo?.githubRepo) ? `${repo.githubOwner}/${repo.githubRepo}` : null;
+  const name = str(repo?.name)?.trim() || github || str(repo?.id)?.trim();
+  return name ? `repository '${name}'` : `repository entry ${index + 1}`;
+}
+
+// A partial list can identify a checkout, but cannot establish that one is missing.
+function repositoryMatches(frame, source) {
+  const matches = [];
+  const seen = new Set();
+  const duplicates = new Set();
+  let invalid, invalidMatch;
+  for (const [index, repo] of frame.repositories.entries()) {
+    const id = str(repo?.id);
+    if (id && seen.has(id)) duplicates.add(id);
+    if (id) seen.add(id);
+    let problem = repositoryProblem(repo);
+    // A malformed host or scope can hide a competing checkout. Never recommend its id.
+    const badHost = repo?.githubHost != null && typeof repo.githubHost !== 'string';
+    const badScope = invalidScope(repo?.workingDirectory);
+    const candidate = badHost || badScope ? { ...repo, githubHost: badHost ? null : repo.githubHost, workingDirectory: badScope ? null : repo.workingDirectory } : repo;
+    let match = false;
+    try { match = isRecord(candidate) && matchesRepository(candidate, source); }
+    catch (error) {
+      if (!(error instanceof ShepherdError) || error.code !== 'bad-repository') throw error;
+      problem = error.problem;
+    }
+    if (match && !badScope && (source.path || !badHost)) matches.push(repo);
+    if (problem) {
+      const detail = `${repositoryLabel(repo, index)}: ${problem}`;
+      invalid ??= detail;
+      if (match) invalidMatch ??= detail;
+    }
+  }
+  const duplicate = matches.length ? matches.find((repo) => duplicates.has(repo.id))?.id : duplicates.values().next().value;
+  if (duplicate) throw new ShepherdError({ code: 'projects-unlisted', problem: `the app listed duplicate repository id '${duplicate}'`, fix: 'resolve the duplicate in the app before retrying the same shepherd create command; only use a unique repository id with --project, without --add' });
+  if (matches.length && !invalidMatch) return matches;
+  const problems = [];
+  if (invalid) problems.push(invalidMatch ?? invalid);
+  if (frame.hydration_complete !== undefined && frame.hydration_complete !== true) problems.push('repository hydration is incomplete');
+  if (frame.partial || frame.truncated || frame.has_more || frame.next_cursor) problems.push('the app returned only part of its repository list');
+  if (problems.length) throw unlisted(problems.join('; '), repositoryFix(matches, source, frame.repositories));
+  return matches;
+}
+
+// Ask for GitHub identity, and never use a broadcast to decide a checkout is missing.
 async function listTargets(d, source) {
   let listed = await ask(d, { type: 'list_repositories', ...(source ? { prefer_hydrated: true } : {}) }, (reply, requestId) => (
     reply.type === 'repository_list' && ((!source && !reply.request_id) || reply.request_id === requestId) ? 'ok' : 'ignore'
@@ -1007,25 +1097,28 @@ async function listTargets(d, source) {
   let key = 'repository_id';
   // Only old builds answer with singular project_list. Today's projects_list contains persistent Projects.
   if (!listed.ok && /unknown variant .?list_repositories/i.test(listed.error ?? '')) {
-    if (source) throw new ShepherdError({ code: 'registration-unsupported', problem: 'this app cannot look up repositories by path or owner/repo', fix: 'add the checkout in the app, then run shepherd create --project with its id' });
+    if (source) throw new ShepherdError({ code: 'registration-unsupported', problem: 'this app cannot look up repositories by path or owner/repo', fix: repositoryFix() });
     listed = await ask(d, { type: 'list_projects' }, (reply, requestId) => (reply.type === 'project_list' && (!reply.request_id || reply.request_id === requestId) ? 'ok' : 'ignore'), REQUEST_WAIT_MS);
     key = 'project_id';
   }
   const projects = key === 'repository_id' ? listed.frame?.repositories : listed.frame?.projects;
-  const complete = Array.isArray(projects) && projects.every((p) => source ? validRepository(p) : isRecord(p) && str(p.id))
-    && new Set(projects.map((p) => p.id)).size === projects.length && (!source || listed.frame.hydration_complete !== false);
-  if (!listed.ok || !complete) {
-    throw new ShepherdError({ code: 'projects-unlisted', problem: `the app did not list its repositories (${listed.error ?? 'incomplete response'})`, fix: 'check the repositories in the app before running shepherd create again' });
+  if (!listed.ok) throw unlisted(`the app did not list its repositories (${listed.error})`);
+  if (!Array.isArray(projects)) throw unlisted('the app did not return a list of repositories');
+  if (source) return { projects, matches: repositoryMatches(listed.frame, source), key };
+  if (!validProjectIds(projects)) {
+    throw new ShepherdError({ code: 'projects-unlisted', problem: 'the app listed missing or duplicate repository ids', fix: 'check the repositories in the app before running shepherd create again' });
   }
   return { projects, key };
 }
 
-function uniqueTarget(projects, value, source) {
-  const matches = source ? projects.filter((p) => matchesRepository(p, source)) : projects.filter((p) => p.name === value);
-  if (matches.length > 1) throw new ShepherdError({ code: 'ambiguous-project', problem: `'${value}' matches ${matches.length} repositories`, fix: 'run shepherd create --project with the exact repository id or checkout path' });
+function uniqueTarget(listed, value, source) {
+  const matches = source ? listed.matches : listed.projects.filter((p) => p.name === value);
+  if (matches.length > 1) {
+    throw new ShepherdError({ code: 'ambiguous-project', problem: `'${value}' matches ${matches.length} repositories`, fix: repositoryFix(matches, source, listed.projects) });
+  }
   const found = matches[0];
   if (source && found && !readyRepository(found, source)) {
-    throw new ShepherdError({ code: 'repository-unavailable', problem: `the app has no ready local checkout for '${value}'`, fix: 'check the checkout in the app before running shepherd create again' });
+    throw new ShepherdError({ code: 'repository-unavailable', problem: `the app has no ready local checkout for '${value}' (repository id: ${found.id})`, fix: 'check the checkout in the app before running shepherd create again' });
   }
   return found;
 }
@@ -1045,14 +1138,14 @@ async function registerRepository(d, value, source, request_id) {
     throw new ShepherdError({ code: 'registration-failed', problem: `the app could not add '${value}': ${reason}`, fix: 'check the repository and its access in the app before running shepherd create again' });
   }
   const repo = added.frame.repository;
-  if (!validRepository(repo) || !matchesRepository(repo, source) || !readyRepository(repo, source) || added.frame.open_session === true) throw registrationUnknown(value, 'unexpected repository reply');
+  if (repositoryProblem(repo) || !matchesRepository(repo, source) || !readyRepository(repo, source) || added.frame.open_session === true) throw registrationUnknown(value, 'unexpected repository reply');
   let listed;
   try { listed = await listTargets(d, source); }
   catch (error) {
     if (!(error instanceof ShepherdError)) throw error;
     throw registrationUnknown(value, error.problem);
   }
-  const found = uniqueTarget(listed.projects, value, source);
+  const found = uniqueTarget(listed, value, source);
   if (found?.id !== repo.id) throw registrationUnknown(value, 'the repository list did not confirm the same id');
   return found;
 }
@@ -1073,7 +1166,7 @@ async function addMissing(d, value, source) {
   let pending = false;
   try {
     // A different caller may have finished between our first lookup and the exclusive reservation.
-    const current = uniqueTarget((await listTargets(d, source)).projects, value, source);
+    const current = uniqueTarget(await listTargets(d, source), value, source);
     if (current) return { repo: current, registration: 'reused' };
     pending = true;
     const repo = await registerRepository(d, value, source, requestId);
@@ -1090,8 +1183,9 @@ async function addMissing(d, value, source) {
 async function projectTarget(d, value, add) {
   const source = repositorySource(value);
   if (add && !source) throw badRepository('--add needs a local directory or GitHub owner/repo');
-  const { projects, key } = await listTargets(d, source);
-  const found = (!source && projects.find((p) => p.id === value)) || uniqueTarget(projects, value, source);
+  const listed = await listTargets(d, source);
+  const { projects, key } = listed;
+  const found = (!source && projects.find((p) => p.id === value)) || uniqueTarget(listed, value, source);
   if (source) {
     if (!found && !add) {
       const action = source.path ? 'register the directory' : 'clone the repository from GitHub.com';
@@ -1102,6 +1196,15 @@ async function projectTarget(d, value, add) {
   }
   if (!found) throw new ShepherdError({ code: 'no-project', problem: `no project '${value}' in the Copilot app${projects.length ? ` (it has: ${projects.map((p) => str(p.name) ?? '?').join(', ')})` : ''}`, fix: 'pass a project id or name from shepherd sessions' });
   return { id: found.id, key, repo: found };
+}
+
+// A recorded plan binds --project and --add. Switching to an id would change the request.
+async function plannedTarget(d, value) {
+  try { return await projectTarget(d, value, false); }
+  catch (error) {
+    if (!(error instanceof ShepherdError)) throw error;
+    throw new ShepherdError({ code: error.code, problem: error.problem, fix: 'check the checkout in the app, then repeat shepherd create with the same inputs and --idempotency-key' });
+  }
 }
 
 // A scoped checkout can be displayed at its Git root. Only the selected subdirectory may become the session's cwd.
@@ -1417,7 +1520,7 @@ export async function create(d, args) {
     return unknown('the app did not confirm the chat id');
   } else if (!session && !chat) {
     const { folder, worktree } = request;
-    if (!target) target = await projectTarget(d, project, false);
+    if (!target) target = await plannedTarget(d, project);
     if (target.id !== request.project_id || (target.repo.containerKind === 'folder') !== folder || (!worktree && target.repo.workingDirectory && !request.verify)) {
       return { ok: false, created: false, error: 'The repository no longer matches the planned create. Check shepherd sessions before retrying with the same --idempotency-key' };
     }
@@ -1443,7 +1546,7 @@ export async function create(d, args) {
         knownWorkspace = workspaceId;
       }
       const inPlace = request.verify && !request.worktree;
-      if (inPlace && !target) target = await projectTarget(d, project, false);
+      if (inPlace && !target) target = await plannedTarget(d, project);
       cwd = inPlace ? inPlaceDirectory(target, workspace.displayPath) : str(workspace.displayPath);
       if (inPlace && (target.id !== request.project_id || !cwd)) return unknown('the workspace did not confirm the requested directory');
       const evidence = recovered?.evidence ?? sessionEvidence(workspace);
@@ -1510,7 +1613,7 @@ async function finishCreate(d, args, session, registration, receipt) {
   if (prompt) {
     let concurrent, reserved = false;
     const reserve = () => {
-      concurrent = receipt.claim(receipt.kickoffStage, { ...result, ok: false, delivery_state: 'unknown', error: `Kickoff delivery is unknown. Run shepherd messages ${id} before sending again; do not create another session` });
+      concurrent = receipt.claim(receipt.kickoffStage, { ...result, ok: false, delivery_state: 'unknown', error: `Kickoff delivery is unknown. Run shepherd messages ${id} to look for it. Not finding it there does not make sending again safe; do not create another session` });
       reserved = !concurrent;
       return reserved;
     };
@@ -1530,7 +1633,7 @@ async function finishCreate(d, args, session, registration, receipt) {
       sent = { ok: false, delivery_state: 'not_sent', error: sent.frame?.message ?? 'the app socket did not open' };
     }
   }
-  let next = `Run shepherd messages ${id} before sending again; do not create another session`;
+  let next = `Run shepherd messages ${id} to look for the kickoff; do not create another session`;
   if (sent?.delivery_state === 'not_sent') {
     next = receipt ? 'After fixing the error, repeat shepherd create with the same inputs and the same --idempotency-key; do not create another session'
       : `Run shepherd send ${id} --message <text> --why <reason> after fixing the reported error; do not create another session`;

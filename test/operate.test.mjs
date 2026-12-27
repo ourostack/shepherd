@@ -11,6 +11,7 @@ import path from 'node:path';
 import { deps, parseProcessTable } from '../src/index.mjs';
 import { approveStalePlans } from '../src/plan-backstop.mjs';
 import { AGENT_LABEL, answer, archiveSession, automation, automationOf, create, deliver, findSession, messages, plan, readMessages, RELAYED_LABEL, runOperation, runWorkflow, send, session, sessions, show, workflows } from '../src/operate.mjs';
+import { slowSendNotice } from '../src/sender.mjs';
 import { toolArgs } from '../src/agent-cli.mjs';
 import { formatForApp } from '../src/format.mjs';
 import { agentLabel } from '../src/sender.mjs';
@@ -1525,7 +1526,7 @@ test('a handoff keeps its source across two apps and can be checked against the 
         + entry('tool.execution_complete', { toolCallId: 'other', result: JSON.stringify(result) }));
       assert.notEqual((await check(d, tool.toolCallId)).evidence, 'recorded_send', 'a different shell cannot supply the result');
       fs.appendFileSync(history, entry('tool.execution_start', { toolCallId: 'read', toolName: 'read_bash', arguments: { shellId: '7' } })
-        + entry('tool.execution_complete', { toolCallId: 'read', result: { content: `${JSON.stringify(result)}\n<shellId: 7 completed with exit code 0>` } }));
+        + entry('tool.execution_complete', { toolCallId: 'read', result: { content: `shepherd: ${slowSendNotice('far')}\n${JSON.stringify(result)}\n<shellId: 7 completed with exit code 0>` } }));
       const before = fs.readFileSync(history);
       const proof = await check(d, tool.toolCallId);
       assert.equal(proof.evidence, 'recorded_send');
@@ -1616,6 +1617,9 @@ test('a wait that moves to the background can report accepted delivery after a n
     const pending = start + entry('tool.execution_complete', { toolCallId: 'sync', result: '<shellId: 11>' });
     fs.writeFileSync(history, pending);
     assert.equal((await check()).evidence, 'recorded_intent');
+    const slow = start + entry('tool.execution_complete', { toolCallId: 'sync', result: `shepherd: ${slowSendNotice()}\n<shellId: 11>` });
+    fs.writeFileSync(history, slow + entry('tool.execution_start', { toolCallId: 'read', toolName: 'read_bash', arguments: { shellId: '11' } }) + end('read', output));
+    assert.equal((await check()).evidence, 'recorded_send', 'the notice before a shell handle is not the result');
     const reading = pending + entry('tool.execution_start', { toolCallId: 'read', toolName: 'read_bash', arguments: { shellId: '11' } });
     fs.writeFileSync(history, reading + end('read', output.slice(8)));
     assert.equal((await check()).evidence, 'unverifiable');
@@ -2872,7 +2876,7 @@ test('a message the app began to deliver but did not confirm is not called lost'
     assert.equal(r.delivery_state, 'unknown');
     assert.equal(r.awaiting_permission, true);
     assert.doesNotMatch(JSON.stringify(r), /private-/);
-    assert.match(r.error, /began delivering the message but had not confirmed it in time/);
+    assert.match(r.error, /began delivering the message but had not confirmed it after \d+s/);
     assert.ok(r.error.includes(`shepherd messages ${WORKING}`));
   });
 });
@@ -2892,7 +2896,7 @@ test('a send timeout ignores a permission on another session and one completed d
     assert.equal(r.delivery_state, 'unknown');
     assert.equal(r.awaiting_permission, undefined);
     assert.doesNotMatch(r.error, /permission/);
-    assert.match(r.error, /the app did not answer in time/);
+    assert.match(r.error, /the app had not said it took the message after \d+s/);
   });
 });
 
@@ -2911,7 +2915,7 @@ test('a slow or inconclusive history cannot replace the original unknown send re
       assert.equal(r.delivery_state, 'unknown');
       assert.equal(r.request_id, sends.at(-1).request_id);
       assert.equal(r.awaiting_permission, undefined);
-      assert.match(r.error, /the app did not answer in time/);
+      assert.match(r.error, /the app had not said it took the message after \d+s/);
       assert.deepEqual(await send(d, args), { ...r, reused: true });
     };
     await check('missing');
@@ -3303,21 +3307,184 @@ test('create never sends a kickoff to a session confirmed for a different worksp
   });
 });
 
+test('create reuses a unique checkout even when hydration is incomplete or unrelated entries are unusable', async () => {
+  let list;
+  await withCopilot({ reply(m) {
+    if (m.type === 'list_repositories') return [{ type: 'repository_list', request_id: m.request_id, ...list }];
+  } }, async ({ d, app, root }) => {
+    const repo = { id: 'orchard', githubOwner: 'Example', githubRepo: 'Orchard', mainRepoPath: root };
+    const loop = path.join(root, 'loop');
+    fs.symlinkSync(loop, loop);
+    for (list of [
+      { repositories: [repo], hydration_complete: false },
+      { repositories: [repo], truncated: true },
+      { repositories: [null, { id: 'other', githubHost: 42 }, repo], hydration_complete: true },
+      { repositories: [{ id: 'other' }, repo, { id: 'other' }] },
+      { repositories: [{ id: 'other', mainRepoPath: loop }, repo] },
+      { repositories: [{ id: 'other', mainRepoPath: 'pear' }, repo] },
+      { repositories: [{ id: 'other', mainRepoPath: '/work/pear', workingDirectory: '/invalid-scope' }, repo] },
+    ]) {
+      for (const project_id of ['example/orchard', root]) {
+        const before = app.received.length;
+        const made = await create(d, { project_id, add: true });
+        assert.equal(made.session_id, WORKSPACE_SESSION);
+        assert.equal(made.registration, 'reused');
+        assert.equal(made.repository_id, repo.id);
+        const sent = app.received.slice(before);
+        assert.equal(sent[0].prefer_hydrated, true);
+        assert.deepEqual(sent.map((m) => m.type), ['list_repositories', 'create_worktree_workspace', 'create_session']);
+        assert.equal(sent[1].repository_id, repo.id);
+      }
+    }
+  });
+});
+
+test('create reuses a dot-scoped root by path or owner/repo, including during the reservation recheck', async () => {
+  let repo, missing;
+  await withCopilot({ reply(m) {
+    if (m.type.startsWith('create_repository')) return [{ type: 'repository_create_failed', request_id: m.request_id }];
+    if (m.type !== 'list_repositories') return;
+    const repositories = missing ? [] : [repo];
+    missing = false;
+    return [{ type: 'repository_list', request_id: m.request_id, repositories }];
+  } }, async ({ d, app, root }) => {
+    for (const workingDirectory of ['.', './', '././']) {
+      repo = { id: 'orchard', githubOwner: 'example', githubRepo: 'orchard', mainRepoPath: root, workingDirectory };
+      for (const project_id of [root, 'example/orchard']) {
+        for (const recheck of [false, true]) {
+          missing = recheck;
+          const before = app.received.length;
+          const made = await create(d, { project_id, add: true });
+          assert.equal(made.registration, 'reused');
+          assert.equal(made.repository_id, repo.id);
+          assert.deepEqual(app.received.slice(before).map((m) => m.type), [
+            'list_repositories', ...(recheck ? ['list_repositories'] : []), 'create_worktree_workspace', 'create_session',
+          ]);
+        }
+      }
+    }
+  });
+});
+
+test('an incomplete lookup never authorizes registration, including after reserving a missing repository', async () => {
+  for (const [list, reason] of [
+    [{ repositories: [], hydration_complete: false }, /hydrat/i],
+    [{ repositories: [], truncated: true }, /part of/],
+    [{ repositories: [], has_more: true }, /part of/],
+    [{ repositories: [{ name: 'Pear', id: 'other' }] }, /Pear.*mainRepoPath/],
+    [{ repositories: [{ id: 'other', mainRepoPath: 'orchard' }] }, /other.*mainRepoPath/],
+    [{ repositories: [{ id: 'other', mainRepoPath: '/work/pear', workingDirectory: '/invalid-scope' }] }, /other.*workingDirectory/],
+    [{ repositories: [{ id: 'other', mainRepoPath: '/work/pear', workingDirectory: '../escape' }] }, /other.*workingDirectory/],
+  ]) {
+    for (const firstMissing of [false, true]) {
+      let first;
+      await withCopilot({ reply(m) {
+        if (m.type.startsWith('create_repository')) return [{ type: 'repository_create_failed', request_id: m.request_id }];
+        if (m.type !== 'list_repositories') return;
+        const response = first ? { repositories: [] } : list;
+        first = false;
+        return [{ type: 'repository_list', request_id: m.request_id, ...response }];
+      } }, async ({ d, app, root }) => {
+        for (const project_id of [root, 'example/orchard']) {
+          first = firstMissing;
+          const before = app.received.length;
+          await assert.rejects(create(d, { project_id, add: true }), (e) => {
+            assert.equal(e.code, 'projects-unlisted');
+            assert.match(e.problem, reason);
+            assert.match(e.fix, /exact repository id/i);
+            assert.match(e.fix, /project_id.*shepherd sessions --json.*if present/);
+            assert.doesNotMatch(e.fix, /\bother\b/);
+            return true;
+          });
+          assert.deepEqual(app.received.slice(before).map((m) => m.type), firstMissing ? ['list_repositories', 'list_repositories'] : ['list_repositories']);
+        }
+      });
+    }
+  }
+});
+
+test('create does not recommend an id parsed as another repository or checkout', async () => {
+  const orchard = { name: 'Orchard', githubOwner: 'example', githubRepo: 'orchard' };
+  const other = { id: 'pear', githubOwner: 'example', githubRepo: 'other', mainRepoPath: '/work/pear' };
+  for (const id of ['example/other', '/work/pear', './pear', '../pear', '.']) {
+    await withCopilot({ projects: [{ ...orchard, id }, other] }, async ({ d, app }) => {
+      await assert.rejects(create(d, { project_id: 'example/orchard' }), (e) => {
+        assert.equal(e.code, 'projects-unlisted');
+        assert.match(e.problem, /Orchard/);
+        assert.doesNotMatch(e.fix, /matching:|--project/);
+        return true;
+      });
+      assert.deepEqual(app.received.map((m) => m.type), ['list_repositories']);
+    });
+  }
+});
+
+test('create asks for list repair first when even a matching exact id would fail', async () => {
+  const repo = { id: 'orchard-root', name: 'Orchard', githubOwner: 'example', githubRepo: 'orchard' };
+  for (const broken of [[null], [{ id: 'other' }, { id: 'other' }]]) {
+    await withCopilot({ projects: [repo, ...broken] }, async ({ d, app }) => {
+      await assert.rejects(create(d, { project_id: 'example/orchard', add: true }), (e) => {
+        assert.equal(e.code, 'projects-unlisted');
+        assert.match(e.problem, /Orchard/);
+        assert.match(e.fix, /repair.*before retrying/);
+        assert.doesNotMatch(e.fix, /orchard-root|--project/);
+        return true;
+      });
+      await assert.rejects(create(d, { project_id: repo.id }), { code: 'projects-unlisted' });
+      assert.deepEqual(app.received.map((m) => m.type), ['list_repositories', 'list_repositories']);
+    });
+  }
+});
+
+test('a recorded create never suggests changing the project or adding a checkout on retry', async () => {
+  const repo = { id: 'orchard-root', githubOwner: 'example', githubRepo: 'orchard', mainRepoPath: '/work/orchard' };
+  let port;
+  await withCopilot({ projects: [repo], reply(m) {
+    if (m.type === 'list_repositories' && port) {
+      fs.renameSync(port, `${port}.offline`);
+      port = null;
+    }
+  } }, async ({ d, app, home }) => {
+    const file = path.join(home, 'run', 'ws.port');
+    port = file;
+    const args = { project_id: 'example/orchard', idempotency_key: 'reuse' };
+    assert.equal((await create(d, args)).created, false);
+    fs.renameSync(`${file}.offline`, file);
+    repo.mainRepoPath = null;
+    await assert.rejects(create(d, args), (e) => {
+      assert.equal(e.code, 'projects-unlisted');
+      assert.match(e.fix, /same inputs and --idempotency-key/);
+      assert.doesNotMatch(e.fix, /--project|--add/);
+      return true;
+    });
+    assert.deepEqual(app.received.map((m) => m.type), ['list_repositories', 'list_repositories']);
+  });
+});
+
 test('create never guesses which repository to use or treats a failed listing as permission to add', async () => {
   const repo = { id: 'one', name: 'orchard', githubOwner: 'example', githubRepo: 'orchard', mainRepoPath: '/work/one' };
-  for (const [list, code] of [
-    [{ repositories: [repo, { ...repo, id: 'two', mainRepoPath: '/work/two' }] }, 'ambiguous-project'],
+  for (const [list, code, reason, fix] of [
+    [{ repositories: [null] }, 'projects-unlisted', /entry 1/, /repair/],
+    [{ repositories: [repo, { ...repo, id: 'two' }, null] }, 'ambiguous-project', /matches 2/, /repair/],
+    [{ repositories: [repo, { ...repo, id: 'two', mainRepoPath: '/work/two' }], hydration_complete: false }, 'ambiguous-project', /matches 2/, /one.*two/],
     [{ repositories: [{ ...repo, isPending: true }] }, 'repository-unavailable'],
     [{ repositories: [{ ...repo, originHealth: { status: 'mismatched' } }] }, 'repository-unavailable'],
-    [{ repositories: [{ ...repo, githubHost: 42 }] }, 'projects-unlisted'],
-    [{ repositories: [repo, { ...repo, githubOwner: 'other' }] }, 'projects-unlisted'],
+    [{ repositories: [{ ...repo, githubHost: 42 }] }, 'projects-unlisted', /orchard.*githubHost/],
+    [{ repositories: [repo, { ...repo, id: 'two', workingDirectory: 42 }] }, 'projects-unlisted', /orchard.*workingDirectory/, /matching: one\)/],
+    [{ repositories: [repo, { ...repo, id: 'two', mainRepoPath: null }] }, 'projects-unlisted', /orchard.*mainRepoPath/, /one.*two/],
+    [{ repositories: [repo, { ...repo, githubOwner: 'other' }] }, 'projects-unlisted', /duplicate.*one/i, /resolve the duplicate/],
     [{ repositories: [{ ...repo, mainRepoPath: 'remote://host/work' }] }, 'repository-unavailable'],
-    [{ repositories: [repo], hydration_complete: false }, 'projects-unlisted'],
-    [{ projects: [repo] }, 'projects-unlisted'],
-    [{ type: 'error', message: 'access denied' }, 'projects-unlisted'],
+    [{ projects: [repo] }, 'projects-unlisted', /repositories/],
+    [{ type: 'error', message: 'access denied' }, 'projects-unlisted', /access denied/],
   ]) {
     await withCopilot({ reply: (m) => m.type === 'list_repositories' ? [{ type: 'repository_list', request_id: m.request_id, ...list }] : null }, async ({ d, app }) => {
-      await assert.rejects(create(d, { project_id: 'example/orchard', add: true }), { code });
+      await assert.rejects(create(d, { project_id: 'example/orchard', add: true }), (e) => {
+        assert.equal(e.code, code);
+        if (reason) assert.match(e.problem, reason);
+        if (fix) assert.match(e.fix, fix);
+        if (/duplicate/i.test(e.problem)) assert.doesNotMatch(e.fix, /\bone\b/);
+        return true;
+      });
       assert.deepEqual(app.received.map((m) => m.type), ['list_repositories']);
     });
   }
@@ -3677,5 +3844,94 @@ test('archived or non-live project-session ids follow a live hand-off successor,
       send(dWithDb, { session_id: DB_ONLY_PS, message: 'hi', as_user: true }),
       (e) => e.code === 'no-session' && e.problem.includes('project-session id of session "Unlisted drain"') && e.problem.includes(DB_ONLY_SESS) && e.fix.includes(DB_ONLY_SESS),
     );
+  });
+});
+
+// An app whose sleeping session takes this long to load. It takes a send only if the sender is still connected by then, and
+// cancels it without a word otherwise. The clock is made up, so nothing really waits.
+function slowToLoad(d, loadMs) {
+  let now = Date.parse('2026-12-01T12:00:00Z');
+  const exchange = d.exchange;
+  const taken = [];
+  const asked = [];
+  delete d.sendWaitMs;
+  d.now = () => now;
+  d.sleep = async (ms) => { now += ms; };
+  d.exchange = async (frames, options) => {
+    const [m] = frames;
+    if (m.type !== 'send_message') return exchange(frames, options);
+    asked.push(m);
+    now += Math.min(loadMs, options.waitMs);
+    if (options.waitMs < loadMs) return [];
+    taken.push(m);
+    return [{ type: 'session_message_sent', request_id: m.request_id, session_id: m.session_id }];
+  };
+  return { taken, asked };
+}
+
+test('a session that takes 200 s to load still gets the message once, with or without --wait', async () => {
+  for (const args of [{}, { wait: true }, { wait: true, timeout_ms: 600_000 }]) {
+    await withCopilot({ workspaces: sidebar() }, async ({ d, home }) => {
+      histories(d, home);
+      const { taken, asked } = slowToLoad(d, 200_000);
+      const r = await send(d, { session_id: IDLE, message: 'Question', as_user: true, ...args });
+      assert.equal(r.delivery_state, 'accepted', r.error);
+      assert.deepEqual([asked.length, taken.length], [1, 1]);
+      // The session never answers here. Without a --timeout it has two minutes from when the app took the message.
+      if (args.wait) {
+        assert.equal(r.reply_state, 'timed_out');
+        const waited = d.now() - Date.parse('2026-12-01T12:00:00Z');
+        const limit = args.timeout_ms ?? 320_000;
+        assert.ok(waited >= limit && waited < limit + 5000, `waited ${waited}`);
+      }
+    });
+  }
+});
+
+test('a send the app never confirms says what is known, and never that sending again is safe', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, home }) => {
+    histories(d, home);
+    const { taken, asked } = slowToLoad(d, 900_000);
+    const r = await send(d, { session_id: IDLE, message: 'Question', as_user: true });
+    assert.deepEqual([asked.length, taken.length], [1, 0]);
+    assert.equal(r.delivery_state, 'unknown');
+    assert.match(r.error, /had not said it took the message after 600s, so Shepherd stopped waiting\. The app may have cancelled it then, but Shepherd cannot tell/);
+    assert.match(r.error, /may have arrived, may still arrive or may never arrive[\s\S]*Not finding it there does not make sending again safe/);
+  });
+});
+
+test('a send that waits on a slow app says so while it waits, and a quick one says nothing', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const d = (exchange) => ({ now: () => 0, notices: [], notice(text) { this.notices.push(text); }, exchange, sql: async () => [] });
+  const reached = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const slow = d(async ([m]) => { reached.resolve(); await gate.promise; return [{ type: 'session_message_sent', request_id: m.request_id }]; });
+  const sent = deliver(slow, IDLE, 'hi', 'immediate', 'r1');
+  await reached.promise;
+  t.mock.timers.tick(20_000);
+  assert.equal(slow.notices.length, 1);
+  assert.match(slow.notices[0], /still waiting for the app to take the message[\s\S]*nobody can say whether the message arrives\.$/);
+  gate.resolve();
+  assert.equal((await sent).ok, true);
+  const quick = d(async ([m]) => [{ type: 'session_message_sent', request_id: m.request_id }]);
+  await deliver(quick, IDLE, 'hi', 'immediate', 'r2');
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(quick.notices, []);
+});
+
+test('send --via outlasts the far side\'s own wait, and says when it is slow', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await withCopilot({ workspaces: sidebar() }, async ({ d }) => {
+    delete d.sendWaitMs;
+    const limits = [];
+    d.notices = [];
+    d.notice = (text) => d.notices.push(text);
+    d.ssh = async (host, input, timeout) => { limits.push(timeout); t.mock.timers.tick(20_000); throw new Error('lost'); };
+    for (const args of [{}, { wait: true }, { wait: true, timeout_ms: 90_000 }]) {
+      assert.equal((await send(d, { session_id: IDLE, message: 'Question', as_user: true, via: 'far', ...args })).delivery_state, 'unknown');
+    }
+    assert.deepEqual(limits, [630_000, 750_000, 120_000]);
+    assert.match(d.notices[0], /^still waiting for Shepherd on far to answer/);
+    assert.equal(d.notices.length, 3);
   });
 });

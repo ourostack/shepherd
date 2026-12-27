@@ -188,7 +188,7 @@ export function snapshot(deps: Deps, now?: number, skip?: string[]): Promise<Sna
 /** beforeSend runs once the socket opens; false or a timeout closes without writing. */
 export function exchange(copilotHome: string, messages: object[], opts?: { done?: (j: any, got: any[]) => boolean; keep?: (j: any) => boolean; waitMs?: number; beforeSend?: () => boolean | Promise<boolean> }): Promise<any[]>;
 export function appReady(deps: Deps): Promise<boolean>;
-export function sendTo(deps: Deps, id: string, prompt: string, waitMs?: number, delivery?: 'immediate' | 'enqueue'): Promise<{ ok: boolean; reply: string; error: string | null; held?: boolean }>;
+export function sendTo(deps: Deps, id: string, prompt: string, waitMs?: number, delivery?: 'immediate' | 'enqueue', options?: { deliveryEvidence?: boolean }): Promise<{ ok: boolean; reply: string; error: string | null; held?: boolean; notSent?: boolean; said?: string | null }>;
 /** Once the app confirms, compresses the session's history (unless compress is false); compressed is null otherwise. */
 export function archive(deps: Deps, row: ArchiveRow, opts?: { keepWorktree?: boolean; waitMs?: number; compress?: boolean; listed?: AppSessionRow[]; leaveSchedules?: string }): Promise<ScheduleReview & { ok: boolean; session_id: string; code?: string; error: string | null; compressed: CompressResult | null }>;
 export function compressHistory(deps: Deps, id: string, opts?: { dryRun?: boolean }): Promise<CompressResult>;
@@ -267,7 +267,7 @@ export function nextSessionName(name: string): string;
 export function coldHandoff(
   deps: Deps,
   id: string,
-  opts?: { row?: AppSessionRow | null; why?: string | null; name?: string | null; bytes?: number | null; archive?: boolean; listed?: AppSessionRow[] | null },
+  opts?: { row?: AppSessionRow | null; why?: string | null; name?: string | null; bytes?: number | null; archive?: boolean; listed?: AppSessionRow[] | null; hold?: MacHold | null },
 ): Promise<ScheduleReview & { ok: boolean; code?: string; alreadyHandedOff?: boolean; predecessor_id?: string; name?: string | null; archived?: boolean; error?: string }>;
 
 /** The sidebar tidy's settings, from sidebar.json (off unless "enabled": true). */
@@ -403,11 +403,17 @@ export function readAutomationSupersessions(deps: Pick<Deps, 'state'>): Record<s
 /** State-only compatibility record. It cannot authorize an archive; confirm the current timer with `shepherd retire supersede`. */
 export function supersedeAutomation(deps: Pick<Deps, 'state'> & Partial<Pick<Deps, 'now'>>, opts: { predecessor: string; successor: string; why: string }): AutomationSupersession & { at: string };
 export function clearAutomationSupersession(deps: Pick<Deps, 'state'>, predecessor: string): { predecessor: string; cleared: boolean };
-export function retireDeps(opts?: { copilotHome?: string; base?: Deps }): Deps & { tell(text: string): Promise<{ ok: boolean; error: string | null }> };
+export function retireDeps(opts?: { copilotHome?: string; base?: Deps }): Deps & { tell(text: string, why?: string): Promise<{ ok: boolean; error: string | null }> };
 /** Caller-supplied superseded pairs are for read-only previews. Automated sessions require a timer-bound confirmation and watchRetire to archive. */
 export function retireSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean; superseded?: AutomationSupersession[] | Record<string, AutomationSupersession> | null }): Promise<RetireAction[]>;
 /** One pass of the size watch and, with retire, hand-off and orphan retirement. apply false is a plan. */
 export function watchRetire(deps: Deps, opts?: { apply?: boolean; retire?: boolean; autoHandoff?: boolean }): Promise<RetireResult>;
+export interface MacHold { what: string | null; why: string | null; who: string | null; problem: string | null }
+export function holdFile(env?: Record<string, string | undefined>, home?: string): string;
+/** The hold declared on this Mac in hold.json, or null. A damaged file still counts, with `problem` set. */
+export function macHold(file?: string): MacHold | null;
+/** What a hand-off request leads with while a hold is on. */
+export function holdNotice(hold: MacHold, opts?: { automatic?: boolean }): string;
 /** Flags over-limit histories, asks for hand-offs, hands off (autoHandoff) a stopped giant nobody can ask, and archives it once its successor has taken a turn. */
 export function noticeOversizedSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean; autoHandoff?: boolean }): Promise<{ nudged: number; archived: number; handedOff: number; actions: RetireAction[] }>;
 export function whereItLeftOff(row: { id: string; branch?: string | null; projectRepo?: string | null }, deps: Deps): string;
@@ -629,7 +635,7 @@ export function resolveSession(deps: Deps, value: string, opts?: { follow?: bool
 export function sessions(deps: Deps, opts?: { state?: 'busy' | 'idle' | 'waiting' | 'stuck' }): Promise<{ summary: Record<string, number>; sessions: Record<string, unknown>[] }>;
 export function session(deps: Deps, id: string): Promise<Record<string, unknown>>;
 export function messages(deps: Deps, id: string, count?: number): Promise<Record<string, unknown>>;
-/** With wait, timeout_ms defaults to 120000 and includes dispatch time. A timeout preserves delivery_state and never resends. */
+/** With wait, timeout_ms covers everything, dispatch included. Without it the app has 10 minutes to take the message and the session then has 2 minutes to answer. A timeout preserves delivery_state and never resends. */
 export function send(deps: Deps, args: { session_id: string; message: string; via?: string; delivery_mode?: 'immediate' | 'enqueue'; idempotency_key?: string; as_user?: boolean; wait?: boolean; timeout_ms?: number }): Promise<AgentOperation>;
 export function createFile(env?: Record<string, string | undefined>, home?: string): string;
 export function createConfig(deps?: Partial<Deps> & { home?: string; createConfigFile?: string }, opts?: { env?: Record<string, string | undefined>; home?: string }): { require_model?: boolean; model: string | null; reasoning_effort: string | null; context_tier: string | null; blocked_models: string[] };

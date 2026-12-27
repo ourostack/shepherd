@@ -48,7 +48,7 @@ export const AGENT_VERBS = {
   send: {
     summary: 'Send as the calling session when known, otherwise as an unknown agent. --wait returns its answer.', positional: 'session_id',
     examples: ["shepherd send 12345678 --message 'Review the results' --why 'handoff' --json"],
-    options: [['message', 'message', `To be named, ${SEND_GUIDANCE} Use --json for a checkable handoff.`], ['delivery', 'delivery_mode', 'immediate, or enqueue after current work. A confirmed idle session with a finished turn and empty queue gets immediate delivery. Acceptance is not receipt. Run next to check again.'], ['timeout', 'timeout_ms', 'With --wait, wait for a reply up to this duration (default 2m; e.g. 90s or 30m).'], ['idempotency-key', 'idempotency_key', 'Reuse the key, host and inputs to check the original request without sending twice. Use a new key for a new send.'], ['via', 'via', 'Run on the source machine and deliver over SSH to this trusted host. Forwarded identity is unverified. A remote-only send cannot identify the local session.']],
+    options: [['message', 'message', `To be named, ${SEND_GUIDANCE} Use --json for a checkable handoff.`], ['delivery', 'delivery_mode', 'immediate, or enqueue after current work. A confirmed idle session with a finished turn and empty queue gets immediate delivery. Acceptance is not receipt. Run next to check again.'], ['timeout', 'timeout_ms', 'With --wait, stop after this long in all, waking the session included (e.g. 90s or 30m). By default the app has 10m to take the message, then the session 2m to answer. A short timeout can cut off a sleeping session that is still loading.'], ['idempotency-key', 'idempotency_key', 'Reuse the key, host and inputs to check the original request without sending twice. Use a new key for a new send.'], ['via', 'via', 'Run on the source machine and deliver over SSH to this trusted host. Forwarded identity is unverified. A remote-only send cannot identify the local session.']],
     switches: [AS_USER, ['wait', 'wait', 'Wait for the session to finish and return its answer. Timeout exits 1 without resending.']],
   },
   create: {
@@ -254,7 +254,7 @@ export function agentCommands({ guard, copilotHome }) {
           // An older resident would ignore the lookup and return unrelated conversation text.
           if (verb === 'messages' && (args.sent !== undefined || args.request_id !== undefined)) return await guard(verb, () => runOperation(verb, args, deps({ copilotHome: home })));
           // A resident watch answers the reads over its one held app connection; without one, the read opens its own.
-          const result = await guard(verb, async () => (await readViaWatch(home, verb, args)) ?? runOperation(verb, args, deps({ copilotHome: home })));
+          const result = await guard(verb, async () => (await readViaWatch(home, verb, args)) ?? runOperation(verb, args, { ...deps({ copilotHome: home }), notice: (text) => process.stderr.write(`shepherd: ${text}\n`) }));
           if (verb === 'archive' && result.code === 'desk-schedules' && ctx?.json) process.stderr.write(`shepherd: ${result.code}: ${result.error}\n`);
           // A JSON filter can drop sender_note. Text callers need to see the warning only once.
           if (verb === 'send' && args.via === undefined && result.sender_note === LOCAL_SENDER_NOTE) {
