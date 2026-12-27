@@ -50,7 +50,7 @@ import { readLineage, readSuccessions } from '../src/handoff.mjs';
 import { runWakeRunner } from '../src/wakes.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { copilotReplies } from './fake-copilot.mjs';
-import { NOW, row, sessionHistory, sparseHistory, testDeps, writeHistory } from './fake-sidebar.mjs';
+import { NOW, row, sessionHistory, sparseHistory, testDeps as sidebarDeps, writeHistory } from './fake-sidebar.mjs';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'shepherd.mjs');
 const SESSION_A = '11111111-0000-4000-8000-00000000000a';
@@ -64,6 +64,14 @@ const LEASE_SHA_2 = 'f0e1d2c3b4a5968778695a4b3c2d1e0f87654321';
 const LOCAL_HOST = 'test-host.local';
 const DEST_REPO = '/work/fenced-destination.git';
 const MB = 1024 ** 2;
+
+// The app's own record says the workers Desk may choose (C and D) may write, unless a test says otherwise. Recovery takes
+// nobody else's word for it.
+const MAY_WRITE = { mode: 'autopilot', permission_mode: 'allow-all', auto_approve: 1 };
+const testDeps = (home, over) => ({
+  ...sidebarDeps(home, over),
+  sql: async (query) => (query.includes('FROM sessions s') && [SESSION_C, SESSION_D].some((id) => query.includes(id)) ? [MAY_WRITE] : []),
+});
 
 const mkTmp = (t, prefix) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -965,7 +973,7 @@ function exitDuringRecovery({ home, state, opts, key }, point) {
       if (point === 'journal') process.exit(73);
       return { deliveryState: 'not_sent', error: 'refused before dispatch' };
     };
-    const d = { ...deps({ copilotHome: home, state }), sql: async () => [], hostname: () => host };
+    const d = { ...deps({ copilotHome: home, state }), sql: async (q) => (q.includes('FROM sessions s') ? [${JSON.stringify(MAY_WRITE)}] : []), hostname: () => host };
     await applyAbruptRecovery(d, { ...opts, deliver });
   `;
   const input = { home, state, opts, host: LOCAL_HOST, journal: journalPath(state, key), point };
@@ -987,6 +995,7 @@ for (const [point, when] of [['journal', 'after journal sync before dispatch'], 
     const otherJournal = fs.readFileSync(journalPath(state, otherKey), 'utf8');
 
     exitDuringRecovery(fixture, point);
+    writeSessionsDb(home, [{ id: SESSION_C, mode: 'autopilot', permissionMode: 'allow-all' }]);
     const journal = journalPath(state, key);
     const rawJournal = fs.readFileSync(journal, 'utf8');
     const intent = JSON.parse(rawJournal);
@@ -1048,7 +1057,7 @@ test('recovery sender killed after dispatch cannot replay the continuation, even
   const source = `
     import { deps, applyAbruptRecovery } from './src/index.mjs';
     const { home, state, opts, host } = JSON.parse(process.argv[1]);
-    await applyAbruptRecovery({ ...deps({ copilotHome: home, state }), sql: async () => [], hostname: () => host }, opts);
+    await applyAbruptRecovery({ ...deps({ copilotHome: home, state }), sql: async (q) => (q.includes('FROM sessions s') ? [${JSON.stringify(MAY_WRITE)}] : []), hostname: () => host }, opts);
   `;
   sender = spawn(process.execPath, ['--input-type=module', '-e', source, JSON.stringify({ home, state, opts, host: LOCAL_HOST })], {
     cwd: path.join(import.meta.dirname, '..'),
@@ -3244,7 +3253,6 @@ function writerCase(t, record) {
   sessionHistory(c.home, SESSION_C, 'Ready', { turned: true, at: Date.now() - 30_000 });
   return { ...c, sent, app };
 }
-const MAY_WRITE = { mode: 'autopilot', permission_mode: 'allow-all', auto_approve: 1 };
 
 for (const [what, record] of Object.entries({
   'no record of it': null,
