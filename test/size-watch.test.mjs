@@ -509,17 +509,22 @@ test('a schedule that turns up after a hand-off reaches the owner once, and keep
     const rows = [row(COLD, { name: 'Lane', state: 'idle', isRunning: false })];
     const handoff = async () => {
       fs.writeFileSync(path.join(home, 'schedules.json'), JSON.stringify({ schedules: [{ name: 'Builds', session: COLD, everyMinutes: 30, prompt: 'Check' }] }));
-      return { ok: true, successor_id: 'fresh', archived: false, desk_schedules: [{ name: 'Builds', session: COLD, source: 'schedules.json' }], note: 'Desk schedules: "Builds" in "schedules.json".' };
+      return { ok: true, successor_id: CHAT_SESSION, archived: false, desk_schedules: [{ name: 'Builds', session: COLD, source: 'schedules.json' }], note: 'Desk schedules: "Builds" in "schedules.json".' };
     };
     const pass = () => (hold ? underHold(hold, () => noticeOversizedSessions(rows, d, { autoHandoff: true, handoff })) : noticeOversizedSessions(rows, d, { autoHandoff: true, handoff }));
     await pass();
-    rows.push(row('fresh'));
+    rows.push(row(CHAT_SESSION));
     down = false;
     await pass();
     await pass();
+    // Once the successor has worked, the same schedule is also shown as redirected to it. That is not news.
+    sessionHistory(home, CHAT_SESSION, `Succeeds: ${COLD}\n\nCarry on.`, { turned: true });
+    const after = await pass();
+    assert.ok(after.actions.some((action) => action.reason === 'desk-schedules' && action.desk_schedules[0].routing), 'the redirect is what this checks');
+    await pass();
     const about = told.filter((text) => /Desk schedules still wake the old session/.test(text));
     assert.equal(about.length, 2, 'the pass that could not reach the owner is made up for, then it stays quiet');
-    for (const text of about) assert.match(text, /handed off to fresh: .*"Builds"/);
+    for (const text of about) assert.match(text, /handed off to [\w-]+: .*"Builds"/);
     assert.equal(about.every((text) => text.startsWith('A hold is on')), Boolean(hold));
     assert.deepEqual(archived, []);
   }

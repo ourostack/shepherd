@@ -104,16 +104,21 @@ export function scheduleNames(entries) {
 async function destinations(d, row, listed, config) {
   const schedules = [];
   const addresses = new Map();
-  let uncertain = false, unavailable = false;
+  const unresolved = [];
+  let uncertain = false, failed = false;
   const lookup = async raw => {
-    if (addresses.has(raw)) return addresses.get(raw);
+    if (addresses.has(raw)) {
+      failed ||= addresses.get(raw).failed;
+      return addresses.get(raw);
+    }
     const matches = listed.filter(r => rowMatchesId(r, raw));
     let ids = matches.map(r => r.id);
+    let missed = false;
     if (!ids.length) {
       try {
         ids = (await lookupSessionIds(d, raw, { strict: true })).map(m => m.sessionId);
       } catch {
-        unavailable = true;
+        failed = missed = true;
       }
     }
     const previous = rowMatchesId(row, raw);
@@ -121,11 +126,13 @@ async function destinations(d, row, listed, config) {
       id: ids.length === 1 ? ids[0] : raw,
       ambiguous: ids.length > 1 || (previous && !ids.includes(row.id)),
       here: ids.includes(row.id) || previous,
+      failed: missed,
     };
     addresses.set(raw, address);
     return address;
   };
   for (const entry of config.entries) {
+    failed = false;
     const source = await lookup(entry.session);
     const routes = config.runners.filter(r => r.source === '*' || r.source === entry.source)
       .map(r => matchingRunnerCutovers(entry, r)).filter(cuts => cuts.length);
@@ -151,11 +158,12 @@ async function destinations(d, row, listed, config) {
         else if (result.row.id !== source.id) routing = 'handoff';
       }
     }
+    if (failed) unresolved.push(entry);
     if (!affected) continue;
     uncertain ||= ambiguous || targets.size > 1;
     schedules.push({ ...entry, ...(routing && targets.size === 1 ? { routing, effective_session: [...targets][0] } : {}) });
   }
-  return { schedules, uncertain, unavailable };
+  return { schedules, uncertain, unresolved };
 }
 
 export const wakeConsequence = 'Wakes to this session will stop. They may follow a successor or fallback instead, or fail to reach anyone.';
@@ -167,13 +175,13 @@ export const changedScheduleWarning = (row) => ({
 
 export async function scheduleWarning(d, row, listed = [row], { keepWorktree, config = deskSchedules(), leaveSchedules } = {}) {
   if (leaveSchedules !== undefined && !listed.some(r => !r.archived && r.id === row.id)) return changedScheduleWarning(row);
-  let schedules = [], uncertain, unavailable;
+  let schedules = [], uncertain = false, unresolved = [];
   if (config.entries.length) {
-    ({ schedules, uncertain, unavailable } = await destinations(d, row, listed, config));
+    ({ schedules, uncertain, unresolved } = await destinations(d, row, listed, config));
     // The database reads can outlast a concurrent owner edit.
     if (schedulesChanged(config)) return changedScheduleWarning(row);
   }
-  if (!schedules.length && !config.problems.length && !unavailable) return leaveSchedules === undefined ? null : changedScheduleWarning(row);
+  if (!schedules.length && !config.problems.length && !unresolved.length) return leaveSchedules === undefined ? null : changedScheduleWarning(row);
   const details = { code: 'desk-schedules', desk_schedules: schedules };
   const names = schedules.length ? `Desk schedules: ${scheduleNames(schedules)}. ` : '';
   // A duty can direct the owner to a preview. Only an explicit archive can leave schedules behind, whether they are
@@ -184,13 +192,16 @@ export async function scheduleWarning(d, row, listed = [row], { keepWorktree, co
     const retry = `shepherd archive ${row.id}${keepWorktree ? ' --keep-worktree' : ''} --leave-schedules ${confirmation} --why "<reason>"`;
     return { ...warning, leave_schedules: confirmation, error: `${problem} ${after} To archive anyway with the owner's approval, run ${retry}.` };
   };
-  const unchecked = (problem) => review({ ...details, unchecked: true }, `${names}${problem}`, ['unchecked', problem],
-    'Until then, a schedule nobody has named here could still wake this session.');
-  if (config.problems.length) {
-    return unchecked(`Could not verify Desk schedules in ${config.problems.map(quoted).join(', ')}. Fix: have the owner check the files with Desk's schedule status, then retry.`);
+  // Name everything that could not be checked, so a confirmation never covers a problem the owner was not shown.
+  const unchecked = [
+    ...(config.problems.length ? [`Could not verify Desk schedules in ${config.problems.map(quoted).join(', ')}. Fix: have the owner check the files with Desk's schedule status, then retry.`] : []),
+    ...(unresolved.length ? [`Could not verify Desk schedule destinations: ${scheduleNames(unresolved)}. Fix: check the session database and retry the preview.`] : []),
+    ...(uncertain ? ['The destination is ambiguous or the cutover is unverified. Fix: check shepherd sessions and the Desk runner, then retry with full IDs.'] : []),
+  ];
+  if (unchecked.length) {
+    return review({ ...details, unchecked }, `${names}${unchecked.join(' ')}`, ['unchecked', ...unchecked],
+      'Until then, a schedule nobody has named here could still wake this session.');
   }
-  if (unavailable) return unchecked('Could not verify Desk schedule destinations. Fix: check the session database and retry the preview.');
-  if (uncertain) return unchecked('The destination is ambiguous or the cutover is unverified. Fix: check shepherd sessions and the Desk runner, then retry with full IDs.');
   const successor = confirmedSuccessor(d, row, listed);
   const move = successor
     ? `To move them, have the owner approve the transfer in Desk and set session to ${successor}.`
@@ -200,10 +211,14 @@ export async function scheduleWarning(d, row, listed = [row], { keepWorktree, co
   return review({ ...details, ...(successor ? { successor_id: successor } : {}) }, `${names}${wakeConsequence} Fix: ${move}${preserve}${route}`, [successor], 'Retry after the move.');
 }
 
+// The same schedules and problems give the same key, whoever they currently wake.
+export const scheduleKey = ({ desk_schedules = [], unchecked = [] }) => createHash('sha256')
+  .update(JSON.stringify([desk_schedules.map(({ name, session, source }) => [name, session, source]), unchecked])).digest('hex');
+
 export function scheduleHold(row, warning, apply) {
   return {
     what: 'hold', id: row.id, name: row.name, reason: warning.code, done: false, why: warning.error,
-    desk_schedules: warning.desk_schedules, ...(warning.successor_id ? { successorId: warning.successor_id } : {}),
+    desk_schedules: warning.desk_schedules, ...(warning.unchecked ? { unchecked: warning.unchecked } : {}), ...(warning.successor_id ? { successorId: warning.successor_id } : {}),
     ...(apply ? { error: warning.error } : {}),
   };
 }

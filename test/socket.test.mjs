@@ -164,7 +164,7 @@ test('archive rechecks Desk at dispatch and never reports a stopped wake on an a
     const broken = await archive(d, row, { leaveSchedules: warning.leave_schedules });
     assert.match(broken.error, /Could not verify.*schedules\.json/);
     assert.doesNotMatch(broken.error, /Private/);
-    assert.equal(broken.unchecked, true);
+    assert.equal(broken.unchecked.length, 1);
     assert.notEqual(broken.leave_schedules, warning.leave_schedules);
     assert.deepEqual(app.received, []);
     fs.writeFileSync(file, JSON.stringify({ schedules: [job] }));

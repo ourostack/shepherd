@@ -3604,8 +3604,18 @@ test('archive protects a Desk destination known only to the database and holds i
     assert.equal(unknown.ok, false);
     assert.match(unknown.error, /could not verify.*destination/i);
     assert.doesNotMatch(unknown.error, /Private path/);
-    assert.equal(unknown.unchecked, true);
+    assert.match(unknown.unchecked.join(' '), /"Builds" in "schedules.json"/);
     assert.notEqual(unknown.leave_schedules, held.leave_schedules, 'the owner agreed to something else');
+    for (const [name, text] of [['schedules.json', JSON.stringify({ schedules: [job, { ...job, name: 'Reports' }] })], ['schedules.d/other.json', '{broken']]) {
+      fs.mkdirSync(path.join(home, 'schedules.d'), { recursive: true });
+      const file = path.join(home, name);
+      const before = fs.existsSync(file) ? fs.readFileSync(file) : null;
+      fs.writeFileSync(file, text);
+      const more = await archiveSession(d, { ...args, leave_schedules: unknown.leave_schedules });
+      assert.equal(more.ok, false, `a confirmation does not cover a later problem in ${name}`);
+      assert.match(more.error, name === 'schedules.json' ? /"Reports"/ : /other\.json.*"Builds"/);
+      if (before) fs.writeFileSync(file, before); else fs.rmSync(file);
+    }
     assert.equal(app.received.some(m => m.type.startsWith('archive_')), false);
     const anyway = await archiveSession(d, { ...args, leave_schedules: unknown.leave_schedules });
     assert.equal(anyway.ok, true, anyway.error);

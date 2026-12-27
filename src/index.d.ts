@@ -166,8 +166,8 @@ export interface ScheduleReview {
   desk_schedules?: DeskScheduleDestination[];
   /** Pass back only after the owner agrees to leave these destinations unchanged. */
   leave_schedules?: string;
-  /** Some schedules could not be checked, so desk_schedules may be incomplete. */
-  unchecked?: boolean;
+  /** What could not be checked. When present, desk_schedules may be incomplete. */
+  unchecked?: string[];
   successor_id?: string | null;
   note?: string;
 }
@@ -344,6 +344,7 @@ export interface RetireAction {
   name?: string;
   reason?: 'handed-off' | 'finished' | 'oversize-handoff' | 'drain-target' | 'desk-schedules' | 'unlanded' | 'automation' | 'stopped' | 'successor-stopped' | 'unverified' | 'ambiguous-identity';
   desk_schedules?: DeskScheduleDestination[];
+  unchecked?: string[];
   successorId?: string;
   /** Conflicting identifier, SQL row count and distinct matches, without session content. */
   identity?: { keys: string[]; rowCount: number; sources: Array<{ kind: 'chat' | 'workspace'; sessionId: string; workspaceId: string | null; matches: Record<string, string[]> }> };

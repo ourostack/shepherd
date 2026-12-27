@@ -343,7 +343,7 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
     successor_id: created.session_id,
     name: nextName,
     archived,
-    ...(added ? { desk_schedules: added.desk_schedules, note: added.error } : {}),
+    ...(added ? { desk_schedules: added.desk_schedules, ...(added.unchecked ? { unchecked: added.unchecked } : {}), note: added.error } : {}),
     checkpoint: checkpointPath,
     automations: meta.automations.length,
   };

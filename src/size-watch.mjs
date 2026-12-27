@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
-import { scheduleHold, scheduleNames, scheduleWarning } from './desk-schedules.mjs';
+import { scheduleHold, scheduleKey, scheduleNames, scheduleWarning } from './desk-schedules.mjs';
 import { retireSessions } from './retire.mjs';
 import { readTail } from './history.mjs';
 import { MAX_HISTORY_BYTES } from './sessions.mjs';
@@ -110,7 +110,7 @@ function handoffReport(id, entry) {
 
 // Told once for each set of schedules, and again next pass if the owner was not reached.
 async function reportSchedules(d, hold, leftBehind, next, actions) {
-  const notices = [...leftBehind].map(([id, { desk_schedules, why }]) => ({ id, why, entry: next[id], notice: createHash('sha256').update(JSON.stringify(desk_schedules)).digest('hex') }))
+  const notices = [...leftBehind].map(([id, left]) => ({ id, why: left.why, entry: next[id], notice: scheduleKey(left) }))
     .filter(({ entry, notice }) => entry.scheduleNotice !== notice);
   if (!notices.length) return;
   const lines = notices.map(({ id, entry, why }) => `- "${plain(entry.name, 60)}" (session ${id}), handed off to ${entry.successorId}: ${why}`);
@@ -332,7 +332,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
         handedOffThisPass.add(row.id);
         delete entry.handoffError;
         Object.assign(entry, { handedOffAt: at, successorId: res.successor_id, to: 'handoff', ...(res.archived ? { archivedAt: at } : {}) });
-        if (res.desk_schedules) leftBehind.set(row.id, { desk_schedules: res.desk_schedules, why: res.note });
+        if (res.desk_schedules) leftBehind.set(row.id, { desk_schedules: res.desk_schedules, unchecked: res.unchecked, why: res.note });
         if (hold) entry.holdNotice = res.alreadyHandedOff ? 'found' : 'started';
         const outcome = hold && res.alreadyHandedOff ? 'found existing successor' : 'handed off to';
         const archive = res.archived ? 'predecessor archived' : res.note ? res.note : hold ? 'may archive after its first turn and retirement checks' : 'archived once it has taken its first turn';
@@ -393,7 +393,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     if (oversize.size) {
       for (const action of await retireSessions(listed, d, { apply, verify, oversize, attempted })) {
         actions.push(action);
-        if (action.what === 'hold' && action.reason === 'desk-schedules') leftBehind.set(action.id, { desk_schedules: action.desk_schedules, why: action.why });
+        if (action.what === 'hold' && action.reason === 'desk-schedules') leftBehind.set(action.id, { desk_schedules: action.desk_schedules, unchecked: action.unchecked, why: action.why });
         if (action.what === 'archive' && action.done) {
           next[action.id].archivedAt = at;
           if (hold) next[action.id].holdNotice = 'archived';
