@@ -49,8 +49,11 @@ import {
 import { readLineage, readSuccessions } from '../src/handoff.mjs';
 import { AGENT_LABEL, RELAYED_LABEL } from '../src/operate.mjs';
 import { markerLine } from '../src/remote-wakes.mjs';
+import { resumePrompt } from '../src/quota.mjs';
+import { resumeText } from '../src/resume.mjs';
 import { agentLabel } from '../src/sender.mjs';
-import { runWakeRunner } from '../src/wakes.mjs';
+import { INTERRUPTED_TEXT, RESUME_TEXT } from '../src/stuck-resume.mjs';
+import { formatFallbackMessage, runWakeRunner } from '../src/wakes.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { copilotReplies } from './fake-copilot.mjs';
 import { NOW, row, sessionHistory, sparseHistory, testDeps, writeHistory } from './fake-sidebar.mjs';
@@ -3155,6 +3158,12 @@ const STOPS = {
     { content: `${agentLabel({ name: 'lead', session_id: SESSION_A, machine: 'test-host', send_id: 'x' })}\nGo on` },
     { content: `${RELAYED_LABEL}\nGo on` },
     { content: `Wake\n${markerLine('wake-1')}` },
+    { content: RESUME_TEXT },
+    { content: INTERRUPTED_TEXT },
+    { content: resumeText({ at: Date.now(), why: 'an update' }) },
+    { content: resumePrompt('evicted', '07:00:00Z') },
+    { content: resumePrompt('quota-only', 'one', 'two') },
+    { content: formatFallbackMessage('stopped', 'Go on') },
   ].map((data) => ({ type: 'user.message', data }))),
 };
 const ROUTES = {
@@ -3279,15 +3288,28 @@ test('recovery holds on a stop made while a read-only candidate is being created
 });
 
 test('repeating a finished or uncertain recovery still says what became of it once the old history is compressed', async (t) => {
-  for (const [deliveryState, code] of [['accepted', 'already-delivered'], ['unknown', 'delivery-uncertain']]) {
-    const c = stopCase(t);
-    c.opts.deliver = async (_d, id) => { c.sent.push(id); return { ok: deliveryState === 'accepted', deliveryState }; };
-    await applyAbruptRecovery(c.d, c.opts);
-    await c.d.gzip(c.d.historyPath(SESSION_B));
-    const again = await applyAbruptRecovery(c.d, c.opts);
-    assert.equal(again.code, code, again.why);
-    assert.equal(c.sent.length, 1);
+  for (const [route, extra] of Object.entries(ROUTES).filter(([name]) => name !== 'a read-only candidate')) {
+    for (const [deliveryState, code] of [['accepted', 'already-delivered'], ['unknown', 'delivery-uncertain']]) {
+      const c = stopCase(t);
+      c.opts.deliver = async (_d, id) => { c.sent.push(id); return { ok: deliveryState === 'accepted', deliveryState }; };
+      const opts = { ...c.opts, ...extra(c) };
+      await applyAbruptRecovery(c.d, opts);
+      await c.d.gzip(c.d.historyPath(SESSION_B));
+      const again = await applyAbruptRecovery(c.d, opts);
+      assert.equal(again.code, code, `${route}: ${again.why}`);
+      assert.equal(c.sent.length, 1);
+    }
   }
+});
+
+test('repeating a finished read-only recovery names its candidate once the old history is compressed', async (t) => {
+  const c = stopCase(t);
+  const opts = { ...c.opts, ...ROUTES['a read-only candidate'](c) };
+  assert.equal((await applyAbruptRecovery(c.d, opts)).code, 'recovered');
+  await c.d.gzip(c.d.historyPath(SESSION_B));
+  const again = await applyAbruptRecovery(c.d, { ...opts, listed: [row(SESSION_D)] });
+  assert.deepEqual([again.code, again.successor_id], ['already-recovered', SESSION_D], again.why);
+  assert.equal(c.sent.length, 1);
 });
 
 test('a release receipt does not call a loss verified while the history that would show a stop cannot be read', async (t) => {
@@ -3298,9 +3320,9 @@ test('a release receipt does not call a loss verified while the history that wou
   assert.deepEqual([r.hostRelease, r.loss, r.reasonCode], ['released', 'unknown', 'stop-unverified'], r.reason);
 });
 
-test('recovery is not held by autopilot reaching its own credit limit', async (t) => {
+test('recovery is not held by an abort the app made itself', async (t) => {
   const c = stopCase(t);
-  appendHistory(c.d, SESSION_B, { type: 'abort', data: { reason: 'autopilot_credit_limit' } });
+  appendHistory(c.d, SESSION_B, ...['autopilot_credit_limit', 'subagent_cancelled'].map((reason) => ({ type: 'abort', data: { reason } })));
   const r = await applyAbruptRecovery(c.d, c.opts);
   assert.equal(r.code, 'recovered', r.why);
 });
