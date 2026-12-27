@@ -772,8 +772,11 @@ function reserveJson(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const staged = `${file}.${randomUUID()}`;
   try {
-    fs.writeFileSync(staged, JSON.stringify(data), { flag: 'wx', mode: 0o600 });
+    fs.writeFileSync(staged, JSON.stringify(data), { flag: 'wx', mode: 0o600, flush: true });
     fs.linkSync(staged, file);
+    // On disk before the request goes out, so a power loss cannot forget it.
+    const dir = fs.openSync(path.dirname(file), 'r');
+    try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
   } finally {
     fs.rmSync(staged, { force: true });
   }
