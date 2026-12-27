@@ -13,6 +13,7 @@ export { SERVED_VERBS, heldExchange, readViaWatch, servePath, startReadServer } 
 export { applyFrame, listenPrompts } from './prompts.mjs';
 export { SESSION_STATES, answer, archiveSession, automation, automationOf, create, createConfig, createFile, deliver, findSession, followSession, messages, plan, readMessages, resolveRoleSession, resolveSession, runOperation, runWorkflow, send, session, sessions, show, workflows } from './operate.mjs';
 export { clearAutomationSupersession, readAutomationSupersessions, retireDeps, retireSessions, retireSupersessionsFile, supersedeAutomation, watchRetire } from './retire.mjs';
+export { holdFile, holdNotice, macHold } from './hold.mjs';
 export { SOFT_ROTATE_BYTES, noticeOversizedSessions, softRotateNudge, whereItLeftOff } from './size-watch.mjs';
 export { coldHandoff, coldHandoffPrompt, latestCheckpoint, nextSessionName, predecessorMeta, tailSummary } from './cold-handoff.mjs';
 export { REMOTE_CONTRACT, deliverWake, readRecords as readRemoteWakes, remoteConfig, remoteFile, remoteWakeLines } from './remote-wakes.mjs';

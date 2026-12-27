@@ -6,6 +6,8 @@
 // once its successor has taken its first turn: never one for sitting idle, and never for the Mac's memory. An over-cap
 // history is the app's to load well. Each flagged entry in oversize.json says when a pass last saw it (`checkedAt`) and what
 // came of it (`to`), so a flag nothing acted on shows. A successor counts only while the sidebar lists it.
+// While hold.json declares a hold on this Mac (hold.mjs), every ask leads with it and no longer asks for the old session to be
+// read or archived. The hold changes the words only.
 import fs from 'node:fs';
 import path from 'node:path';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
@@ -14,6 +16,7 @@ import { readTail } from './history.mjs';
 import { MAX_HISTORY_BYTES } from './sessions.mjs';
 import { mb, plain } from './notice.mjs';
 import { coldHandoff } from './cold-handoff.mjs';
+import { holdNotice, macHold } from './hold.mjs';
 import { DELIVER_MS, readJson, sessionsRoot, statePath, writeJson } from './store.mjs';
 import { sendOnce } from './socket.mjs';
 
@@ -29,12 +32,18 @@ const PUSH_SCAN_BYTES = 64 * 1024 * 1024;
 
 export const readOversize = (d) => readJson(statePath(d, 'oversize'), { sessions: {} }).sessions || {};
 
-export function handoffNudge(name, bytes, asked = 0, askedAtBytes, id = '<its session id>') {
+// How to hand off while a hold is on: the successor works from the checkpoint alone, and the old session stays put.
+const heldHandoff = (id) => `write a checkpoint of its purpose and open work, then start a fresh successor session whose first message begins with the line \`Succeeds: ${id}\` and have it work from that checkpoint, not the old log. That line passes messages on to the successor. It also lets \`shepherd retire apply\` archive the old session, so do not run that until the hold is lifted.`;
+const NO_IMAGES = 'Keep images out of chat (save screenshots and art as files and link the path)';
+
+export function handoffNudge(name, bytes, asked = 0, askedAtBytes, id = '<its session id>', hold = null) {
   const again = asked ? ` This is ask ${asked + 1}${askedAtBytes ? `: it was ${mb(askedAtBytes)} at the last one and is still growing` : ''}.` : '';
+  if (hold) return `${holdNotice(hold)}The session "${plain(name, 60)}" has a ${mb(bytes)} history, over the ${mb(OVERSIZE_BYTES)} limit: the app loads all of it into memory every time that session resumes.${again} Please hand the work off now: ${heldHandoff(id)} This goes to the session and to its coordinator; the coordinator starts the successor when there is one. ${NO_IMAGES}: inline images are nearly all of the size.`;
   return `The session "${plain(name, 60)}" has a ${mb(bytes)} history, over the ${mb(OVERSIZE_BYTES)} limit: the app loads all of it into memory every time that session resumes, and a few like it froze this Mac.${again} Please hand it off now: write a checkpoint of its purpose and open work, then start a fresh successor session whose first message begins with the line \`Succeeds: ${id}\` and has it read that checkpoint plus the tail of the old log. That line is how the old session is retired. This goes to the session and to its coordinator; the coordinator starts the successor when there is one. Keep images out of chat (save screenshots and art as files and link the path): inline images are nearly all of the size.`;
 }
 
-export function softRotateNudge(name, bytes, id = '<its session id>') {
+export function softRotateNudge(name, bytes, id = '<its session id>', hold = null) {
+  if (hold) return `${holdNotice(hold)}The session "${plain(name, 60)}" has reached a ${mb(bytes)} history (approaching the ${mb(OVERSIZE_BYTES)} resume cap). While it is still healthy, please plan a clean hand-off at your next safe point: ${heldHandoff(id)} ${NO_IMAGES}.`;
   return `The session "${plain(name, 60)}" has reached a ${mb(bytes)} history (approaching the ${mb(OVERSIZE_BYTES)} resume cap). While it is still healthy, please plan a clean hand-off at your next safe point: write a concise checkpoint of open work, then start a fresh successor session whose first message begins with the line \`Succeeds: ${id}\` and points to that checkpoint. That lets Shepherd retire this session smoothly before it hits the ${mb(OVERSIZE_BYTES)} limit. Keep images out of chat (save screenshots and art as files and link the path).`;
 }
 
@@ -81,6 +90,7 @@ const failed = (error) => ({ ok: false, error: error.message });
 // apply: false computes the same actions and changes nothing. Each action is { what, id, name, done, why, ... }.
 export async function noticeOversizedSessions(listed, d, { apply = true, autoHandoff = false, handoff = null, verify = null, attempted } = {}) {
   const at = new Date(d.now()).toISOString();
+  const hold = macHold();
   const before = readOversize(d);
   const sizes = localLogSizes(d);
   const listedById = new Map(listed.filter((row) => !row.remote).map((row) => [row.id, row]));
@@ -141,7 +151,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     const boss = reachable(row);
     if (row.identityHold) continue;
     const to = [...(boss && boss.id !== row.id ? [boss.id] : []), row.id];
-    const text = softRotateNudge(row.name, bytes, row.id);
+    const text = softRotateNudge(row.name, bytes, row.id, hold);
     if (!apply) {
       actions.push({ what: 'soft-ask', id: row.id, name: row.name, done: false, to, why: `history is ${mb(bytes)}, approaching the ${mb(OVERSIZE_BYTES)} cap: asks ${to.map((id) => id.slice(0, 8)).join(', ')} to rotate` });
       continue;
@@ -188,7 +198,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     if (!to.length) { ownerRows.push(row); continue; }
     // An entry from before asks were counted had one ask.
     const asked = entry.nudges ?? (entry.nudgedAt ? 1 : 0);
-    const text = handoffNudge(row.name, entry.bytes, asked, entry.nudgedBytes, row.id);
+    const text = handoffNudge(row.name, entry.bytes, asked, entry.nudgedBytes, row.id, hold);
     if (!apply) { actions.push({ what: 'ask', id: row.id, name: row.name, done: false, to, why: `asks ${to.map((id) => id.slice(0, 8)).join(', ')} to hand off` }); continue; }
     const { reached, misses } = await ask(row, to, text);
     if (!reached.length) {
@@ -245,7 +255,10 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
 
   if (fallbackOwnerRows.length) {
     const lines = fallbackOwnerRows.map((row) => `- "${plain(row.name, 60)}" (${mb(next[row.id].bytes)})${unverified.has(row.id) ? ': check its activity before handing it off' : ''}`);
-    const text = `These sessions have histories over ${mb(OVERSIZE_BYTES)} and cannot be nudged without reloading them. They need a hand-off to a fresh successor session (checkpoint, tail, archive); keep images out of chat:\n${lines.join('\n')}`;
+    const request = hold
+      ? 'Their work needs a fresh session each, started from what is already written down (a card, an issue, a pull request), with the old session left where it is'
+      : 'They need a hand-off to a fresh successor session (checkpoint, tail, archive)';
+    const text = `${hold ? holdNotice(hold) : ''}These sessions have histories over ${mb(OVERSIZE_BYTES)} and cannot be nudged without reloading them. ${request}; keep images out of chat:\n${lines.join('\n')}`;
     let told = false;
     let error = null;
     if (apply) {

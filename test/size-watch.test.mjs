@@ -5,10 +5,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { OVERSIZE_BYTES, handoffNudge, noticeOversizedSessions, readOversize, whereItLeftOff } from '../src/size-watch.mjs';
+import { OVERSIZE_BYTES, handoffNudge, noticeOversizedSessions, readOversize, softRotateNudge, whereItLeftOff } from '../src/size-watch.mjs';
 import { fakeApp, NOW, row, sparseHistory, testDeps, working } from './fake-sidebar.mjs';
 import { CHAT_SESSION, copilotReplies } from './fake-copilot.mjs';
 import { statePath, writeJson } from '../src/store.mjs';
+import { holdFile, holdNotice, macHold } from '../src/hold.mjs';
 
 const MB = 1024 ** 2;
 const GB = 1024 ** 3;
@@ -227,4 +228,59 @@ test('where a session left off names its branch, cuts credentials from a push UR
 test('the hand-off ask says the size in MB, and counts asks', () => {
   assert.match(handoffNudge('A\nname', 700 * MB), /700 MB history/);
   assert.match(handoffNudge('A', 2 * GB, 1), /This is ask 2\./);
+});
+
+// A hold declared on this Mac, in the file the watch reads by default, for as long as `run` takes.
+async function underHold(text, run) {
+  const file = holdFile();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, typeof text === 'string' ? text : JSON.stringify(text));
+  try { return await run(file); } finally { fs.rmSync(file, { force: true }); }
+}
+const HOLD = { what: 'archive, read or delete no session history', why: 'a sign-in incident is being looked into\n(example/repo#12)', who: 'the incident lead' };
+const OWNER_TODAY = 'These sessions have histories over 500 MB and cannot be nudged without reloading them. They need a hand-off to a fresh successor session (checkpoint, tail, archive); keep images out of chat:\n- "Lane" (614 MB)';
+
+test('a hold on this Mac leads the owner\'s message, which then asks for no archive; with none, or once lifted, it is as before', async () => {
+  const home = tmp('size-hold-owner-');
+  sparseHistory(home, COLD, 614 * MB);
+  const told = [];
+  const { d, archived } = watchDeps(home, { tell: async (text) => { told.push(text); return { ok: false, error: 'down' }; } });
+  const rows = [row(COLD, { name: 'Lane', state: 'idle', isRunning: false })];
+  await noticeOversizedSessions(rows, d);
+  await underHold(HOLD, () => noticeOversizedSessions(rows, d));
+  await noticeOversizedSessions(rows, d);
+  assert.deepEqual([told[0], told[2]], [OWNER_TODAY, OWNER_TODAY]);
+  assert.ok(told[1].startsWith('A hold is on for this Mac: archive, read or delete no session history. Why: a sign-in incident is being looked into (example/repo#12). Who lifts it: the incident lead. Until it is lifted, leave the old session and its history as they are'), told[1]);
+  assert.match(told[1], /A fresh session can still start[\s\S]*"Lane" \(614 MB\)/);
+  assert.doesNotMatch(told[1], /checkpoint, tail, archive/);
+  assert.deepEqual(archived, []);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('a hold leads both asks a running session gets, and neither asks for its old log to be read; it stops no ask', async () => {
+  for (const [bytes, today] of [[614 * MB, handoffNudge('Lane', 614 * MB, 0, undefined, GIANT)], [400 * MB, softRotateNudge('Lane', 400 * MB, GIANT)]]) {
+    const ask = async () => {
+      const home = tmp('size-hold-ask-');
+      sparseHistory(home, GIANT, bytes);
+      const { d, sent } = watchDeps(home);
+      assert.equal((await noticeOversizedSessions([row(GIANT, { name: 'Lane', ...working })], d)).nudged, 1);
+      fs.rmSync(home, { recursive: true, force: true });
+      return sent[0].text;
+    };
+    assert.equal(await ask(), today);
+    const held = await underHold(HOLD, ask);
+    assert.match(held, /^A hold is on for this Mac: /);
+    assert.match(held, new RegExp(`Succeeds: ${GIANT}[\\s\\S]*work from that checkpoint, not the old log[\\s\\S]*do not run that until the hold is lifted`));
+    assert.doesNotMatch(held, /tail of the old log|Shepherd retire this session/);
+  }
+});
+
+test('a damaged or half-filled hold still counts as one, and the message says what is wrong with it', async () => {
+  assert.equal(macHold(), null);
+  await underHold('{ "what": ', (file) => {
+    assert.match(holdNotice(macHold()), /^A hold is on for this Mac, but its record does not say what it covers\. /);
+    assert.ok(holdNotice(macHold()).includes(`(${file} is not valid JSON; find out from whoever set it.)`));
+  });
+  await underHold({ what: 'archive nothing', who: ' ' }, () => assert.match(holdNotice(macHold()), /archive nothing\. \([^)]*does not say "why", "who"; find out/));
+  await underHold('null', () => assert.match(macHold().problem, /"what", "why", "who"/));
 });
