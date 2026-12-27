@@ -251,7 +251,7 @@ test('a hold on this Mac leads the owner\'s message, which then asks for no arch
   await noticeOversizedSessions(rows, d);
   assert.deepEqual([told[0], told[2]], [OWNER_TODAY, OWNER_TODAY]);
   assert.ok(told[1].startsWith('A hold is on for this Mac: archive, read or delete no session history. Why: a sign-in incident is being looked into (example/repo#12). Who lifts it: the incident lead. Until it is lifted, leave every session named below, and its history, as it is. A fresh'), told[1]);
-  assert.match(told[1], /A fresh session can still start[\s\S]*"Lane" \(614 MB\)/);
+  assert.match(told[1], /A fresh session can still start[\s\S]*leave out the usual line that starts with `Succeeds:`[\s\S]*"Lane" \(614 MB\), session 77777777-/);
   assert.doesNotMatch(told[1], /checkpoint, tail, archive/);
   assert.deepEqual(archived, []);
   fs.rmSync(home, { recursive: true, force: true });
