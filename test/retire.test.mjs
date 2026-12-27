@@ -3048,17 +3048,19 @@ test('intentional person stops on the predecessor are always held, even with a t
   assert.deepEqual(byDetail.map((e) => [e.what, e.id, e.reason, e.done]), [['hold', P, 'stopped', false]]);
   assert.match(byDetail[0].why, /stopped by the person/);
 
-  // Case 2: events.jsonl ends with user_initiated abort even when row.detail is generic and !row.automation.
-  writeHistory(home, P, [
-    { type: 'session.start', data: { sessionId: P }, at: NOW - FINISHED_IDLE_MS - 10_000 },
-    { type: 'user.message', data: { content: 'Do work.' }, at: NOW - FINISHED_IDLE_MS - 5_000 },
-    { type: 'abort', data: { reason: 'user_initiated' }, at: NOW - FINISHED_IDLE_MS - 1_000 },
-  ]);
-  const byAbort = await retireSessions([
-    row(P, { name: 'Aborted parent', ...day, coordinatingCreatorSessionId: GONE, detail: 'its turn ended' }),
-    row(S, { ...working, name: 'Successor' }),
-  ], d, { apply: true });
-  assert.deepEqual(byAbort.map((e) => [e.what, e.id, e.reason, e.done]), [['hold', P, 'stopped', false]]);
+  // History alone protects the predecessor, even with a generic row detail and no automation.
+  for (const reason of ['user_initiated', 'remote_command', 'user_abort']) {
+    writeHistory(home, P, [
+      { type: 'session.start', data: { sessionId: P }, at: NOW - FINISHED_IDLE_MS - 10_000 },
+      { type: 'user.message', data: { content: 'Do work.' }, at: NOW - FINISHED_IDLE_MS - 5_000 },
+      { type: 'abort', data: { reason }, at: NOW - FINISHED_IDLE_MS - 1_000 },
+    ]);
+    const byAbort = await retireSessions([
+      row(P, { name: 'Aborted parent', ...day, coordinatingCreatorSessionId: GONE, detail: 'its turn ended' }),
+      row(S, { ...working, name: 'Successor' }),
+    ], d, { apply: true });
+    assert.deepEqual(byAbort.map((e) => [e.what, e.id, e.reason, e.done]), [['hold', P, 'stopped', false]], reason);
+  }
   assert.deepEqual(app.archived, []);
 });
 

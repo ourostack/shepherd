@@ -3,7 +3,7 @@
 // fields are. The history's tail says whether the session is working, waiting on a person, stuck, or idle.
 import fs from 'node:fs';
 import { APP_DOWN, ShepherdError, SidebarTimeout } from './error.mjs';
-import { readTail } from './history.mjs';
+import { isPersonAbort, readTail } from './history.mjs';
 
 export const HUNG_MS = 30 * 60000;
 const STUCK_GRACE_MS = 120000;
@@ -274,7 +274,7 @@ export function tailFacts(events) {
     turnEnded = type === 'assistant.turn_end' && !!turn && (turn.complete || (turn.answered && !turn.tools));
     if (type === 'assistant.turn_end') turn = null;
     // Only a person's stop counts; a runtime shutdown cancels sub-agents with other reasons.
-    if (type === 'abort' && str(data.reason) && data.reason !== 'user_initiated') continue;
+    if (type === 'abort' && !isPersonAbort(str(data.reason))) continue;
     if (type === 'assistant.message') { askedTools = Array.isArray(data.toolRequests) && data.toolRequests.length > 0; busyTools = askedTools; finished = false; }
     if (type === 'assistant.turn_start') busySince ??= str(event.timestamp);
     if (type === 'session.task_complete') finished = true;

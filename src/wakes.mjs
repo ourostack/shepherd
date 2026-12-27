@@ -413,7 +413,7 @@ function historyLinesOf(d, id) {
 }
 
 // Why a sidebar session was explicitly stopped by a person (or is in an ambiguous stopped state), or null.
-// Non-person crash/kill stops (such as state "stopped" with detail "killed" and no user_initiated abort in history)
+// Crashes (such as state "stopped" with detail "killed" and no stop requested by a person in history)
 // return null so verified abrupt-loss cutovers can route past an unarchived crashed predecessor while still holding
 // closed on every explicit person stop and on every stopped target (via stoppedReason).
 export function explicitStopReason(row, d = null) {
