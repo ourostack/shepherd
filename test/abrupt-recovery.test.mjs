@@ -57,7 +57,7 @@ import { INTERRUPTED_TEXT, RESUME_TEXT } from '../src/stuck-resume.mjs';
 import { formatFallbackMessage, runWakeRunner } from '../src/wakes.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { copilotReplies } from './fake-copilot.mjs';
-import { NOW, row, sessionHistory, sparseHistory, testDeps, writeHistory } from './fake-sidebar.mjs';
+import { NOW, row, sessionHistory, sparseHistory, testDeps as sidebarDeps, writeHistory } from './fake-sidebar.mjs';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'shepherd.mjs');
 const SESSION_A = '11111111-0000-4000-8000-00000000000a';
@@ -71,6 +71,14 @@ const LEASE_SHA_2 = 'f0e1d2c3b4a5968778695a4b3c2d1e0f87654321';
 const LOCAL_HOST = 'test-host.local';
 const DEST_REPO = '/work/fenced-destination.git';
 const MB = 1024 ** 2;
+
+// The app's own record says the workers Desk may choose (C and D) may write, unless a test says otherwise. Recovery takes
+// nobody else's word for it.
+const MAY_WRITE = { mode: 'autopilot', permission_mode: 'allow-all', auto_approve: 1 };
+const testDeps = (home, over) => ({
+  ...sidebarDeps(home, over),
+  sql: async (query) => (query.includes('FROM sessions s') && [SESSION_C, SESSION_D].some((id) => query.includes(id)) ? [MAY_WRITE] : []),
+});
 
 const mkTmp = (t, prefix) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -978,7 +986,7 @@ function exitDuringRecovery({ home, state, opts, key }, point) {
       if (point === 'journal') process.exit(73);
       return { deliveryState: 'not_sent', error: 'refused before dispatch' };
     };
-    const d = { ...deps({ copilotHome: home, state }), sql: async () => [], hostname: () => host };
+    const d = { ...deps({ copilotHome: home, state }), sql: async (q) => (q.includes('FROM sessions s') ? [${JSON.stringify(MAY_WRITE)}] : []), hostname: () => host };
     await applyAbruptRecovery(d, { ...opts, deliver });
   `;
   const input = { home, state, opts, host: LOCAL_HOST, journal: journalPath(state, key), point };
@@ -1000,6 +1008,7 @@ for (const [point, when] of [['journal', 'after journal sync before dispatch'], 
     const otherJournal = fs.readFileSync(journalPath(state, otherKey), 'utf8');
 
     exitDuringRecovery(fixture, point);
+    writeSessionsDb(home, [{ id: SESSION_C, mode: 'autopilot', permissionMode: 'allow-all' }]);
     const journal = journalPath(state, key);
     const rawJournal = fs.readFileSync(journal, 'utf8');
     const intent = JSON.parse(rawJournal);
@@ -1061,7 +1070,7 @@ test('recovery sender killed after dispatch cannot replay the continuation, even
   const source = `
     import { deps, applyAbruptRecovery } from './src/index.mjs';
     const { home, state, opts, host } = JSON.parse(process.argv[1]);
-    await applyAbruptRecovery({ ...deps({ copilotHome: home, state }), sql: async () => [], hostname: () => host }, opts);
+    await applyAbruptRecovery({ ...deps({ copilotHome: home, state }), sql: async (q) => (q.includes('FROM sessions s') ? [${JSON.stringify(MAY_WRITE)}] : []), hostname: () => host }, opts);
   `;
   sender = spawn(process.execPath, ['--input-type=module', '-e', source, JSON.stringify({ home, state, opts, host: LOCAL_HOST })], {
     cwd: path.join(import.meta.dirname, '..'),
@@ -3359,3 +3368,152 @@ test('recovery is not held by an abort the app made itself', async (t) => {
   const r = await applyAbruptRecovery(c.d, c.opts);
   assert.equal(r.code, 'recovered', r.why);
 });
+
+// ---------------------------------------------------------------------------
+// Only a worker the app's own record says may write is continued as a writer (#1030)
+// ---------------------------------------------------------------------------
+
+// Chosen worker C as the app records it. The real sidebar rows carry no mode or permission, so neither does this one.
+function writerCase(t, record) {
+  const c = deliveryCase(t);
+  const sent = [];
+  const app = { record };
+  c.d.sql = async (query) => {
+    if (app.record instanceof Error) throw app.record;
+    return query.includes('FROM sessions s') && app.record ? [{ id: SESSION_C, title: 'Worker C', session_type: 'project', ...app.record }] : [];
+  };
+  c.opts.listed = [row(SESSION_C)];
+  c.opts.deliver = async (_d, id) => { sent.push(id); return { ok: true, deliveryState: 'accepted' }; };
+  writeHistory(c.home, SESSION_B, [{ type: 'user.message', data: { content: 'Work' }, at: Date.now() - 60_000 }, { type: 'assistant.turn_start', at: Date.now() - 60_000 }]);
+  sessionHistory(c.home, SESSION_C, 'Ready', { turned: true, at: Date.now() - 30_000 });
+  return { ...c, sent, app };
+}
+
+for (const [what, record] of Object.entries({
+  'no record of it': null,
+  'a record it cannot read': new Error('database is locked'),
+  'no mode': { ...MAY_WRITE, mode: null },
+  'no permission': { mode: 'autopilot', permission_mode: null, auto_approve: 0 },
+  'an older record without permission fields': { mode: 'autopilot' },
+  'plan mode': { ...MAY_WRITE, mode: 'plan' },
+  'plan mode in capitals': { ...MAY_WRITE, mode: 'PLAN' },
+  'a read-only mode': { ...MAY_WRITE, mode: 'read-only' },
+  'a mode this version does not know': { ...MAY_WRITE, mode: 'observe' },
+  'manual permission': { mode: 'autopilot', permission_mode: 'manual', auto_approve: 0 },
+  'manual permission with auto-approve left on': { mode: 'autopilot', permission_mode: 'manual', auto_approve: 1 },
+  'read-only permission': { mode: 'autopilot', permission_mode: 'read-only', auto_approve: 0 },
+  'read-only permission with auto-approve left on': { mode: 'autopilot', permission_mode: 'read-only', auto_approve: 1 },
+  'a permission this version does not know': { mode: 'autopilot', permission_mode: 'ask-first', auto_approve: 0 },
+})) {
+  test(`recovery does not continue a worker as a writer when the app has ${what}`, async (t) => {
+    const c = writerCase(t, record);
+    for (const run of [planAbruptRecovery, applyAbruptRecovery]) {
+      const r = await run(c.d, c.opts);
+      assert.deepEqual([r.decision, r.code, r.writeAuthorized], ['held', 'selected-worker-read-only', false], r.why);
+    }
+    assert.deepEqual(c.sent, []);
+  });
+}
+
+test('recovery takes no caller\'s word that a worker may write', async (t) => {
+  const c = writerCase(t, null);
+  c.opts.listed = [row(SESSION_C, { mode: 'autopilot', permissionMode: 'allow-all' })];
+  const r = await applyAbruptRecovery(c.d, c.opts);
+  assert.deepEqual([r.decision, r.code], ['held', 'selected-worker-read-only'], r.why);
+  assert.deepEqual(c.sent, []);
+});
+
+test('recovery holds on a read-only row or a read-only mark mid-history, whatever the app\'s record says', async (t) => {
+  for (const over of [{ readOnly: true }, { readOnly: 'true' }, { read_only: 1 }, { permission_mode: 'read-only' }, { permissionMode: 'manual' }, { mode: 'plan' }]) {
+    const c = writerCase(t, MAY_WRITE);
+    c.opts.listed = [row(SESSION_C, over)];
+    const r = await applyAbruptRecovery(c.d, c.opts);
+    assert.deepEqual([r.decision, r.code], ['held', 'selected-worker-read-only'], `${JSON.stringify(over)}: ${r.why}`);
+    assert.deepEqual(c.sent, []);
+  }
+  const line = (type, data) => `${JSON.stringify({ type, data, timestamp: new Date().toISOString() })}\n`;
+  const output = line('tool.execution_complete', { toolCallId: 'x', result: 'x'.repeat(MB) });
+  const mark = line('user.message', { content: '### Authority boundary: READ-ONLY CANDIDATE' });
+  for (const written of [mark, `${mark.slice(0, mark.indexOf('CANDIDATE') + 9)}\n`]) {
+    const c = writerCase(t, MAY_WRITE);
+    fs.appendFileSync(c.d.historyPath(SESSION_C), output + written + output.repeat(5));
+    const r = await applyAbruptRecovery(c.d, c.opts);
+    assert.deepEqual([r.decision, r.code], ['held', 'selected-worker-read-only'], r.why);
+    assert.deepEqual(c.sent, []);
+  }
+});
+
+test('recovery outlasts one failed read of the app\'s record', async (t) => {
+  const c = writerCase(t, MAY_WRITE);
+  const { sql } = c.d;
+  let failed = false;
+  c.d.sql = async (query) => {
+    if (!failed && query.startsWith('SELECT s.mode, s.permission_mode')) { failed = true; throw new Error('database is locked'); }
+    return sql(query);
+  };
+  const r = await applyAbruptRecovery(c.d, c.opts);
+  assert.equal(r.code, 'recovered', r.why);
+  assert.equal(failed, true);
+});
+
+test('a last check that outlasts the send says nothing was sent', async (t) => {
+  const c = writerCase(t, MAY_WRITE);
+  delete c.opts.deliver;
+  const exchange = async (_messages, { beforeSend } = {}) => { beforeSend?.(); return []; };
+  exchange.supportsBeforeSend = true;
+  const r = await applyAbruptRecovery({ ...c.d, exchange }, c.opts);
+  assert.deepEqual([r.decision, r.code, r.deliveryState], ['held', 'delivery-failed', 'not_sent'], r.why);
+  assert.equal(fs.existsSync(journalPath(c.state, c.key)), false, 'nothing left, so nothing is uncertain');
+});
+
+test('shepherd recover refuses a writer the app\'s own database records as manual', (t) => {
+  const c = deliveryCase(t);
+  writeSessionsDb(c.home, [{ id: SESSION_C, mode: 'autopilot', permissionMode: 'manual' }]);
+  const run = runCli(['recover', 'plan', '--json', '--state', c.state, '--copilot-home', c.home,
+    '--input', JSON.stringify({ ...c.opts, localHost: LOCAL_HOST })], { SHEPHERD_NO_SERVE: '1' });
+  const r = JSON.parse(run.stdout);
+  assert.deepEqual([r.decision, r.code], ['held', 'selected-worker-read-only'], r.why);
+  assert.match(r.why, /manual/);
+});
+
+test('recovery holds when the worker becomes read-only while it is being checked or as the continuation leaves', async (t) => {
+  const readOnly = { mode: 'autopilot', permission_mode: 'manual', auto_approve: 0 };
+  const during = writerCase(t, MAY_WRITE);
+  const git = (repo, args) => {
+    during.app.record = readOnly;
+    return spawnSync('git', ['--git-dir', repo, ...args], { encoding: 'utf8', env: cleanGitEnv() });
+  };
+  const r = await applyAbruptRecovery(during.d, { ...during.opts, git });
+  assert.deepEqual([r.decision, r.code], ['held', 'selected-worker-read-only'], r.why);
+  assert.deepEqual(during.sent, []);
+
+  const leaving = writerCase(t, MAY_WRITE);
+  delete leaving.opts.deliver;
+  const exchange = async (messages, { beforeSend } = {}) => {
+    leaving.app.record = readOnly;
+    if (beforeSend && !await beforeSend()) return [];
+    leaving.sent.push(...messages);
+    return [{ type: 'session_message_sent', request_id: messages[0].request_id }];
+  };
+  exchange.supportsBeforeSend = true;
+  const late = await applyAbruptRecovery({ ...leaving.d, exchange }, leaving.opts);
+  assert.deepEqual([late.decision, late.code, late.deliveryState], ['held', 'selected-worker-read-only', 'not_sent'], late.why);
+  assert.deepEqual(leaving.sent, []);
+  assert.equal(fs.existsSync(journalPath(leaving.state, leaving.key)), false, 'nothing left, so nothing is uncertain');
+});
+
+for (const [what, record] of Object.entries({
+  'autopilot with everything allowed': MAY_WRITE,
+  'interactive with everything allowed': { ...MAY_WRITE, mode: 'interactive' },
+  'permission recorded as on': { mode: 'autopilot', permission_mode: 'on', auto_approve: 0 },
+  'an older auto-approve record': { mode: 'autopilot', auto_approve: 1 },
+})) {
+  test(`recovery continues the chosen worker once with ${what}`, async (t) => {
+    const c = writerCase(t, record);
+    const first = await applyAbruptRecovery(c.d, c.opts);
+    assert.equal(first.code, 'recovered', first.why);
+    const again = await applyAbruptRecovery(c.d, c.opts);
+    assert.equal(again.code, 'already-delivered', again.why);
+    assert.deepEqual(c.sent, [SESSION_C]);
+  });
+}

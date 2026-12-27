@@ -89,37 +89,44 @@ export function readFrom(f, from, maxBytes, chunkBytes = 256 * 1024, onSkip = ()
   } finally { fs.closeSync(fd); }
 }
 
-// Whether a person's stop still stands at the end of a whole history, however far back it is. Only a later message from a
-// person lifts it: an app relaunch, the turn's own last events, autopilot's next prompt or another agent's message don't.
-// `read` is 'whole', or why nobody can tell: 'missing', 'compressed' or 'unreadable'. Pass the last answer as `seen` to read only what was added since.
-// `isAutomatic(text)` says whether Shepherd sent a message itself.
-const STOP_SCAN_BYTES = 16 * 1024 * 1024;
-export function standingStop(file, seen = null, isAutomatic = () => false) {
+// Fold `step(value, line)` over every line of a history, however long. `read` is 'whole', or why nobody can tell: 'missing',
+// 'compressed' or 'unreadable'. Pass the last answer as `seen` to read only what was added since.
+const SCAN_BYTES = 16 * 1024 * 1024;
+export function foldHistory(file, step, initial, seen = null) {
   try {
     const st = fs.statSync(file, { throwIfNoEntry: false });
-    if (!st) return { read: fs.existsSync(`${file}.gz`) ? 'compressed' : 'missing', stopped: false };
-    if (!st.isFile()) return { read: 'unreadable', stopped: false };
+    if (!st) return { read: fs.existsSync(`${file}.gz`) ? 'compressed' : 'missing', value: initial };
+    if (!st.isFile()) return { read: 'unreadable', value: initial };
     const same = seen?.read === 'whole' && seen.ino === st.ino && seen.offset <= st.size;
     let offset = same ? seen.offset : 0;
-    let settled = same ? seen.settled : false;
-    const after = (stopped, line) => {
-      if (!line.includes('"ab') && !line.includes('"user.message"')) return stopped;
-      const e = parse(line);
-      if (!e) return stopped || tornStop(line);
-      if (e.agentId !== undefined) return stopped;
-      if (e.type === 'user.message') return stopped && !fromPerson(e.data, isAutomatic);
-      return stopped || (e.type === 'abort' && (!e.data?.reason || PERSON_ABORTS.has(e.data.reason)));
-    };
+    let settled = same ? seen.settled : initial;
     for (;;) {
-      const batch = readFrom(file, offset, STOP_SCAN_BYTES, undefined, undefined, true);
-      settled = batch.lines.reduce(after, settled);
+      const batch = readFrom(file, offset, SCAN_BYTES, undefined, undefined, true);
+      settled = batch.lines.reduce((value, line) => step(value, line), settled);
       if (batch.offset <= offset) break;
       offset = batch.offset;
     }
     // The last line may have no newline yet. It counts now, and is read again next time.
     const rest = readTail(file, Math.max(0, fs.statSync(file).size - offset), { keepPartial: true });
-    return { read: 'whole', stopped: rest.reduce(after, settled), settled, offset, ino: st.ino };
-  } catch { return { read: 'unreadable', stopped: false }; }
+    return { read: 'whole', value: rest.reduce((value, line) => step(value, line), settled), settled, offset, ino: st.ino };
+  } catch { return { read: 'unreadable', value: initial }; }
+}
+
+// Whether a person's stop still stands at the end of a whole history, however far back it is. Only a later message from a
+// person lifts it: an app relaunch, the turn's own last events, autopilot's next prompt or another agent's message don't.
+// `isAutomatic(text)` says whether Shepherd sent a message itself.
+export function standingStop(file, seen = null, isAutomatic = () => false) {
+  const now = foldHistory(file, (stopped, line) => stopAfter(stopped, line, isAutomatic), false, seen);
+  return { ...now, stopped: now.value };
+}
+
+function stopAfter(stopped, line, isAutomatic) {
+  if (!line.includes('"ab') && !line.includes('"user.message"')) return stopped;
+  const e = parse(line);
+  if (!e) return stopped || tornStop(line);
+  if (e.agentId !== undefined) return stopped;
+  if (e.type === 'user.message') return stopped && !fromPerson(e.data, isAutomatic);
+  return stopped || (e.type === 'abort' && (!e.data?.reason || PERSON_ABORTS.has(e.data.reason)));
 }
 
 // The app's reasons for an abort somebody asked for, at the keyboard, from another device or through a tool. It uses others

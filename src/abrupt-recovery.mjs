@@ -24,7 +24,7 @@ import { nextSessionName, predecessorMeta } from './cold-handoff.mjs';
 import { restoreHistory } from './compress.mjs';
 import { ShepherdError } from './error.mjs';
 import { allSuccessions, liveSuccessorOf } from './handoff.mjs';
-import { loopState, readFrom, readTail, standingStop } from './history.mjs';
+import { foldHistory, loopState, readFrom, readTail, standingStop } from './history.mjs';
 import { plain } from './notice.mjs';
 import { create } from './operate.mjs';
 import { rowMatchesId, rows } from './rows.mjs';
@@ -2168,18 +2168,41 @@ function readSessionHistoryLines(d, id) {
   return collected;
 }
 
-function hasReadOnlyMarkerInHistory(d, id) {
-  const lines = readSessionHistoryLines(d, id);
-  for (const line of lines) {
-    if (!line || !line.startsWith('{')) continue;
-    let event;
-    try { event = JSON.parse(line); } catch { continue; }
-    if (!isRecord(event) || event.agentId !== undefined) continue;
-    if (event.type !== 'user.message') continue;
-    const content = typeof event.data?.content === 'string' ? event.data.content : '';
-    if (content.toUpperCase().includes(READ_ONLY_MARKER)) return true;
+// Whether a message anywhere in the session's history made it a read-only candidate.
+function readOnlyMarkAfter(marked, line) {
+  if (marked || !line.toUpperCase().includes(READ_ONLY_MARKER)) return marked;
+  let event;
+  // A line cut short still counts, since what is left holds the mark.
+  try { event = JSON.parse(line); } catch { return line.includes('"user.message"'); }
+  return isRecord(event) && event.agentId === undefined && event.type === 'user.message'
+    && typeof event.data?.content === 'string' && event.data.content.toUpperCase().includes(READ_ONLY_MARKER);
+}
+
+// Why this worker may not be continued as a writer, or null. Only the app's own record can say it may: a missing, unreadable or
+// unfamiliar value is a no. A row or a caller can only add a no.
+const WRITER_MODES = new Set(['autopilot', 'interactive']);
+const WRITER_PERMISSIONS = new Set(['allow-all', 'on']);
+async function writeRefusal(d, row, marks) {
+  const says = (allowed, value) => allowed.has(String(value).trim().toLowerCase());
+  if ([row.readOnly, row.read_only].some((flag) => flag && flag !== 'false')) return 'its row says it is read-only';
+  for (const [allowed, value] of [[WRITER_MODES, row.mode], [WRITER_PERMISSIONS, row.permissionMode], [WRITER_PERMISSIONS, row.permission_mode]]) {
+    if (value !== undefined && value !== null && !says(allowed, value)) return `its row says ${JSON.stringify(value)}`;
   }
-  return false;
+  let record;
+  const read = () => d.sql(`SELECT s.mode, s.permission_mode, s.auto_approve FROM sessions s WHERE s.id = '${row.id}' LIMIT 1`);
+  try {
+    if (!SAFE_ID.test(row.id)) throw new Error('its id is not a session id');
+    // The app may hold its database for a moment. Try once more before spending a recovery attempt on that.
+    [record] = await read().catch(() => new Promise((done) => { setTimeout(done, 250); }).then(read));
+  } catch (error) { return `the app's record of it could not be read (${error?.message || String(error)})`; }
+  if (!isRecord(record)) return 'the app has no record of it';
+  if (!says(WRITER_MODES, record.mode)) return `the app records its mode as ${JSON.stringify(record.mode ?? null)}`;
+  const permission = record.permission_mode ?? null;
+  if (permission === null ? Number(record.auto_approve) !== 1 : !says(WRITER_PERMISSIONS, permission)) {
+    return `the app records its permission as ${JSON.stringify(permission)}`;
+  }
+  marks.seen = typeof d.historyPath === 'function' ? foldHistory(d.historyPath(row.id), readOnlyMarkAfter, false, marks.seen) : null;
+  return marks.seen?.value ? 'its history says it is a read-only candidate' : null;
 }
 
 function hasObservedContinuation(d, id, entry, historyLines = null) {
@@ -2255,36 +2278,25 @@ async function verifySelectedWorker(d, { selectedOwner, selectedHost, localHostN
   }
 
   const meta = await predecessorMeta(d, selectedRow.id, selectedRow);
-  const rowMode = str(selectedRow.mode);
-  const metaMode = str(meta.mode);
-  const effectiveMode = rowMode ?? metaMode ?? 'autopilot';
-  const rowPerm = str(selectedRow.permissionMode ?? selectedRow.permission_mode);
-  const metaPerm = str(meta.permissionMode);
-  const effectivePermissionMode = rowPerm ?? metaPerm ?? 'allow-all';
-  const isReadOnly = effectiveMode.toLowerCase() === 'plan'
-    || (metaMode && metaMode.toLowerCase() === 'plan')
-    || (rowPerm && rowPerm.toLowerCase() === 'manual')
-    || (metaPerm && metaPerm.toLowerCase() === 'manual')
-    || hasReadOnlyMarkerInHistory(d, selectedRow.id);
-
-  if (isReadOnly) {
-    return {
-      ok: false,
-      code: 'selected-worker-read-only',
-      reason: `Desk-selected worker ${selectedOwner} is read-only (mode=${effectiveMode}, permissionMode=${effectivePermissionMode}); Shepherd never promotes a read-only session or widens permissions`,
-    };
-  }
+  const marks = {};
+  const mayNotWrite = async () => {
+    const why = await writeRefusal(d, selectedRow, marks);
+    return why && `Desk-selected worker ${selectedOwner} may not be continued as a writer: ${why}; Shepherd never promotes a read-only session or widens permissions`;
+  };
+  const refusal = await mayNotWrite();
+  if (refusal) return { ok: false, code: 'selected-worker-read-only', reason: refusal };
 
   return {
     ok: true,
     row: selectedRow,
     meta,
+    mayNotWrite,
     selectedWorker: {
       id: selectedRow.id,
       name: str(selectedRow.name) ?? meta.name ?? null,
       host: selectedHost,
-      mode: effectiveMode,
-      permissionMode: effectivePermissionMode,
+      mode: meta.mode,
+      permissionMode: meta.permissionMode,
     },
   };
 }
@@ -2322,10 +2334,10 @@ function classifyDeliveryReply(got, requestId, dispatchMayHaveStarted) {
 // `lastCheck` runs with nothing between it and the send. What it returns (a hold) means nothing was sent.
 async function deliverContinuation(d, targetId, prompt, deliveryMode, { deliver = null, waitMs = null, lastCheck }) {
   let hold = null;
-  const clear = () => { hold = lastCheck(); return !hold; };
+  const clear = async () => { hold = await lastCheck(); return !hold; };
   const notSent = () => ({ ok: false, deliveryState: 'not_sent', messageId: null, error: hold.why, hold });
   if (typeof deliver === 'function') {
-    if (!clear()) return notSent();
+    if (!await clear()) return notSent();
     try {
       const res = await deliver(d, targetId, prompt, deliveryMode);
       const rawState = str(res?.deliveryState ?? res?.delivery_state)?.toLowerCase() ?? null;
@@ -2351,8 +2363,9 @@ async function deliverContinuation(d, targetId, prompt, deliveryMode, { deliver 
   const requestId = crypto.randomUUID();
   let dispatchMayHaveStarted = false;
   const effectiveWait = Number.isFinite(waitMs) ? waitMs : (Number.isFinite(d.sendWaitMs) ? d.sendWaitMs : DELIVERY_WAIT_MS);
-  if (!clear()) return notSent();
+  if (!await clear()) return notSent();
   try {
+    let checking = false;
     const got = await d.exchange(
       [{ type: 'send_message', session_id: targetId, prompt, delivery_mode: deliveryMode, request_id: requestId }],
       {
@@ -2371,10 +2384,12 @@ async function deliverContinuation(d, targetId, prompt, deliveryMode, { deliver 
           return !reply.request_id && reply.session_id === targetId && /^session_(message_sent|message_queued|message_delivery_unknown|resume_failed)$/.test(String(reply.type));
         },
         waitMs: effectiveWait,
-        ...(d.exchange.supportsBeforeSend ? { beforeSend: clear } : {}),
+        ...(d.exchange.supportsBeforeSend ? { beforeSend: async () => { checking = true; const ok = await clear(); checking = !ok; return ok; } } : {}),
       },
     );
     if (hold) return notSent();
+    // The exchange ended before the last check did, so it wrote nothing.
+    if (checking) return { ok: false, deliveryState: 'not_sent', messageId: null, error: 'the last check took too long, so nothing was sent' };
     return classifyDeliveryReply(got, requestId, dispatchMayHaveStarted);
   } catch (error) {
     return { ok: false, deliveryState: 'unknown', messageId: null, error: error?.message || String(error) };
@@ -2818,7 +2833,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     }
     return null;
   };
-  const heldForStop = ({ code, why, loss }, extra = {}) => held(code, why, {
+  const heldFor = ({ code, why, loss }, extra = {}) => held(code, why, {
     receipt, receiptPath, predecessor_id: effectiveSessionId, loss, ...(diagnostics ? { diagnostics } : {}), ...extra,
   });
 
@@ -2854,7 +2869,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
 
     // A history nobody can read sends nothing, but first say what an earlier delivery came to (gate 7).
     const stopBefore = stopOnWork(auth.supersededOwners);
-    if (stopBefore?.code === 'explicit-stop') return heldForStop(stopBefore);
+    if (stopBefore?.code === 'explicit-stop') return heldFor(stopBefore);
 
     // Cross-check caller-supplied receipt against Desk's verified fromToken, fromOwner, and fromHost.
     if (hasExplicitReceipt) {
@@ -2922,7 +2937,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       standingOf,
     });
     const stopSince = stopOnWork(auth.supersededOwners);
-    if (stopSince?.code === 'explicit-stop') return heldForStop(stopSince);
+    if (stopSince?.code === 'explicit-stop') return heldFor(stopSince);
     if (!workerCheck.ok) {
       return held(workerCheck.code, workerCheck.reason, {
         receipt,
@@ -2938,7 +2953,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       });
     }
 
-    const { row: selectedRow, meta: selectedMeta, selectedWorker } = workerCheck;
+    const { row: selectedRow, meta: selectedMeta, selectedWorker, mayNotWrite } = workerCheck;
     const outstandingEvent = isRecord(opts.outstandingEvent) ? opts.outstandingEvent : cp.outstandingEvent;
     const cutover = {
       from: effectiveSessionId,
@@ -3064,7 +3079,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       });
     }
 
-    if (stopSince ?? receiptHold) return heldForStop(stopSince ?? receiptHold);
+    if (stopSince ?? receiptHold) return heldFor(stopSince ?? receiptHold);
 
     const exhaustedBudget = (currentBudget) => held(
       'budget-exhausted',
@@ -3243,11 +3258,15 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     sent = await deliverContinuation(d, selectedWorker.id, prompt, deliveryMode, {
       deliver: opts.deliver,
       waitMs: opts.sendWaitMs,
-      lastCheck: () => {
+      lastCheck: async () => {
+        // The stop is read last, with nothing awaited after it.
+        const refusal = await mayNotWrite();
         const stop = stopOnWork(auth.supersededOwners);
         if (stop) return stop;
         const why = workerStopReason(standingOf(selectedWorker.id));
-        return why ? { code: 'selected-worker-unavailable', loss: receipt.loss, why: `Desk-selected worker ${selectedWorker.id} ${why}` } : null;
+        return why
+          ? { code: 'selected-worker-unavailable', loss: receipt.loss, why: `Desk-selected worker ${selectedWorker.id} ${why}` }
+          : refusal ? { code: 'selected-worker-read-only', loss: receipt.loss, why: refusal } : null;
       },
     });
     const accepted = sent.deliveryState === 'accepted';
@@ -3273,7 +3292,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       });
     }
 
-    if (sent.hold) return heldForStop(sent.hold, { deliveryState: 'not_sent', budget: updatedBudget, successor_id: selectedWorker.id });
+    if (sent.hold) return heldFor(sent.hold, { deliveryState: 'not_sent', budget: updatedBudget, successor_id: selectedWorker.id });
 
     // Definite pre-dispatch refusal (`deliveryState === 'not_sent'`).
     return writeResult({
@@ -3313,7 +3332,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     try { liveRows = await rows(d); } catch { liveRows = null; }
   }
   const stopBefore = stopOnWork();
-  if (stopBefore?.code === 'explicit-stop') return heldForStop(stopBefore);
+  if (stopBefore?.code === 'explicit-stop') return heldFor(stopBefore);
   let existingSuccessorId = null;
   let existingSuccessorRow = null;
   if (liveRows) {
@@ -3354,7 +3373,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     };
   }
 
-  if (stopBefore ?? receiptHold) return heldForStop(stopBefore ?? receiptHold);
+  if (stopBefore ?? receiptHold) return heldFor(stopBefore ?? receiptHold);
 
   if (attempts >= maxAttempts) {
     return held(
@@ -3430,7 +3449,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   };
 
   const stopSince = stopOnWork();
-  if (stopSince) return heldForStop(stopSince);
+  if (stopSince) return heldFor(stopSince);
   const createSession = opts.createSession ?? create;
   // Creating a session takes several requests, its first message last. Look for a stop before each one leaves.
   let stopAtSend = null;
@@ -3482,7 +3501,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     const updatedBudget = written ? persistCandidate({
       at: attemptAt, predecessorId: effectiveSessionId, successorId: id, outcome: 'held', error: stopAtSend.why, authorityMode: 'read-only-candidate', receiptPath,
     }) : budget;
-    return heldForStop({ ...stopAtSend, why: `${stopAtSend.why}${left}` }, { deliveryState: 'not_sent', budget: updatedBudget, successor_id: id });
+    return heldFor({ ...stopAtSend, why: `${stopAtSend.why}${left}` }, { deliveryState: 'not_sent', budget: updatedBudget, successor_id: id });
   }
 
   if (!created?.ok || !created?.session_id) {
