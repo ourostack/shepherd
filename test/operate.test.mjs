@@ -11,6 +11,7 @@ import path from 'node:path';
 import { deps, parseProcessTable } from '../src/index.mjs';
 import { approveStalePlans } from '../src/plan-backstop.mjs';
 import { AGENT_LABEL, answer, archiveSession, automation, automationOf, create, deliver, findSession, messages, plan, readMessages, RELAYED_LABEL, runOperation, runWorkflow, send, session, sessions, show, workflows } from '../src/operate.mjs';
+import { slowSendNotice } from '../src/sender.mjs';
 import { toolArgs } from '../src/agent-cli.mjs';
 import { formatForApp } from '../src/format.mjs';
 import { agentLabel } from '../src/sender.mjs';
@@ -1525,7 +1526,7 @@ test('a handoff keeps its source across two apps and can be checked against the 
         + entry('tool.execution_complete', { toolCallId: 'other', result: JSON.stringify(result) }));
       assert.notEqual((await check(d, tool.toolCallId)).evidence, 'recorded_send', 'a different shell cannot supply the result');
       fs.appendFileSync(history, entry('tool.execution_start', { toolCallId: 'read', toolName: 'read_bash', arguments: { shellId: '7' } })
-        + entry('tool.execution_complete', { toolCallId: 'read', result: { content: `${JSON.stringify(result)}\n<shellId: 7 completed with exit code 0>` } }));
+        + entry('tool.execution_complete', { toolCallId: 'read', result: { content: `shepherd: ${slowSendNotice('far')}\n${JSON.stringify(result)}\n<shellId: 7 completed with exit code 0>` } }));
       const before = fs.readFileSync(history);
       const proof = await check(d, tool.toolCallId);
       assert.equal(proof.evidence, 'recorded_send');
@@ -3817,11 +3818,28 @@ test('a send that waits on a slow app says so while it waits, and a quick one sa
   await reached.promise;
   t.mock.timers.tick(20_000);
   assert.equal(slow.notices.length, 1);
-  assert.match(slow.notices[0], /still waiting for the app to take the message[\s\S]*up to 600s/);
+  assert.match(slow.notices[0], /still waiting for the app to take the message[\s\S]*nobody can say whether the message arrives\.$/);
   gate.resolve();
   assert.equal((await sent).ok, true);
   const quick = d(async ([m]) => [{ type: 'session_message_sent', request_id: m.request_id }]);
   await deliver(quick, IDLE, 'hi', 'immediate', 'r2');
   t.mock.timers.tick(60_000);
   assert.deepEqual(quick.notices, []);
+});
+
+test('send --via outlasts the far side\'s own wait, and says when it is slow', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await withCopilot({ workspaces: sidebar() }, async ({ d }) => {
+    delete d.sendWaitMs;
+    const limits = [];
+    d.notices = [];
+    d.notice = (text) => d.notices.push(text);
+    d.ssh = async (host, input, timeout) => { limits.push(timeout); t.mock.timers.tick(20_000); throw new Error('lost'); };
+    for (const args of [{}, { wait: true }, { wait: true, timeout_ms: 90_000 }]) {
+      assert.equal((await send(d, { session_id: IDLE, message: 'Question', as_user: true, via: 'far', ...args })).delivery_state, 'unknown');
+    }
+    assert.deepEqual(limits, [630_000, 750_000, 120_000]);
+    assert.match(d.notices[0], /^still waiting for Shepherd on far to answer/);
+    assert.equal(d.notices.length, 3);
+  });
 });

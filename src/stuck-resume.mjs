@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ShepherdError } from './error.mjs';
 import { allSuccessions, liveSuccessorOf, verifySuccessionChain } from './handoff.mjs';
-import { deadWork, loopState, unanswered } from './history.mjs';
+import { deadWork, loopState, tookTurnSince, unanswered } from './history.mjs';
 import { deadNote } from './resume.mjs';
 import { sendTo } from './socket.mjs';
 import { SEND_WAIT_MS, readJson, writeJson } from './store.mjs';
@@ -104,12 +104,19 @@ export async function resumeStuck(rows, d, now = d.now(), { send = (id, text) =>
   const resumed = pruned(readJson(statePath(d), {}), now);
   const successor = successors(rows, d);
   let count = 0;
+  let tried = 0;
   for (const row of rows) {
     if (!needs(row, d) || holdReason(row, resumed, now, d, successor) !== null) continue;
-    const asked = await send(row.id, textFor(row, d)).catch((error) => ({ ok: false, error: error.message }));
+    // A slow session before this one can take minutes, so check that this one has not carried on since it was listed.
+    if (tried > 0 && tookTurnSince(d.history(row.id).lines, now)) continue;
+    tried += 1;
     const at = new Date(now).toISOString();
     const times = [...(resumed[row.id]?.times ?? []), at];
-    resumed[row.id] = { name: row.name, lastActivity: row.lastActivity, at, ok: asked.ok, times };
+    // Written before the send too: if Shepherd stops while the app is loading the session, the next one does not send it again.
+    resumed[row.id] = { name: row.name, lastActivity: row.lastActivity, at, ok: false, times };
+    writeJson(statePath(d), { resumed });
+    const asked = await send(row.id, textFor(row, d)).catch((error) => ({ ok: false, error: error.message }));
+    resumed[row.id].ok = asked.ok;
     if (asked.ok) count += 1;
   }
   writeJson(statePath(d), { resumed });

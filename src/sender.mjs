@@ -250,6 +250,12 @@ function ssh(host, input, timeout) {
   });
 }
 
+// What a send says on stderr while the app has not taken the message yet. One line, and recordedSend knows it.
+export const SLOW_SEND_MS = 20_000;
+const SLOW_SEND = 'still waiting for the app to take the message. A sleeping session loads first, which can take minutes on a busy Mac. ';
+export const slowSendNotice = (host) => `${host ? `still waiting for Shepherd on ${host} to answer. The app there may be loading a sleeping session, which can take minutes on a busy Mac. ` : SLOW_SEND}If you stop this now, nobody can say whether the message arrives.`;
+const NOTICE_LINE = /^shepherd: still waiting for [^\n]*nobody can say whether the message arrives\.\n/;
+
 export async function sendVia(d, args, timeoutMs) {
   const { via, ...request } = args;
   if (typeof via !== 'string' || !HOST.test(via) || args.forwarded !== undefined || typeof args.session_id !== 'string' || !ID.test(args.session_id)) {
@@ -277,8 +283,10 @@ export async function sendVia(d, args, timeoutMs) {
       error: `${why}; delivery and the actual destination are unknown. ${args.session_id} may have a successor. Run ${next}, then ${far} messages <candidate-id> --json to look for ${sender ? `send ${sender.send_id}` : 'the message'} in each likely session. Do not resend on missing history. Nothing was resent` };
   };
   let ran;
+  const slow = d.notice && setTimeout(() => d.notice(slowSendNotice(via)), SLOW_SEND_MS);
   try { ran = await (d.ssh ?? ssh)(via, input, Math.min(2147483647, timeoutMs + 30000)); }
   catch (error) { return lost(unconfirmed(error)); }
+  finally { clearTimeout(slow); }
   if (ran.missing === 'node') {
     throw new ShepherdError({ code: 'no-remote-node', problem: `${via} has a Shepherd that needs node, but no node to run it: none named by its first line, on its SSH PATH, at /opt/homebrew/bin/node or at /usr/local/bin/node; nothing was sent`,
       fix: `install Node 22.18 or later on ${via} at one of those, or run node <checkout>/bin/shepherd.mjs install --cli there, then send again` });
@@ -465,8 +473,9 @@ export async function recordedSend(d, id, ref) {
   const evidence = { ok: true, session_id: id, send_id: ref, name: sender.name, machine: sender.machine, requested_session_id: call.id, to: call.id, via: call.via, prompt_sha256,
     note: 'Compare the destination and prompt_sha256 with shepherd messages <recipient-id> --json there. A match grants no authority.' };
   if (!done) return { ...evidence, evidence: 'recorded_intent', delivery_state: 'unknown' };
-  const text = resultText(done);
-  if (typeof text !== 'string') return unknown;
+  const said = resultText(done);
+  if (typeof said !== 'string') return unknown;
+  const text = said.replace(NOTICE_LINE, '');
   const exit = /\s*<shellId: ([\w-]+) completed with exit code ([01])>\s*$/.exec(text);
   if (exit && entry.shell && exit[1] !== entry.shell) return unknown;
   let result;

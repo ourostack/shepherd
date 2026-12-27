@@ -322,7 +322,8 @@ test('resume: sends go out concurrently up to a small limit, a failed send is re
 });
 
 test('restart: a message the app never confirms is not sent again; a turn that follows it still counts', async (t) => {
-  for (const turned of [false, true]) {
+  const closed = { type: 'socket_error', message: 'the app closed the socket before confirming the request; delivery may have started' };
+  for (const [turned, reply] of [[false], [true], [false, closed], [false, { type: 'session_message_delivery_unknown' }]]) {
     const w = world();
     t.after(w.cleanup);
     let now = Date.parse('2026-12-01T12:00:00Z');
@@ -335,7 +336,7 @@ test('restart: a message the app never confirms is not sent again; a turn that f
       assert.equal(options.waitMs, 600_000, 'a session that is slow to load gets the time it needs');
       now += options.waitMs;
       if (turned) writeHistory(w.home, A, [ev('user.message', {}, now), ev('assistant.turn_start', {}, now + 1)]);
-      return [];
+      return reply ? [{ ...reply, request_id: frames[0].request_id }] : [];
     } };
     const [r] = await resume(d, { targets: [{ id: A, known: true, title: 'a' }], startedAt, restartedAt: startedAt });
     assert.equal(sends, 1);

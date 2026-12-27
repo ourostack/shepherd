@@ -63,6 +63,8 @@ export const WAKE_TIMEOUT_MS = 2 * 60000;
 const BUSY_ISSUE_POLL_MS = 4 * 60000;
 export const WAKE_HOLD_MS = 30 * 60000;
 export const WAKE_SEND_MS = SEND_WAIT_MS;
+// Reading or changing a queue loads no session, so it never gets a send's long wait.
+const QUEUE_WAIT_MS = 120000;
 export const MAX_WAKE_DECISIONS = 500;
 export const WAKE_DECISIONS = ['counted', 'infra', 'below_threshold', 'delivered', 'acknowledged', 'fallback', 'held', 'undeliverable'];
 const DECISION_ALIASES = { 'below threshold': 'below_threshold', 'below-threshold': 'below_threshold' };
@@ -351,7 +353,7 @@ async function request(d, frame) {
   const got = await d.exchange([{ ...frame, request_id: requestId }], {
     keep: (j) => j.request_id === requestId || j.type === 'socket_error',
     done: (j) => j.request_id === requestId || j.type === 'socket_error',
-    waitMs: WAKE_SEND_MS,
+    waitMs: QUEUE_WAIT_MS,
   });
   return { requestId, last: got.at(-1) };
 }

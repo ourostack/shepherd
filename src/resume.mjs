@@ -171,8 +171,8 @@ export async function resume(deps, { targets, startedAt, restartedAt, why = null
       if (!s.ok) {
         if (s.held) return { ...rec, outcome: `NOT RESUMED (${s.error})` };
         rec.last = s.error || s.reply;
-        // Nobody can say whether a send the app never answered arrives, so it is not sent a second time: only its turn counts.
-        if (s.reply === 'no reply') {
+        // Nobody can say whether a send the app did not confirm or refuse arrives, so it is not sent a second time: only its turn counts.
+        if (unconfirmed(s)) {
           for (const end = deps.now() + tt.retry; deps.now() < end;) {
             if (tookTurnSince(deps.history(tg.id).lines, at)) return { ...rec, outcome: 'resumed', tries };
             await deps.sleep(3000);
@@ -201,6 +201,10 @@ export async function resume(deps, { targets, startedAt, restartedAt, why = null
   if (resumed.length && !fixture) recordResume(state, { at: new Date(deps.now()).toISOString(), why, since: new Date(restartedAt).toISOString(), resumed, results });
   return results;
 }
+
+// The app neither took nor refused the message, and it may have been sent. A socket that never opened sent nothing.
+const unconfirmed = (s) => ['no reply', 'session_message_delivery_unknown'].includes(s.reply)
+  || /history_preserved|delivery may have started|delivery is unknown/i.test(s.error ?? '');
 
 // A test fixture's session id: one hex digit eight times, then -0000-4000-8000-. No real session id looks like this.
 const isFixtureId = (id) => /^([0-9a-f])\1{7}-0000-4000-8000-[0-9a-f]{12}$/i.test(String(id));

@@ -342,8 +342,9 @@ test('the local sender rechecks at queue removal and dispatch after resolving th
   const replies = copilotReplies({ workspaces: [lane('w-local', LOCAL)] });
   w.send = wakeSender({
     state: w.state, now: Date.now, history: () => ({ lines: [] }),
-    exchange: async (messages) => messages.flatMap((m) => {
+    exchange: async (messages, options) => messages.flatMap((m) => {
       if (m.type === 'get_session_queue') {
+        assert.equal(options.waitMs, 120_000, 'reading a queue loads no session, so it does not wait as long as a send');
         fs.rmSync(path.join(w.state, 'schedule-occurrences', `${token}.json`));
         return [{ request_id: m.request_id, data: { items: [{ id: 'queued', source: 'user', kind: 'message', display_text: offer.message }] } }];
       }

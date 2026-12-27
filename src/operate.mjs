@@ -16,7 +16,7 @@ import { landedGate } from './landed.mjs';
 import { SEND_WAIT_MS, addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, removeProbe, writeJson } from './store.mjs';
 import { archive } from './socket.mjs';
 import { formatForApp } from './format.mjs';
-import { agentLabel, callingRuntime, callingSession, forwardedSession, recordedSend, replayConflict, sendVia } from './sender.mjs';
+import { SLOW_SEND_MS, agentLabel, callingRuntime, callingSession, forwardedSession, recordedSend, replayConflict, sendVia, slowSendNotice } from './sender.mjs';
 import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsWithArchivedMeta, STATUS_TAIL_BYTES, tailFacts } from './rows.mjs';
 
 const REQUEST_WAIT_MS = 30000;
@@ -25,7 +25,6 @@ const ARCHIVE_WAIT_MS = 60000;
 const ANSWER_WAIT_MS = 15000;
 // With --wait and no --timeout, how long the session has to answer once the app has taken the message.
 const REPLY_WAIT_MS = 120_000;
-const SLOW_SEND_MS = 20_000;
 export const PREFIX_MIN = 8;
 const SESSION_ID = /^[A-Za-z0-9-]+$/;
 const FULL_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -596,7 +595,7 @@ export async function deliver(d, id, message, mode, request_id) {
   let interim = false;
   const started = d.now();
   const waitMs = d.sendWaitMs ?? SEND_WAIT_MS;
-  const slow = d.notice && setTimeout(() => d.notice(`still waiting for the app to take the message. A sleeping session loads first, which can take minutes on a busy Mac, so this can wait up to ${Math.ceil(waitMs / 1000)}s in all. If you stop it now, nobody can say whether the message arrives`), SLOW_SEND_MS);
+  const slow = d.notice && setTimeout(() => d.notice(slowSendNotice()), SLOW_SEND_MS);
   const sent = await ask(d, { type: 'send_message', session_id: id, prompt: message, delivery_mode: mode, request_id }, (reply, requestId) => {
     if (reply.session_id && reply.session_id !== id) return 'ignore';
     if (/^session_message_(sent|queued)$/.test(String(reply.type)) && reply.request_id === requestId) return 'ok';
@@ -615,7 +614,7 @@ export async function deliver(d, id, message, mode, request_id) {
     const after = `after ${Math.round((d.now() - started) / 1000)}s`;
     return { ...sent, delivery_state: 'unknown', error: `${unconfirmed ? `the app began delivering the message but had not confirmed it ${after}` : `the app had not said it took the message ${after}`}, so Shepherd stopped waiting. The app may have cancelled it then, but Shepherd cannot tell; delivery is unknown. It may have arrived, may still arrive or may never arrive. Run shepherd messages ${id} to look for it. Not finding it there does not make sending again safe` };
   }
-  return { ...sent, delivery_state: sent.ok ? 'accepted' : 'unknown', ...(!sent.ok ? { error: `${sent.error}; delivery is unknown. Run shepherd messages ${id} before sending it again` } : {}) };
+  return { ...sent, delivery_state: sent.ok ? 'accepted' : 'unknown', ...(!sent.ok ? { error: `${sent.error}; delivery is unknown. Run shepherd messages ${id} to look for it. Not finding it there does not make sending again safe` } : {}) };
 }
 
 const deliveryResult = (row, sent) => compact({
@@ -927,7 +926,7 @@ export async function send(d, args) {
       const concurrent = receipt?.read();
       if (concurrent) return finish(concurrent, forwarded ?? runtime);
     }
-    sent = { ok: false, delivery_state: requestId ? 'unknown' : 'not_sent', error: `${error.code ?? error.message}; run shepherd messages ${row.id} before retrying; no automatic resend was made` };
+    sent = { ok: false, delivery_state: requestId ? 'unknown' : 'not_sent', error: `${error.code ?? error.message}; run shepherd messages ${row.id} to look for it; not finding it there does not make sending again safe, and Shepherd did not send it again` };
   }
   if (wait && !timed && sent.ok) {
     timeoutMs = d.now() - since + REPLY_WAIT_MS;
@@ -1634,7 +1633,7 @@ async function finishCreate(d, args, session, registration, receipt) {
       sent = { ok: false, delivery_state: 'not_sent', error: sent.frame?.message ?? 'the app socket did not open' };
     }
   }
-  let next = `Run shepherd messages ${id} before sending again; do not create another session`;
+  let next = `Run shepherd messages ${id} to look for the kickoff; do not create another session`;
   if (sent?.delivery_state === 'not_sent') {
     next = receipt ? 'After fixing the error, repeat shepherd create with the same inputs and the same --idempotency-key; do not create another session'
       : `Run shepherd send ${id} --message <text> --why <reason> after fixing the reported error; do not create another session`;

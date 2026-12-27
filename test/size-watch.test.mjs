@@ -305,3 +305,18 @@ test('a hold switches nothing off: the watch hands a stopped giant off just as i
   assert.equal(results[0].filter((a) => a.what === 'handoff' && a.done).length, 1);
   assert.deepEqual(results[1], results[0]);
 });
+
+test('an ask gives a sleeping coordinator as long to load as any send', async () => {
+  const home = tmp('size-wait-');
+  sparseHistory(home, GIANT, 514 * MB);
+  const { d } = watchDeps(home);
+  delete d.send;
+  const waits = [];
+  d.exchange = async ([m], options) => {
+    if (m.type === 'send_message') waits.push(options.waitMs);
+    return [{ type: 'session_message_sent', request_id: m.request_id }];
+  };
+  await noticeOversizedSessions([row(GIANT, { ...working })], d);
+  assert.deepEqual(waits, [600_000]);
+  fs.rmSync(home, { recursive: true, force: true });
+});
