@@ -52,6 +52,7 @@ import { markerLine } from '../src/remote-wakes.mjs';
 import { resumePrompt } from '../src/quota.mjs';
 import { resumeText } from '../src/resume.mjs';
 import { agentLabel } from '../src/sender.mjs';
+import { sendTo } from '../src/socket.mjs';
 import { INTERRUPTED_TEXT, RESUME_TEXT } from '../src/stuck-resume.mjs';
 import { formatFallbackMessage, runWakeRunner } from '../src/wakes.mjs';
 import { startFakeApp } from './fake-app.mjs';
@@ -3285,6 +3286,23 @@ test('recovery holds on a stop made while a read-only candidate is being created
       assert.equal(r.budget.attempts, 1);
     }
   }
+});
+
+test('a message Shepherd sent itself, whatever it says, does not lift the person\'s stop', async (t) => {
+  const c = stopCase(t);
+  const wake = 'CI is red on example/project. Fix it.\n';
+  const exchange = async ([m]) => [{ type: 'session_message_sent', request_id: m.request_id, session_id: m.session_id }];
+  assert.equal((await sendTo({ ...c.d, exchange }, SESSION_B, wake, 1000)).ok, true);
+  appendHistory(c.d, SESSION_B, PERSON_STOP, { type: 'assistant.turn_end' }, { type: 'user.message', data: { content: wake.trim() } }, { type: 'assistant.turn_start' });
+  const r = await applyAbruptRecovery(c.d, c.opts);
+  assert.deepEqual([r.decision, r.code], ['held', 'explicit-stop'], r.why);
+  assert.deepEqual(c.sent, []);
+
+  const notes = path.join(c.state, 'automatic-messages.txt');
+  fs.renameSync(notes, `${notes}.elsewhere`);
+  fs.mkdirSync(notes);
+  const unknown = await applyAbruptRecovery(c.d, c.opts);
+  assert.deepEqual([unknown.decision, unknown.code], ['held', 'stop-unverified'], unknown.why);
 });
 
 test('repeating a finished or uncertain recovery still says what became of it once the old history is compressed', async (t) => {
