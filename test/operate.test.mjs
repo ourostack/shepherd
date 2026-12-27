@@ -3500,8 +3500,10 @@ test('archive never suggests a Desk transfer on a claim alone, a rival, a stop o
     save(OLD.slice(0, 8));
     assert.equal(await check(), undefined);
     save(OLD);
-    writeHistory(home, OLD, [stop]);
-    assert.equal(await check(), undefined);
+    for (const reason of ['user_initiated', 'remote_command', 'user_abort']) {
+      writeHistory(home, OLD, [{ type: 'abort', data: { reason } }]);
+      assert.equal(await check(), undefined, reason);
+    }
     assert.equal(app.received.some(m => m.type.startsWith('archive_')), false);
   });
 });

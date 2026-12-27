@@ -233,12 +233,8 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
       }
       const warning = await scheduleWarning(d, row, listed);
       if (warning) {
-        const notice = createHash('sha256').update(warning.error).digest('hex');
-        if (entry.scheduleNotice === notice) actions.push(scheduleHold(row, warning, apply));
-        else {
-          ownerWarnings.set(row.id, { ...warning, notice });
-          fallbackOwnerRows.push(row);
-        }
+        ownerWarnings.set(row.id, warning);
+        fallbackOwnerRows.push(row);
         continue;
       }
       delete entry.scheduleNotice;
@@ -268,25 +264,33 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
 
   if (fallbackOwnerRows.length) {
     const lines = [];
+    const pending = new Map();
     for (const row of fallbackOwnerRows) {
-      lines.push(`- "${plain(row.name, 60)}" (${mb(next[row.id].bytes)})${unverified.has(row.id) ? ': check its activity before handing it off' : ''}${await handoffAdvice(row)}`);
+      // A stopped session can reach the owner before hand-off verification succeeds.
+      const advice = await handoffAdvice(row);
+      const notice = advice && createHash('sha256').update(advice).digest('hex');
+      if (notice && next[row.id].scheduleNotice === notice) continue;
+      pending.set(row, notice);
+      lines.push(`- "${plain(row.name, 60)}" (${mb(next[row.id].bytes)})${unverified.has(row.id) ? ': check its activity before handing it off' : ''}${advice}`);
     }
     const text = `These sessions have histories over ${mb(OVERSIZE_BYTES)} and cannot be nudged without reloading them. They need a hand-off to a fresh successor session (checkpoint, tail, archive); keep images out of chat:\n${lines.join('\n')}`;
     let told = false;
     let error = null;
-    if (apply) {
+    if (apply && pending.size) {
       const res = await Promise.resolve().then(() => d.tell(text)).catch((e) => ({ ok: false, error: e?.message || String(e) }));
       told = res?.ok === true;
       if (!told) error = plain(res?.error || 'the agent was not told', 300);
     }
-    for (const row of fallbackOwnerRows) {
+    for (const [row, notice] of pending) {
       const reason = unverified.has(row.id) ? 'could not verify its activity' : 'no coordinator can take it';
       actions.push({ what: 'owner', id: row.id, name: row.name, done: told, ...(error ? { error } : {}), why: `${reason}: the owner is told${error ? ` (not reached: ${error}; tried again next pass)` : ''}` });
       next[row.id].to = 'owner';
       if (told) {
-        const notice = ownerWarnings.get(row.id)?.notice;
         if (notice) next[row.id].scheduleNotice = notice;
-        else Object.assign(next[row.id], { nudgedAt: at, nudgedBytes: next[row.id].bytes, nudges: (next[row.id].nudges ?? 0) + 1 });
+        else {
+          delete next[row.id].scheduleNotice;
+          Object.assign(next[row.id], { nudgedAt: at, nudgedBytes: next[row.id].bytes, nudges: (next[row.id].nudges ?? 0) + 1 });
+        }
         nudged += 1;
       }
     }

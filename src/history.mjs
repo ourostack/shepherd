@@ -167,6 +167,9 @@ export function lastTurnAt(lines) {
   return null;
 }
 
+// Older histories can record a person's stop without a reason.
+export const isPersonAbort = (reason) => !reason || PERSON_ABORTS.has(reason);
+
 // Was this session's agent loop working when its history ended? Mid-turn, between turns that asked for tools, with a
 // subagent running, or waiting on an async shell or background agent that never reported back. A person's stop, a
 // finished task and a plain finished turn are not work.
@@ -208,7 +211,7 @@ export function loopDetails(lines) {
     if (e.type === 'subagent.started' && d.executionMode === 'background') { agents.set(e.agentId || d.toolCallId, d.agentDisplayName || d.agentName || 'agent'); continue; }
     if ((e.type === 'subagent.completed' || e.type === 'subagent.failed') && agents.has(e.agentId || d.toolCallId)) { agents.delete(e.agentId || d.toolCallId); continue; }
     if (!LOOP.has(e.type)) continue;
-    if (e.type === 'abort' && d.reason && d.reason !== 'user_initiated') continue;
+    if (e.type === 'abort' && !isPersonAbort(d.reason)) continue;
     if (e.type === 'subagent.started') running++;
     if (e.type === 'subagent.completed') running = Math.max(0, running - 1);
     if (e.type === 'assistant.message') { lastMsg = e; finished = false; }
@@ -238,7 +241,7 @@ export function unanswered(lines) {
     const e = lines[i] ? parse(lines[i]) : null;
     if (!e || e.agentId !== undefined) continue;
     if (e.type === 'user.message') return true;
-    if (e.type === 'assistant.message' || e.type === 'session.task_complete' || (e.type === 'abort' && (!e.data?.reason || e.data.reason === 'user_initiated'))) return false;
+    if (e.type === 'assistant.message' || e.type === 'session.task_complete' || (e.type === 'abort' && isPersonAbort(e.data?.reason))) return false;
   }
   return false;
 }

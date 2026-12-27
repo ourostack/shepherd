@@ -8,7 +8,7 @@ import { scheduleWarning } from './desk-schedules.mjs';
 import { readTail } from './history.mjs';
 import { mb, plain } from './notice.mjs';
 import { create } from './operate.mjs';
-import { rowMatchesId, rows } from './rows.mjs';
+import { permissionLimits, permissionRow, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
 import { MAX_HISTORY_BYTES } from './sessions.mjs';
 import { archiveRow, sessionsRoot, statePath, writeJson } from './store.mjs';
 import { whereItLeftOff } from './size-watch.mjs';
@@ -68,6 +68,13 @@ export function tailSummary(historyPath, maxMessages = MAX_SNIPPETS) {
   return out.slice(-maxMessages);
 }
 
+function predecessorPermission(sess) {
+  if (sess.permission_mode != null) return sess.permission_mode === 'on' ? 'allow-all' : str(sess.permission_mode);
+  if (sess.auto_approve === 1 || sess.auto_approve === true) return 'allow-all';
+  if (sess.auto_approve === 0 || sess.auto_approve === false || sess.auto_approve === '0') return 'manual';
+  return null;
+}
+
 // Read-only session, workspace, and active automation metadata from data.db, falling back to `row` when unavailable.
 export async function predecessorMeta(d, id, row = null) {
   const fallback = {
@@ -79,7 +86,7 @@ export async function predecessorMeta(d, id, row = null) {
     reasoningEffort: null,
     contextTier: null,
     agent: null,
-    permissionMode: 'allow-all',
+    permissionMode: null,
     projectId: row?.projectId ?? null,
     workspaceType: row?.kind === 'chat' ? null : 'branch',
     branch: row?.branch ?? null,
@@ -122,9 +129,6 @@ export async function predecessorMeta(d, id, row = null) {
     }
   } catch { /* no automations table or fake sql */ }
   if (!sess) return { ...fallback, automations };
-  const permissionMode = sess.auto_approve || sess.permission_mode === 'allow-all' || sess.permission_mode === 'on'
-    ? 'allow-all'
-    : (str(sess.permission_mode) ?? fallback.permissionMode);
   return {
     id,
     name: str(sess.title) ?? str(sess.workspace_name) ?? fallback.name,
@@ -134,7 +138,7 @@ export async function predecessorMeta(d, id, row = null) {
     reasoningEffort: str(sess.reasoning_effort),
     contextTier: str(sess.context_tier),
     agent: str(sess.agent),
-    permissionMode,
+    permissionMode: predecessorPermission(sess),
     projectId: str(sess.project_id) ?? fallback.projectId,
     workspaceType: str(sess.workspace_type) ?? fallback.workspaceType,
     branch: str(sess.branch) ?? fallback.branch,
@@ -195,16 +199,24 @@ function recordHandoffLineage(d, predecessorId, successorId) {
 // Idempotent: if a live successor already exists, returns it without creating a duplicate.
 export async function coldHandoff(d, id, { row = null, why = null, name = null, bytes = null, archive = true, listed = null, createSession = create, archivePredecessor = archiveRow } = {}) {
   if (!SAFE_ID.test(String(id || ''))) return { ok: false, error: `invalid session id: ${id}` };
-  // Guard against creating a second successor when one is already live.
-  let liveRows = listed;
-  if (!liveRows && d?.exchange) {
-    try { liveRows = await rows(d); } catch { liveRows = null; }
+  // The size watch's inventory is not evidence of current sidebar permissions.
+  let roster;
+  try { roster = await rowsWithArchivedMeta(d); } catch (e) {
+    return { ok: false, predecessor_id: id, error: `Cannot check the session's sidebar restrictions: ${e.message}` };
   }
-  const targetRow = row ?? liveRows?.find((r) => rowMatchesId(r, id)) ?? null;
-  const sessionId = targetRow?.id ?? id;
-  const checkSchedules = (workspaceId) => scheduleWarning(d, targetRow ?? { id: sessionId, workspaceId }, liveRows?.length ? liveRows : undefined);
+  const current = permissionRow(roster.live, id);
+  const liveRows = listed ?? roster.live;
+  const candidates = listed?.filter((r) => rowMatchesId(r, id) || rowMatchesId(r, current?.id, { exactOnly: true })) ?? [];
+  const targetRow = row ?? candidates[0] ?? current;
+  if (!current || targetRow.id !== current.id || candidates.length > 1 || candidates.some((r) => r.id !== current.id)) {
+    return { ok: false, predecessor_id: id, error: 'Cannot verify one matching session in a complete sidebar. Check the original session before handing it off.' };
+  }
+  const sessionId = current.id;
+  const destinations = [...roster.live, ...roster.archived];
+  const checkSchedules = () => scheduleWarning(d, targetRow, destinations);
   const warning = await checkSchedules();
   if (warning) return { ok: false, predecessor_id: sessionId, archived: false, ...warning };
+  // Guard against creating a second successor when one is already live.
   if (liveRows) {
     const liveIds = liveRows.map((r) => r.id);
     const successions = allSuccessions(d, liveIds, { write: false });
@@ -216,6 +228,13 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
   }
 
   const meta = await predecessorMeta(d, sessionId, targetRow);
+  const limits = permissionLimits(meta, current, candidates[0], row);
+  const permissionMode = limits.permissionMode ?? meta.permissionMode;
+  if (!meta.permissionMode || limits.readOnly || !['manual', 'allow-all'].includes(permissionMode)) {
+    const reason = limits.readOnly || permissionMode === 'read-only' ? 'the session is read-only or has a restricted mode'
+      : !meta.permissionMode ? 'the saved permission is unavailable' : 'the permission mode is not supported';
+    return { ok: false, predecessor_id: sessionId, error: `Cannot preserve permissions in a successor: ${reason}. Check the original session before handing it off.` };
+  }
   const oldName = name ?? meta.name ?? sessionId;
   const nextName = nextSessionName(oldName);
   const sizeBytes = bytes ?? d.historySize?.(sessionId) ?? 0;
@@ -253,18 +272,18 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
       ...(meta.agent ? { agent: meta.agent } : {}),
       ...(meta.reasoningEffort ? { reasoning_effort: meta.reasoningEffort } : {}),
       ...(meta.contextTier ? { context_tier: meta.contextTier } : {}),
-      ...(meta.permissionMode ? { permission_mode: meta.permissionMode } : {}),
+      permission_mode: permissionMode,
     },
   };
 
   let created, blocked;
-  const pending = await checkSchedules(meta.workspaceId);
+  const pending = await checkSchedules();
   if (pending) return { ok: false, predecessor_id: sessionId, archived: false, ...pending };
   // Creating a workspace, configuring a session and sending its kickoff are separate writes.
   // An owner can add a schedule while any of those sockets is opening.
   const watched = { ...d, exchange: async (frames, { beforeSend: allow, ...options } = {}) => {
     const beforeSend = async () => {
-      blocked ??= await checkSchedules(meta.workspaceId);
+      blocked ??= await checkSchedules();
       if (blocked) return false;
       return allow?.() ?? true;
     };
@@ -289,7 +308,7 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
   recordHandoffLineage(d, sessionId, created.session_id);
 
   let archived = false;
-  let added = await checkSchedules(meta.workspaceId);
+  let added = await checkSchedules();
   if (archive && !added) {
     const archiveTarget = targetRow ?? {
       id: sessionId,
