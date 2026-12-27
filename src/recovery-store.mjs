@@ -1,0 +1,199 @@
+// There is no mixed-writer upgrade or downgrade. Only an empty state location can
+// start this format. A directory at the old JSON path defeats blind replacement,
+// but old candidate creators can act *before* writing; they must stay off.
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export const abruptRecoveryStateFile = (dir) => path.join(dir, 'abrupt-recovery.json');
+const ledgerFile = (dir) => path.join(dir, 'recovery.sqlite');
+const stat = (file) => fs.lstatSync(file, { throwIfNoEntry: false });
+
+export const deliveryStateKey = (card, token, worker) => `${card}|${token}|${worker}`;
+export const continuationProbe = (card, token, worker) => `shepherd-recovery:${card}:${token.slice(0, 12)}:${worker.slice(0, 8)}`;
+
+function checkDelivery(entry, key) {
+  if (typeof entry?.card !== 'string' || typeof entry.leaseToken !== 'string' || typeof entry.selectedWorkerId !== 'string'
+    || deliveryStateKey(entry.card, entry.leaseToken, entry.selectedWorkerId) !== key
+    || entry.probe !== continuationProbe(entry.card, entry.leaseToken, entry.selectedWorkerId)
+    || !Number.isFinite(entry.sentAtMs)
+    || !((entry.outcome === 'uncertain' && entry.deliveryState === 'unknown')
+      || (entry.outcome === 'delivered' && entry.deliveryState === 'accepted')
+      || (entry.outcome === 'failed' && entry.deliveryState === 'not_sent'))) {
+    throw new Error('continuation delivery is incomplete or does not match the recovery');
+  }
+  return entry;
+}
+
+function syncDirectory(dir) {
+  const fd = fs.openSync(dir, 'r');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+
+function initialize(db, dir, fence, marker) {
+  db.exec(`
+    CREATE TABLE authority (id TEXT PRIMARY KEY) STRICT;
+    CREATE TABLE links (card TEXT, previous TEXT, PRIMARY KEY (card, previous)) STRICT;
+    CREATE TABLE attempts (
+      id TEXT PRIMARY KEY, card TEXT NOT NULL, scope TEXT NOT NULL, maximum INTEGER NOT NULL,
+      record TEXT NOT NULL, deliveryKey TEXT, delivery TEXT,
+      CHECK ((deliveryKey IS NULL) = (delivery IS NULL))
+    ) STRICT;
+    CREATE INDEX by_card ON attempts(card);
+    CREATE INDEX by_delivery ON attempts(deliveryKey);
+    CREATE UNIQUE INDEX single_dispatch ON attempts(deliveryKey)
+      WHERE deliveryKey IS NOT NULL AND delivery ->> 'outcome' IS NOT 'failed';
+  `);
+  const id = `shepherd-recovery-v1:${randomUUID()}`;
+  const fd = fs.openSync(marker, 'wx', 0o600);
+  try {
+    fs.writeFileSync(fd, id);
+    fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); }
+  syncDirectory(fence);
+  syncDirectory(dir);
+  // A crash before the marker is durable leaves an unsealed ledger, even if
+  // all the marker bytes are visible. Never finish another process's setup.
+  db.prepare('INSERT INTO authority VALUES (?)').run(id);
+}
+
+function checkPaths(dir) {
+  if (stat(path.join(dir, 'recovery-deliveries'))) throw new Error(`legacy delivery journal in ${dir}`);
+  if (stat(`${ledgerFile(dir)}-wal`) || stat(`${ledgerFile(dir)}-shm`)) throw new Error(`unexpected recovery WAL in ${dir}`);
+  const fence = stat(abruptRecoveryStateFile(dir));
+  const file = stat(ledgerFile(dir));
+  if (!fence && !file) {
+    if (stat(`${ledgerFile(dir)}-journal`)) throw new Error(`orphaned recovery journal in ${dir}`);
+    return false;
+  }
+  if (!fence?.isDirectory() || !file?.isFile()) throw new Error(`legacy or incomplete recovery state in ${dir}`);
+  return true;
+}
+
+// Only synchronous ledger work runs in a transaction. Neither the app nor the
+// delivery transport is called with a transaction open. Plans never initialize.
+function withLedger(dir, mode, work) {
+  if (!dir) throw new Error('recovery needs a persistent state directory');
+  const write = mode !== 'read';
+  const fence = abruptRecoveryStateFile(dir);
+  const marker = path.join(fence, 'authority');
+  const file = ledgerFile(dir);
+  const fresh = !checkPaths(dir);
+  if (fresh) {
+    if (!write) return work(null);
+    if (mode === 'finish') throw new Error('the recovery store disappeared during the attempt');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(fence, { mode: 0o700 });
+    syncDirectory(dir);
+    fs.closeSync(fs.openSync(file, 'wx', 0o600));
+  }
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  const db = new DatabaseSync(file, { readOnly: !write });
+  try {
+    db.exec('PRAGMA busy_timeout=5000');
+    if (db.prepare('PRAGMA journal_mode').get().journal_mode !== 'delete') throw new Error('unsupported recovery journal mode');
+    if (write) db.exec('PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON');
+    if (fresh) initialize(db, dir, fence, marker);
+    db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
+    const rows = db.prepare('SELECT id FROM authority').all();
+    if (!checkPaths(dir) || rows.length !== 1 || !rows[0].id.startsWith('shepherd-recovery-v1:')
+      || !stat(marker)?.isFile() || fs.readFileSync(marker, 'utf8') !== rows[0].id) {
+      throw new Error(`missing or inconsistent recovery authority in ${dir}`);
+    }
+    const value = work(db);
+    db.exec('COMMIT');
+    return value;
+  } finally { db.close(); }
+}
+
+// A move joins budgets permanently, in both directions. UNION counts even
+// overlapping merge histories once. The preview includes proposed links only.
+function budget(db, { card, previousCards, maxAttempts }) {
+  const attempts = db ? db.prepare(`
+    WITH RECURSIVE family(name) AS (
+      SELECT value FROM json_each(?)
+      UNION SELECT previous FROM links JOIN family ON card = name
+      UNION SELECT card FROM links JOIN family ON previous = name
+    )
+    SELECT count(*) AS n FROM attempts WHERE card IN family AND record ->> 'outcome' IS NOT 'not-attempted'
+  `).get(JSON.stringify([card, ...previousCards])).n : 0;
+  return { attempts, maxAttempts, remaining: Math.max(0, maxAttempts - attempts) };
+}
+
+function prior(db, key) {
+  if (!db || !key) return null;
+  const row = db.prepare('SELECT id, delivery FROM attempts WHERE deliveryKey = ? ORDER BY rowid DESC LIMIT 1').get(key);
+  if (!row) return null;
+  const entry = checkDelivery(JSON.parse(row.delivery), key);
+  return entry.outcome === 'failed' ? null : { id: row.id, entry };
+}
+
+export function recoveryFacts(dir, scope, key = null, apply = false) {
+  const join = apply && scope.previousCards.length > 0;
+  return withLedger(dir, join ? 'link' : 'read', (db) => {
+    if (join) {
+      const link = db.prepare('INSERT INTO links VALUES (?, ?) ON CONFLICT DO NOTHING');
+      for (const previous of scope.previousCards) link.run(scope.card, previous);
+    }
+    return { budget: budget(db, scope), prior: prior(db, key) };
+  });
+}
+
+export function reserveAttempt(dir, scope, record, key = null, delivery = null) {
+  return withLedger(dir, 'reserve', (db) => {
+    const existing = prior(db, key);
+    const before = budget(db, scope);
+    if (existing || !before.remaining) return { prior: existing, budget: before };
+    const id = randomUUID();
+    db.prepare(`
+      INSERT INTO attempts (id, card, scope, maximum, record, deliveryKey, delivery) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(id, scope.card, scope.scopeKey, scope.maxAttempts, JSON.stringify(record), key,
+      key ? JSON.stringify(checkDelivery(delivery, key)) : null);
+    return { id, budget: budget(db, scope) };
+  });
+}
+
+export function finishAttempt(dir, scope, id, record, delivery = null) {
+  return withLedger(dir, 'finish', (db) => {
+    const row = db.prepare('SELECT deliveryKey, delivery FROM attempts WHERE id = ? AND card = ?').get(id, scope.card);
+    if (!row) throw new Error('missing recovery attempt');
+    if (row.deliveryKey) {
+      const current = checkDelivery(JSON.parse(row.delivery), row.deliveryKey);
+      // An observer may have confirmed this send while its reply was in flight.
+      if (current.outcome === 'delivered') return { entry: current, budget: budget(db, scope) };
+      if (current.outcome !== 'uncertain') throw new Error('this recovery attempt already ended');
+      checkDelivery(delivery, row.deliveryKey);
+    }
+    db.prepare('UPDATE attempts SET record = ?, delivery = ? WHERE id = ?')
+      .run(JSON.stringify(record), delivery ? JSON.stringify(delivery) : null, id);
+    return { entry: delivery, budget: budget(db, scope) };
+  });
+}
+
+export function readAbruptRecoveryState(dir) {
+  if (!dir) return { scopes: {} };
+  const old = abruptRecoveryStateFile(dir);
+  // Inspection of legacy facts remains possible. Recovery never imports or
+  // mutates them, even when the old file appears to contain no attempts.
+  if (stat(old)?.isFile() && !stat(ledgerFile(dir))) {
+    const { scopes } = JSON.parse(fs.readFileSync(old, 'utf8'));
+    if (!scopes || typeof scopes !== 'object' || Array.isArray(scopes)) throw new Error('invalid legacy recovery state');
+    return { scopes };
+  }
+  return withLedger(dir, 'read', (db) => {
+    const scopes = new Map();
+    if (db) for (const row of db.prepare('SELECT * FROM attempts ORDER BY rowid').iterate()) {
+      const current = scopes.get(row.scope) ?? { attempts: 0, records: [], deliveries: {} };
+      const record = JSON.parse(row.record);
+      if (record.outcome === 'not-attempted') continue;
+      current.attempts++;
+      current.maxAttempts = row.maximum;
+      if (!current.lastAttemptAt || record.at > current.lastAttemptAt) current.lastAttemptAt = record.at;
+      current.records.push(record);
+      if (current.records.length > 25) current.records.shift();
+      if (row.deliveryKey) current.deliveries[row.deliveryKey] = checkDelivery(JSON.parse(row.delivery), row.deliveryKey);
+      scopes.set(row.scope, current);
+    }
+    return { scopes: Object.fromEntries(scopes) };
+  });
+}

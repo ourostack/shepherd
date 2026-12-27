@@ -838,6 +838,8 @@ export interface RecoveryScopeConfig {
   maxAttempts: number;
   session?: string;
   card?: string;
+  /** Former card names whose recovery attempts share this card's budget permanently on apply. */
+  previousCards?: string[];
   leaseToken?: string;
   schedule?: string;
   authorityMode?: RecoveryAuthorityMode;
