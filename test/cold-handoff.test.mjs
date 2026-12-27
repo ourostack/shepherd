@@ -112,7 +112,7 @@ test('coldHandoff creates a Succeeds successor with checkpoint + automations, re
   fs.rmSync(home, { recursive: true, force: true });
 });
 
-async function handoffFromSidebar(t, { permission, autoApprove, workspace = {}, session = {}, row, listed, listing, mode = 'autopilot' }) {
+async function handoffFromSidebar(t, { permission, autoApprove, workspace = {}, session = {}, row, listed, listing, mode = 'autopilot', address = OLD }) {
   const home = tmp('cold-manual-');
   const db = retirementDb(t);
   db.exec(`
@@ -132,7 +132,7 @@ async function handoffFromSidebar(t, { permission, autoApprove, workspace = {}, 
   const d = { ...deps({ copilotHome: home, state: path.join(home, 'state') }), sql: async (q) => db.prepare(q).all() };
 
   const archived = [];
-  const result = await coldHandoff(d, OLD, { row, listed, archivePredecessor: async (_d, old) => { archived.push(old.id); return true; } });
+  const result = await coldHandoff(d, address, { row, listed, archivePredecessor: async (_d, old) => { archived.push(old.id); return true; } });
   return { result, frames: app.received, archived, d };
 }
 
@@ -141,6 +141,7 @@ test('coldHandoff keeps asking for approval when a manual session still has auto
     { permission: 'manual', autoApprove: 1 },
     { permission: null, autoApprove: 1, session: { permissionMode: 'manual' } },
     { permission: null, autoApprove: 1, session: { permissionMode: 'manual' }, row: row(OLD), listed: [row(OLD)] },
+    { permission: 'allow-all', autoApprove: 1, address: NEXT, workspace: { sessionAliases: [NEXT] }, row: row(OLD), listed: [row(OLD, { permissionMode: 'manual' })] },
     { permission: 'allow-all', autoApprove: 1, workspace: { permission_mode: 'manual' }, session: { permissionMode: 'allow-all' }, row: row(OLD) },
   ]) {
     const { result, frames } = await handoffFromSidebar(t, fixture);
@@ -159,6 +160,7 @@ test('coldHandoff stops before creating a workspace or session if it cannot pres
     { permission: 'read-only', autoApprove: 1, session: { permissionMode: 'manual' } },
     { permission: 'allow-all', autoApprove: 1, session: { readOnly: true } },
     { permission: 'allow-all', autoApprove: 1, session: { readOnly: true }, listed: [row(OLD)] },
+    { permission: 'allow-all', autoApprove: 1, address: NEXT, workspace: { sessionAliases: [NEXT] }, row: row(OLD), listed: [row(OLD, { readOnly: true })] },
     { permission: 'manual', autoApprove: 0, workspace: { read_only: 1 } },
     { permission: 'allow-all', autoApprove: 1, session: { permission_mode: 'read-only' }, row: row(OLD) },
     { permission: 'manual', autoApprove: 0, mode: 'plan' },
@@ -193,6 +195,17 @@ test('coldHandoff needs one unambiguous predecessor in a complete live sidebar',
   const { result, frames } = await handoffFromSidebar(t, { permission: 'allow-all', autoApprove: 1, listed });
   assert.equal(result.ok, false);
   assert.equal(frames.some((m) => m.type.startsWith('create_')), false);
+});
+
+test('coldHandoff does not read permissions from another current session as if it were an alias', async (t) => {
+  const fixture = { permission: 'allow-all', autoApprove: 1, address: NEXT, session: { copilotSessionId: OLD } };
+  const conflicting = await handoffFromSidebar(t, { ...fixture, workspace: { activeSessionId: NEXT } });
+  assert.equal(conflicting.result.ok, false);
+  assert.match(conflicting.result.error, /sidebar/i);
+  assert.equal(conflicting.frames.some((m) => m.type.startsWith('create_')), false);
+  const alias = await handoffFromSidebar(t, { ...fixture, workspace: { activeSessionId: NEXT, sessionAliases: [NEXT] } });
+  assert.equal(alias.result.ok, true, alias.result.error);
+  assert.equal(alias.result.predecessor_id, OLD);
 });
 
 test('coldHandoff grants automatic approval only when the predecessor records it', async (t) => {

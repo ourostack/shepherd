@@ -82,6 +82,7 @@ function listingFacts(workspaces, chats) {
   const elsewhere = new Set();
   const seen = new Set();
   const shared = new Set();
+  const permissionConflicts = new Set();
   let callerComplete = true;
   for (const [kind, list, meta] of [['workspace', workspaces.workspaces, workspaceMeta], ['chat', chats.sessions, chatMeta]]) {
     for (const item of list) {
@@ -121,6 +122,12 @@ function listingFacts(workspaces, chats) {
         if (levels.some(archiveMark)) return invalid('issue-list-archive: a live entry is also marked archived');
         if (m) {
           if (folders.has(m.id)) return invalid('issue-list-duplicate: the app listed the same live session twice');
+          // Lookup accepts alternate current IDs. Only an explicit alias or
+          // project-session link can justify using one ID's permissions for another.
+          const related = [m.id, m.workspaceId, m.projectSessionId, ...levels.flatMap((x) => [...(x.sessionAliases ?? []), ...(x.aliases ?? [])])];
+          if (levels.some((x) => [x.copilotSessionId, x.sessionId, x.activeSessionId].some((id) => id != null && !related.includes(id)))) {
+            permissionConflicts.add(m.id);
+          }
           folders.set(m.id, ids);
           if (places.some((v) => v !== 'local')) remote.add(m.id);
           continue;
@@ -137,6 +144,7 @@ function listingFacts(workspaces, chats) {
   return {
     attribution: callerComplete ? { folders, remote, elsewhere: [...elsewhere] } : null,
     drain: { folders, remote, archivedRemote, shared },
+    permissionConflicts,
   };
 }
 
@@ -421,6 +429,16 @@ function fullRow(d, now, id, row, isRunning) {
   const { facts, writtenAtMs } = factsOf(d, id);
   const { state, detail } = classify(isRunning, facts, now, writtenAtMs);
   return { id, ...row, state, detail, lastActivity: facts.lastActivity ?? row.updatedAt, ...(facts.awaiting ? { awaiting: facts.awaiting } : {}), ...(facts.prompt ? { prompt: facts.prompt } : {}) };
+}
+
+export function permissionRow(listed, address) {
+  const facts = LISTED.get(listed);
+  const matches = listed.filter((r) => rowMatchesId(r, address));
+  if (matches.length !== 1) return null;
+  const [row] = matches;
+  const ids = facts?.drain?.folders?.get(row.id);
+  if (!ids || facts.permissionConflicts.has(row.id) || ids.some((key) => facts.drain.shared.has(key.toLowerCase()))) return null;
+  return row;
 }
 
 // The sidebar can narrow a recorded permission, never grant it. Keep the

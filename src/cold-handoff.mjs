@@ -7,7 +7,7 @@ import { allSuccessions, liveSuccessorOf, readLineage, readSuccessions } from '.
 import { readTail } from './history.mjs';
 import { mb, plain } from './notice.mjs';
 import { create } from './operate.mjs';
-import { listedForDrain, permissionLimits, rowMatchesId, rows } from './rows.mjs';
+import { permissionLimits, permissionRow, rowMatchesId, rows } from './rows.mjs';
 import { MAX_HISTORY_BYTES } from './sessions.mjs';
 import { archiveRow, sessionsRoot, statePath, writeJson } from './store.mjs';
 import { whereItLeftOff } from './size-watch.mjs';
@@ -203,11 +203,15 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
   try { sidebar = await rows(d); } catch (e) {
     return { ok: false, predecessor_id: id, error: `Cannot check the session's sidebar restrictions: ${e.message}` };
   }
-  // Guard against creating a second successor when one is already live.
+  const current = permissionRow(sidebar, id);
   const liveRows = listed ?? sidebar;
-  const candidates = liveRows.filter((r) => rowMatchesId(r, id));
-  const targetRow = row ?? candidates[0] ?? null;
-  const sessionId = targetRow?.id ?? id;
+  const candidates = listed?.filter((r) => rowMatchesId(r, id) || rowMatchesId(r, current?.id, { exactOnly: true })) ?? [];
+  const targetRow = row ?? candidates[0] ?? current;
+  if (!current || targetRow.id !== current.id || candidates.length > 1 || candidates.some((r) => r.id !== current.id)) {
+    return { ok: false, predecessor_id: id, error: 'Cannot verify one matching session in a complete sidebar. Check the original session before handing it off.' };
+  }
+  const sessionId = current.id;
+  // Guard against creating a second successor when one is already live.
   if (liveRows) {
     const liveIds = liveRows.map((r) => r.id);
     const successions = allSuccessions(d, liveIds, { write: false });
@@ -218,15 +222,8 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
     }
   }
 
-  const facts = listedForDrain(sidebar);
-  const ids = facts?.folders?.get(sessionId);
-  const matches = listed ? sidebar.filter((r) => rowMatchesId(r, id)) : candidates;
-  if (!ids || matches.length !== 1 || matches[0].id !== sessionId || candidates.length > 1
-    || candidates.some((r) => r.id !== sessionId) || ids.some((key) => facts.shared.has(key.toLowerCase()))) {
-    return { ok: false, predecessor_id: sessionId, error: 'Cannot verify one matching session in a complete sidebar. Check the original session before handing it off.' };
-  }
   const meta = await predecessorMeta(d, sessionId, targetRow);
-  const limits = permissionLimits(meta, matches[0], candidates[0], row);
+  const limits = permissionLimits(meta, current, candidates[0], row);
   const permissionMode = limits.permissionMode ?? meta.permissionMode;
   if (!meta.permissionMode || limits.readOnly || !['manual', 'allow-all'].includes(permissionMode)) {
     const reason = limits.readOnly || permissionMode === 'read-only' ? 'the session is read-only or has a restricted mode'
