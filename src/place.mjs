@@ -334,10 +334,10 @@ function miniState(d, freeBytes) {
   // A checkout and the app's state can be on different filesystems.
   const checkDisk = (dir, volume) => {
     let bytes;
-    try { bytes = freeBytes(dir); } catch { /* disk space unknown */ }
+    try { bytes = freeBytes(dir()); } catch { /* disk space unknown */ }
     return diskIssue(bytes, volume);
   };
-  const disk = checkDisk(process.cwd(), 'working') || checkDisk(d.state, 'state');
+  const disk = checkDisk(() => process.cwd(), 'working') || checkDisk(() => d.state, 'state');
   if (disk) return { open: false, why: disk };
   const now = d.now();
   const { latest, listing, capacity, why } = currentReadings(d.state, now);

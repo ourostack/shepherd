@@ -275,6 +275,14 @@ test('only an eligible laptop gets a start route, as the recommendation or fallb
   assert.equal((await ask(low)).place, 'wait');
 });
 
+test('a checkout folder that is gone is named as the reason, not the health watch', async (t) => {
+  const d = fresh();
+  record(d, listed());
+  t.mock.method(process, 'cwd', () => { throw new Error('ENOENT: uv_cwd'); });
+  const { mini } = await place(d, { miniOnly: true }, liveProbes(d, () => 256 * GiB));
+  assert.deepEqual(mini, { open: false, why: 'free disk space on the working volume is unknown' });
+});
+
 test('mini-only skips the laptop even when the mini cannot take the lane', async () => {
   const d = fresh();
   let checks = 0;
