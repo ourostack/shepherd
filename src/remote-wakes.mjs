@@ -25,14 +25,13 @@ import { ShepherdError } from './error.mjs';
 import { rows } from './rows.mjs';
 import { OLD_SCHEDULE, legacyLanding, oldSchedule, scheduleId, scheduleReceipt } from './schedule-receipt.mjs';
 import { sendOnce } from './socket.mjs';
-import { ownedLock, readJson, writeJson } from './store.mjs';
+import { SEND_WAIT_MS, ownedLock, readJson, writeJson } from './store.mjs';
 import { stoppedReason } from './wakes.mjs';
 
 export const REMOTE_CONTRACT = 1;
 export const SSH_CONNECT_SECONDS = 10;
-// The app's own send wait (wakes.mjs WAKE_SEND_MS), and the whole ssh call's deadline around it.
-const SEND_MS = 120000;
-export const REMOTE_TIMEOUT_MS = SEND_MS + 60000;
+// The whole ssh call's deadline, around the far side's own wait for its app to take the message.
+export const REMOTE_TIMEOUT_MS = SEND_WAIT_MS + 60000;
 export const LAND_WAIT_MS = 5000;
 // The far Mac's Shepherd, as Housesitter deploys it, and the node it runs with (far.mjs keeps them for send --via too).
 export { REMOTE_NODES, REMOTE_SHEPHERD };
@@ -232,7 +231,7 @@ export async function deliverWake(d, input, { check = false, landWaitMs = LAND_W
     if (e.code === 'EEXIST') return earlier();
     return refuse(`could not write the delivery journal (${e.code ?? e.message})`);
   }
-  const sent = await sendOnce(d, echo.session_id, markedText(v.message, id), SEND_MS, v.delivery_mode).catch((e) => ({ ok: false, reply: 'no reply', error: e.message }));
+  const sent = await sendOnce(d, echo.session_id, markedText(v.message, id), SEND_WAIT_MS, v.delivery_mode).catch((e) => ({ ok: false, reply: 'no reply', error: e.message }));
   if (sent.reply === 'model_fallback_failed') {
     fs.rmSync(journal, { force: true });
     return refuse(sent.error);
@@ -434,7 +433,7 @@ export function remoteWakeLines(records, now) {
       return `${what}: ${phase} (${OLD_SCHEDULE}); do not resend it`;
     }
     if (r.blocked) return `${what}: offer ${short(r.offerId)} held, not sent (${r.lastError}); check the original destination before retrying`;
-    if (r.host === null) return `${what}: local replacement held${r.lastError ? ` (${r.lastError})` : ''}; check shepherd messages ${r.session} before retrying`;
+    if (r.host === null) return `${what}: local replacement held${r.lastError ? ` (${r.lastError})` : ''}; check shepherd messages ${r.session}, but not finding it there does not make sending again safe`;
     const phase = r.phase === 'landed' ? 'landed, receipt held' : `held since ${ago(r.firstAt, now)}`;
     const next = r.phase === 'landed'
       ? 'compare the original offer and any held copies with shepherd wakes status --json'

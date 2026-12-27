@@ -169,10 +169,10 @@ export async function sendOnce(deps, id, prompt, waitMs, delivery, { deliveryEvi
   const message = deliveryEvidence && last && mine(last) && typeof last.message_id === 'string' && last.message_id.trim()
     ? { message_id: last.message_id } : {};
   if (deliveryEvidence && last && last.type !== 'socket_error') {
-    if (!mine(last)) return { ok: false, reply: 'session_message_delivery_unknown', error: 'delivery is unknown' };
+    if (!mine(last)) return { ok: false, reply: 'session_message_delivery_unknown', error: 'delivery is unknown', said: sendError(last) };
     if (last.type === 'error') {
       const error = issueDispatchError(got, id);
-      if (error) return { ...message, ok: false, reply: 'session_message_delivery_unknown', error };
+      if (error) return { ...message, ok: false, reply: 'session_message_delivery_unknown', error, said: sendError(last) };
     }
   }
   return {
@@ -210,13 +210,14 @@ async function resolveAfterNotFound(deps, id) {
 // Send a prompt to a session; ok when the app queued or sent it. A session whose history was compressed gets it back first.
 // delivery is 'immediate' (the app admits it at the session's next turn boundary) or 'enqueue' (after the current run ends).
 // When the app replies "not found" for a project-session id, resolves it to its Copilot session id once and retries (or names it).
-export async function sendTo(deps, id, prompt, waitMs, delivery = 'immediate') {
-  const first = await sendOnce(deps, id, prompt, waitMs, delivery);
+// With deliveryEvidence, notSent marks a message that was never written, and an error that is not a clear refusal is delivery unknown.
+export async function sendTo(deps, id, prompt, waitMs, delivery = 'immediate', { deliveryEvidence = false } = {}) {
+  const first = await sendOnce(deps, id, prompt, waitMs, delivery, { deliveryEvidence });
   if (first.ok || first.reply !== 'error' || !NOT_FOUND.test(first.error ?? '')) return first;
   const resolved = await resolveAfterNotFound(deps, id);
   if (!resolved) return first;
   if (!resolved.archived) {
-    const retried = await sendOnce(deps, resolved.sessionId, prompt, waitMs, delivery);
+    const retried = await sendOnce(deps, resolved.sessionId, prompt, waitMs, delivery, { deliveryEvidence });
     if (retried.ok) return retried;
     const label = resolved.name ? `"${resolved.name}" (${resolved.sessionId})` : resolved.sessionId;
     return { ...retried, error: retried.error ? `${retried.error} (resolved project-session id ${id} -> ${label})` : retried.error };

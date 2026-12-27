@@ -522,8 +522,9 @@ test('no config: an applied tick does nothing: no reads, no messages, no files w
 test('an applied tick moves a project off a spent account, messages the session its quota error stopped, and logs both', async () => {
   const pins = {};
   const sent = [];
-  const exchange = async (messages) => messages.map((m) => {
+  const exchange = async (messages, options) => messages.map((m) => {
     if (m.type === 'set_project_copilot_account') { pins[m.project_id] = m.account_id; return { type: 'project_updated', project: { id: m.project_id } }; }
+    assert.equal(options.waitMs, 600_000, 'a session that is slow to load gets the time it needs');
     sent.push(m);
     return { type: 'session_message_sent', request_id: m.request_id, session_id: m.session_id };
   });

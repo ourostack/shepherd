@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { MAX_HISTORY_BYTES, TAIL_BYTES, deps, pickTargets, resume, resumeText, snapshot, stateDir } from '../src/index.mjs';
+import { MAX_HISTORY_BYTES, TAIL_BYTES, deps, exchange as realExchange, pickTargets, resume, resumeText, snapshot, stateDir } from '../src/index.mjs';
 import { startFakeApp, writeHistory } from './fake-app.mjs';
 import { realHomes } from './setup.mjs';
 
@@ -299,10 +299,15 @@ test('resume: sends go out concurrently up to a small limit, a failed send is re
     const failures = new Map([[FLAKY, 1], [DEAD, 99]]);
     const sleeps = [];
     const exchange = w.d.exchange;
+    // A port nobody listens on: the socket never opens, so nothing was written.
+    const closedHome = path.join(w.home, 'closed');
+    fs.mkdirSync(path.join(closedHome, 'run'), { recursive: true });
+    fs.writeFileSync(path.join(closedHome, 'run', 'ws.port'), '1');
+    fs.writeFileSync(path.join(closedHome, 'run', 'ws.token'), 'tok');
     w.d.sleep = async (ms) => { sleeps.push(ms); await new Promise((r) => setTimeout(r, 1)); };
     w.d.exchange = async (messages, o) => {
       const id = messages[0]?.session_id;
-      if (id && /restarted at/.test(messages[0].prompt) && failures.get(id) > 0) { failures.set(id, failures.get(id) - 1); return [{ type: 'socket_error' }]; }
+      if (id && /restarted at/.test(messages[0].prompt) && failures.get(id) > 0) { failures.set(id, failures.get(id) - 1); return realExchange(closedHome, messages, o); }
       if (!/restarted at/.test(messages[0]?.prompt || '')) return exchange(messages, o);
       live++; peak = Math.max(peak, live);
       await new Promise((r) => setTimeout(r, 40));
@@ -318,5 +323,34 @@ test('resume: sends go out concurrently up to a small limit, a failed send is re
   } finally {
     await app.close();
     w.cleanup();
+  }
+});
+
+test('restart: a message the app never confirms is not sent again; a turn that follows it still counts', async (t) => {
+  const closed = { type: 'socket_error', message: 'the app closed the socket before confirming the request; delivery may have started' };
+  for (const [turned, reply] of [[false], [true], [false, closed], [false, { type: 'session_message_delivery_unknown' }],
+    [false, { type: 'socket_error' }],
+    [false, { type: 'session_dispatch_state', dispatch_may_have_started: true }],
+    [false, { type: 'error', code: 'history_preserved', message: 'could not resume the session' }],
+    [false, { type: 'error', error: { code: 'history_preserved', message: 'could not resume the session' } }],
+    [false, { type: 'error', message: 'timed out waiting for runtime' }]]) {
+    const w = world();
+    t.after(w.cleanup);
+    let now = Date.parse('2026-12-01T12:00:00Z');
+    const startedAt = now;
+    writeHistory(w.home, A, [ev('user.message', {}, now - 5000), ev('assistant.turn_start', {}, now - 4000)]);
+    let sends = 0;
+    const d = { ...w.d, now: () => now, sleep: async (ms) => { now += ms; }, exchange: async (frames, options) => {
+      if (frames[0].type !== 'send_message') return [];
+      sends += 1;
+      assert.equal(options.waitMs, 600_000, 'a session that is slow to load gets the time it needs');
+      now += options.waitMs;
+      if (turned) writeHistory(w.home, A, [ev('user.message', {}, now), ev('assistant.turn_start', {}, now + 1)]);
+      return reply ? [{ ...reply, request_id: frames[0].request_id }] : [];
+    } };
+    const [r] = await resume(d, { targets: [{ id: A, known: true, title: 'a' }], startedAt, restartedAt: startedAt });
+    assert.equal(sends, 1);
+    if (turned) assert.equal(r.outcome, 'resumed');
+    else assert.match(r.outcome, /^NOT RESUMED \(the app did not confirm the message, so whether it arrived is unknown; not sent again\)$/);
   }
 });
