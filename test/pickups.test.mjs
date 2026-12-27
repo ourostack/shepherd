@@ -177,6 +177,7 @@ test('an issue that changes while the session starts leaves that session without
     assert.match((await w.go()).lastError, /first message has delivery state not_sent.*Issue changed/);
     assert.deepEqual([w.count('create_session'), w.count('send_message')], [1, 0]);
     assert.equal(w.status()[0].session_id, WORKSPACE_SESSION);
+    assert.doesNotMatch(w.lines(), /shepherd create/);
     assert.equal((await w.go(HOUR)).lastPickupsDelivered, 1);
     assert.deepEqual([w.count('create_session'), w.count('send_message')], [1, 1]);
   });
@@ -297,6 +298,36 @@ test('a restart mid-send never says that no worker has it, whatever Desk or the 
   });
 });
 
+test('an interrupted send whose create receipts are gone never makes a second session', async () => {
+  await world(async (w) => {
+    await killedWhileSending(w);
+    fs.renameSync(path.join(w.d.state, 'create-receipts'), path.join(w.root, 'lost'));
+    assert.match((await w.go(HOUR)).lastError, /may have it.*will not be sent again/);
+    await w.go(5 * HOUR);
+    assert.deepEqual([w.count('create_worktree_workspace'), w.count('create_session'), w.count('send_message')], [1, 1, 1]);
+  });
+});
+
+test('a newer offer names an earlier session only if that session was given the issue', async () => {
+  for (const given of [true, false]) await world(async (w) => {
+    if (given) await w.go();
+    else {
+      const { resume } = w;
+      let checks = 0;
+      w.resume = () => (++checks === 2 ? ok({ errors: [{ error: 'Issue changed' }] }) : resume());
+      await w.go();
+      assert.equal(w.status()[0].session_id, WORKSPACE_SESSION);
+    }
+    const next = `pickup-${'c3'.repeat(32)}`;
+    w.entry = { ...w.entry, offeredAt: '2026-11-16T17:00:00.000Z', runnerSave: 'pending' };
+    w.offer = { ...w.offer, pickupId: next, ack: w.offer.ack.with(6, next) };
+    w.ack = () => ({ ok: false, error: 'down' });
+    await w.go(HOUR);
+    const [only, ...rest] = w.status();
+    assert.deepEqual([only.pickup_id, only.earlier_session_id, rest.length], [next, given ? WORKSPACE_SESSION : undefined, 0]);
+  });
+});
+
 test('a restart just before the send is held by the same checks, then sends once', async () => {
   await world(async (w) => {
     const { resume } = w;
@@ -339,7 +370,11 @@ test('a pickup leaves status when Desk refuses its save or stops listing it', as
     w.poll = () => ok({ wakes: [], pickups: [], pickupState: { [REPO]: [] }, status: [], errors: [{ repo: REPO, error: 'offline' }] });
     await w.go(HOUR);
     assert.equal(w.status().length, 1, 'a poll that failed proves nothing');
-    w.poll = () => ok({ wakes: [], pickups: [], pickupState: { [REPO]: [] }, status: [], errors: [] });
+    const listed = (entries) => { w.poll = () => ok({ wakes: [], pickups: [], pickupState: { [REPO]: entries }, status: [], errors: [] }); };
+    listed([]);
+    await w.go(HOUR);
+    assert.equal(w.status().length, 1, 'Desk also prints an empty list when it has lost its state');
+    listed([{ ...w.entry, number: 8 }]);
     await w.go(2 * HOUR);
     assert.deepEqual(w.status(), []);
     assert.match(w.lines(), /Desk no longer lists this pickup/);

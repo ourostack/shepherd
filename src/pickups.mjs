@@ -11,7 +11,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { checkpoint, observeDelivery } from './delivery.mjs';
 import { promptHash } from './history.mjs';
 import { pickupPoll } from './issue-wake.mjs';
-import { create } from './operate.mjs';
+import { create, createdSession } from './operate.mjs';
 import { listedForDrain, rowsForWakes } from './rows.mjs';
 import { ownedLock, readJson } from './store.mjs';
 
@@ -38,7 +38,7 @@ const FIXES = {
   'registration-required': 'Add the repository in the Copilot app',
   'missing-model': 'Set "pickups": { "model": "<model id>" } on this runner in wakes.json',
 };
-const withoutAdvice = (value) => String(value ?? 'the session was not started').replace(/(^|[.;:] )(repeat|check|run|rerun|use) shepherd .*$/is, '').trim() || 'the session was not started';
+const withoutAdvice = (value) => String(value ?? 'the session was not started').replace(/(^|[.;:] )(after fixing the error, )?(repeat|check|run|rerun|use) shepherd .*$/is, '').trim() || 'the session was not started';
 const reasonOf = (error) => oneLine(error?.problem ? [error.problem, FIXES[error.code]].filter(Boolean).join('. ') : withoutAdvice(error?.message ?? error));
 
 export const pickupsDir = (stateDir) => path.join(stateDir, 'pickups');
@@ -224,8 +224,9 @@ async function advance(file, record, { runner, output, deps, app, list }) {
   if (entry && record.offeredAt && Date.parse(entry.offeredAt) > Date.parse(record.offeredAt)) {
     return save({ phase: 'replaced', note: 'Desk has made a newer offer for this issue', awaiting: undefined });
   }
-  // Desk drops an issue that has been closed for a month, and a review nobody asks for any more.
-  if (!entry && record.offeredAt && output.pickupsComplete && Array.isArray(output.pickupState?.[pickup.repo])) {
+  // Desk drops an issue that has been closed for a month, and a review nobody asks for any more. An empty list can also mean
+  // that Desk lost its own state, so it ends nothing.
+  if (!entry && record.offeredAt && output.pickupsComplete && output.pickupState?.[pickup.repo]?.length) {
     return save({ phase: 'dropped', note: 'Desk no longer lists this pickup', awaiting: undefined });
   }
 
@@ -251,6 +252,9 @@ async function advance(file, record, { runner, output, deps, app, list }) {
   // An earlier pass stopped while it was sending. `create` knows whether that message may have gone, so ask it before anything
   // else can hold the pickup: beforeSend still makes both checks if it was never sent.
   const interrupted = Boolean(record.check);
+  const key = record.attempt === 1 ? pickup.pickupId : `${pickup.pickupId}:${record.attempt}`;
+  // Without its receipts, create would take this for new work and make a second session.
+  if (interrupted && !createdSession(app, key)) return hold('the record of its create is missing', { phase: 'sent' });
   if (!interrupted && record.retryAt && Date.parse(record.retryAt) > deps.now) return record;
   const later = (note, change = {}, most = MAX_RETRY_MINUTES) => hold(note, { ...change, tries: (record.tries ?? 0) + 1, retryAt: retryAt(clock(), record.tries ?? 0, most) });
 
@@ -279,7 +283,7 @@ async function advance(file, record, { runner, output, deps, app, list }) {
     },
   };
   let made;
-  try { made = await create(app, { ...record.args, idempotency_key: record.attempt === 1 ? pickup.pickupId : `${pickup.pickupId}:${record.attempt}` }, first); }
+  try { made = await create(app, { ...record.args, idempotency_key: key }, first); }
   catch (error) { return later(reasonOf(error), error?.code === 'missing-model' ? { args: undefined } : {}); }
   const session = made.session_id ? { session_id: made.session_id } : {};
   const settled = { ...session, tries: undefined, retryAt: undefined };
@@ -344,7 +348,7 @@ export async function deliverPickups(runner, source, output, deps, stateDir) {
     } else if (after.phase !== before.phase && after.phase === 'settled') {
       decisions.push({ ...base, decision: 'acknowledged', reason: `Desk reads shared pickup ${label(after.pickup)} as ${after.status}` });
     } else if (after.phase !== before.phase && ['replaced', 'dropped'].includes(after.phase)) {
-      decisions.push({ ...base, decision: 'acknowledged', reason: `shared pickup ${label(after.pickup)}: ${after.note}` });
+      decisions.push({ ...base, decision: after.check ? 'acknowledged' : 'undeliverable', reason: `shared pickup ${label(after.pickup)}: ${after.note}` });
     } else if (held && (after.phase !== before.phase || after.note !== before.note)) {
       decisions.push({ ...base, decision: after.phase === 'sent' ? 'held' : 'undeliverable', reason: `shared pickup ${label(after.pickup)}: ${after.note ?? describe(after)}` });
     }
@@ -364,7 +368,8 @@ export function readPickups(stateDir) {
       out.push({ pickup_id: path.basename(file, '.json'), state: 'unreadable', detail: 'the saved pickup is damaged, so no worker is started for it' });
       continue;
     }
-    if (record.phase === 'replaced' && record.session_id) earlier.set(label(record.pickup), record.session_id);
+    // `check` is set only while a first message went out or may have.
+    if (record.phase === 'replaced' && record.check && !(earlier.get(label(record.pickup))?.savedAt > record.savedAt)) earlier.set(label(record.pickup), record);
     if (!OPEN.includes(record.phase)) continue;
     const { pickup, phase, savedAt, session_id, awaiting, retryAt: retry } = record;
     out.push({ repo: pickup.repo, number: pickup.number, pickup_id: pickup.pickupId, state: phase, saved_at: savedAt,
@@ -372,7 +377,7 @@ export function readPickups(stateDir) {
   }
   for (const item of out) {
     const other = item.repo && earlier.get(label(item));
-    if (other) Object.assign(item, { earlier_session_id: other, detail: `${item.detail}. Session ${other} was given an earlier version of this issue` });
+    if (other) Object.assign(item, { earlier_session_id: other.session_id, detail: `${item.detail.replace(/\.$/, '')}. Session ${other.session_id} was given an earlier version of this issue` });
   }
   return out.sort((a, b) => String(a.saved_at ?? '').localeCompare(String(b.saved_at ?? '')));
 }

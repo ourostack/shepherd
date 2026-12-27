@@ -1331,6 +1331,9 @@ function createReceipt(d, args, key) {
   return { read, claim, kickoffStage, previous };
 }
 
+// Whether this key's receipts still name the session it made.
+export const createdSession = (d, key) => fs.existsSync(path.join(d.state, 'create-receipts', digest(key), 'session.json'));
+
 // The native transport can reserve only once the socket opens. An injected
 // transport without that hook might write as soon as it receives the frames.
 function guardedExchange(d, frames, options, reserve) {
