@@ -78,6 +78,7 @@ function listingFacts(workspaces, chats) {
   const invalid = (reason) => ({ drain: { reason } });
   const folders = new Map();
   const remote = new Set();
+  const local = new Set();
   const archivedRemote = new Set();
   const elsewhere = new Set();
   const seen = new Set();
@@ -130,6 +131,7 @@ function listingFacts(workspaces, chats) {
           }
           folders.set(m.id, ids);
           if (places.some((v) => v !== 'local')) remote.add(m.id);
+          else if (places.length) local.add(m.id);
           continue;
         }
       }
@@ -143,7 +145,7 @@ function listingFacts(workspaces, chats) {
   for (const ids of folders.values()) for (const id of ids) elsewhere.delete(id);
   return {
     attribution: callerComplete ? { folders, remote, elsewhere: [...elsewhere] } : null,
-    drain: { folders, remote, archivedRemote, shared },
+    drain: { folders, remote, local, archivedRemote, shared },
     permissionConflicts,
   };
 }

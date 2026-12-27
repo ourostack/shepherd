@@ -772,8 +772,11 @@ function reserveJson(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const staged = `${file}.${randomUUID()}`;
   try {
-    fs.writeFileSync(staged, JSON.stringify(data), { flag: 'wx', mode: 0o600 });
+    fs.writeFileSync(staged, JSON.stringify(data), { flag: 'wx', mode: 0o600, flush: true });
     fs.linkSync(staged, file);
+    // On disk before the request goes out, so a power loss cannot forget it.
+    const dir = fs.openSync(path.dirname(file), 'r');
+    try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
   } finally {
     fs.rmSync(staged, { force: true });
   }
@@ -1331,11 +1334,16 @@ function createReceipt(d, args, key) {
   return { read, claim, kickoffStage, previous };
 }
 
+// Whether this key's receipts still name the session it made.
+export const createdSession = (d, key) => fs.existsSync(path.join(d.state, 'create-receipts', digest(key), 'session.json'));
+
 // The native transport can reserve only once the socket opens. An injected
 // transport without that hook might write as soon as it receives the frames.
 function guardedExchange(d, frames, options, reserve) {
   if (d.exchange.supportsBeforeSend) return d.exchange(frames, { ...options, beforeSend: reserve });
-  return reserve() ? d.exchange(frames, options) : [];
+  const allowed = reserve();
+  if (allowed?.then) return allowed.then((ok) => (ok ? d.exchange(frames, options) : []));
+  return allowed ? d.exchange(frames, options) : [];
 }
 
 async function askCreate(d, frame, success, waitMs, claim) {
@@ -1439,7 +1447,9 @@ export function emptyWorkspace(workspace, recovered) {
 }
 
 // Starts a session or resumes the same create. Never open a second session to resolve a missing reply.
-export async function create(d, args) {
+// `first` is for a caller inside Shepherd that writes its own first message: it is sent as written under `first.request_id`,
+// and only after `first.beforeSend(sessionId, text)` finds no reason to hold it. Its text is the reason when it does.
+export async function create(d, args, first = null) {
   const kickoff = isRecord(args.kickoff) ? args.kickoff : {};
   const name = str(args.name);
   const project = str(args.project_id);
@@ -1473,7 +1483,7 @@ export async function create(d, args) {
       registration: target?.receipt,
       branch_name: generated ? `shepherd-${randomUUID()}` : str(args.branch_name),
     });
-    if (receipt?.claim('plan', request)) return create(d, args);
+    if (receipt?.claim('plan', request)) return create(d, args, first);
   }
   // Every caller of this stops before the kickoff is reserved, so the first message was not sent.
   const unknown = (reason, candidate) => {
@@ -1516,10 +1526,10 @@ export async function create(d, args) {
     return reused ? { ...result, reused: true } : result;
   };
   const failed = (reply, requestId) => {
-    if (reply.concurrent) return create(d, args);
+    if (reply.concurrent) return create(d, args, first);
     if (!reply.dispatched) {
       if (knownWorkspace) return unknown(`Session request not sent (${reply.error})`);
-      if (receipt?.read('request')) return create(d, args);
+      if (receipt?.read('request')) return create(d, args, first);
       const retry = receipt ? 'repeat shepherd create with the same inputs and the same --idempotency-key' : 'retry shepherd create';
       return compact({ ok: false, created: false, ...request.registration, branch_name: request.branch_name, request_id: requestId,
         error: `Creation request not sent (${reply.error}). After fixing the error, ${retry}` });
@@ -1578,7 +1588,7 @@ export async function create(d, args) {
       id = evidence.id;
       if (!id && (open || !emptyWorkspace(workspace, Boolean(recovered)))) return unknown('the workspace has no confirmed session yet');
       if (!id && !cwd) return unknown('the workspace has no checkout path yet');
-      if (id && !open && receipt?.claim('open', { workspace_id: workspaceId, request_id: request.request_id })) return create(d, args);
+      if (id && !open && receipt?.claim('open', { workspace_id: workspaceId, request_id: request.request_id })) return create(d, args, first);
     }
     if (!id) {
       const request_id = chat ? request.request_id : randomUUID();
@@ -1598,13 +1608,13 @@ export async function create(d, args) {
     if (!id || !SESSION_ID.test(id)) return unknown('the app did not return a valid session id');
     if (recovered?.others.has(id.toLowerCase())) return unknown('another workspace reports the same session id');
     session = compact({ session_id: id, workspace_id: knownWorkspace });
-    if (receipt?.claim('session', session)) return create(d, args);
+    if (receipt?.claim('session', session)) return create(d, args, first);
   }
-  const result = await finishCreate(d, args, session, request.registration, receipt);
+  const result = await finishCreate(d, args, session, request.registration, receipt, first);
   return finish(result);
 }
 
-async function finishCreate(d, args, session, registration, receipt) {
+async function finishCreate(d, args, session, registration, receipt, first) {
   const { session_id: id } = session;
   const name = str(args.name);
   const prompt = str(args.kickoff?.prompt);
@@ -1635,26 +1645,31 @@ async function finishCreate(d, args, session, registration, receipt) {
   }
   let sent = null;
   if (prompt) {
-    let concurrent, reserved = false;
-    const reserve = () => {
+    const text = first ? prompt : labelled(prompt, args.as_user === true);
+    let concurrent, refused, reserved = false;
+    const claim = () => {
       concurrent = receipt.claim(receipt.kickoffStage, { ...result, ok: false, delivery_state: 'unknown', error: `Kickoff delivery is unknown. Run shepherd messages ${id} to look for it. Not finding it there does not make sending again safe; do not create another session` });
       reserved = !concurrent;
       return reserved;
     };
+    const reserve = first ? async () => {
+      refused = await first.beforeSend(id, text);
+      return refused ? false : claim();
+    } : claim;
     const sending = receipt ? { ...d, exchange(frames, options) {
       if (frames[0].type === 'send_message') {
         return guardedExchange(d, frames, options, reserve);
       }
       return d.exchange(frames, options);
     } } : d;
-    try { sent = await deliver(sending, id, labelled(prompt, args.as_user === true), 'immediate'); }
+    try { sent = await deliver(sending, id, text, 'immediate', first?.request_id); }
     catch (error) {
       if (error.code === 'create-receipt') throw error;
       sent = { ok: false, delivery_state: 'unknown', error: `kickoff failed (${error.code ?? error.message}); dispatch could not be confirmed` };
     }
     if (concurrent) return { ...(receipt.read('result') ?? concurrent), reused: true };
     if (receipt && !reserved && sent.delivery_state !== 'not_sent') {
-      sent = { ok: false, delivery_state: 'not_sent', error: sent.frame?.message ?? 'the app socket did not open' };
+      sent = { ok: false, delivery_state: 'not_sent', error: refused ?? sent.frame?.message ?? 'the app socket did not open' };
     }
   }
   let next = `Run shepherd messages ${id} to look for the kickoff; do not create another session`;

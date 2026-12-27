@@ -458,12 +458,35 @@ export interface WakeRunner {
   fallback?: WakeFallback;
   fallbackRole?: string;
   cutovers?: WakeCutover[];
+  /** Set when this runner's command is a Desk poll for shared pickups. Each goes to a new session, with this model if given. */
+  pickups?: { model?: string };
 }
+
+/** One of Desk's shared pickups that is still open here. `delivered` is not a claim: only Desk decides that. */
+export interface SharedPickup {
+  repo?: string;
+  number?: number;
+  pickup_id?: string;
+  /** saved: Desk has not confirmed the save. acked: no worker yet. sent: the first message has no receipt. */
+  state: 'saved' | 'acked' | 'sent' | 'delivered' | 'unreadable';
+  saved_at?: string;
+  session_id?: string;
+  /** What the session waits on, such as `permission`. */
+  awaiting?: string;
+  retry_at?: string;
+  /** The session that was given an earlier version of the same issue. */
+  earlier_session_id?: string;
+  detail: string;
+}
+/** The open shared pickups, oldest first, without Desk's message or markers. */
+export function readPickups(stateDir: string): SharedPickup[];
 
 export interface WakeState {
   lastRunAt?: string;
   lastWakes?: number;
   lastDelivered?: number;
+  /** Shared pickups delivered on the last run. Only a runner with `pickups` has it. */
+  lastPickupsDelivered?: number;
   lastError?: string;
   lastErrorCode?: 'poll-timeout' | 'poll-failed';
   /** When the issue poll command failed. The CLI calculates the age when showing status. */
@@ -534,9 +557,9 @@ export interface WakeClaimPreview {
   url: string;
 }
 /** Runs each producer, which can consume a one-time offer. Sends no wakes and runs no delivery callbacks. */
-export function planWakes(runners: WakeRunner[]): Promise<{ name: string; error: string | null; deliveryBlocked?: true; status: string[]; decisions?: Omit<WakeDecision, 'at' | 'runner'>[]; wakes: { session: string | null; name?: string; role?: string; fallback?: WakeFallback; fallbackRole?: string; cutover?: WakeCutover; cutovers?: WakeCutover[]; repo?: string; seenAt?: string; claims?: WakeClaimPreview[]; invalidClaims?: number; message: string; replaces: string | null }[] }[]>;
+export function planWakes(runners: WakeRunner[]): Promise<{ name: string; error: string | null; deliveryBlocked?: true; status: string[]; decisions?: Omit<WakeDecision, 'at' | 'runner'>[]; wakes: { session: string | null; name?: string; role?: string; fallback?: WakeFallback; fallbackRole?: string; cutover?: WakeCutover; cutovers?: WakeCutover[]; repo?: string; seenAt?: string; claims?: WakeClaimPreview[]; invalidClaims?: number; message: string; replaces: string | null }[]; pickups?: { repo: string | null; number: number | null }[] }[]>;
 export function readWakeStates(stateDir: string): Record<string, WakeState>;
-export function wakeStatusLines(runners: WakeRunner[], states: Record<string, WakeState>, now: number, decisions?: WakeDecision[]): string[];
+export function wakeStatusLines(runners: WakeRunner[], states: Record<string, WakeState>, now: number, decisions?: WakeDecision[], pickups?: SharedPickup[]): string[];
 
 export function stuckResumeFile(env?: Record<string, string | undefined>, home?: string): string;
 /** The stuck-resume config from stuck-resume.json (SHEPHERD_STUCK_RESUME_CONFIG overrides the path). No file: { enabled: false }. */

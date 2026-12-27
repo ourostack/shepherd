@@ -351,11 +351,25 @@ Write `~/.config/shepherd/wakes.json`:
 
 `SHEPHERD_WAKES_CONFIG` overrides the file. `shepherd wakes` shows each runner's last run, wakes delivered, open wakes, and recent wake decisions. `shepherd wakes poll` runs each command now: it sends the wakes only when the config enables them, and otherwise shows what it would send.
 
-**Desk shared pickups are not wakes.** Shepherd cannot deliver `pickups` or a recovered `resumed` offer. It reports the error alongside ordinary wakes. With wakes enabled, `shepherd wakes status` keeps the error and recovery instructions among recent decisions after a quiet poll. This history is bounded, not proof of delivery or a claim.
+**Desk shared pickups go to a new session each.** A shared pickup is an issue that this machine won in Desk, with no named session to send it to. To deliver them, give them a runner of their own with `"pickups": true`:
 
-**Even with wakes disabled, `shepherd wakes poll` runs Desk's poll.** The preview can consume a one-time offer. It shows the error but records no Shepherd history. Use `shepherd wakes status` to inspect past runs without polling.
+```json
+{ "name": "pickups", "command": ["node", "/Users/you/.local/state/ouroboros-skills/desk/drains/run.mjs", "poll", "--pickup-receipts", "--config", "/Users/you/pickups.json", "--state", "/Users/you/pickups-state.json"], "pickups": true }
+```
 
-Run `drains status` on the original machine with the same `--config` and `--state`. Check `pickupState`, the issue and existing workers. Ordinary polls do not repeat the offer. Only after confirming nobody is working on it, use Desk's listed `resume` arguments directly with a pickup-capable operator, not this runner. Only Desk can confirm a claim or answer from the marked issue comment.
+- `pickups`: `true`, or `{ "model": "<model id>" }` to choose the worker's model. A machine whose `create.json` requires a model needs the second form.
+- Every drain in the `--config` file must have a `pickupJournal`. Keep drains with a named session in another config, state file and runner. If anything here is wrong, Shepherd doesn't poll, says why in `shepherd wakes status`, and Desk keeps the work. `shepherd wakes poll` makes the same check.
+- A poll with no pickups starts nothing and uses no model.
+- Shepherd saves each pickup under `<state>/pickups/`, confirms the save to Desk, checks that Desk still offers it, and creates one session named `owner/repo#number`. It checks once more just before the first message, and sends only if the app says the session runs on this machine. The message holds Desk's own words and both markers, unchanged.
+- The pickup's ID is the create key, so a restart or a lost reply continues with the same session. If a first message may have been sent, Shepherd looks for its receipt and never sends it again.
+- `shepherd wakes status` lists each open pickup, its session, any prompt that session waits on, and why no worker has it yet. `--json` gives them in `pickups`. Shepherd tries again after 5 minutes, then waits longer each time, up to an hour. If the app refused to make the session, the wait can grow to a day.
+- `delivered` means the session has the message. Only Desk decides that it's claimed or answered, from the marked issue comment. Then the pickup leaves the list. It also leaves when Desk refuses the save, drops the issue or makes a newer offer for it. If Desk lists no other issue for that repository, a dropped one stays until it does. `shepherd wakes status` keeps those among recent decisions.
+
+**Without `pickups`, a runner cannot deliver them.** The same goes for a recovered `resumed` offer on any runner. Shepherd reports the error alongside ordinary wakes. With wakes enabled, `shepherd wakes status` keeps the error and recovery instructions among recent decisions after a quiet poll. This history is bounded, not proof of delivery or a claim.
+
+**Even with wakes disabled, `shepherd wakes poll` runs Desk's poll.** The preview can consume a one-time offer, unless the poll asks for `--pickup-receipts`. It shows the error but records no Shepherd history. Use `shepherd wakes status` to inspect past runs without polling.
+
+To recover a pickup that a runner without `pickups` reported, run `drains status` on the original machine with the same `--config` and `--state`. Check `pickupState`, the issue and existing workers. Ordinary polls do not repeat the offer. Only after confirming nobody is working on it, use Desk's listed `resume` arguments directly with a pickup-capable operator, not this runner. Only Desk can confirm a claim or answer from the marked issue comment.
 
 **To check a quiet claim**, look below the message excerpt in the disabled `shepherd wakes poll` preview. It lists every Desk issue event with `carryOn`, including replies. Follow the link to the commit in that repository or, if there is no commit, the status comment. “Handoff ready for review” means Desk reported a handoff. “Check claim” means it did not. Neither the handoff nor a quiet comment proves the worker stopped or authorizes releasing the claim.
 
