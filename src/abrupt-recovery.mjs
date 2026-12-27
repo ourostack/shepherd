@@ -18,7 +18,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileGroup as execFile } from './group-exec.mjs';
-import { automaticMessages } from './automatic-messages.mjs';
+import { automaticMessages, noteAutomatic } from './automatic-messages.mjs';
+import { stateDir as usualState } from './sessions.mjs';
 import { nextSessionName, predecessorMeta } from './cold-handoff.mjs';
 import { restoreHistory } from './compress.mjs';
 import { ShepherdError } from './error.mjs';
@@ -661,7 +662,7 @@ export async function inspectHostRelease(d, opts = {}) {
     ? opts.historyLines
     : (sessionId && typeof d?.historyPath === 'function' ? readTail(d.historyPath(sessionId)) : []);
   const historySignals = classifyHistorySignals(historyLines);
-  const standing = sessionId && typeof d?.historyPath === 'function' ? standingStop(d.historyPath(sessionId), null, automaticMessages(stateDir)) : null;
+  const standing = sessionId && typeof d?.historyPath === 'function' ? standingStop(d.historyPath(sessionId), null, automaticMessages(stateDir, d?.state, usualState())) : null;
   const heartbeatMissing = isHeartbeatMissingOrStale(opts.heartbeat, nowMs);
 
   const finalize = ({
@@ -2798,7 +2799,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   // that lets something continue; a history nobody can read may hide a stop, so it holds too.
   const standings = new Map();
   const standingOf = (id) => {
-    const now = typeof d?.historyPath === 'function' ? standingStop(d.historyPath(id), standings.get(id), automaticMessages(stateDir)) : { read: 'missing', stopped: false };
+    const now = typeof d?.historyPath === 'function' ? standingStop(d.historyPath(id), standings.get(id), automaticMessages(stateDir, d?.state, usualState())) : { read: 'missing', stopped: false };
     standings.set(id, now);
     return now;
   };
@@ -3236,6 +3237,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       });
     };
 
+    noteAutomatic(stateDir ?? d.state, prompt);
     const reserved = persistDelivery('uncertain', {}, {}, true);
     if (reserved.outcome === 'delivered') return deliveredResult(reserved, false);
     sent = await deliverContinuation(d, selectedWorker.id, prompt, deliveryMode, {
