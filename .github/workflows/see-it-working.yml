@@ -1,0 +1,15 @@
+name: See released fixes working
+# After a release, one open issue lists the fixes in it, for an agent who made none of them to try. A run of its own, so it
+# can't hold up a release. The tool and its tests: ourostack/.github's tools/see-it-working.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  list:
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    uses: ourostack/.github/.github/workflows/see-it-working-reusable.yml@main

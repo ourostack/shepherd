@@ -30,6 +30,8 @@ export interface ResumeTarget {
   why: string;
   known: boolean;
   title: string | null;
+  /** Recheck a previously busy session for a finished turn unless explicitly named. */
+  checkFinished?: boolean;
   /** The history's bytes when it is over the resume cap; the target is held, not sent. */
   oversize: number | null;
   sizeWhy: string | null;
@@ -43,6 +45,7 @@ export interface ResumeResult {
   tries?: number;
   last?: string;
   successor_id?: string;
+  note?: string;
 }
 
 export interface ResumeRecord {
@@ -144,8 +147,29 @@ export interface RestoreResult {
 export interface ArchiveRow {
   id: string;
   workspaceId?: string | null;
+  projectSessionId?: string | null;
+  aliases?: string[];
   /** Only "worktree" deletes the worktree; left unset, archive keeps it. */
   workspaceType?: string | null;
+}
+
+export interface DeskScheduleDestination {
+  name: string;
+  session: string;
+  source: string;
+  unnamed?: true;
+  routing?: 'cutover' | 'handoff';
+  effective_session?: string;
+}
+
+export interface ScheduleReview {
+  desk_schedules?: DeskScheduleDestination[];
+  /** Pass back only after the owner agrees to leave these destinations unchanged. */
+  leave_schedules?: string;
+  /** What could not be checked. When present, desk_schedules may be incomplete. */
+  unchecked?: string[];
+  successor_id?: string | null;
+  note?: string;
 }
 
 export function readTail(file: string, bytes?: number, opts?: { keepPartial?: boolean }): string[];
@@ -163,12 +187,12 @@ export function stateDir(home?: string): string;
 export function historyFile(copilotHome: string, id: string): string;
 export function snapshot(deps: Deps, now?: number, skip?: string[]): Promise<Snapshot[]>;
 
-/** beforeSend runs synchronously once the socket opens; false closes without writing. */
-export function exchange(copilotHome: string, messages: object[], opts?: { done?: (j: any, got: any[]) => boolean; keep?: (j: any) => boolean; waitMs?: number; beforeSend?: () => boolean }): Promise<any[]>;
+/** beforeSend runs once the socket opens; false or a timeout closes without writing. */
+export function exchange(copilotHome: string, messages: object[], opts?: { done?: (j: any, got: any[]) => boolean; keep?: (j: any) => boolean; waitMs?: number; beforeSend?: () => boolean | Promise<boolean> }): Promise<any[]>;
 export function appReady(deps: Deps): Promise<boolean>;
-export function sendTo(deps: Deps, id: string, prompt: string, waitMs?: number, delivery?: 'immediate' | 'enqueue'): Promise<{ ok: boolean; reply: string; error: string | null; held?: boolean }>;
+export function sendTo(deps: Deps, id: string, prompt: string, waitMs?: number, delivery?: 'immediate' | 'enqueue', options?: { deliveryEvidence?: boolean }): Promise<{ ok: boolean; reply: string; error: string | null; held?: boolean; notSent?: boolean; said?: string | null }>;
 /** Once the app confirms, compresses the session's history (unless compress is false); compressed is null otherwise. */
-export function archive(deps: Deps, row: ArchiveRow, opts?: { keepWorktree?: boolean; waitMs?: number; compress?: boolean }): Promise<{ ok: boolean; session_id: string; error: string | null; compressed: CompressResult | null }>;
+export function archive(deps: Deps, row: ArchiveRow, opts?: { keepWorktree?: boolean; waitMs?: number; compress?: boolean; listed?: AppSessionRow[]; leaveSchedules?: string }): Promise<ScheduleReview & { ok: boolean; session_id: string; code?: string; error: string | null; compressed: CompressResult | null }>;
 export function compressHistory(deps: Deps, id: string, opts?: { dryRun?: boolean }): Promise<CompressResult>;
 export function restoreHistory(deps: Deps, id: string): Promise<RestoreResult>;
 
@@ -222,7 +246,7 @@ export function listenQuota(deps: Deps, opts?: { log?: (line: string) => void; f
 
 export function pickTargets(o: { before: Snapshot[]; after: Snapshot[]; also?: string[] }): ResumeTarget[];
 export function resumeText(o: { at: number; why?: string | null; lanes?: { lanes?: number; minutes?: number | null } | null }): string;
-/** Sends one resume message to each target and waits for a turn. Writes <state>/resume-last.json when anything resumed (deps.state, else the default state folder, which never takes a test fixture's ids). */
+/** Logs and skips finished turns, then sends one resume message to each remaining target and waits for a turn. Writes <state>/resume-last.json when anything resumed (deps.state, else the default state folder, which never takes a test fixture's ids). */
 export function resume(
   deps: Deps & {
     heldBack?: (held: { id: string; title: string | null; bytes: number }[]) => void;
@@ -245,8 +269,8 @@ export function nextSessionName(name: string): string;
 export function coldHandoff(
   deps: Deps,
   id: string,
-  opts?: { row?: AppSessionRow | null; why?: string | null; name?: string | null; bytes?: number | null; archive?: boolean; listed?: AppSessionRow[] | null },
-): Promise<{ ok: boolean; alreadyHandedOff?: boolean; predecessor_id?: string; successor_id?: string | null; name?: string | null; archived?: boolean; error?: string }>;
+  opts?: { row?: AppSessionRow | null; why?: string | null; name?: string | null; bytes?: number | null; archive?: boolean; listed?: AppSessionRow[] | null; hold?: MacHold | null },
+): Promise<ScheduleReview & { ok: boolean; code?: string; alreadyHandedOff?: boolean; predecessor_id?: string; name?: string | null; archived?: boolean; error?: string }>;
 
 /** The sidebar tidy's settings, from sidebar.json (off unless "enabled": true). */
 export interface SidebarConfig {
@@ -297,6 +321,9 @@ export interface AppSessionRow {
   updatedAt: string | null;
   lastActivity: string | null;
   awaiting?: 'input' | 'plan' | 'permission';
+  /** Sidebar restrictions only; absence does not imply automatic approval. */
+  permissionMode?: string;
+  readOnly?: boolean;
   openPullRequest?: string;
   automation?: true;
 }
@@ -307,6 +334,7 @@ export interface AutomationSupersession {
   successor: string;
   why: string;
   at?: string;
+  timerFingerprint?: string;
 }
 
 /** One decision of the retire duties or the size watch. done is false in a plan. */
@@ -314,7 +342,14 @@ export interface RetireAction {
   what: 'archive' | 'hold' | 'flag' | 'ask' | 'soft-ask' | 'handoff' | 'owner';
   id: string;
   name?: string;
-  reason?: 'handed-off' | 'finished' | 'oversize-handoff' | 'drain-target' | 'unlanded' | 'automation' | 'stopped' | 'successor-stopped';
+  reason?: 'handed-off' | 'finished' | 'oversize-handoff' | 'drain-target' | 'desk-schedules' | 'unlanded' | 'automation' | 'stopped' | 'successor-stopped' | 'unverified' | 'ambiguous-identity';
+  desk_schedules?: DeskScheduleDestination[];
+  unchecked?: string[];
+  successorId?: string;
+  /** Conflicting identifier, SQL row count and distinct matches, without session content. */
+  identity?: { keys: string[]; rowCount: number; sources: Array<{ kind: 'chat' | 'workspace'; sessionId: string; workspaceId: string | null; matches: Record<string, string[]> }> };
+  /** Earlier safety decisions retained when a later check discovers an identity conflict. */
+  alsoHeldFor?: NonNullable<RetireAction['reason']>[];
   done: boolean;
   why: string;
   to?: string[];
@@ -322,10 +357,42 @@ export interface RetireAction {
   error?: string;
 }
 
+export interface RetireCounts {
+  total: number;
+  eligible: number;
+  held: number;
+  byReason: Record<string, number>;
+}
+
+export interface RetireDecision {
+  sessionId: string | null;
+  decision: 'eligible' | 'held';
+  reason: string;
+}
+
+export interface RetirementReport {
+  asOf: string;
+  olderThan: string;
+  workspaces: Array<RetireDecision & { workspaceId: string; olderThanThreeDays: boolean | null }>;
+  chats: RetireDecision[] | null;
+  unboundSessionCount: number | null;
+  counts: { all: RetireCounts; olderThanThreeDays: RetireCounts; unknownUpdatedAt: number; chats: RetireCounts | null };
+  collisions: Array<{
+    keys: string[];
+    rowCount: number;
+    workspaceIds: string[];
+    aliasLinks: 'confirmed' | 'unknown' | 'contradictory';
+    succession: 'unknown' | 'contradictory';
+    reason: string;
+  }>;
+}
+
 export interface RetireResult {
   retire: RetireAction[];
   size: RetireAction[];
   errors: string[];
+  /** Read-only retirement plans only, when workspace IDs were available. */
+  report?: RetirementReport;
 }
 
 /** The app's sidebar sessions with their state (throws ShepherdError when the app is not serving). */
@@ -333,22 +400,32 @@ export function rows(deps: Deps, now?: number): Promise<AppSessionRow[]>;
 export function rowIds(row: Pick<AppSessionRow, 'id' | 'workspaceId' | 'projectSessionId' | 'aliases'>): string[];
 export function rowMatchesId(row: Pick<AppSessionRow, 'id' | 'workspaceId' | 'projectSessionId' | 'aliases'>, value: string, opts?: { prefixMin?: number; exactOnly?: boolean }): boolean;
 export function rowsWithArchivedMeta(deps: Deps, now?: number): Promise<{ live: AppSessionRow[]; archived: Array<Pick<AppSessionRow, 'id' | 'name' | 'kind' | 'workspaceId' | 'projectSessionId' | 'aliases'> & { archived: true }> }>;
-export function lookupSessionIds(deps: Deps, value: string, opts?: { prefixMin?: number; exactOnly?: boolean }): Promise<Array<{ sessionId: string; projectSessionId: string | null; aliasId?: string | null; name: string | null; archived: boolean; matchedBy: 'project-session' | 'alias' | 'session'; exact: boolean }>>;
+export function lookupSessionIds(deps: Deps, value: string, opts?: { prefixMin?: number; exactOnly?: boolean; strict?: boolean }): Promise<Array<{ sessionId: string; projectSessionId: string | null; aliasId?: string | null; name: string | null; archived: boolean; matchedBy: 'project-session' | 'alias' | 'session'; exact: boolean }>>;
 export function retireSupersessionsFile(deps: Pick<Deps, 'state'>): string;
 export function readAutomationSupersessions(deps: Pick<Deps, 'state'>): Record<string, AutomationSupersession>;
+/** State-only compatibility record. It cannot authorize an archive; confirm the current timer with `shepherd retire supersede`. */
 export function supersedeAutomation(deps: Pick<Deps, 'state'> & Partial<Pick<Deps, 'now'>>, opts: { predecessor: string; successor: string; why: string }): AutomationSupersession & { at: string };
 export function clearAutomationSupersession(deps: Pick<Deps, 'state'>, predecessor: string): { predecessor: string; cleared: boolean };
-export function retireDeps(opts?: { copilotHome?: string; base?: Deps }): Deps & { tell(text: string): Promise<{ ok: boolean; error: string | null }> };
-/** Hand-off and orphan retirement over the sidebar's sessions. apply false decides and changes nothing. */
+export function retireDeps(opts?: { copilotHome?: string; base?: Deps }): Deps & { tell(text: string, why?: string): Promise<{ ok: boolean; error: string | null }> };
+/** Caller-supplied superseded pairs are for read-only previews. Automated sessions require a timer-bound confirmation and watchRetire to archive. */
 export function retireSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean; superseded?: AutomationSupersession[] | Record<string, AutomationSupersession> | null }): Promise<RetireAction[]>;
 /** One pass of the size watch and, with retire, hand-off and orphan retirement. apply false is a plan. */
 export function watchRetire(deps: Deps, opts?: { apply?: boolean; retire?: boolean; autoHandoff?: boolean }): Promise<RetireResult>;
+/** `reading` is "allowed" only when hold.json says exactly that. */
+export interface MacHold { what: string | null; why: string | null; who: string | null; problem: string | null; reading: 'allowed' | null }
+export function holdFile(env?: Record<string, string | undefined>, home?: string): string;
+/** The hold declared on this Mac in hold.json, or null. A damaged file still counts, with `problem` set. */
+export function macHold(file?: string): MacHold | null;
+/** Whether session histories may be read: no hold, or a whole record (no `problem`) with `reading: "allowed"`. */
+export function holdAllowsReading(hold: MacHold | null): boolean;
+/** What a hand-off request leads with while a hold is on. */
+export function holdNotice(hold: MacHold, opts?: { automatic?: boolean }): string;
 /** Flags over-limit histories, asks for hand-offs, hands off (autoHandoff) a stopped giant nobody can ask, and archives it once its successor has taken a turn. */
 export function noticeOversizedSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean; autoHandoff?: boolean }): Promise<{ nudged: number; archived: number; handedOff: number; actions: RetireAction[] }>;
 export function whereItLeftOff(row: { id: string; branch?: string | null; projectRepo?: string | null }, deps: Deps): string;
 
 export type WakeFallback = string | { session?: string; role?: string };
-export type WakeDecisionKind = 'counted' | 'infra' | 'below_threshold' | 'delivered' | 'fallback' | 'held' | 'undeliverable';
+export type WakeDecisionKind = 'counted' | 'infra' | 'below_threshold' | 'delivered' | 'acknowledged' | 'fallback' | 'held' | 'undeliverable';
 
 export interface WakeCutover {
   from: string;
@@ -384,13 +461,40 @@ export interface WakeRunner {
   fallback?: WakeFallback;
   fallbackRole?: string;
   cutovers?: WakeCutover[];
+  /** Set when this runner's command is a Desk poll for shared pickups. Each goes to a new session, with this model if given. */
+  pickups?: { model?: string };
 }
+
+/** One of Desk's shared pickups that is still open here. `delivered` is not a claim: only Desk decides that. */
+export interface SharedPickup {
+  repo?: string;
+  number?: number;
+  pickup_id?: string;
+  /** saved: Desk has not confirmed the save. acked: no worker yet. sent: the first message has no receipt. */
+  state: 'saved' | 'acked' | 'sent' | 'delivered' | 'unreadable';
+  saved_at?: string;
+  session_id?: string;
+  /** What the session waits on, such as `permission`. */
+  awaiting?: string;
+  retry_at?: string;
+  /** The session that was given an earlier version of the same issue. */
+  earlier_session_id?: string;
+  detail: string;
+}
+/** The open shared pickups, oldest first, without Desk's message or markers. */
+export function readPickups(stateDir: string): SharedPickup[];
 
 export interface WakeState {
   lastRunAt?: string;
   lastWakes?: number;
   lastDelivered?: number;
+  /** Shared pickups delivered on the last run. Only a runner with `pickups` has it. */
+  lastPickupsDelivered?: number;
   lastError?: string;
+  lastErrorCode?: 'poll-timeout' | 'poll-failed';
+  /** When the issue poll command failed. The CLI calculates the age when showing status. */
+  lastErrorAt?: string;
+  lastErrorAgeSeconds?: number;
   status?: string[];
   /** By session: the last wake sent that has not reached the session yet. */
   open?: Record<string, { at: string; message: string }>;
@@ -447,9 +551,18 @@ export function runWakeRunners(stateDir: string, runners: WakeRunner[], runnerDe
 export function runnerDeps(deps: Deps, now: number): object;
 /** Runs the runners that are due (each at its own everySeconds); due remembers the next run between passes. Returns the states of those that ran. */
 export function runDueWakes(deps: Deps, runners: WakeRunner[], due: Map<string, number>, now?: number): Promise<Record<string, WakeState>>;
-export function planWakes(runners: WakeRunner[]): Promise<{ name: string; error: string | null; status: string[]; decisions?: Omit<WakeDecision, 'at' | 'runner'>[]; wakes: { session: string | null; name?: string; role?: string; fallback?: WakeFallback; fallbackRole?: string; cutover?: WakeCutover; cutovers?: WakeCutover[]; repo?: string; seenAt?: string; message: string; replaces: string | null }[] }[]>;
+/** Age of the status comment when Desk saw the event. Neither age nor a handoff establishes that a worker stopped. */
+export interface WakeClaimPreview {
+  number: number;
+  seenAt: string;
+  quietSeconds: number;
+  hasHandoff: boolean;
+  url: string;
+}
+/** Runs each producer, which can consume a one-time offer. Sends no wakes and runs no delivery callbacks. */
+export function planWakes(runners: WakeRunner[]): Promise<{ name: string; error: string | null; deliveryBlocked?: true; status: string[]; decisions?: Omit<WakeDecision, 'at' | 'runner'>[]; wakes: { session: string | null; name?: string; role?: string; fallback?: WakeFallback; fallbackRole?: string; cutover?: WakeCutover; cutovers?: WakeCutover[]; repo?: string; seenAt?: string; claims?: WakeClaimPreview[]; invalidClaims?: number; message: string; replaces: string | null }[]; pickups?: { repo: string | null; number: number | null }[] }[]>;
 export function readWakeStates(stateDir: string): Record<string, WakeState>;
-export function wakeStatusLines(runners: WakeRunner[], states: Record<string, WakeState>, now: number, decisions?: WakeDecision[]): string[];
+export function wakeStatusLines(runners: WakeRunner[], states: Record<string, WakeState>, now: number, decisions?: WakeDecision[], pickups?: SharedPickup[]): string[];
 
 export function stuckResumeFile(env?: Record<string, string | undefined>, home?: string): string;
 /** The stuck-resume config from stuck-resume.json (SHEPHERD_STUCK_RESUME_CONFIG overrides the path). No file: { enabled: false }. */
@@ -458,6 +571,38 @@ export function stuckResumeConfig(file?: string): { enabled: boolean };
 export function stuckPlan(listed: AppSessionRow[], deps: Deps, now?: number): { id: string; name: string; resume: boolean; why: string }[];
 /** Sends one resume message to each stuck session whose loop stopped since it was last resumed. Returns how many the app took. */
 export function resumeStuck(listed: AppSessionRow[], deps: Deps, now?: number, opts?: { send?: (id: string, text: string) => Promise<{ ok: boolean; error: string | null }> }): Promise<number>;
+
+export interface RetainedDeliveries {
+  scope: 'retained-only';
+  complete: false;
+  outstandingTotal: null;
+  queue: 'unavailable';
+  /** Coverage of the retained records and their local history windows only. */
+  scan: 'complete' | 'partial' | 'unavailable';
+  reasons: string[];
+  setStamp: string;
+  elapsedMs: number;
+  /** Null when the reader could not return a final count. */
+  bytesRead: number | null;
+  rows: Array<{
+    session_id: string;
+    request_id: string;
+    stamp: string;
+    sent_at?: string;
+    status?: 'accepted' | 'queued' | 'failed';
+    delivery_state?: 'accepted' | 'unknown';
+    history: 'received' | 'not_observed' | 'ambiguous' | 'unavailable';
+    previouslyReceived?: true;
+    reason?: string;
+  }>;
+}
+/** Read the retained destination checks or recheck only a previous result. Neither observation authorizes a resend. */
+export function inspectRetainedDeliveries(options: {
+  copilotHome: string;
+  state: string;
+  timeoutMs?: number;
+  previous?: RetainedDeliveries;
+}): Promise<RetainedDeliveries>;
 
 // Agent operations over the app's socket (src/operate.mjs). Each resolves to a plain result object, or rejects with ShepherdError.
 export interface AgentOperation {
@@ -470,6 +615,8 @@ export interface AgentOperation {
   created?: boolean | 'unknown';
   session_id?: string;
   workspace_id?: string;
+  /** The session the workspace names when create could not confirm ownership. Shepherd has not written to it. */
+  candidate_session_id?: string;
   branch_name?: string;
   /** Recovery key returned for an unkeyed create when the workspace can be identified. */
   idempotency_key?: string;
@@ -492,6 +639,8 @@ export interface AgentOperation {
   message_id?: string;
   /** Attribution only. A forwarded session is an unverified claim. */
   sender?: { session_id: string; name: string; machine: string; send_id: string; unverified?: true };
+  /** Guidance for the next message when the app accepts a new unnamed agent send locally or over raw SSH. */
+  sender_note?: string;
   /** When a short ID or alias resolves, these identify the original address before any handoff. */
   requested_session_id?: string;
   resolved_session_id?: string;
@@ -512,12 +661,12 @@ export interface AgentOperation {
   [key: string]: unknown;
 }
 export function findSession(listed: AppSessionRow[], value: string): AppSessionRow;
-export function followSession(deps: Deps | null, listed: AppSessionRow[], value: string, opts?: { archived?: Array<Pick<AppSessionRow, 'id' | 'name' | 'kind' | 'workspaceId' | 'projectSessionId' | 'aliases'>> }): { row: AppSessionRow; from?: string; note?: string };
+export function followSession(deps: Deps | null, listed: AppSessionRow[], value: string, opts?: { archived?: Array<Pick<AppSessionRow, 'id' | 'name' | 'kind' | 'workspaceId' | 'projectSessionId' | 'aliases'>>; write?: boolean }): { row: AppSessionRow; from?: string; note?: string };
 export function resolveSession(deps: Deps, value: string, opts?: { follow?: boolean }): Promise<{ row: AppSessionRow; listed: AppSessionRow[]; from?: string; note?: string }>;
 export function sessions(deps: Deps, opts?: { state?: 'busy' | 'idle' | 'waiting' | 'stuck' }): Promise<{ summary: Record<string, number>; sessions: Record<string, unknown>[] }>;
 export function session(deps: Deps, id: string): Promise<Record<string, unknown>>;
 export function messages(deps: Deps, id: string, count?: number): Promise<Record<string, unknown>>;
-/** With wait, timeout_ms defaults to 120000 and includes dispatch time. A timeout preserves delivery_state and never resends. */
+/** With wait, timeout_ms covers everything, dispatch included. Without it the app has 10 minutes to take the message and the session then has 2 minutes to answer. A timeout preserves delivery_state and never resends. */
 export function send(deps: Deps, args: { session_id: string; message: string; via?: string; delivery_mode?: 'immediate' | 'enqueue'; idempotency_key?: string; as_user?: boolean; wait?: boolean; timeout_ms?: number }): Promise<AgentOperation>;
 export function createFile(env?: Record<string, string | undefined>, home?: string): string;
 export function createConfig(deps?: Partial<Deps> & { home?: string; createConfigFile?: string }, opts?: { env?: Record<string, string | undefined>; home?: string }): { require_model?: boolean; model: string | null; reasoning_effort: string | null; context_tier: string | null; blocked_models: string[] };
@@ -525,7 +674,7 @@ export function createConfig(deps?: Partial<Deps> & { home?: string; createConfi
 export function create(deps: Deps, args: { name?: string; project_id?: string; add?: boolean; session_kind?: 'chat' | 'project'; workspace_type?: 'worktree' | 'branch'; branch_name?: string; idempotency_key?: string; as_user?: boolean; allow_blocked_model?: boolean; kickoff?: { prompt?: string; mode?: 'interactive' | 'plan' | 'autopilot'; model?: string; agent?: string; reasoning_effort?: string; context_tier?: string; permission_mode?: 'allow-all' | 'manual' }; }): Promise<AgentOperation>;
 export function answer(deps: Deps, args: { session_id: string; answer: string }): Promise<AgentOperation>;
 export function plan(deps: Deps, args: { session_id: string; approved: boolean; selected_action?: string; feedback?: string }): Promise<AgentOperation>;
-export function archiveSession(deps: Deps, args: { session_id: string; keep_worktree?: boolean; why?: string }): Promise<AgentOperation>;
+export function archiveSession(deps: Deps, args: { session_id: string; keep_worktree?: boolean; why?: string; leave_schedules?: string }): Promise<AgentOperation & ScheduleReview>;
 export function show(deps: Deps, id: string): Promise<AgentOperation>;
 export function automation(deps: Deps, args: { session_id: string; clear?: boolean; prompt?: string; interval?: string; run_at?: string; every_minutes?: number; schedule_hour?: number; schedule_minute?: number; schedule_day?: number; cron_expression?: string; name?: string }): Promise<AgentOperation>;
 export function automationOf(deps: Deps, id: string): Promise<AgentOperation>;
@@ -543,14 +692,14 @@ export function untrusted(deps: Deps): Promise<{ id: string; name: string }[]>;
 /** Writes the app's trust rows for every untrusted local repository project, in one transaction. Idempotent. */
 export function trustAll(deps: Deps, now?: number): Promise<{ trusted: { id: string; name: string }[]; skipped: string | null }>;
 
-export const RESPONSIVENESS_TARGETS: { appMs: number; gitMs: number; pressure: number; swapInsPerSec: number };
+export const RESPONSIVENESS_TARGETS: { appMs: number; listMs: number; gitMs: number; pressure: number; swapInsPerSec: number };
 /** Summed resident KiB. rssKiB includes webKitKiB, of which estimatedKiB was matched by launch time. unmatchedKiB is excluded. */
 export interface AppMemory { rssKiB: number; webKitKiB: number; estimatedKiB: number; unmatchedKiB: number }
-export interface ResponsivenessReading { at: number; load1: number; cores: number; swapPct: number | null; pressure: number | null; swapIns: number | null; swapInsPerSec: number | null; gitMs: number[]; appMs: number | null; appMemory?: AppMemory | null }
-export interface ResponsivenessVerdict { samples: number; appP95Ms: number | null; gitP95Ms: number | null; loadP95: number | null; pressureP95: number | null; swapInsP95PerSec: number | null; swapP95Pct: number | null; ok: boolean; misses: string[]; appMemory?: (AppMemory & { at: number }) | null }
+export interface ResponsivenessReading { at: number; load1: number; cores: number; swapPct: number | null; pressure: number | null; swapIns: number | null; swapInsPerSec: number | null; gitMs: number[]; appMs: number | null; list?: 'completed' | 'timed_out' | 'unavailable'; listMs?: number; appMemory?: AppMemory | null }
+export interface ResponsivenessVerdict { samples: number; targets: { appMs: number; listMs: number; gitMs: number; pressure: number; swapInsPerSec: number }; appP95Ms: number | null; listP95Ms: number | null; listsLate: number; lists: { completed: number; timedOut: number; unavailable: number; sampled: number }; gitP95Ms: number | null; loadP95: number | null; pressureP95: number | null; swapInsP95PerSec: number | null; swapP95Pct: number | null; ok: boolean; misses: string[]; unknowns: string[]; appMemory?: (AppMemory & { at: number }) | null }
 export function sampleResponsiveness(deps: Deps): Promise<ResponsivenessReading>;
 export function readResponsiveness(deps: Deps, now?: number): ResponsivenessReading[];
-export function judgeResponsiveness(readings: ResponsivenessReading[], targets?: { appMs: number; gitMs: number; pressure: number; swapInsPerSec: number }): ResponsivenessVerdict;
+export function judgeResponsiveness(readings: ResponsivenessReading[], targets?: { appMs?: number; listMs?: number; gitMs?: number; pressure?: number; swapInsPerSec?: number }): ResponsivenessVerdict;
 export function renderResponsiveness(verdict: ResponsivenessVerdict): string;
 export function percentile(values: Array<number | null>, p: number): number | null;
 
@@ -576,17 +725,32 @@ export function spend(deps: Deps, opts?: { days?: number; now?: number }): Promi
 export function renderSpend(report: Record<string, any>): string;
 export function tierOf(model: string): 'cheap' | 'expensive' | 'other';
 
-export const PLACE_LIMITS: { staleIntervals: number; defaultIntervalSec: number; blockMinutes: number };
-/** Whether the laptop answers, from its heartbeat alone. */
-export interface LaptopState { alive: boolean; why: string; ageMin?: number }
-export interface CloudState { blocked: boolean; until?: number; minutesLeft?: number }
-export interface PlaceResult { place: 'cloud' | 'mini'; why: string; fallback?: 'laptop'; repo: string | null; local: boolean; miniOnly: boolean; laptop: LaptopState; cloud: CloudState; start?: { route: string; hub: string | null; command: string } }
+export const PLACE_LIMITS: {
+  staleIntervals: number; defaultIntervalSec: number; blockMinutes: number;
+  readingMs: number; minFreeGiB: number; load1PerCore: number; load5PerCore: number;
+  busySwapIns: number; busyLoadPerCore: number; swapOutsPerSec: number;
+};
+export interface MiniState { open: boolean; why: string }
+/** A connected laptop can still be ineligible for a new lane. */
+export interface LaptopState { alive: boolean; eligible: boolean; why: string; ageMin?: number }
+/** Why cloud is closed: by hand, a start it refused, or spent included compute (until the 1st, UTC). */
+export type CloudBlockReason = 'manual' | 'refused' | 'spent';
+/** A cloud block: repo null and no owner holds every repository; owner holds that owner's repositories (and lanes that name none). */
+export interface CloudBlock { until: number; repo: string | null; owner?: string; reason?: CloudBlockReason; at?: number; start?: string }
+/** `why` is built from the reason, scope and times, never a failure's words. `note`: the last cloud start failed in the last hour but was not refused, so cloud stays open. `unread`: a hold on this Mac kept its histories from being read. */
+export interface CloudState { blocked: boolean; until?: number; minutesLeft?: number; reason?: CloudBlockReason; why?: string; at?: number; owner?: string; note?: string; unread?: string }
+export type PlaceDecision =
+  | { place: 'cloud' | 'laptop'; why: string; reason?: never; fallback?: never }
+  | { place: 'mini'; why: string; reason?: never; fallback?: 'laptop' }
+  | { place: 'wait'; why: string; reason: 'no-eligible-host'; fallback?: never };
+export type PlaceResult = PlaceDecision & { repo: string | null; local: boolean; miniOnly: boolean; mini?: MiniState; laptop: LaptopState; cloud: CloudState; start?: { route: string; hub: string | null; command: string } };
 export function laptopState(beat: Record<string, any> | null | undefined, now: number): LaptopState;
-export function decidePlace(input: { local?: boolean; miniOnly?: boolean; laptop?: LaptopState; cloud: CloudState }): { place: 'cloud' | 'mini'; why: string; fallback?: 'laptop' };
-export function cloudBlocks(deps: Pick<Deps, 'state' | 'now'>, now?: number): { until: number; repo: string | null }[];
-export function blockCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null; minutes?: number }): { until: number; repo: string | null };
-export function clearCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null }): { until: number; repo: string | null }[];
-export function place(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null; local?: boolean; miniOnly?: boolean }, probes?: { laptop: () => Promise<Record<string, any> | null> }): Promise<PlaceResult>;
+export function decidePlace(input: { local?: boolean; miniOnly?: boolean; mini?: MiniState; laptop?: LaptopState; cloud: CloudState }): PlaceDecision;
+export function cloudBlocks(deps: Pick<Deps, 'state' | 'now'>, now?: number): CloudBlock[];
+export function blockCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null; minutes?: number; spent?: boolean }): CloudBlock;
+export function clearCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null }): CloudBlock[];
+/** Before it answers, records a block for each cloud start (`probes.starts`, by default the app's create_session calls in this Mac's recent histories) that was refused or found the included compute spent. A start that never answers is not judged. Starts are read only for a lane that may go to the cloud, and, under a hold (`macHold`), only when `holdAllowsReading(hold)` is true: the whole record says `"reading": "allowed"`. */
+export function place(deps: Pick<Deps, 'state' | 'now'> & Partial<Pick<Deps, 'copilotHome' | 'sql'>>, opts?: { repo?: string | null; local?: boolean; miniOnly?: boolean }, probes?: { mini?: () => MiniState | Promise<MiniState>; laptop?: () => Promise<Record<string, any> | null>; starts?: () => Promise<Record<string, any>[]> | Record<string, any>[] }): Promise<PlaceResult>;
 export function placeReport(deps: Pick<Deps, 'sql' | 'historyPath' | 'state' | 'now'>, opts?: { days?: number }): Promise<Record<string, any>>;
 
 export type HostReleaseState = 'released' | 'incomplete' | 'unknown';
@@ -703,7 +867,7 @@ export function inspectHostRelease(deps: Partial<Deps> | null, opts?: Record<str
 export function verifyHostReleaseReceipt(receiptOrPath: HostReleaseReceipt | string, opts?: { stateDir?: string | null; state?: string | null; publicKeyPem?: string | null; now?: number; expectedKind?: ReceiptKind; expectedSessionId?: string | null; expectedHost?: string | null; expectedPid?: number | null; expectedProcessStartedAt?: string | null; expectedCard?: string | null; expectedLeaseToken?: string | null; expectedSchedule?: string | null; strictBindings?: boolean; requireAdmissible?: boolean }): { ok: true; valid: true; code: 'receipt-valid'; receipt: HostReleaseReceipt; receiptPath?: string } | { ok: false; valid: false; code: 'receipt-invalid' | 'receipt-untrusted' | 'receipt-tampered' | 'receipt-mismatch' | 'receipt-not-admissible'; error: string; receiptPath?: string };
 export function verifyDurableCheckpoint(checkpoint: unknown, opts?: { sessionId?: string | null; verifyFiles?: boolean }): { ok: true; path: string | null; generation: number | null; nextStep: string | null; partialWork: string; artifacts: string[]; effects?: unknown; outstandingEvent: Record<string, any> | null } | { ok: false; code: 'incomplete-checkpoint'; reason: string };
 export function verifyEffectsReconciled(effects: unknown, opts?: { requireFenced?: boolean; requireDisposition?: boolean; strictDeskShape?: boolean }): { ok: true; count: number; reconciled: true; outcomes: DestinationOutcome[] } | { ok: false; code: 'unresolved-effects'; reason: string; unresolved: any[] };
-export function verifyDeskAuthority(authority: unknown, opts?: { authorityMode?: RecoveryAuthorityMode; authorityRepo?: string | null; sessionId?: string | null; card?: string | null; leaseToken?: string | null; fromToken?: string | null; currentLeaseToken?: string | null; selectedWorkerId?: string | null; schedule?: string | null; stateDir?: string | null; publicKeyPem?: string | null; now?: number; git?: (repoDir: string, args: string[]) => { status: number; stdout?: string; stderr?: string; error?: Error | null }; env?: Record<string, string | undefined> }): { ok: true; writeAuthorized: boolean; authorityMode: RecoveryAuthorityMode; authority: Record<string, any> | null; ref?: string; card?: string; leaseToken?: string; fromToken?: string; recoveryToken?: string; fromOwner?: string; fromHost?: string; selectedOwner?: string; selectedHost?: string; initiatedAt?: string; recoveredAt?: string; claimedAt?: string; receipt?: HostReleaseReceipt; destinationOutcomes?: DestinationOutcome[]; fencingCoverage?: Record<string, any> } | { ok: false; code: 'authority-missing' | 'authority-unverified' | 'stale-authority' | 'authority-conflict' | 'selected-worker-mismatch' | 'unresolved-effects' | 'receipt-invalid' | 'receipt-untrusted' | 'receipt-tampered' | 'receipt-mismatch' | 'receipt-not-admissible'; reason: string; writeAuthorized: false; unresolvedEffects?: any[] };
+export function verifyDeskAuthority(authority: unknown, opts?: { authorityMode?: RecoveryAuthorityMode; authorityRepo?: string | null; sessionId?: string | null; card?: string | null; leaseToken?: string | null; fromToken?: string | null; currentLeaseToken?: string | null; selectedWorkerId?: string | null; schedule?: string | null; stateDir?: string | null; publicKeyPem?: string | null; now?: number; git?: (repoDir: string, args: string[]) => { status: number; stdout?: string; stderr?: string; error?: Error | null }; env?: Record<string, string | undefined> }): { ok: true; writeAuthorized: boolean; authorityMode: RecoveryAuthorityMode; authority: Record<string, any> | null; ref?: string; card?: string; leaseToken?: string; fromToken?: string; recoveryToken?: string; fromOwner?: string; fromHost?: string; supersededOwners?: string[]; selectedOwner?: string; selectedHost?: string; initiatedAt?: string; recoveredAt?: string; claimedAt?: string; receipt?: HostReleaseReceipt; destinationOutcomes?: DestinationOutcome[]; fencingCoverage?: Record<string, any> } | { ok: false; code: 'authority-missing' | 'authority-unverified' | 'stale-authority' | 'authority-conflict' | 'selected-worker-mismatch' | 'unresolved-effects' | 'receipt-invalid' | 'receipt-untrusted' | 'receipt-tampered' | 'receipt-mismatch' | 'receipt-not-admissible'; reason: string; writeAuthorized: false; unresolvedEffects?: any[] };
 export function abruptRecoveryPrompt(opts: { predecessorId: string; selectedWorkerId?: string | null; name?: string | null; nextName?: string | null; card?: string | null; leaseToken?: string | null; fromToken?: string | null; checkpoint: { path?: string | null; generation?: number | null; nextStep?: string | null; partialWork: string; artifacts?: string[] }; destinationOutcomes?: DestinationOutcome[]; authorityMode?: RecoveryAuthorityMode; outstandingEvent?: Record<string, any> | null; cutover?: Record<string, any> | null; where?: string | null; deliveryProbe?: string | null }): string;
 export function planAbruptRecovery(deps: Partial<Deps>, opts?: Record<string, any>): Promise<Record<string, any>>;
 export function applyAbruptRecovery(deps: Partial<Deps>, opts?: Record<string, any>): Promise<Record<string, any>>;

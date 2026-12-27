@@ -1,4 +1,5 @@
 export { ShepherdError } from './error.mjs';
+export { inspectRetainedDeliveries } from './retained.mjs';
 export { stageCatchUp, releaseDue } from './catch-up.mjs';
 export { DEFER, READY, TAIL_BYTES, continuedSince, deadWork, lastReply, lastTurnAt, loopState, readTail, tookTurnSince } from './history.mjs';
 export { ARCHIVE_WAIT_MS, appReady, archive, exchange, sendTo } from './socket.mjs';
@@ -12,10 +13,12 @@ export { SERVED_VERBS, heldExchange, readViaWatch, servePath, startReadServer } 
 export { applyFrame, listenPrompts } from './prompts.mjs';
 export { SESSION_STATES, answer, archiveSession, automation, automationOf, create, createConfig, createFile, deliver, findSession, followSession, messages, plan, readMessages, resolveRoleSession, resolveSession, runOperation, runWorkflow, send, session, sessions, show, workflows } from './operate.mjs';
 export { clearAutomationSupersession, readAutomationSupersessions, retireDeps, retireSessions, retireSupersessionsFile, supersedeAutomation, watchRetire } from './retire.mjs';
+export { holdAllowsReading, holdFile, holdNotice, macHold } from './hold.mjs';
 export { SOFT_ROTATE_BYTES, noticeOversizedSessions, softRotateNudge, whereItLeftOff } from './size-watch.mjs';
 export { coldHandoff, coldHandoffPrompt, latestCheckpoint, nextSessionName, predecessorMeta, tailSummary } from './cold-handoff.mjs';
 export { REMOTE_CONTRACT, deliverWake, readRecords as readRemoteWakes, remoteConfig, remoteFile, remoteWakeLines } from './remote-wakes.mjs';
 export { MAX_WAKE_DECISIONS, UNANSWERED, WAKE_DECISIONS, explicitStopReason, formatFallbackMessage, formatWakeDecision, planWakes, readWakeDecisions, readWakeStates, recordWakeDecisions, resolveWakeTarget, runDueWakes, runWakeRunners, runnerDeps, stoppedReason, unansweredWakes, wakeDecisionsFile, wakeStatusLines, wakesConfig, wakesFile } from './wakes.mjs';
+export { readPickups } from './pickups.mjs';
 export { verifySuccessionChain } from './handoff.mjs';
 export { resumeStuck, stuckPlan, stuckResumeConfig, stuckResumeFile } from './stuck-resume.mjs';
 export { trustAll, trustConfig, trustFile, untrusted } from './trust.mjs';

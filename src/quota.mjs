@@ -51,7 +51,8 @@
 // Evictions: every re-pin, the balancer's, a person's or another agent's, evicts the project's warm runtimes, and the
 // app logs each one. Each tick reads the app log since the last tick, messages every session an eviction stopped
 // mid-work (loopState, judged just before its shutdown) to continue, and checks on the next ticks that it took
-// a turn, messaging it once more if not. An idle evicted session is left to resume on its next message.
+// a turn, messaging it once more only if the app accepted the first message but no turn followed. An idle evicted
+// session is left to resume on its next message.
 //   overage  included requests spent but the enterprise allows overage (overage_permitted: the account's enterprise
 //         pays): only after every allowed account reaches 100% used (and every unread seated one); a
 //         project on it moves back to included requests when no turn is running. The flag means "configured",
@@ -77,9 +78,9 @@ import path from 'node:path';
 import { ShepherdError } from './error.mjs';
 import { continuedSince, derivedFromHistory, linesUntil, linesUntilWindow, loopState, tookTurnSince } from './history.mjs';
 import { sendTo, socketUrl } from './socket.mjs';
+import { SEND_WAIT_MS } from './store.mjs';
 
 const PATHS = `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || ''}`;
-const SEND_WAIT_MS = 120000;
 const GIST_TTL_MS = 5 * 60000;
 
 // Where the balancer keeps its files: Shepherd's own folders, each overridable by a SHEPHERD_QUOTA_* variable. Read at
@@ -710,7 +711,18 @@ export function groupRunway(st, readings, burn, cfg, { now = Date.now(), hp, acc
 
 // ---------- acting ----------
 
-function readState() { try { return JSON.parse(fs.readFileSync(paths().state, 'utf8')); } catch { return { readings: {}, resumed: {}, last: null }; } }
+function readState() {
+  const file = paths().state;
+  const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+  try {
+    const state = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (isRecord(state) && (state.resumed === undefined || isRecord(state.resumed))) return state;
+  } catch (e) {
+    if (e.code === 'ENOENT') return { readings: {}, resumed: {}, last: null };
+    if (!(e instanceof SyntaxError)) throw e;
+  }
+  throw new ShepherdError({ code: 'quota-state', problem: `cannot read resume records in ${file}`, fix: 'restore the last valid quota state before running the balancer' });
+}
 function writeState(s) { const f = paths().state; fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f + '.new', JSON.stringify(s, null, 1)); fs.renameSync(f + '.new', f); }
 function logLine(o) { try { const f = paths().log; fs.mkdirSync(path.dirname(f), { recursive: true }); fs.appendFileSync(f, JSON.stringify({ at: new Date().toISOString(), ...o }) + '\n'); } catch { /* log is best effort */ } }
 
@@ -731,8 +743,40 @@ async function setAccount(d, projectId, accountId) {
   return { ok: row?.copilot_account_id === accountId && !err, reply: got.at(-1)?.type || 'no reply', error: err?.message || got.find((j) => j.type === 'socket_error')?.message || null };
 }
 
-// Sends a prompt through the app's socket; a session that is not loaded loads first (sendTo waits for that).
-const send = (d, id, text) => sendTo(d, id, text, SEND_WAIT_MS);
+function sameStall(prior, stall) {
+  if (!prior || !stall) return false;
+  if (prior.error_id != null && stall.id != null) return prior.error_id === stall.id;
+  return Date.parse(prior.at) >= Date.parse(stall.at);
+}
+
+// A later re-pin can evict a runtime the first one already stopped. It is not itself new work.
+function workSince(prior, lines) {
+  const since = Date.parse(prior.started_at ?? prior.at);
+  return tookTurnSince(lines, since) || continuedSince(lines, since);
+}
+
+const clock = (d) => d?.now?.() ?? Date.now();
+
+// A restart while the socket is open must find an uncertain attempt, not permission to send again.
+async function send(d, state, id, text, attempt) {
+  const prior = state.resumed[id];
+  const started_at = new Date(clock(d)).toISOString();
+  const receipt = { ...attempt, started_at, at: started_at, delivery: 'unknown', ok: false, verify: false };
+  state.resumed[id] = receipt;
+  writeState(state);
+  const x = await sendTo(d, id, text, SEND_WAIT_MS, 'immediate', { deliveryEvidence: true });
+  if (x.held) {
+    if (prior) state.resumed[id] = prior;
+    else delete state.resumed[id];
+    logLine({ act: 'held', session: id, reason: x.error });
+  } else {
+    receipt.at = new Date(clock(d)).toISOString();
+    receipt.delivery = x.ok ? 'accepted' : x.notSent ? 'not_sent' : x.reply === 'error' ? 'refused' : 'unknown';
+    receipt.ok = receipt.verify = x.ok;
+  }
+  writeState(state);
+  return x;
+}
 
 // ---------- evictions: every re-pin, the balancer's or anyone's, stops the project's warm runtimes ----------
 // The app logs each one ("evicted warm session so it re-resolves the project-linked account session_id=… project_id=…"). A runtime evicted while its agent loop was working is told to continue; an
@@ -811,6 +855,7 @@ export function evictionResumes(evictions, historyOf, { now = Date.now(), window
     if (prior && Date.parse(prior.at) >= Date.parse(ev.at)) continue;
     const lines = historyOf(ev.session_id);
     if (!lines) continue;
+    if (prior && !workSince(prior, lines)) continue;
     // Any eviction of it in the window that stopped work counts, judged at that eviction (a later idle eviction of a
     // runtime the first one stopped is still a stopped session).
     const all = evictions.filter((e) => e.session_id === ev.session_id && now - Date.parse(e.at) <= windowMin * 60000);
@@ -842,7 +887,7 @@ function liveOf(d, st, now) {
   return live;
 }
 
-export async function tick(d, { apply = false, only = null, cfg = config(), now = d?.now?.() ?? Date.now(), fetchDirect = direct } = {}) {
+export async function tick(d, { apply = false, only = null, cfg = config(), now = clock(d), fetchDirect = direct } = {}) {
   // Off means off: nothing is moved, resumed or written without enabled: true. A plan (apply false) still reads, and changes nothing.
   if (apply && !cfg.enabled) return { ok: true, disabled: true, applied: false };
   const state = readState();
@@ -870,8 +915,23 @@ export async function tick(d, { apply = false, only = null, cfg = config(), now 
   Object.assign(state.refused, p.refused);
   // --only <project id>: act on one project (a proof or a manual nudge); the plan for the rest is still shown.
   if (only) { p.moves = p.moves.filter((m) => m.project_id === only); p.resumes = p.resumes.filter((r) => r.project_id === only); }
+  // An account move and a healthy-account pass share one allowance per quota error. Old ok:false
+  // receipts don't say whether the message was written, so they cannot authorize a retry.
+  const due = ({ id, reason }) => {
+    const prior = state.resumed[id];
+    if (!prior) return true;
+    if (reason !== 'quota') return workSince(prior, history(id));
+    return !sameStall(prior, live[id].stall) || (prior.tries === 1 && ['not_sent', 'refused'].includes(prior.delivery)
+      && now - Date.parse(prior.at) >= cfg.resume_retry_ms);
+  };
+  p.resumes = p.resumes.filter(due);
+  for (const m of p.moves) if (m.resume) m.resume = m.resume.filter(due);
   const done = { moved: [], resumed: [] };
   if (apply) {
+    const attempt = (id, why) => {
+      const stall = live[id]?.stall;
+      return { why, error_id: stall?.id ?? null, tries: sameStall(state.resumed[id], stall) ? 2 : 1 };
+    };
     for (const m of p.moves.filter((x) => x.to_id)) {
       const r = await setAccount(d, m.project_id, m.to_id);
       logLine({ act: 'move', ...m, resume: m.resume.map((s) => s.id), result: r });
@@ -880,50 +940,45 @@ export async function tick(d, { apply = false, only = null, cfg = config(), now 
       state.pins[m.project_id] = m.to_id;
       for (const s of m.resume) {
         const why = s.reason === 'quota' && m.why !== 'out' ? 'quota-only' : m.why;
-        const x = await send(d, s.id, resumePrompt(why, m.from, m.to, m.cap));
-        if (x.held) { logLine({ act: 'held', session: s.id, reason: x.error }); continue; }
-        const stallId = live[s.id]?.stall?.id || null;
-        state.resumed[s.id] = { at: new Date().toISOString(), error_id: stallId, ok: x.ok, tries: 1, why: m.why, verify: x.ok };
+        const x = await send(d, state, s.id, resumePrompt(why, m.from, m.to, m.cap), attempt(s.id, m.why));
+        if (x.held) continue;
         logLine({ act: 'resume', session: s.id, name: s.name, reason: s.reason, result: x });
         done.resumed.push({ id: s.id, name: s.name, reason: s.reason, ok: x.ok, error: x.error });
       }
     }
     for (const r of p.resumes) {
-      const prior = state.resumed[r.id];
-      if (prior && prior.error_id === r.error_id && (prior.tries >= 2 || now - Date.parse(prior.at) < cfg.resume_retry_ms)) continue;
-      const x = await send(d, r.id, resumePrompt('quota-only', 'the account it was billing then', r.account));
-      if (x.held) { logLine({ act: 'held', session: r.id, reason: x.error }); continue; }
-      state.resumed[r.id] = { at: new Date().toISOString(), error_id: r.error_id, ok: x.ok, tries: (prior?.error_id === r.error_id ? prior.tries : 0) + 1, why: 'quota', verify: x.ok };
+      const x = await send(d, state, r.id, resumePrompt('quota-only', 'the account it was billing then', r.account), attempt(r.id, 'quota'));
+      if (x.held) continue;
       logLine({ act: 'resume', session: r.id, name: r.name, reason: 'quota (account already healthy)', account: r.account, result: x });
       done.resumed.push({ id: r.id, name: r.name, reason: 'quota', ok: x.ok, error: x.error });
     }
     // Every re-pin since the last tick, this tick's moves included: resume each session it stopped mid-work.
     const log = readAppLog(state.evict_cursor, { dir: path.join(d.copilotHome, 'logs') });
     let heldEviction = false;
-    for (const ev of evictionResumes(parseEvictions(log.text), history, { now: Date.now(), windowMin: cfg.resume_window_min, resumed: state.resumed })) {
+    for (const ev of evictionResumes(parseEvictions(log.text), history, { now: clock(d), windowMin: cfg.resume_window_min, resumed: state.resumed })) {
       const name = st.sessions.find((x) => x.id === ev.session_id)?.name || null;
-      const x = await send(d, ev.session_id, resumePrompt('evicted', ev.at.slice(11, 19) + 'Z'));
-      if (x.held) { heldEviction = true; logLine({ act: 'held', session: ev.session_id, reason: x.error }); continue; }
-      state.resumed[ev.session_id] = { at: new Date().toISOString(), evicted_at: ev.at, ok: x.ok, tries: 1, why: 'evicted', verify: x.ok };
+      const x = await send(d, state, ev.session_id, resumePrompt('evicted', ev.at.slice(11, 19) + 'Z'), { evicted_at: ev.at, tries: 1, why: 'evicted' });
+      if (x.held) { heldEviction = true; continue; }
       logLine({ act: 'resume', session: ev.session_id, name, reason: `evicted mid-work by a re-pin at ${ev.at} (${ev.why})`, project_id: ev.project_id, result: x });
       done.resumed.push({ id: ev.session_id, name, reason: 'evicted', ok: x.ok, error: x.error });
     }
     if (!heldEviction) state.evict_cursor = log.cursor;
-    // Verify: a resumed session takes a turn. An evicted one that has not after resume_retry_ms is messaged once more.
+    // A turn may start before the socket replies. Only an accepted eviction message gets a no-turn follow-up.
     for (const [id, v] of Object.entries(state.resumed)) {
-      if (!v.verify) continue;
+      if (!v.verify || !v.ok) continue;
       const lines = history(id);
-      if (lines && tookTurnSince(lines, Date.parse(v.at))) { v.verify = false; v.verified_at = new Date().toISOString(); logLine({ act: 'resume-verified', session: id, why: v.why, sent_at: v.at }); continue; }
-      if (Date.now() - Date.parse(v.at) < cfg.resume_retry_ms) continue;
+      if (lines && tookTurnSince(lines, Date.parse(v.started_at ?? v.at))) { v.verify = false; v.verified_at = new Date(clock(d)).toISOString(); logLine({ act: 'resume-verified', session: id, why: v.why, sent_at: v.at }); continue; }
+      if (clock(d) - Date.parse(v.at) < cfg.resume_retry_ms) continue;
       if (v.why === 'evicted' && v.tries < 2) {
-        const x = await send(d, id, resumePrompt('evicted', (v.evicted_at || v.at).slice(11, 19) + 'Z'));
-        if (x.held) { logLine({ act: 'held', session: id, reason: x.error }); continue; }
-        Object.assign(v, { at: new Date().toISOString(), ok: x.ok, tries: v.tries + 1, verify: x.ok });
+        const evicted_at = v.evicted_at || v.at;
+        const x = await send(d, state, id, resumePrompt('evicted', evicted_at.slice(11, 19) + 'Z'), { evicted_at, tries: 2, why: 'evicted' });
+        if (x.held) continue;
         logLine({ act: 'resume', session: id, reason: 'evicted: no turn after the first message, sent again', result: x });
         done.resumed.push({ id, name: null, reason: 'evicted (again)', ok: x.ok, error: x.error });
       } else { v.verify = false; v.unverified = true; logLine({ act: 'resume-unverified', session: id, why: v.why, sent_at: v.at, tries: v.tries }); }
     }
-    for (const [id, v] of Object.entries(state.resumed)) if (now - Date.parse(v.at) > 7 * 86400000) delete state.resumed[id];
+    const keepMs = Math.max(7 * 86400000, cfg.stall_window_h * 3600000, cfg.resume_window_min * 60000);
+    for (const [id, v] of Object.entries(state.resumed)) if (now - Date.parse(v.at) > keepMs) delete state.resumed[id];
     // A person's pin the balancer keeps: logged once per project and account.
     state.pin_logged ||= {};
     for (const x of p.pins) if (state.pin_logged[x.project_id] !== x.account) { state.pin_logged[x.project_id] = x.account; logLine({ act: 'user-pin', ...x, decision: x.health === 'out' ? 'move: spent' : 'keep' }); }

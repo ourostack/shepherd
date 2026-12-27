@@ -1,5 +1,5 @@
 {
-  "generator": "ouro-actions 1.16.0",
+  "generator": "ouro-actions 1.17.10",
   "set": "shepherd",
   "tool": "shepherd",
   "commands": [
@@ -205,6 +205,10 @@
         "keep-worktree": {
           "type": "boolean",
           "description": "Archive without deleting the worktree."
+        },
+        "leave-schedules": {
+          "type": "string",
+          "description": "Use the reviewed confirmation only with owner approval. Wakes may follow a successor or fallback, or fail."
         }
       },
       "output": "{ ok }"

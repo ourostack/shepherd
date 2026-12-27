@@ -153,7 +153,7 @@ function sharedFlagLines(cli: Cli, cmd: CommandDef, width: number = DEFAULT_WIDT
  */
 function renderCommand(cli: Cli, cmd: CommandDef, width: number = DEFAULT_WIDTH): string {
   const lines = [
-    ...(cmd.effect === "others" ? [...wrap(`${cli.headings.others}: record the reason with --${WHY_FLAG}.`, 0, 0, width), ""] : []),
+    ...(cmd.effect === "others" ? [...wrap(`${cli.headings.others}${WHY_FLAG in flagsOf(cli, cmd) ? `: record the reason with --${WHY_FLAG}` : ""}.`, 0, 0, width), ""] : []),
     ...(cmd.needs !== undefined ? [...wrap(`Needs the ${cmd.needs} switch, which only the person turns on, ${cli.switches[cmd.needs]!.how}. Refused while it is off.`, 0, 0, width), ""] : []),
     ...wrap(`${invocation(cli, cmd)}: ${cmd.summary}`, 2, 0, width),
     "",
@@ -186,10 +186,6 @@ interface CommandManifest {
   hidden: boolean;
   /** The switch the person owns that this command needs on; left out otherwise. */
   needs?: string;
-  /** `"self"` on a command an agent runs only on its own item (`--agent`); left out otherwise. */
-  scope?: "self";
-  /** The link to who asked for the self scope (`self.source`), when the CLI gives one. */
-  scopeSource?: string;
   /**
    * `true` on the word-less command: the one command of a tool defined with `command`, or the default command of one
    * defined with both.
@@ -217,8 +213,6 @@ function commandManifest(cli: Cli, cmd: CommandDef): CommandManifest {
     hidden: cmd.hidden === true,
     ...(cmd.protocol ? { protocol: true as const } : {}),
     ...(cmd.needs !== undefined ? { needs: cmd.needs } : {}),
-    ...(cmd.self ? { scope: "self" as const } : {}),
-    ...(cmd.self?.source !== undefined ? { scopeSource: cmd.self.source } : {}),
     ...(cmd === cli.defaultCommand ? { single: true as const } : {}),
   };
 }

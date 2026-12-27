@@ -1,16 +1,26 @@
-// Where a lane should run, by where its work belongs: a lane that needs nothing local goes to the cloud, and one that needs local
-// tools or state goes to the mini (this Mac). A host is judged by whether it answers, never by a memory, swap or load reading:
-// the mini is the one answering now, and the laptop is alive while its heartbeat is fresh and its hub is connected. A live
-// laptop is named as where to go if a lane cannot start on the mini. Cloud 403 windows are recorded with `shepherd place
-// cloud-blocked`. `report` counts where the last days' lanes ran and whether the local ones needed to.
+// Recommend a home for a new lane. Placement reads existing health records; it never starts or stops work. Before it
+// answers, it records a cloud block for a cloud start the app recorded as refused or as finding the included compute spent.
 import { execFileGroup as execFile } from './group-exec.mjs';
+import { FILE as READINGS, LIST_EVERY_MS, TARGETS } from './responsiveness.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { readTail } from './history.mjs';
+import { holdAllowsReading, macHold } from './hold.mjs';
 
-export const LIMITS = { staleIntervals: 2, defaultIntervalSec: 600, blockMinutes: 60 };
-export const PLACES = ['cloud', 'mini', 'laptop'];
+export const LIMITS = {
+  staleIntervals: 2, defaultIntervalSec: 600, blockMinutes: 60,
+  readingMs: 2 * 60000, minFreeGiB: 20, load1PerCore: 3, load5PerCore: 2,
+  busySwapIns: 200, busyLoadPerCore: 1.5, swapOutsPerSec: 100,
+};
+// Cloud starts are read from histories changed in the last lookback (newest first, at most `files`, the last `tailBytes`
+// of each); a judged start is remembered for `keepHours`.
+export const CLOUD_START = { lookbackMinutes: 180, files: 60, tailBytes: 1024 * 1024, keepHours: 24 };
+export const PLACES = ['cloud', 'mini', 'laptop', 'wait'];
 const BLOCKS = 'cloud-blocks.json';
+const STARTS = 'cloud-starts.json';
+const REASONS = ['manual', 'refused', 'spent'];
+const BLOCKING = ['refused', 'spent'];
 const LOG = 'place-log.jsonl';
 const CONFIG = 'place.json';
 // ~/.config/shepherd/place.json like the other duties' config (SHEPHERD_PLACE_CONFIG overrides it); the state folder's copy is read when that is absent.
@@ -21,60 +31,399 @@ const HISTORY_READ_BYTES = 40e6;
 const MINI_MARKERS = [/launchctl/, /data\.db/, /Library\/(Caches|LaunchAgents)/, /\bhousesitter (deploy|restart|status|doctor)/, /\bshepherd (sessions|retire|watch|status|quota|open|message|wakes|stuck|trust|sidebar)/, /\.local\/agency/, /npm (i|install) -g/, /\bsqlite3\b/];
 
 const readJson = (file, fallback) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; } };
+const writeJson = (d, name, value) => {
+  fs.mkdirSync(d.state, { recursive: true });
+  const tmp = `${at(d, name)}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(value)}\n`);
+  fs.renameSync(tmp, at(d, name));
+};
 const at = (d, name) => path.join(d.state, name);
 const laptopConfig = (d) => (readJson(placeConfigFile(), null) ?? readJson(at(d, CONFIG), {}))?.laptop;
 const mins = (ms) => Math.round(ms / 60000);
 const nonNegMins = (ms) => Math.max(0, mins(ms));
-const posNum = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null);
+const nonnegative = (v) => Number.isFinite(v) && v >= 0;
+const isRecord = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const utc = (ms) => `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 
-// The 403 windows still open at `now`: { until, repo } where repo is null for a block on all repositories.
+// The included compute resets at the start of the billing cycle, 00:00 UTC on the 1st of each month for metered products.
+export const nextReset = (ms) => { const t = new Date(ms); return Date.UTC(t.getUTCFullYear(), t.getUTCMonth() + 1, 1); };
+
+// The cloud blocks still open at `now`: { until, repo, owner?, reason?, at?, start? }. repo is null and owner absent
+// for a block on every repository; owner is set on a block a refused start recorded for the repositories that owner bills.
 export function cloudBlocks(d, now = d.now()) {
   const raw = readJson(at(d, BLOCKS), []);
   return (Array.isArray(raw) ? raw : []).filter((b) => b && Number.isFinite(b.until) && b.until > now);
 }
 
-export function blockCloud(d, { repo = null, minutes = LIMITS.blockMinutes } = {}) {
+const ownerOf = (repo) => (typeof repo === 'string' && repo.includes('/') ? repo.split('/')[0].toLowerCase() : null);
+// A lane with no --repo is held by every owner's block: it may be one of theirs.
+const holds = (b, repo) => (b.owner ? repo == null || ownerOf(repo) === b.owner : (b.repo ?? null) === null || b.repo === repo);
+const sameScope = (a, b) => (a.repo ?? null) === (b.repo ?? null) && (a.owner ?? null) === (b.owner ?? null);
+
+// A block recorded by hand: `minutes` long (60 by default), or with `spent` until the included compute resets. It replaces
+// the block recorded by hand for the same repository; a block a start recorded stays.
+export function blockCloud(d, { repo = null, minutes = LIMITS.blockMinutes, spent = false } = {}) {
   const now = d.now();
-  const kept = cloudBlocks(d, now).filter((b) => (b.repo ?? null) !== repo);
-  const block = { until: now + minutes * 60000, repo };
-  fs.mkdirSync(d.state, { recursive: true });
-  fs.writeFileSync(at(d, BLOCKS), `${JSON.stringify([...kept, block])}\n`);
+  const block = { until: spent ? nextReset(now) : now + minutes * 60000, repo, reason: spent ? 'spent' : 'manual', at: now };
+  const kept = cloudBlocks(d, now).filter((b) => b.start || !sameScope(b, block));
+  writeJson(d, BLOCKS, [...kept, block]);
   return block;
 }
 
+// Opens cloud for one repository, or for every one. Opening every one also means a start asked before now is never
+// recorded as a block, however late it is judged.
 export function clearCloud(d, { repo = null } = {}) {
-  const kept = cloudBlocks(d).filter((b) => repo !== null && (b.repo ?? null) !== repo);
-  fs.mkdirSync(d.state, { recursive: true });
-  fs.writeFileSync(at(d, BLOCKS), `${JSON.stringify(kept)}\n`);
+  const now = d.now();
+  const kept = cloudBlocks(d, now).filter((b) => repo !== null && (b.repo ?? null) !== repo);
+  writeJson(d, BLOCKS, kept);
+  if (repo === null) writeJson(d, STARTS, { ...startsRecord(d), openedAt: now });
   return kept;
 }
 
+// Why cloud is closed, from the block's reason, scope and times alone: never the words of the failure.
+function closedWhy(reason, block, minutesLeft) {
+  const scope = block.owner ? ` for ${block.owner}'s repositories` : '';
+  const when = Number.isFinite(block.at) ? ` at ${utc(block.at)}` : '';
+  const source = block.start ? `a cloud start was refused for it${when}` : 'recorded by hand';
+  if (reason === 'spent') return `cloud's included compute is spent${scope} (${source}), so cloud is closed until ${utc(block.until)}, when it resets, or until shepherd place cloud-open after the budget changes`;
+  if (reason === 'refused') return `cloud refused a start${scope}${when}, so it is closed for ${minutesLeft} more min`;
+  return `cloud is blocked for ${minutesLeft} more min (recorded by hand)`;
+}
+
 export function cloudState(d, repo, now = d.now()) {
-  const hit = cloudBlocks(d, now).filter((b) => b.repo === null || b.repo === repo).sort((a, b) => b.until - a.until)[0];
-  return hit ? { blocked: true, until: hit.until, minutesLeft: mins(hit.until - now) } : { blocked: false };
+  const hit = cloudBlocks(d, now).filter((b) => holds(b, repo)).sort((a, b) => b.until - a.until)[0];
+  if (!hit) return { blocked: false };
+  const minutesLeft = mins(hit.until - now);
+  const reason = REASONS.includes(hit.reason) ? hit.reason : 'manual';
+  return { blocked: true, until: hit.until, minutesLeft, reason, why: closedWhy(reason, hit, minutesLeft), ...(Number.isFinite(hit.at) ? { at: hit.at } : {}), ...(hit.owner ? { owner: hit.owner } : {}) };
 }
 
-// Whether the laptop answers: its heartbeat is fresh, its collection did not fail and its hub is connected. Nothing it reports
-// about its memory, swap, load or disk is read.
+// ---------- cloud starts ----------
+
+// What a failed start's words say, first match wins. A rate or model limit, a server error, a network error or a
+// cancellation is only a failure. A status number counts only where it reads as a status (HTTP 500, status 503, "(500)",
+// "502 Bad Gateway"), so a refusal that mentions 500 included minutes is still read for what it says. Spent needs both what is spent (a budget, spending limit, included, compute or sandbox
+// usage, or the payment method) and that it ran out or stopped usage: a bare quota, billing or budget word is not enough
+// for a month-long block. Refused: a 403, a 402 or a denial. Anything else is only a failure. The words are read here and
+// never kept or shown: a block says only its reason and when.
+const status = (codes) => new RegExp(`\\bHTTP(?:/\\d(?:\\.\\d)?)?[\\s:]+(?:${codes})\\b|\\bstatus(?: code)?[\\s:=]+(?:${codes})\\b|\\((?:${codes})\\)`, 'i');
+const FAILURES = [
+  ['a rate or model limit', new RegExp(`premium request|ai credits?|rate limit|too many requests|${status('429').source}`, 'i')],
+  ['a server error', new RegExp(`bad gateway|service unavailable|gateway time-?out|internal server error|\\b5\\d\\d server error|${status('5\\d\\d').source}`, 'i')],
+  ['a network error', /network error|network is unreachable|ECONN\w*|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up/i],
+  ['a cancellation', /\bcancel(?:l?ed)?\b|\babort(?:ed)?\b|\binterrupted\b/i],
+];
+const SPEND = /\bbudget\b|spending limit|included (?:compute )?usage|compute (?:usage|allowance)|sandbox usage|payment method/i;
+const SPENT = /\b(?:reached|exceeded|exhausted|used up|use up|ran out|run out|depleted|insufficient|blocked)\b|limit reached|no valid payment method|stop usage/i;
+const REFUSED = /\b40[23]\b|payment required|forbidden|denied|not (?:allowed|permitted|enabled|entitled)|refused/i;
+const CREATE = /(?:^|[._-])create_session$/;
+
+const textOf = (v) => (typeof v === 'string' ? v : isRecord(v) ? (typeof v.content === 'string' ? v.content : typeof v.message === 'string' ? v.message : JSON.stringify(v)) : '');
+
+// How a create_session call ended: failed with its words, or answered. A tool can answer with its error in the content.
+function ending(data) {
+  const error = textOf(data.error);
+  const result = textOf(data.result);
+  if (data.success === false || error) return { failed: true, text: [error, result].filter(Boolean).join(' ') };
+  let body = null;
+  try { body = JSON.parse(result); } catch { /* plain text */ }
+  if (isRecord(body) && (body.ok === false || body.success === false || (body.error && !body.session_id))) return { failed: true, text: textOf(body.error) || result };
+  if (/^\s*(?:error|failed|failure)\b/i.test(result)) return { failed: true, text: result };
+  return { failed: false, text: '' };
+}
+
+// Pure. The cloud starts in one history: each create_session call with execution_location "cloud", when it was asked,
+// the project it named, and how it ended (null while it has not).
+export function cloudStartCalls(lines) {
+  const calls = new Map();
+  for (const l of lines) {
+    if (!l) continue;
+    const start = l.includes('"tool.execution_start"') && l.includes('create_session');
+    const end = !start && l.includes('"tool.execution_complete"') && [...calls.values()].some((c) => !c.done && l.includes(c.call));
+    if (!start && !end) continue;
+    let e;
+    try { e = JSON.parse(l); } catch { continue; }
+    const data = isRecord(e.data) ? e.data : {};
+    const when = Date.parse(e.timestamp);
+    if (e.type === 'tool.execution_start') {
+      const args = isRecord(data.arguments) ? data.arguments : {};
+      if (CREATE.test(String(data.toolName ?? '')) && args.execution_location === 'cloud' && typeof data.toolCallId === 'string' && Number.isFinite(when) && !calls.has(data.toolCallId)) {
+        const project = typeof args.project_id === 'string' && args.project_id ? args.project_id : null;
+        calls.set(data.toolCallId, { call: data.toolCallId, at: when, project, done: null });
+      }
+    } else if (e.type === 'tool.execution_complete') {
+      const c = calls.get(data.toolCallId);
+      if (c && !c.done) c.done = { at: Number.isFinite(when) ? when : c.at, ...ending(data) };
+    }
+  }
+  return [...calls.values()];
+}
+
+// Pure. What one cloud start that has ended says: { reason, at, kind? } where reason is 'spent' or 'refused' for a block,
+// 'failed' (with the kind of failure) for one that is not a refusal, or 'ok'. null while it has not ended: a start that
+// never answers is not judged.
+export function judgeStart(start) {
+  if (!start.done) return null;
+  const at = start.done.at;
+  if (!start.done.failed) return { reason: 'ok', at };
+  const text = String(start.done.text ?? '').replace(/\s+/g, ' ').slice(0, 4000);
+  const failure = FAILURES.find(([, re]) => re.test(text));
+  if (failure) return { reason: 'failed', kind: failure[0], at };
+  if (SPEND.test(text) && SPENT.test(text)) return { reason: 'spent', at };
+  if (REFUSED.test(text)) return { reason: 'refused', at };
+  return { reason: 'failed', kind: 'an error Shepherd does not recognise', at };
+}
+
+// The asking session's repository, from the session.start line at the top of its history.
+function sessionRepository(file) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(65536);
+    const first = buf.toString('utf8', 0, fs.readSync(fd, buf, 0, buf.length, 0)).split('\n')[0];
+    const repo = JSON.parse(first)?.data?.context?.repository;
+    return typeof repo === 'string' && repo.includes('/') ? repo : null;
+  } catch { return null; } finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+// The cloud starts the app recorded in this Mac's recent session histories, each with its session id and the owner its
+// repository bills (null when neither the project nor the asking session names one).
+export async function readCloudStarts(d, now = d.now()) {
+  if (!d.copilotHome) return [];
+  const root = path.join(d.copilotHome, 'session-state');
+  let names;
+  try { names = fs.readdirSync(root); } catch { return []; }
+  const since = now - CLOUD_START.lookbackMinutes * 60000;
+  const recent = [];
+  for (const id of names) {
+    const file = path.join(root, id, 'events.jsonl');
+    try { const { mtimeMs } = fs.statSync(file); if (mtimeMs >= since) recent.push({ id, file, mtimeMs }); } catch { /* no history */ }
+  }
+  recent.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const starts = recent.slice(0, CLOUD_START.files).flatMap(({ id, file }) => {
+    const calls = cloudStartCalls(readTail(file, CLOUD_START.tailBytes));
+    if (!calls.length) return [];
+    const repository = sessionRepository(file);
+    return calls.map((c) => ({ ...c, session: id, repository: c.project ? null : repository }));
+  });
+  let owners = new Map();
+  if (starts.some((s) => s.project) && d.sql) {
+    try { owners = new Map((await d.sql('SELECT id, github_owner FROM projects')).map((p) => [p.id, p.github_owner])); } catch { /* no app database here */ }
+  }
+  return starts.map(({ project, repository, ...s }) => {
+    const owner = project ? owners.get(project) : ownerOf(repository);
+    return { ...s, owner: typeof owner === 'string' && owner ? owner.toLowerCase() : null };
+  });
+}
+
+function startsRecord(d) {
+  const raw = readJson(at(d, STARTS), {});
+  return { seen: isRecord(raw?.seen) ? raw.seen : {}, openedAt: Number.isFinite(raw?.openedAt) ? raw.openedAt : 0 };
+}
+
+const blockUntil = (v) => (v.reason === 'spent' ? nextReset(v.at) : v.at + LIMITS.blockMinutes * 60000);
+
+// An automatic block never shortens a longer one a start recorded for the same scope, and is not written once cloud was
+// opened after its start was asked.
+function addBlock(d, block, now) {
+  if (block.askedAt < startsRecord(d).openedAt) return null;
+  const blocks = cloudBlocks(d, now);
+  const same = blocks.find((b) => b.start && sameScope(b, block));
+  if (same && same.until >= block.until) return null;
+  const { askedAt, ...kept } = block;
+  writeJson(d, BLOCKS, [...blocks.filter((b) => b !== same), kept]);
+  return kept;
+}
+
+// Judges each ended start once and records a block for one that was refused or found the compute spent: for the owner
+// its repository bills, or for every repository when that is unknown. A start asked before the last cloud-open is never
+// recorded. `note` is the latest start's failure when it is not a refusal.
+export function noteCloudStarts(d, starts, now = d.now()) {
+  const record = startsRecord(d);
+  const recorded = [];
+  let changed = false, latest = null;
+  for (const s of starts) {
+    const v = judgeStart(s);
+    if (!v) continue;
+    if (!latest || s.at > latest.start.at) latest = { start: s, v };
+    const key = `${s.session ?? ''}:${s.call}`;
+    if (record.seen[key]) continue;
+    record.seen[key] = { at: s.at, reason: v.reason };
+    changed = true;
+    if (!BLOCKING.includes(v.reason) || blockUntil(v) <= now) continue;
+    const added = addBlock(d, { until: blockUntil(v), repo: null, ...(s.owner ? { owner: s.owner } : {}), reason: v.reason, at: v.at, start: key, askedAt: s.at }, now);
+    if (added) recorded.push(added);
+  }
+  if (changed) {
+    const keep = now - CLOUD_START.keepHours * 3600000;
+    writeJson(d, STARTS, { ...startsRecord(d), seen: Object.fromEntries(Object.entries(record.seen).filter(([, v]) => v?.at >= keep)) });
+  }
+  const fresh = latest?.v.reason === 'failed' && now - latest.v.at < LIMITS.blockMinutes * 60000 && latest.start.at >= record.openedAt;
+  return { recorded, note: fresh ? `the last cloud start, ${nonNegMins(now - latest.v.at)} min ago, failed with ${latest.v.kind} and was not refused, so cloud stays open` : null };
+}
+
+function diskIssue(bytes, volume) {
+  const where = volume ? ` on the ${volume} volume` : '';
+  if (!nonnegative(bytes)) return `free disk space${where} is unknown`;
+  if (bytes < LIMITS.minFreeGiB * 1024 ** 3) return `less than ${LIMITS.minFreeGiB} GiB of disk space is free${where}`;
+}
+
+// A heartbeat can supply five-minute load or swap-outs in place of the watch's load and swap-ins.
+const measured = (...values) => values.some(nonnegative) && values.every((v) => v === undefined || nonnegative(v));
+function overloadIssue({ load1, load5, cores, pressure, swapInsPerSec: ins, swapout_per_s: outs }) {
+  const hasCores = Number.isSafeInteger(cores) && cores > 0;
+  const perCore = (load) => hasCores && nonnegative(load) ? load / cores : null;
+  if (perCore(load1) >= LIMITS.load1PerCore || perCore(load5) > LIMITS.load5PerCore) return 'load per core is too high';
+  if (pressure === 2) return 'memory pressure warning';
+  if (pressure === 4) return 'memory pressure is critical';
+  if (nonnegative(outs) && outs > LIMITS.swapOutsPerSec) return 'the swap-out rate is too high';
+  const busy = perCore(load1 ?? load5) >= LIMITS.busyLoadPerCore;
+  if (nonnegative(ins) && (ins >= TARGETS.swapInsPerSec || (ins >= LIMITS.busySwapIns && busy))) return 'the swap-in rate is too high';
+}
+
+function capacityIssue(reading) {
+  const { load1, load5, cores, pressure, swapInsPerSec: ins, swapout_per_s: outs } = reading;
+  if (!Number.isSafeInteger(cores) || cores <= 0) return 'the core count is unknown';
+  if (!measured(load1, load5)) return 'the load is unknown';
+  const overload = overloadIssue(reading);
+  if (overload) return overload;
+  if (pressure !== 1) return 'memory pressure is unknown';
+  if (!measured(ins, outs)) return 'the swap rate is unknown';
+}
+
+const hasListing = (r) => 'list' in r || 'listMs' in r;
+function listingIssue(r, now) {
+  if (!r || now - r.at > LIST_EVERY_MS + LIMITS.readingMs) return 'no recent app listing';
+  if (r.list === 'timed_out') return 'the app listing timed out';
+  if (r.list !== 'completed' || !nonnegative(r.listMs)) return 'the app listing is unavailable';
+  if (r.listMs >= TARGETS.listMs) return 'the app listing took too long';
+}
+
+// A listing runs every ten minutes. Keep its timestamp and the latest load timestamp independently.
+// An undated row needs a newer sample; it must not let a delayed write erase a more recent failure.
+function currentReadings(state, now) {
+  let text;
+  try { text = fs.readFileSync(path.join(state, READINGS), 'utf8'); } catch { return { why: 'no responsiveness reading' }; }
+  let latest, listing;
+  let invalidTail = false;
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    let r;
+    try { r = JSON.parse(line); } catch { /* invalid sample */ }
+    if (!Number.isSafeInteger(r?.at) || r.at > now) {
+      invalidTail = true;
+      continue;
+    }
+    if (!latest || r.at > latest.at) invalidTail = false;
+    if (!latest || r.at >= latest.at) latest = r;
+    if (hasListing(r) && (!listing || r.at >= listing.at)) listing = r;
+  }
+  if (!latest || invalidTail) return { why: 'missing or invalid reading time' };
+  if (now - latest.at > LIMITS.readingMs) return { stale: true, why: 'the responsiveness reading is stale' };
+  const { load1, cores, pressure, swapInsPerSec } = latest;
+  return { latest, listing, capacity: { load1, cores, pressure, swapInsPerSec } };
+}
+
+// A missing reading or unreachable app rules out placement but does not prove the host is overloaded.
+export function hostOverload(state, now) {
+  const { capacity, stale = false } = currentReadings(state, now);
+  return { overloaded: !!(capacity && overloadIssue(capacity)), stale };
+}
+
+function miniState(d, freeBytes) {
+  // A checkout and the app's state can be on different filesystems.
+  const checkDisk = (dir, volume) => {
+    let bytes;
+    try { bytes = freeBytes(dir()); } catch { /* disk space unknown */ }
+    return diskIssue(bytes, volume);
+  };
+  const disk = checkDisk(() => process.cwd(), 'working') || checkDisk(() => d.state, 'state');
+  if (disk) return { open: false, why: disk };
+  const now = d.now();
+  const { latest, listing, capacity, why } = currentReadings(d.state, now);
+  if (why) return { open: false, why };
+  if ('appMs' in latest && !nonnegative(latest.appMs)) return { open: false, why: 'the app did not answer its latest hello' };
+  const issue = capacityIssue(capacity) || listingIssue(listing, now);
+  return issue ? { open: false, why: issue } : { open: true, why: 'within limits' };
+}
+
+const timestamp = (value) => typeof value === 'string' ? Date.parse(value) : NaN;
+
+function laptopDiskIssue(disk, now, maxAgeMs) {
+  if (disk?.error) return 'the disk space check failed';
+  if (disk?.at !== undefined) {
+    const at = timestamp(disk.at);
+    if (!Number.isFinite(at) || at > now || now - at > maxAgeMs) return 'no fresh disk space reading';
+  }
+  // free_gb is rounded in decimal GB. Only the lower bound is safe when the exact byte count is absent.
+  const bytes = disk?.free_bytes === undefined && nonnegative(disk?.free_gb) ? Math.max(0, disk.free_gb - 0.5) * 1e9 : disk?.free_bytes;
+  return diskIssue(bytes);
+}
+
+// The normal heartbeat reports overall health. If it also carries capacity data, that evidence must
+// stand on its own: a new heartbeat cannot refresh an older collection.
+function laptopIssue(beat, now) {
+  if (beat.healthy !== true) return beat.healthy === false ? 'the heartbeat reports unhealthy' : 'the heartbeat does not confirm health';
+  for (const r of [beat, beat.admission, beat.admit === true ? undefined : beat.admit]) {
+    if (r === undefined) continue;
+    if (!r || typeof r !== 'object' || r.error) return 'the health check failed';
+    if (r !== beat && (('exit' in r && r.exit !== 0) || ('healthy' in r && r.healthy !== true))) return 'the laptop health check did not pass';
+    if (('hold' in r && r.hold !== false) || ('ok' in r && r.ok !== true) || r.admit === false) return 'the health check did not pass';
+    const at = timestamp(r.at);
+    const { load1, load5, cores, pressure = r.memory_pressure, swapInsPerSec = r.swap_ins_per_s, swapout_per_s = r.swapoutPerSec } = r;
+    if (r !== beat || [load1, load5, pressure, swapInsPerSec, swapout_per_s].some((v) => v !== undefined)) {
+      if (!Number.isFinite(at) || at > now || now - at > LIMITS.readingMs) return 'no fresh capacity reading';
+      const issue = capacityIssue({ load1, load5, cores, pressure, swapInsPerSec, swapout_per_s });
+      if (issue) return issue;
+    }
+    if (hasListing(r)) {
+      const issue = listingIssue({ at, list: r.list, listMs: r.listMs }, now);
+      if (issue) return issue;
+    }
+  }
+}
+
 export function laptopState(beat, now) {
-  if (!beat || typeof beat !== 'object') return { alive: false, why: 'no laptop heartbeat' };
-  const written = Date.parse(beat.at);
-  if (!Number.isFinite(written)) return { alive: false, why: 'the laptop heartbeat has no time' };
+  const offline = (why) => ({ alive: false, eligible: false, why });
+  if (!beat || typeof beat !== 'object') return offline('no laptop heartbeat');
+  const written = timestamp(beat.at);
+  if (!Number.isFinite(written) || written > now) return offline('invalid laptop heartbeat time');
+  const { interval_sec: interval = LIMITS.defaultIntervalSec } = beat;
+  if (!Number.isSafeInteger(interval) || interval < 1) return offline('invalid laptop heartbeat interval');
   const ageMin = nonNegMins(now - written);
-  if (now - written > (posNum(beat.interval_sec) ?? LIMITS.defaultIntervalSec) * LIMITS.staleIntervals * 1000) return { alive: false, why: `the laptop heartbeat is ${ageMin} min old`, ageMin };
-  if (typeof beat.error === 'string' && beat.error.trim()) return { alive: false, why: `the laptop heartbeat collection failed: ${beat.error.trim()}`, ageMin };
-  if (beat.hub?.connected === false) return { alive: false, why: 'the laptop is up but its hub is not connected', ageMin };
-  return { alive: true, why: `laptop heartbeat ${ageMin} min old`, ageMin };
+  const maxAgeMs = interval * LIMITS.staleIntervals * 1000;
+  if (now - written > maxAgeMs) return { ...offline(`the laptop heartbeat is ${ageMin} min old`), ageMin };
+  if (beat.error) return { ...offline('the laptop heartbeat collection failed'), ageMin };
+  const disk = laptopDiskIssue(beat.disk, now, maxAgeMs);
+  if (beat.hub?.connected !== true || beat.hub.error || beat.hub.unknown) {
+    const why = ['no confirmed hub connection', disk].filter(Boolean).join('; ');
+    return { ...offline(why), ageMin };
+  }
+  const issue = disk || laptopIssue(beat, now);
+  return { alive: true, eligible: !issue, why: issue || `healthy heartbeat ${ageMin} min old`, ageMin };
 }
 
-// The answer: one place and a one-line reason, and a live laptop as `fallback` for a lane that may run there. `local` is a lane
-// that needs local tools or state; `miniOnly` needs state only the mini has.
-export function decide({ local = false, miniOnly = false, laptop, cloud }) {
-  if (miniOnly) return { place: 'mini', why: 'it needs state only the mini has' };
-  if (!local && !cloud.blocked) return { place: 'cloud', why: 'it needs nothing local, and cloud is the default' };
-  const why = [...(local ? ['it needs local tools'] : [`cloud is blocked for ${cloud.minutesLeft} more min (403)`]), 'the mini is answering'];
-  if (laptop?.alive) why.push(`if it cannot start there, the laptop is alive (${laptop.why})`);
-  return { place: 'mini', why: why.join('; '), ...(laptop?.alive ? { fallback: 'laptop' } : {}) };
+const hostLabel = (name, available, why) => `${name}${available ? '' : ' unavailable'}: ${why || 'health unknown'}`;
+
+export function renderPlacementStatus({ mini, laptop }) {
+  const hosts = [hostLabel('mini', mini.open, mini.why)];
+  if (laptop) hosts.push(hostLabel('laptop', laptop.eligible, laptop.why));
+  return `placement: ${hosts.join('; ')}`;
+}
+
+export function decide({ local = false, miniOnly = false, mini, laptop, cloud }) {
+  if (!miniOnly && !local && !cloud.blocked) return { place: 'cloud', why: 'it needs nothing local, and cloud is the default' };
+  const need = miniOnly ? 'it needs state only the mini has' : local ? 'it needs local tools' : cloud.why ?? `cloud is blocked for ${cloud.minutesLeft} more min (403)`;
+  const canUseLaptop = !miniOnly && laptop?.alive === true && laptop.eligible === true;
+  const reasons = [need, hostLabel('mini', mini?.open === true, mini?.why)];
+  const reported = laptop?.alive === true || laptop?.ageMin !== undefined;
+  if (!miniOnly && (mini?.open !== true || (reported && !canUseLaptop))) {
+    reasons.push(hostLabel('laptop', canUseLaptop, laptop?.why));
+  }
+  const why = reasons.join('; ');
+  if (mini?.open === true) return { place: 'mini', why, ...(canUseLaptop ? { fallback: 'laptop' } : {}) };
+  if (canUseLaptop) return { place: 'laptop', why };
+  return { place: 'wait', reason: 'no-eligible-host', why };
 }
 
 // The laptop heartbeat the config names: { laptop: { gist, file, gh } }, read through the gh CLI. Null when unset or unreadable.
@@ -92,17 +441,54 @@ export function laptopStart(d) {
   return { route: 'hub', hub: cfg.hub ?? null, command: `${cfg.mac || './mac'} session laptop open ${cfg.cwd || '~/personal-desk'} '<prompt>' --agent desk:worker` };
 }
 
-export const liveProbes = (d) => ({ laptop: () => laptopBeat(d) });
+export const liveProbes = (d, freeBytes = (dir) => {
+  const { bavail, bsize } = fs.statfsSync(dir);
+  return bavail * bsize;
+}) => ({ mini: () => miniState(d, freeBytes), laptop: () => laptopBeat(d), starts: () => readCloudStarts(d) });
+
+// Cloud starts are read only for a lane that may go to the cloud, and under a hold on this Mac (hold.json) only when the
+// whole record says "reading": "allowed": a plain, incomplete or damaged hold keeps them unread. Blocks already recorded,
+// cloud-blocked and cloud-open work either way.
+const HELD = 'a hold is on for this Mac, so its session histories were not read for refused cloud starts; record one with shepherd place cloud-blocked, or, if reading them is fine, whoever set the hold can add "reading": "allowed" to hold.json';
+const DAMAGED = 'a hold is on for this Mac and its hold.json is incomplete or unreadable, so its session histories were not read for refused cloud starts; record one with shepherd place cloud-blocked';
+
+async function readHosts(d, probes, miniOnly) {
+  let beat, state;
+  if (!miniOnly) {
+    try { beat = await probes.laptop?.(); } catch { /* no heartbeat */ }
+  }
+  try { state = await probes.mini?.(); } catch { /* no reading */ }
+  const mini = typeof state?.open === 'boolean' && typeof state.why === 'string'
+    ? { open: state.open, why: state.why } : { open: false, why: 'no responsiveness reading' };
+  return miniOnly ? { mini } : { mini, laptop: laptopState(beat, d.now()) };
+}
+
+// Status reads the same evidence without recommending a lane or recording an ask.
+export function placementStatus(d) {
+  return readHosts(d, liveProbes(d), !laptopConfig(d)?.gist);
+}
 
 export async function place(d, { repo = null, local = false, miniOnly = false } = {}, probes = liveProbes(d)) {
-  const now = d.now();
-  const laptop = laptopState(await probes.laptop(), now);
-  const cloud = cloudState(d, repo, now);
-  const answer = decide({ local, miniOnly, laptop, cloud });
-  const result = { ...answer, repo, local, miniOnly, laptop, cloud, ...(answer.fallback ? { start: laptopStart(d) } : {}) };
+  // The cloud starts are recorded first, so a refusal since the last answer closes cloud in this one.
+  const cloudCapable = !local && !miniOnly;
+  const hold = cloudCapable && probes.starts ? macHold() : null;
+  const held = !holdAllowsReading(hold);
+  const { note } = cloudCapable && probes.starts && !held ? noteCloudStarts(d, await probes.starts(), d.now()) : { note: null };
+  let cloud = cloudState(d, repo);
+  let hosts = {};
+  if (miniOnly || local || cloud.blocked) {
+    hosts = await readHosts(d, probes, miniOnly);
+    if (!local && !miniOnly) cloud = cloudState(d, repo);
+  }
+  if (!cloud.blocked && note) cloud = { ...cloud, note };
+  if (held) cloud = { ...cloud, unread: hold.problem ? DAMAGED : HELD };
+  const { mini, laptop = { alive: false, eligible: false, why: 'not checked' } } = hosts;
+  const answer = decide({ local, miniOnly, mini, laptop, cloud });
+  const start = answer.place === 'laptop' || answer.fallback ? { start: laptopStart(d) } : {};
+  const result = { ...answer, repo, local, miniOnly, mini, laptop, cloud, ...start };
   try {
     fs.mkdirSync(d.state, { recursive: true });
-    fs.appendFileSync(at(d, LOG), `${JSON.stringify({ at: now, repo, local, miniOnly, place: answer.place, why: answer.why })}\n`);
+    fs.appendFileSync(at(d, LOG), `${JSON.stringify({ at: d.now(), repo, local, miniOnly, place: answer.place, reason: answer.reason, why: answer.why })}\n`);
   } catch { /* a record, not a gate */ }
   return result;
 }
@@ -154,8 +540,11 @@ export async function report(d, { days = 7 } = {}) {
 }
 
 export function renderPlace(r) {
-  const start = r.start ? `\n  laptop start: ${r.start.command}${r.start.hub ? ` (hub device ${r.start.hub})` : ''}` : '';
-  return `${r.place}: ${r.why}\n  laptop: ${r.laptop.alive ? 'alive' : 'not answering'} (${r.laptop.why}); cloud: ${r.cloud.blocked ? `blocked ${r.cloud.minutesLeft} more min` : 'open'}${start}`;
+  const result = `${r.place}: ${r.why}`;
+  if (r.place === 'wait') return `${result}\n  Try shepherd place again with the same flags after the next health check.`;
+  if (r.place === 'cloud' && (r.cloud?.note || r.cloud?.unread)) return [result, r.cloud.note, r.cloud.unread].filter(Boolean).join('\n  ');
+  if (!r.start) return result;
+  return `${result}${r.fallback ? '; fallback: laptop' : ''}\n  laptop start: ${r.start.command}${r.start.hub ? ` (hub device ${r.start.hub})` : ''}`;
 }
 
 export function renderReport(r) {

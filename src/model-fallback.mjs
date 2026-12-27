@@ -27,7 +27,12 @@ async function request(d, message, success) {
     if (r.type === 'session_model_change_rejected') return 'ok';
     return r.error || r.ok === false || r.success === false ? 'fail' : 'ok';
   }, 10000);
-  if (!result.ok) throw new Error(`${message.type}: ${sendError(result.frame) || result.error}`);
+  if (!result.ok) {
+    const error = new Error(`${message.type}: ${sendError(result.frame) || result.error}`);
+    // No reply in time, or a socket that failed: the session's state is unknown, not refused.
+    error.unanswered = !result.frame || result.frame.type === 'socket_error';
+    throw error;
+  }
   return result.frame;
 }
 
@@ -101,6 +106,7 @@ export async function recoverModels(d, log, quiet) {
   const file = path.join(d.state, 'model-fallback.json');
   const failures = [];
   const deferred = [];
+  const unanswered = [];
   try {
     const available = await catalogue(d);
     for (const row of await d.sql(live)) {
@@ -114,6 +120,11 @@ export async function recoverModels(d, log, quiet) {
         if (probe.status !== 'responsive') throw new Error(`runtime is not responsive: ${probe.status ?? 'unknown'}`);
         await move(d, row, available, log);
       } catch (e) {
+        if (e.unanswered) {
+          deferred.push(row.id);
+          unanswered.push(row.id);
+          continue;
+        }
         failures.push({ id: row.id, model: row.model, reason: e.message });
         log(`model fallback: ${row.id} (${row.model}): ${e.message}`);
       }
@@ -124,5 +135,5 @@ export async function recoverModels(d, log, quiet) {
     writeJson(file, { failures: [], ...readJson(file, {}), error: e.message }, { strict: true });
     return;
   }
-  writeJson(file, { failures, deferred }, { strict: true });
+  writeJson(file, { failures, deferred, unanswered }, { strict: true });
 }

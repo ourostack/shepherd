@@ -1,4 +1,4 @@
-export const APP_DOWN = "leave the GitHub Copilot app down: it is held down on purpose (housesitter's app hold, housesitter#1352), because opening it restores every saved session at once. Try again once the hold is lifted";
+export const APP_DOWN = 'check the connection with shepherd sessions when the app is available';
 // A failure that says what probably happened and what to do: `<problem>. Fix: <fix>.`
 export class ShepherdError extends Error {
   constructor({ code, problem, fix }) {
@@ -9,5 +9,11 @@ export class ShepherdError extends Error {
     this.code = code;
     this.problem = p;
     this.fix = f;
+  }
+}
+
+export class SidebarTimeout extends ShepherdError {
+  constructor() {
+    super({ code: 'sidebar-unlisted', problem: 'the GitHub Copilot app is running but did not list its sessions in time', fix: 'retry the lookup with shepherd sessions' });
   }
 }

@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { stateDir } from '../src/index.mjs';
 import { startFakeApp } from './fake-app.mjs';
-import { copilotReplies } from './fake-copilot.mjs';
+import { activityReply, nativeRetirementDb, retirementDb } from './fake-retire.mjs';
+import { sessionHistory } from './fake-sidebar.mjs';
 
 const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'shepherd.mjs');
 const run = (args, env = {}) => spawnSync(process.execPath, [bin, ...args], { encoding: 'utf8', env: { ...process.env, ...env } });
@@ -232,17 +233,13 @@ test('shepherd quota and watch --every: bad arguments are usage errors; quota st
   }
 });
 
-test('the version the CLI reports is never behind a release tag, and matches the tag it is built from', () => {
-  const git = (...args) => spawnSync('git', args, { encoding: 'utf8', cwd: path.dirname(bin) });
+test('a tagged checkout reports its exact release version, even when newer tags exist', () => {
+  const tags = spawnSync('git', ['tag', '--list', '--points-at', 'HEAD', 'v*'], { encoding: 'utf8', cwd: path.dirname(bin) });
+  assert.equal(tags.status, 0, tags.stderr);
   const { version } = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  const num = (v) => v.replace(/^v/, '').split('.').map(Number);
-  const cmp = (x, y) => { for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i]; return 0; };
-  const tags = git('tag', '--list', 'v*').stdout.split('\n').filter((t) => /^v\d+\.\d+\.\d+$/.test(t));
-  if (!tags.length) return;
-  const latest = tags.sort((x, y) => cmp(num(x), num(y))).at(-1);
-  assert.ok(cmp(num(version), num(latest)) >= 0, `package.json says ${version} but ${latest} is tagged: bump the version in the release commit, so \`shepherd --version\` shows what was deployed`);
-  const here = git('describe', '--tags', '--exact-match', 'HEAD').stdout.trim();
-  if (/^v\d+\.\d+\.\d+$/.test(here)) assert.equal(version, here.slice(1));
+  for (const tag of tags.stdout.split('\n')) {
+    if (/^v\d+\.\d+\.\d+$/.test(tag)) assert.equal(version, tag.slice(1));
+  }
 });
 
 test('shepherd version and --version print the package version; --json prints it as JSON', () => {
@@ -251,21 +248,319 @@ test('shepherd version and --version print the package version; --json prints it
   assert.deepEqual(JSON.parse(run(['version', '--json']).stdout), { version });
 });
 
-test('shepherd retire: a bad subcommand is a usage error, and a plan or an apply with no app says why', () => {
+test('shepherd retire: a bad subcommand is a usage error, and a missing inventory stops both actions', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-retire-cli-'));
   try {
     assert.equal(run(['retire', 'sweep']).status, 2);
     for (const action of ['plan', 'apply']) {
       const r = run(['retire', action, '--copilot-home', home]);
       assert.equal(r.status, 1, action);
-      assert.match(r.stdout, /error: could not list the app's sessions: .*no ws\.port/, action);
+      assert.match(r.stdout, /error: .*data\.db/, action);
     }
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
 
-test('shepherd retire supersede, plan --json, and clear-supersede gate automated hand-offs end to end', async (t) => {
+test('retire plan and apply check candidates individually when the app never returns a session list', { skip: !haveSqlite }, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'retire-cli-'));
+  const db = retirementDb(t, path.join(home, 'data.db'));
+  const old = Date.now() - 2 * 86400_000;
+  const stamp = new Date(old).toISOString();
+  db.prepare("INSERT INTO sessions(id, archived_at) VALUES ('former', ?)").run(stamp);
+  for (const id of ['finished', 'busy', 'silent', 'unowned']) {
+    db.prepare('INSERT INTO sessions(id, updated_at, parent_session_id) VALUES (?, ?, ?)').run(id, stamp, id === 'unowned' ? null : 'former');
+    sessionHistory(home, id, 'Do the work.', { turned: true, at: old });
+  }
+  const app = await startFakeApp(home, { reply(m) {
+    if (m.type === 'archive_session') {
+      db.prepare('UPDATE sessions SET archived_at = ? WHERE id = ?').run(stamp, m.session_id);
+      fs.renameSync(path.join(home, 'session-state', m.session_id), path.join(home, `archived-${m.session_id}`));
+      return null;
+    }
+    if (m.session_id === 'silent' && m.type === 'probe_session_liveness') return [];
+    return activityReply(m, { is_running: m.session_id === 'busy' });
+  } });
+  t.after(() => app.close());
+  for (const action of ['plan', 'apply']) {
+    const res = await runAsync(['retire', action, '--json', '--copilot-home', home], { HOME: home });
+    assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
+    const { retire } = JSON.parse(res.stdout);
+    assert.deepEqual(retire.filter((e) => e.what === 'archive').map((e) => [e.id, e.reason, e.done]), [['finished', 'finished', action === 'apply']]);
+    assert.deepEqual(app.received.filter((m) => m.type.startsWith('archive_')).map((m) => m.session_id), action === 'plan' ? [] : ['finished']);
+    assert.equal(fs.existsSync(stateDir(home)), action === 'apply');
+  }
+  assert.deepEqual(app.received.filter((m) => m.type.startsWith('list_') || m.session_id === 'unowned'), []);
+});
+
+test('retire plan and apply read the app schema with separate chat links and flat PR metadata', { skip: !haveSqlite }, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'retire-links-'));
+  const db = nativeRetirementDb(t, path.join(home, 'data.db'));
+  const old = Date.now() - 2 * 86400_000, stamp = new Date(old).toISOString();
+  const add = db.prepare(`INSERT INTO sessions(id,title,session_type,is_running,was_interrupted,execution_location,updated_at,archived_at,lifecycle_generation)
+    VALUES (?, ?, ?, 0, 0, 'local', ?, ?, 1)`);
+  const workspace = db.prepare(`INSERT INTO workspaces(id,project_id,worktree_id,workspace_type,branch,name,host_id,updated_at,
+      creator_session_id,coordinating_creator_session_id,agent_merge_enabled,session_id,archived_at,lifecycle_generation,coordination_generation)
+    VALUES (?, 'project', 'tree', 'worktree', 'work', ?, 'local', ?, 'former', ?, 0, ?, ?, 1, 1)`);
+  const folder = path.join(home, 'checkout');
+  fs.mkdirSync(folder);
+  db.prepare("INSERT INTO worktrees(id,path) VALUES ('tree',?)").run(folder);
+  add.run('former', 'Former', 'project', stamp, stamp);
+  workspace.run('w-former', 'Former', stamp, null, 'former', stamp);
+  for (const id of ['ready-chat', 'parent-only', 'side-chat', 'running', 'timer']) {
+    add.run(id, id, 'general_chat', stamp, null);
+    if (id !== 'side-chat') db.prepare(`INSERT INTO chat_parent_links(session_id,parent_session_id,coordinating_creator_session_id,coordination_generation)
+      VALUES (?, 'former', ?, 1)`).run(id, id === 'parent-only' ? null : 'former');
+    sessionHistory(home, id, 'Review notes.', { turned: true, at: old });
+  }
+  db.exec(`INSERT INTO session_side_chats(session_id,parent_session_id) VALUES ('side-chat','former');
+    INSERT INTO session_automations(id,session_id,prompt,interval,every_minutes,execution,updated_at)
+      VALUES ('schedule','timer','Review notes','minutes',30,'session','2026-01-01T00:00:00Z')`);
+  for (const id of ['ready-work', 'tree-parent', 'workspace-pr', 'context-pr', 'incomplete-pr']) {
+    add.run(id, id, 'project', stamp, null);
+    workspace.run(`w-${id}`, id, stamp, id === 'tree-parent' ? null : 'former', id, null);
+    db.prepare(`INSERT INTO workspace_parent_links(child_workspace_id,parent_workspace_id,creator_session_id)
+      VALUES (?, 'w-former', 'former')`).run(`w-${id}`);
+    db.prepare(`INSERT INTO workspace_repo_contexts(workspace_id,repo_full_name) VALUES (?, 'example/one')`).run(`w-${id}`);
+    sessionHistory(home, id, 'Check changes.', { turned: true, at: old });
+  }
+  db.exec(`UPDATE workspaces SET source_pr_number=7,source_pr_state='OPEN' WHERE session_id='workspace-pr';
+    UPDATE workspaces SET created_pr_id=8 WHERE session_id='incomplete-pr';
+    INSERT INTO workspace_repo_contexts(workspace_id,repo_full_name,created_pr_number,created_pr_state)
+      VALUES ('w-context-pr','example/two',9,'open')`);
+  // Only the fixture tools can answer checkout and repository queries.
+  const bin = path.join(home, 'tools');
+  fs.mkdirSync(bin);
+  const sha = 'a'.repeat(40);
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
+case "$1 $2" in
+  "rev-parse --is-inside-work-tree") echo true ;;
+  "remote get-url") echo https://github.com/example/one.git ;;
+  "symbolic-ref --short") echo work ;;
+  "rev-parse HEAD") echo ${sha} ;;
+  "status --porcelain"|"stash list") exit 0 ;;
+  "ls-remote --symref") printf 'ref: refs/heads/main\\tHEAD\\n${sha}\\tHEAD\\n${sha}\\trefs/heads/work\\n' ;;
+  "rev-list --count") echo 0 ;;
+  *) exit 1 ;;
+esac\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'gh'), `#!/bin/sh\ntest "$1 $2" = 'pr list' || exit 1\necho '[]'\n`, { mode: 0o755 });
+  const app = await startFakeApp(home, { reply(m) {
+    if (m.type === 'archive_session' || m.type === 'archive_workspace') {
+      const id = m.session_id ?? m.workspace_id.slice(2);
+      db.prepare('UPDATE sessions SET archived_at=? WHERE id=?').run(stamp, id);
+      db.prepare('UPDATE workspaces SET archived_at=? WHERE session_id=?').run(stamp, id);
+      fs.renameSync(path.join(home, 'session-state', id), path.join(home, `archived-${id}`));
+      return null;
+    }
+    return activityReply(m, { is_running: m.session_id === 'running' });
+  } });
+  t.after(() => app.close());
+  for (const action of ['plan', 'apply']) {
+    const result = await runAsync(['retire', action, '--json', '--copilot-home', home], { HOME: home, PATH: bin });
+    assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
+    const { retire, errors } = JSON.parse(result.stdout);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(retire.filter((e) => e.what === 'archive').map((e) => [e.id, e.reason, e.done]).sort(),
+      ['ready-chat', 'ready-work'].map((id) => [id, 'finished', action === 'apply']));
+    assert.deepEqual(app.received.filter((m) => m.type.startsWith('archive_')).map((m) => m.workspace_id ?? m.session_id).sort(),
+      action === 'apply' ? ['ready-chat', 'w-ready-work'] : []);
+    assert.deepEqual(app.received.filter((m) => m.type.startsWith('list_')), []);
+  }
+  assert.equal(app.received.find((m) => m.type === 'archive_workspace').delete_worktree, false);
+});
+
+test('retire isolates duplicate session rows and colliding aliases without losing a verified chat', { skip: !haveSqlite }, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'retire-identity-'));
+  const db = nativeRetirementDb(t, path.join(home, 'data.db'));
+  const old = Date.now() - 2 * 86400_000, stamp = new Date(old).toISOString();
+  db.prepare("INSERT INTO sessions(id,archived_at) VALUES ('former',?)").run(stamp);
+  for (const id of ['twice', 'project', 'chat', 'dependent', 'ready']) {
+    const chat = !['twice', 'project'].includes(id);
+    db.prepare(`INSERT INTO sessions(id,title,session_type,is_running,was_interrupted,execution_location,updated_at,lifecycle_generation)
+      VALUES (?, 'Private title', ?, 0, 0, 'local', ?, 1)`).run(id, chat ? 'general_chat' : 'project', stamp);
+    if (chat) db.prepare(`INSERT INTO chat_parent_links(session_id,coordinating_creator_session_id,coordination_generation)
+      VALUES (?, ?, 1)`).run(id, id === 'dependent' ? 'first' : 'former');
+    sessionHistory(home, id, 'Private prompt', { turned: true, at: old });
+  }
+  for (const [id, session] of [['first', 'twice'], ['second', 'twice'], ['third', 'project']]) {
+    db.prepare(`INSERT INTO workspaces(id,session_id,name,workspace_type,updated_at,agent_merge_enabled)
+      VALUES (?, ?, 'Private workspace', 'worktree', ?, 0)`).run(id, session, stamp);
+  }
+  db.exec("INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES ('chat','third')");
+  const app = await startFakeApp(home, { reply(m) {
+    if (m.type !== 'archive_session') return activityReply(m);
+    db.prepare('UPDATE sessions SET archived_at=? WHERE id=?').run(stamp, m.session_id);
+    fs.renameSync(path.join(home, 'session-state', m.session_id), path.join(home, `archived-${m.session_id}`));
+    return null;
+  } });
+  t.after(() => app.close());
+  for (const args of [['plan'], ['plan', '--json'], ['apply', '--json']]) {
+    const result = await runAsync(['retire', ...args, '--copilot-home', home], { HOME: home });
+    assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
+    if (args.length === 1) {
+      assert.match(result.stdout, /hold twice .*ambiguous-identity.*2 distinct.*first.*second/);
+      assert.match(result.stdout, /hold chat .*sessions\.id.*workspace_session_aliases\.session_id/);
+      assert.match(result.stdout, /archive ready/);
+      assert.match(result.stdout, /3 workspaces: 0 eligible, 3 held/);
+      assert.match(result.stdout, /older than 3 days/i);
+      continue;
+    }
+    const { retire, errors, report } = JSON.parse(result.stdout);
+    assert.deepEqual(errors, []);
+    if (args[0] === 'plan') {
+      assert.deepEqual(report.workspaces.map((r) => r.workspaceId).sort(), ['first', 'second', 'third']);
+      assert.deepEqual(report.counts.all.byReason, { 'ambiguous-identity': 3 });
+      assert.equal(report.counts.chats.eligible, 1);
+      assert.equal(report.counts.chats.held, 2);
+      assert.equal(report.collisions.length, 2);
+      assert.doesNotMatch(JSON.stringify(report), /Private/);
+    } else assert.equal(report, undefined);
+    const held = retire.filter((entry) => entry.what === 'hold');
+    assert.deepEqual(held.map((entry) => entry.id).sort(), ['chat', 'dependent', 'project', 'twice']);
+    assert.ok(held.every((entry) => !entry.done && entry.reason === 'ambiguous-identity'));
+    assert.doesNotMatch(JSON.stringify(held), /Private/);
+    const duplicate = held.find((entry) => entry.id === 'twice').identity;
+    assert.equal(duplicate.rowCount, 2);
+    assert.deepEqual(duplicate.sources.map((s) => [s.sessionId, s.workspaceId]), [['twice', 'first'], ['twice', 'second']]);
+    const alias = held.find((entry) => entry.id === 'chat').identity;
+    assert.deepEqual(alias.keys, ['chat']);
+    assert.deepEqual(alias.sources.map((s) => [s.kind, s.matches.chat]), [['chat', ['sessions.id']], ['workspace', ['workspace_session_aliases.session_id']]]);
+    assert.deepEqual(retire.filter((entry) => entry.what === 'archive').map((entry) => [entry.id, entry.done]), [['ready', args[0] === 'apply']]);
+  }
+  assert.deepEqual(app.received.filter((m) => m.type.startsWith('archive_')).map((m) => m.session_id), ['ready']);
+  assert.ok(app.received.every((m) => !m.type.startsWith('list_') && m.session_id === 'ready'));
+});
+
+test('plan describes an unbound project as a session and tolerates a non-text alias time', { skip: !haveSqlite }, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'retire-alias-'));
+  const db = nativeRetirementDb(t, path.join(home, 'data.db'));
+  const stamp = new Date(Date.now() - 2 * 86400_000).toISOString();
+  for (const id of ['current', 'prior']) {
+    db.prepare(`INSERT INTO sessions(id,session_type,is_running,was_interrupted,execution_location,updated_at)
+      VALUES (?,'project',0,0,'local',?)`).run(id, stamp);
+  }
+  db.prepare(`INSERT INTO workspaces(id,session_id,workspace_type,agent_merge_enabled,updated_at)
+    VALUES ('workspace','current','worktree',0,?)`).run(stamp);
+  db.prepare("INSERT INTO workspace_session_aliases(session_id,workspace_id,created_at) VALUES ('prior','workspace',?)").run(stamp);
+  const plan = (...args) => runAsync(['retire', 'plan', '--copilot-home', home, ...args], { HOME: home });
+  const original = JSON.parse((await plan('--json')).stdout);
+  await t.test('timestamp storage class', async () => {
+    db.exec("UPDATE workspace_session_aliases SET created_at=X'FF00'");
+    const result = await plan('--json');
+    assert.equal(result.status, 0, result.stdout);
+    const changed = JSON.parse(result.stdout);
+    assert.deepEqual(changed.retire, original.retire);
+    assert.deepEqual(changed.errors, []);
+    assert.equal(changed.report.collisions[0].reason, 'missing-alias-time');
+    assert.equal(changed.report.counts.all.held, 1);
+  });
+  await t.test('text uses the session type, not the absence of a workspace', async () => {
+    db.exec('UPDATE workspace_session_aliases SET created_at=NULL');
+    const result = await plan();
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /0 chats/);
+    assert.match(result.stdout, /unbound session prior/);
+    assert.doesNotMatch(result.stdout, /chat prior/);
+    assert.deepEqual(JSON.parse((await plan('--json')).stdout).retire, original.retire);
+  });
+});
+
+test('retire plan --coordinator previews only explicitly owned idle work and cannot be used to act', { skip: !haveSqlite }, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'retire-preview-'));
+  const db = nativeRetirementDb(t, path.join(home, 'data.db'));
+  const owner = 'aaaaaaaa-0000-4000-8000-000000000001', other = 'bbbbbbbb-0000-4000-8000-000000000002';
+  const stamp = Date.now() - 5 * 86400_000;
+  const add = (id, title, coordinator = null, parent = null) => {
+    db.prepare(`INSERT INTO sessions(id,title,session_type,is_running,was_interrupted,execution_location,updated_at,lifecycle_generation)
+      VALUES (?,?,'general_chat',0,0,'local',?,1)`).run(id, title, new Date(stamp).toISOString());
+    if (parent || coordinator) db.prepare(`INSERT INTO chat_parent_links(session_id,parent_session_id,coordinating_creator_session_id,coordination_generation)
+      VALUES (?,?,?,1)`).run(id, parent, coordinator);
+    sessionHistory(home, id, 'Do not include prompt text.', { turned: true, at: stamp });
+  };
+  add(owner, 'Owner');
+  add(other, 'Other owner');
+  add('child', 'Review\nnotes', owner, owner);
+  add('protected', 'Scheduled job', owner);
+  add('unreadable', 'Private missing history', owner);
+  fs.unlinkSync(path.join(home, 'session-state', 'unreadable', 'events.jsonl'));
+  const prior = 'dddddddd-0000-4000-8000-000000000004';
+  db.prepare("INSERT INTO sessions(id,session_type,execution_location) VALUES (?,'project','local')").run(prior);
+  db.prepare('INSERT INTO workspaces(id,session_id,archived_at) VALUES (?,?,?)').run(prior, prior, new Date(stamp).toISOString());
+  db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(prior, prior);
+  add('successor', 'Private successor');
+  sessionHistory(home, 'successor', `Succeeds: ${prior}`, { turned: true, at: stamp });
+  add('large', 'Private large history', owner);
+  fs.writeFileSync(path.join(home, 'session-state', 'large', 'events.jsonl'), 'Private invalid first event\n'.padEnd(65537, 'x'));
+  add('dependent', 'Private descendant', 'large');
+  add('nested', 'Other private title', null, owner);
+  add('other-child', 'Other private title', other);
+  add('conflict', 'Other private title', owner, other);
+  db.exec("INSERT INTO session_automations(id,session_id,prompt) VALUES ('timer','protected','Private job')");
+  const app = await startFakeApp(home, { reply: (m) => activityReply(m) });
+  t.after(() => app.close());
+  const runPreview = (args) => runAsync(['retire', ...args, '--copilot-home', home], { HOME: home });
+  const args = ['plan', '--coordinator', owner];
+  for (const flags of [[], ['--json'], ['--json']]) {
+    const result = await runPreview([...args, ...flags]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stdout + result.stderr, /private|Do not include|other-child|nested|events\.jsonl/i);
+    if (flags.length) {
+      const { preview } = JSON.parse(result.stdout);
+      assert.equal(preview.coordinatorId, owner);
+      assert.deepEqual(preview.digest.map((item) => [item.sessionId, item.status, item.reason]).sort(),
+        [['child', 'review', 'idle'], ['protected', 'protected', 'automation']]);
+      assert.equal(preview.digest.find((item) => item.sessionId === 'child').idleSince, new Date(stamp + 3000).toISOString());
+      assert.deepEqual(preview.unknownActivity, []);
+      assert.deepEqual(preview.heldChildren, [
+        { sessionId: 'large', reason: 'parse-error' },
+        { sessionId: 'unreadable', reason: 'no-log-local-missing' },
+      ]);
+      assert.deepEqual(preview.handoffUnverified, [
+        { sessionId: prior, reason: 'handoff-unverified', cause: 'archived' },
+        { sessionId: 'large', reason: 'handoff-unverified', cause: 'parse-error' },
+        { sessionId: 'unreadable', reason: 'handoff-unverified', cause: 'no-log-local-missing' },
+      ]);
+      assert.deepEqual(preview.handoffDependents, [{ sessionId: 'dependent', reason: 'handoff-unverified' }]);
+      assert.deepEqual(preview.counts, {
+        direct: 4, directHeld: 2, idle: 2, review: 1, protected: 1, unknownActivity: 0, recentOrRunning: 0,
+        notLocal: 0, unverifiedOwnership: 1, noCoordinator: 0, remote: 0, unverifiedLocation: 0,
+        handoffUnverified: 3, handoffUnverifiedByCause: { archived: 1, 'parse-error': 1, 'no-log-local-missing': 1, 'no-log-remote-cloud': 0 },
+        handoffDependents: 1, handoffDependentsReleased: 1, handoffLogsUnchecked: { remoteCloud: 0, unverifiedLocation: 0 },
+      });
+    } else {
+      assert.match(result.stdout, /Review notes.*child.*idle/i);
+      assert.match(result.stdout, /Scheduled job.*automation/i);
+      assert.match(result.stdout, /preview.*nothing sent or archived/i);
+      assert.match(result.stdout, /3 unverified first messages overall:\nCauses: archived 1, no-log-local-missing 1, no-log-remote-cloud 0, parse-error 1\./);
+      assert.ok(result.stdout.includes(`${prior} — handoff-unverified (archived)`));
+      assert.match(result.stdout, /Held direct children:\nlarge — parse-error\nunreadable — no-log-local-missing/);
+      assert.match(result.stdout, /1 dependent session held overall:\ndependent — handoff-unverified/);
+      assert.match(result.stdout, /1 dependent hold released/);
+      assert.equal(result.stdout.match(/handoff-unverified/g)?.length, 2);
+      assert.equal(result.stdout.match(/^(large|unreadable) — /gm)?.length, 2);
+    }
+    assert.equal(fs.existsSync(stateDir(home)), false);
+  }
+  const invalid = [
+    ['apply', '--coordinator', owner], ['supersede', 'child', '--to', other, '--why', 'moved', '--coordinator', owner],
+    ['clear-supersede', 'child', '--coordinator', owner], ['plan', '--coordinator', owner.slice(0, 8)],
+    ['plan', '--coordinator', 'not-an-id'], ['plan', '--coordinator', 'cccccccc-0000-4000-8000-000000000003'],
+  ];
+  const before = app.received.length;
+  for (const argv of invalid) {
+    const result = await runPreview(argv);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /coordinator/i);
+  }
+  db.prepare('UPDATE sessions SET archived_at=? WHERE id=?').run(new Date().toISOString(), owner);
+  assert.notEqual((await runPreview(args)).status, 0);
+  assert.equal(app.received.length, before);
+  assert.ok(before > 0);
+  assert.ok(app.received.every((m) => ['probe_session_liveness', 'get_session_queue'].includes(m.type) && ['child', 'protected'].includes(m.session_id)));
+  assert.equal(fs.existsSync(stateDir(home)), false);
+});
+
+test('shepherd retire supersede, plan --json, and clear-supersede gate automated hand-offs end to end', { skip: !haveSqlite }, async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-retire-sup-cli-'));
   const appHome = path.join(home, '.copilot');
   fs.mkdirSync(appHome, { recursive: true });
@@ -280,22 +575,20 @@ test('shepherd retire supersede, plan --json, and clear-supersede gate automated
   };
   writeHist(P, [
     { type: 'user.message', data: { content: 'Original.' }, timestamp: oldIso },
+    { type: 'assistant.turn_start', data: {}, timestamp: oldIso },
     { type: 'assistant.message', data: { content: 'Done.' }, timestamp: oldIso },
     { type: 'assistant.turn_end', data: {}, timestamp: oldIso },
   ]);
   writeHist(S, [
     { type: 'user.message', data: { content: `Succeeds: ${P}\n\nTake over.` }, timestamp: nowIso },
+    { type: 'assistant.turn_start', data: {}, timestamp: nowIso },
     { type: 'assistant.message', data: { content: 'On it.' }, timestamp: nowIso },
     { type: 'assistant.turn_end', data: {}, timestamp: nowIso },
   ]);
-  const app = await startFakeApp(appHome, {
-    reply: copilotReplies({
-      chats: [
-        { id: P, title: 'Automated parent', isRunning: false, updatedAt: oldIso, sessionAutomation: { id: 'a1' } },
-        { id: S, title: 'Live successor', isRunning: true, updatedAt: nowIso },
-      ],
-    }),
-  });
+  const db = retirementDb(t, path.join(appHome, 'data.db'));
+  db.prepare('INSERT INTO sessions (id, updated_at, is_running) VALUES (?, ?, 0), (?, ?, 1)').run(P, oldIso, S, nowIso);
+  db.prepare("INSERT INTO session_automations (id, session_id) VALUES ('a1', ?)").run(P);
+  const app = await startFakeApp(appHome, { reply: (m) => activityReply(m, { is_running: m.session_id === S }) });
   t.after(async () => {
     await app.close();
     fs.rmSync(home, { recursive: true, force: true });
@@ -387,6 +680,26 @@ test('shepherd wakes shows recent decisions from wake-decisions.jsonl in text an
     assert.equal(poll.status, 0, poll.stderr);
     assert.match(poll.stdout, /role:widget issue drain: Red main/);
 
+    const mixed = { wakes: [{ message: 'ordinary' }], pickups: [null], status: ['Desk status'] };
+    fs.writeFileSync(configFile, JSON.stringify({
+      enabled: false, runners: [{ name: 'issues', command: [process.execPath, '-e', 'console.log(process.argv[1])', JSON.stringify(mixed)] }],
+    }));
+    const preview = run(['wakes', 'poll', '--copilot-home', home], env);
+    assert.equal(preview.status, 0, preview.stderr);
+    assert.match(preview.stdout, /wake runner issues: .*pickup/);
+    assert.match(preview.stdout, /wake runner issues: would send 1 wake/);
+    assert.match(preview.stdout, /Desk status/);
+    assert.match(preview.stdout, /no session: ordinary/);
+    const previewJson = run(['wakes', 'poll', '--json', '--copilot-home', home], env);
+    assert.equal(previewJson.status, 0, previewJson.stderr);
+    const [plan] = JSON.parse(previewJson.stdout).plans;
+    assert.match(plan.error, /shared pickup.*drains status/);
+    assert.deepEqual(plan.status, mixed.status);
+    assert.deepEqual(plan.wakes.map((wake) => wake.message), ['ordinary']);
+    const after = JSON.parse(run(['wakes', 'status', '--json', '--copilot-home', home], env).stdout);
+    assert.equal(after.runners[0].state, null);
+    assert.deepEqual(after.decisions, parsed.decisions);
+
     // Confirmed cutover shows in `shepherd wakes poll` plan output when wakes are off.
     fs.writeFileSync(configFile, JSON.stringify({
       enabled: false,
@@ -402,4 +715,82 @@ test('shepherd wakes shows recent decisions from wake-decisions.jsonl in text an
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('shepherd wakes poll while off previews claims beyond the message excerpt and does not deliver or acknowledge them', (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-claims-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const file = path.join(home, 'wakes.json');
+  const repo = 'example/widgets', commit = 'a'.repeat(40);
+  const message = `New or changed issues in ${repo}: Carry on first: #17 ${'a long title '.repeat(5)}, #18.`;
+  const event = { title: 'Issue', seenAt: '2026-11-16T16:00:00Z', why: 'carry on' };
+  const carryOn = { id: 31, at: '2026-11-16T14:00:00Z' };
+  const done = [process.execPath, '-e', 'require("node:fs").writeFileSync(process.argv[1], "ack")', path.join(home, 'ack')];
+  const output = { wakes: [{ message: 'ordinary' }, { message, repo, done, events: [
+    { ...event, number: 17, carryOn },
+    { ...event, number: 18, why: 'reply', carryOn: { ...carryOn, commit, handoff: 'b'.repeat(64) } },
+    { ...event, number: 19, carryOn: { ...carryOn, commit: 'unsafe' } },
+  ] }] };
+  const configure = () => {
+    const command = [process.execPath, '-e', 'console.log(process.argv[1])', JSON.stringify(output)];
+    fs.writeFileSync(file, JSON.stringify({ enabled: false, runners: [{ name: 'issues', session: 'drain', command }] }));
+  };
+  configure();
+  const env = { HOME: home, SHEPHERD_WAKES_CONFIG: file };
+  const args = ['wakes', 'poll', '--copilot-home', home];
+  const help = run(['wakes', '--help'], env);
+  assert.match(help.stdout, /one-time\s+offer/);
+  assert.match(help.stdout, /quietSeconds/);
+  const text = run(args, env);
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(text.stdout, /nothing was sent/);
+  assert.match(text.stdout, /would send 2 wake/);
+  assert.match(text.stdout, /drain: ordinary/);
+  assert.match(text.stdout, /example\/widgets#17.*check claim.*quiet 2h.*https:\/\/github\.com\/example\/widgets\/issues\/17#issuecomment-31/);
+  assert.match(text.stdout, /example\/widgets#18.*handoff ready for review.*quiet 2h.*https:\/\/github\.com\/example\/widgets\/commit\/a{40}/);
+  assert.match(text.stdout, /1 invalid claim/);
+  assert.match(text.stdout, /does not mean the worker stopped/);
+  const json = run([...args, '--json'], env);
+  assert.equal(json.status, 0, json.stderr);
+  const [, wake] = JSON.parse(json.stdout).plans[0].wakes;
+  assert.equal(wake.message, message);
+  assert.deepEqual(wake.claims.map((claim) => claim.number), [17, 18]);
+  assert.equal(wake.invalidClaims, 1);
+  assert.doesNotMatch(text.stdout + json.stdout, /unsafe|b{64}|carryOn|writeFileSync/);
+
+  output.wakes.push({ repo: null, message: 'bad repository', events: [{ ...event, number: 20, carryOn }] });
+  configure();
+  const blocked = run(args, env);
+  assert.match(blocked.stdout, /delivery blocked.*wakes\[2\]\.repo is not a repository name/);
+  assert.doesNotMatch(blocked.stdout, /would send/);
+  assert.match(blocked.stdout, /example\/widgets#18.*handoff ready for review/);
+  const [plan] = JSON.parse(run([...args, '--json'], env).stdout).plans;
+  assert.match(plan.error, /wakes\[2\]\.repo is not a repository name/);
+  assert.equal(plan.deliveryBlocked, true);
+  assert.deepEqual(plan.wakes[1].claims, wake.claims);
+  assert.deepEqual(fs.readdirSync(home), ['wakes.json']);
+});
+
+test('responsiveness status: a cached success beside an unavailable listing is not known, and a timeout is over target, in JSON and text', () => {
+  const file = path.join(stateDir(), 'responsiveness.jsonl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const now = Date.now();
+  const green = { load1: 5, swapPct: 50, pressure: 1, swapInsPerSec: 0, gitMs: [30], appMs: 10 };
+  const write = (...lists) => fs.writeFileSync(file, lists.map((l, i) => JSON.stringify({ at: now - 1000 * (lists.length - i), ...green, ...l })).join('\n') + '\n');
+  const home = path.join(stateDir(), 'no-app');
+  try {
+    write({ list: 'completed', listMs: 900 }, { list: 'unavailable' });
+    const json = JSON.parse(run(['responsiveness', 'status', '--json', '--copilot-home', home]).stdout);
+    assert.deepEqual([json.ok, json.misses, json.unknowns, json.lists, json.targets.listMs],
+      [false, [], ['1 of 2 listings were unavailable: the app gave no usable answer'], { completed: 1, timedOut: 0, unavailable: 1, sampled: 2 }, 30000]);
+    assert.match(run(['responsiveness', 'status', '--copilot-home', home]).stdout, /^responsiveness: NOT KNOWN \(2 readings, p95; listings: 1 completed, 0 timed out, 1 unavailable\)/);
+
+    write({ list: 'completed', listMs: 30000 }, { list: 'timed_out' });
+    const over = JSON.parse(run(['responsiveness', 'status', '--json', '--copilot-home', home]).stdout);
+    assert.deepEqual([over.ok, over.listP95Ms, over.listsLate, over.misses],
+      [false, 30000, 1, ['completed listings took 30000 ms at p95, not under 30000 ms', '1 of 2 listings timed out after 30000 ms']]);
+    const text = run(['responsiveness', 'status', '--copilot-home', home]).stdout;
+    assert.match(text, /^responsiveness: OVER TARGET/);
+    assert.match(text, /app lists {4}30000 ms {2}\(p95 of completed listings; target under 30000 ms, the wait a send allows; one every 10 min\)\n {2}timed out {4}1 of 2 listings {2}\(each one is a miss\)/);
+  } finally { fs.rmSync(file, { force: true }); }
 });

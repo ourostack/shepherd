@@ -17,13 +17,18 @@ export function readTail(f, bytes = TAIL_BYTES, { keepPartial = false } = {}) {
   let fd;
   try {
     fd = fs.openSync(f, 'r');
-    const size = fs.fstatSync(fd).size;
-    const len = Math.min(size, bytes);
-    const buf = Buffer.alloc(len);
-    fs.readSync(fd, buf, 0, len, size - len);
-    const lines = buf.toString('utf8').split('\n');
-    return len < size && !keepPartial ? lines.slice(1) : lines;
+    return readTailFrom(fd, fs.fstatSync(fd).size, bytes, { keepPartial });
   } catch { return []; } finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+// Keep every window of a fallback read on the same open file and at the same end offset.
+export function readTailFrom(fd, size, bytes, { keepPartial = false, strict = false } = {}) {
+  const len = Math.min(size, bytes);
+  const buf = Buffer.alloc(len);
+  const read = fs.readSync(fd, buf, 0, len, size - len);
+  if (strict && read !== len) throw new Error('the history changed during the read');
+  const lines = buf.toString('utf8').split('\n');
+  return len < size && !keepPartial ? lines.slice(1) : lines;
 }
 
 // What `derive` reads off (kept per `kind`) a session's history, computed again only when the file changed or `valid(value, now)`
@@ -46,7 +51,7 @@ export function derivedFromHistory(d, id, now, kind, derive, valid = null) {
   return value;
 }
 
-const MAX_LINE_BYTES = 8 * 1024 * 1024;
+export const MAX_LINE_BYTES = 8 * 1024 * 1024;
 
 // The complete lines of a file from byte `from` on, about `maxBytes` of them at most (the line that crosses it is read
 // whole), and the byte offset they end at. A line over MAX_LINE_BYTES invokes onSkip and is cut short. Missing file:
@@ -84,6 +89,73 @@ export function readFrom(f, from, maxBytes, chunkBytes = 256 * 1024, onSkip = ()
   } finally { fs.closeSync(fd); }
 }
 
+// Fold `step(value, line)` over every line of a history, however long. `read` is 'whole', or why nobody can tell: 'missing',
+// 'compressed' or 'unreadable'. Pass the last answer as `seen` to read only what was added since.
+const SCAN_BYTES = 16 * 1024 * 1024;
+export function foldHistory(file, step, initial, seen = null) {
+  try {
+    const st = fs.statSync(file, { throwIfNoEntry: false });
+    if (!st) return { read: fs.existsSync(`${file}.gz`) ? 'compressed' : 'missing', value: initial };
+    if (!st.isFile()) return { read: 'unreadable', value: initial };
+    const same = seen?.read === 'whole' && seen.ino === st.ino && seen.offset <= st.size;
+    let offset = same ? seen.offset : 0;
+    let settled = same ? seen.settled : initial;
+    for (;;) {
+      const batch = readFrom(file, offset, SCAN_BYTES, undefined, undefined, true);
+      settled = batch.lines.reduce((value, line) => step(value, line), settled);
+      if (batch.offset <= offset) break;
+      offset = batch.offset;
+    }
+    // The last line may have no newline yet. It counts now, and is read again next time.
+    const rest = readTail(file, Math.max(0, fs.statSync(file).size - offset), { keepPartial: true });
+    return { read: 'whole', value: rest.reduce((value, line) => step(value, line), settled), settled, offset, ino: st.ino };
+  } catch { return { read: 'unreadable', value: initial }; }
+}
+
+// Whether a person's stop still stands at the end of a whole history, however far back it is. Only a later message from a
+// person lifts it: an app relaunch, the turn's own last events, autopilot's next prompt or another agent's message don't.
+// `isAutomatic(text)` says whether Shepherd sent a message itself.
+export function standingStop(file, seen = null, isAutomatic = () => false) {
+  const now = foldHistory(file, (stopped, line) => stopAfter(stopped, line, isAutomatic), false, seen);
+  return { ...now, stopped: now.value };
+}
+
+function stopAfter(stopped, line, isAutomatic) {
+  if (!line.includes('"ab') && !line.includes('"user.message"')) return stopped;
+  const e = parse(line);
+  if (!e) return stopped || tornStop(line);
+  if (e.agentId !== undefined) return stopped;
+  if (e.type === 'user.message') return stopped && !fromPerson(e.data, isAutomatic);
+  return stopped || (e.type === 'abort' && (!e.data?.reason || PERSON_ABORTS.has(e.data.reason)));
+}
+
+// The app's reasons for an abort somebody asked for, at the keyboard, from another device or through a tool. It uses others
+// for its own, such as autopilot's credit limit.
+const PERSON_ABORTS = new Set(['user_initiated', 'remote_command', 'user_abort']);
+
+// How Shepherd's own automatic messages start, for those sent before it kept a note of each.
+const AUTOMATIC_MESSAGE = new RegExp(`^(?:${[
+  '\\[Relayed (?:at|by) ', '\\[(?:From|Forwarded, unverified) [^\\n]*, not the owner\\.', '\\[quota-balance\\] ',
+  'The app was restarted at \\d', 'The app stopped while you were working ', 'Your loop stopped: ',
+  'The session "[^\\n]*" has (?:a|reached a) ', 'These sessions have histories over ', 'I archived "', 'Morning sign-ins: ', 'Fallback \\(',
+].join('|')})`);
+
+// The app marks what autopilot, a skill or another agent sent.
+function fromPerson(data, isAutomatic) {
+  if (data?.isAutopilotContinuation || data?.agentAuthored || (data?.source && data.source !== 'user')) return false;
+  const text = typeof data?.content === 'string' ? data.content : '';
+  return !AUTOMATIC_MESSAGE.test(text) && !text.includes('<!-- shepherd-wake: ') && !isAutomatic(text);
+}
+
+// A crash can cut a line short, and the next event can land on the same line. A stop anywhere on it is still a stop unless
+// it names another reason in full.
+function tornStop(line) {
+  return line.split(/"type"\s*:\s*(?="ab)/).slice(1).some((rest) => {
+    const reason = /^"abort"\s*,\s*"data"\s*:\s*\{\s*"reason"\s*:\s*"([a-z_]+)"/.exec(rest)?.[1];
+    return !reason || PERSON_ABORTS.has(reason);
+  });
+}
+
 // When the session's agent loop last did something (the time of its last loop event in these lines), or null.
 export function lastTurnAt(lines) {
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -94,6 +166,9 @@ export function lastTurnAt(lines) {
   }
   return null;
 }
+
+// Older histories can record a person's stop without a reason.
+export const isPersonAbort = (reason) => !reason || PERSON_ABORTS.has(reason);
 
 // Was this session's agent loop working when its history ended? Mid-turn, between turns that asked for tools, with a
 // subagent running, or waiting on an async shell or background agent that never reported back. A person's stop, a
@@ -136,7 +211,7 @@ export function loopDetails(lines) {
     if (e.type === 'subagent.started' && d.executionMode === 'background') { agents.set(e.agentId || d.toolCallId, d.agentDisplayName || d.agentName || 'agent'); continue; }
     if ((e.type === 'subagent.completed' || e.type === 'subagent.failed') && agents.has(e.agentId || d.toolCallId)) { agents.delete(e.agentId || d.toolCallId); continue; }
     if (!LOOP.has(e.type)) continue;
-    if (e.type === 'abort' && d.reason && d.reason !== 'user_initiated') continue;
+    if (e.type === 'abort' && !isPersonAbort(d.reason)) continue;
     if (e.type === 'subagent.started') running++;
     if (e.type === 'subagent.completed') running = Math.max(0, running - 1);
     if (e.type === 'assistant.message') { lastMsg = e; finished = false; }
@@ -166,7 +241,7 @@ export function unanswered(lines) {
     const e = lines[i] ? parse(lines[i]) : null;
     if (!e || e.agentId !== undefined) continue;
     if (e.type === 'user.message') return true;
-    if (e.type === 'assistant.message' || e.type === 'session.task_complete' || (e.type === 'abort' && (!e.data?.reason || e.data.reason === 'user_initiated'))) return false;
+    if (e.type === 'assistant.message' || e.type === 'session.task_complete' || (e.type === 'abort' && isPersonAbort(e.data?.reason))) return false;
   }
   return false;
 }

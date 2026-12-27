@@ -11,14 +11,17 @@ import { BASE_EXIT_CODES, defineExitCodes } from '../lib/ouro-ui/registry/ouro/a
 import { runCli } from '../lib/ouro-ui/registry/ouro/ax/cli.ts';
 import { AxError } from '../lib/ouro-ui/registry/ouro/ax/problem.ts';
 import { outcome } from '../lib/ouro-ui/registry/ouro/ax/outcome.ts';
-import { ShepherdError, deliverWake, readRemoteWakes, remoteWakeLines, abruptRecoveryConfig, abruptRecoveryFile, applyAbruptRecovery, deps, inboxConfig, inboxFile, inboxStatus, inspectHostRelease, pollInboxes, renderAbruptRecovery, renderInbox, planAbruptRecovery, planWakes, quotaConfig, quotaRead, quotaStatus, quotaTick, readWakeDecisions, readWakeStates, rows, restoreHistory, runWakeRunners, runnerDeps, sidebarConfig, sidebarFile, sidebarTidy, renderSidebar, snapshot, stateDir, stuckPlan, stuckResumeConfig, stuckResumeFile, trustAll, trustConfig, trustFile, untrusted, verifyHostReleaseReceipt, wakeStatusLines, wakesConfig, wakesFile } from './index.mjs';
+import { ShepherdError, deliverWake, readRemoteWakes, remoteWakeLines, abruptRecoveryConfig, abruptRecoveryFile, applyAbruptRecovery, deps, inboxConfig, inboxFile, inboxStatus, inspectHostRelease, pollInboxes, renderAbruptRecovery, renderInbox, planAbruptRecovery, planWakes, quotaConfig, quotaRead, quotaStatus, quotaTick, readPickups, readWakeDecisions, readWakeStates, rows, restoreHistory, runWakeRunners, runnerDeps, sidebarConfig, sidebarFile, sidebarTidy, renderSidebar, snapshot, stateDir, stuckPlan, stuckResumeConfig, stuckResumeFile, trustAll, trustConfig, trustFile, untrusted, verifyHostReleaseReceipt, wakeStatusLines, wakesConfig, wakesFile } from './index.mjs';
 import { render as renderResponsiveness, status as responsivenessStatus } from './responsiveness.mjs';
-import { clearAutomationSupersession, renderRetire, retireDeps, supersedeAutomation, watchRetire } from './retire.mjs';
+import { clearAutomationSupersession, renderRetire, retireDeps, supersedeCurrentAutomation, watchRetire } from './retire.mjs';
+import { coordinatorPreview, renderCoordinatorPreview, validCoordinatorId } from './retire-preview.mjs';
 import { healthDeps, pass, renderWatch, watchStatus } from './health-watch.mjs';
 import * as signin from './signin.mjs';
 import { install, installCli, renderCliInstall } from './install.mjs';
-import { blockCloud, clearCloud, place, renderPlace, renderReport, report } from './place.mjs';
+import { blockCloud, clearCloud, cloudBlocks, cloudState, place, placementStatus, renderPlace, renderPlacementStatus, renderReport, report } from './place.mjs';
 import { renderQuota, renderReadings } from './quota.mjs';
+import { remoteStatus } from './remote-wakes.mjs';
+import { previewClaimLines } from './wakes.mjs';
 import { renderSpend, spend } from './spend.mjs';
 import { runResident, watchDuties } from './resident.mjs';
 import { agentCommands } from './agent-cli.mjs';
@@ -186,21 +189,29 @@ export const COMMANDS = [
       { name: 'id', description: 'supersede and clear-supersede: predecessor session id', required: false },
     ],
     flags: {
+      coordinator: { type: 'string', placeholder: '<session-uuid>', description: 'plan only: preview one coordinator’s direct children idle over 72 hours; never sends or archives' },
       to: { type: 'string', placeholder: '<id>', description: 'supersede: live successor session id that took over or retired the automation' },
       why: { type: 'string', placeholder: '<reason>', description: 'supersede: how the ongoing automation moved or retired' },
     },
-    output: 'plan/apply: the retirement result and errors; supersede: { predecessor, successor, why, at }; clear-supersede: { predecessor, cleared }',
+    output: 'plan/apply: retirement and size actions, errors. Plan also reports one decision per unarchived workspace, counts by reason for all and those older than three days, chats separately, and alias evidence in report. plan --coordinator: { preview } with digest, counts, heldChildren (sessionId and one reason per direct hold), unknown activity, first-message holds by ID and cause (handoffUnverified, counts.handoffUnverifiedByCause), dependent IDs (handoffDependents), and separate workspace diagnostics. supersede: { predecessor, successor, why, at }; clear-supersede: { predecessor, cleared }',
     exit: (r) => (r.errors?.length ? 'error' : 'ok'),
     text: (r) => shown.get(r) ?? renderRetire(r),
     async run(input) {
       takes('retire', ['plan', 'apply', 'supersede', 'clear-supersede'], input.action, 'shepherd retire plan');
       const action = input.action ?? 'plan';
+      if (input.coordinator !== undefined) {
+        if (input.action !== 'plan' || input.id !== undefined || input.to !== undefined || input.why !== undefined || !validCoordinatorId(input.coordinator)) {
+          throw usage('retire', '--coordinator needs an explicit plan and one full coordinator session UUID', 'shepherd retire plan --coordinator <session-uuid>');
+        }
+        const preview = await coordinatorPreview(deps({ copilotHome: copilotHome(input) }), input.coordinator);
+        return withText({ preview }, renderCoordinatorPreview(preview));
+      }
       if (action === 'supersede') {
         if (!input.id) throw usage('retire', 'supersede needs a predecessor session id', 'shepherd retire supersede <predecessor-id> --to <successor-id> --why "<how the automation moved or retired>"');
         if (!input.to) throw usage('retire', 'supersede needs --to <successor-id>', `shepherd retire supersede ${input.id} --to <successor-id> --why "<how the automation moved or retired>"`);
         if (!input.why?.trim()) throw usage('retire', 'supersede needs --why "<reason>"', `shepherd retire supersede ${input.id} --to ${input.to} --why "<how the automation moved or retired>"`);
         if (input.id.trim().toLowerCase() === input.to.trim().toLowerCase()) throw usage('retire', 'predecessor and successor must be different sessions', 'shepherd retire supersede <predecessor-id> --to <successor-id> --why "<how the automation moved or retired>"');
-        const rec = supersedeAutomation(deps({ copilotHome: copilotHome(input) }), { predecessor: input.id, successor: input.to, why: input.why });
+        const rec = await supersedeCurrentAutomation(deps({ copilotHome: copilotHome(input) }), { predecessor: input.id, successor: input.to, why: input.why });
         return withText(rec, `recorded automation supersession for ${rec.predecessor.slice(0, 8)} -> ${rec.successor.slice(0, 8)}: ${rec.why}`);
       }
       if (action === 'clear-supersede') {
@@ -216,12 +227,12 @@ export const COMMANDS = [
     },
   }),
   command({
-    name: 'wakes', summary: 'each wake runner\'s last run, wakes delivered, open wakes, recent decisions and status lines (status); poll runs each now and sends only when wakes.json says "enabled": true', effect: 'private',
+    name: 'wakes', summary: 'status shows local placement health, each runner’s last run, deliveries, open wakes, decisions and status lines; poll runs each command now and sends only when wakes.json says "enabled": true. When off, it previews quiet claims and can consume a one-time offer', effect: 'private',
     args: [sub('wakes', ['status', 'poll'], 'status')],
-    output: '{ enabled, file, runners: [{ name, state }], decisions, remote: [held remote wakes] }; poll while off: { enabled, file, plans }',
+    output: '{ enabled, file, runners: [{ name, state }], decisions, remote: [held remote wakes], retirements?: [legacy schedules without delivery credit] }; status adds placement: { mini: { open, why }, laptop?: { alive, eligible, why, ageMin? } }. Failed Desk issue polls include lastErrorCode (poll-timeout or poll-failed), lastErrorAt and lastErrorAgeSeconds in state. Status --json includes full offer manifests, which may contain private data. Poll while off: { enabled, file, plans }. With deliveryBlocked: true, the runner’s error prevents delivery of all previewed wakes. Each wake can include claims [{ number, seenAt, quietSeconds, hasHandoff, url }] and an invalidClaims count. Quiet time measures the age of the status comment at observation. It never authorizes release.',
     exit: () => 'ok',
     text: (r) => textOf(r),
-    async run(input) {
+    async run(input, ctx) {
       takes('wakes', ['status', 'poll'], input.action, 'shepherd wakes status');
       const id = input.action ?? 'status';
       const file = wakesFile();
@@ -235,12 +246,39 @@ export const COMMANDS = [
           const cut = w.cutover?.to ?? w.cutovers?.at(-1)?.to;
           return cut ? `${base} -> cutover ${cut.slice(0, 8)}` : base;
         };
-        return withText({ enabled: false, file, plans }, lines(`wakes are off (${file} does not say "enabled": true): nothing was sent`, plans.map((p) => (p.error ? `wake runner ${p.name}: ${p.error}` : lines(`wake runner ${p.name}: would send ${p.wakes.length} wake(s)`, p.wakes.map((w) => `  ${targetOf(w)}: ${w.message.slice(0, 80)}`))))));
+        const preview = (p) => lines(
+          p.error ? `wake runner ${p.name}: ${p.deliveryBlocked ? 'delivery blocked: ' : ''}${p.error}` : null,
+          p.error ? p.status : [],
+          !p.deliveryBlocked && (!p.error || p.wakes.length) ? `wake runner ${p.name}: would send ${p.wakes.length} wake(s)` : null,
+          p.pickups?.map((x) => `wake runner ${p.name}: would start a worker for ${x.repo ?? 'an unnamed repository'}#${x.number ?? '?'}`),
+          p.wakes.map((w) => lines(`  ${targetOf(w)}: ${w.message.slice(0, 80)}`, previewClaimLines(w))),
+        );
+        const note = plans.some((p) => p.wakes.some((w) => w.claims)) ? 'A quiet status comment does not mean the worker stopped or that you can release the claim.' : null;
+        return withText({ enabled: false, file, plans }, lines(`wakes are off (${file} does not say "enabled": true): nothing was sent`, plans.map(preview), note));
       }
+      const placement = id === 'status' ? await placementStatus(d) : undefined;
       const states = id === 'poll' ? await runWakeRunners(d.state, cfg.runners, runnerDeps(d, now)) : readWakeStates(d.state);
+      const asOf = d.now();
+      const runners = cfg.runners.map(({ name }) => {
+        const state = states[name] ?? null;
+        const failedAt = Date.parse(state?.lastErrorAt);
+        if (!Number.isFinite(failedAt)) return { name, state };
+        return { name, state: { ...state, lastErrorAgeSeconds: Math.max(0, Math.floor((asOf - failedAt) / 1000)) } };
+      });
       const decisions = readWakeDecisions(d.state, { limit: 20 });
-      const remote = readRemoteWakes(d.state, now).filter((r) => r.phase !== 'acked').map(({ manifest, ...record }) => record);
-      return withText({ enabled: cfg.enabled, file, runners: cfg.runners.map((r) => ({ name: r.name, state: states[r.name] ?? null })), decisions, remote }, lines(!cfg.enabled ? `wakes are off: ${file} does not say "enabled": true` : null, !cfg.runners.length ? `no wake runners in ${file}` : null, wakeStatusLines(cfg.runners, states, now, decisions), remoteWakeLines(remote, now)));
+      const pickups = readPickups(d.state);
+      const retirements = [];
+      const records = readRemoteWakes(d.state, now, retirements);
+      const remote = remoteStatus(records, id === 'status' && ctx.json);
+      const retired = retirements.map(({ name, occurrence, phase, retry }) => phase === 'unreadable'
+        ? `schedule occurrence ${occurrence}: unreadable retirement record; do not resend or acknowledge it`
+        : `schedule ${name} occurrence ${occurrence}: landing recorded without verified receipt or delivery credit; ${phase === 'retired' ? 'retired' : `finish with ${retry}`}`);
+      return withText({ enabled: cfg.enabled, file, runners, decisions, remote, placement, ...(pickups.length ? { pickups } : {}), ...(retirements.length ? { retirements } : {}) }, lines(
+        !cfg.enabled ? `wakes are off: ${file} does not say "enabled": true` : null,
+        !cfg.runners.length ? `no wake runners in ${file}` : null,
+        placement && renderPlacementStatus(placement),
+        wakeStatusLines(cfg.runners, states, asOf, decisions, pickups), remoteWakeLines(records, now), retired,
+      ));
     },
   }),
   command({
@@ -409,9 +447,9 @@ export const COMMANDS = [
     },
   }),
   command({
-    name: 'responsiveness', summary: 'is the Mac still answering: load, memory pressure, swap-ins, git and app answer times at p95 over the last day against the targets (app under 2 s, git under 1 s, pressure below critical, swap-ins under 1,000 pages a second); latest Copilot RSS including WebKit for context only; read takes a reading first', effect: 'private',
+    name: 'responsiveness', summary: 'is the Mac still answering: load, memory pressure, swap-ins, git and app answer times at p95, and app listings (the p95 of completed ones; each timed-out one a miss; any unavailable one not known) over the last day against the targets (app hello under 2 s, a completed listing under 30 s, git under 1 s, pressure below critical, swap-ins under 1,000 pages a second); latest Copilot RSS including WebKit for context only; read takes a reading first', effect: 'private',
     args: [sub('responsiveness', ['status', 'read'], 'status')],
-    output: '{ samples, appP95Ms, gitP95Ms, loadP95, pressureP95, swapInsP95PerSec, swapP95Pct, ok, misses, reading, appMemory?: { at, rssKiB, webKitKiB, estimatedKiB, unmatchedKiB } | null }',
+    output: '{ samples, targets, appP95Ms, listP95Ms, listsLate, lists: { completed, timedOut, unavailable, sampled }, gitP95Ms, loadP95, pressureP95, swapInsP95PerSec, swapP95Pct, ok, misses, unknowns, reading, appMemory?: { at, rssKiB, webKitKiB, estimatedKiB, unmatchedKiB } | null }',
     exit: () => 'ok',
     text: (r) => renderResponsiveness(r),
     async run(input) {
@@ -457,17 +495,18 @@ export const COMMANDS = [
     },
   }),
   command({
-    name: 'place', summary: 'where a lane should run: cloud or the mini, with a live laptop as the fallback, and a one-line reason; report counts where the last days\' lanes ran; cloud-blocked and cloud-open record a cloud 403 window', effect: 'private',
+    name: 'place', summary: 'where to run a lane: cloud first, otherwise the mini, then the laptop. Run from the checkout. Local hosts need a fresh health check and 20 GiB free on the working volume and, for the mini, the state volume. Wait (exit 3) if none qualify. A cloud start that was refused or found the included compute spent closes cloud by itself. Report counts where lanes ran; cloud-blocked and cloud-open close and open cloud by hand', effect: 'private',
     args: [sub('place', ['ask', 'report', 'cloud-blocked', 'cloud-open'], 'ask')],
     flags: {
-      repo: { type: 'string', placeholder: '<owner/name>', description: 'the lane\'s repository (for a repository\'s cloud 403 window)' },
+      repo: { type: 'string', placeholder: '<owner/name>', description: 'the lane\'s repository: a block for one repository or its owner holds only its lanes' },
       local: { type: 'boolean', description: 'the lane needs local tools or state, so cloud is not an answer' },
-      'mini-only': { type: 'boolean', description: 'the lane needs state only the mini has: the answer is the mini' },
-      minutes: { type: 'number', min: 1, placeholder: '<minutes>', description: 'cloud-blocked: how long the 403 window lasts (60 by default)' },
+      'mini-only': { type: 'boolean', description: 'the lane needs state only the mini has: recommend the mini or wait' },
+      minutes: { type: 'number', min: 1, placeholder: '<minutes>', description: 'cloud-blocked: how long the block lasts (60 by default)' },
+      spent: { type: 'boolean', description: 'cloud-blocked: the included compute is spent, so the block lasts until it resets (00:00 UTC on the 1st), or until cloud-open after the budget changes' },
       days: { type: 'number', min: 1, placeholder: '<days>', description: 'report: how many days back (7 by default)' },
     },
-    output: 'ask: { place: "cloud"|"mini", why, fallback?: "laptop", repo, local, miniOnly, laptop: { alive, why, ageMin? }, cloud, start (with fallback: { route, hub, command }) }; report: { days, lanes, cloud, mini, remote, neededLocal, couldCloud, noHistory, byCoordinator, placements }; cloud-blocked: { until, repo }',
-    exit: () => 'ok',
+    output: 'ask: { place: "cloud"|"mini"|"laptop"|"wait", reason?: "no-eligible-host" (wait, exit 3), why, fallback?: "laptop", repo, local, miniOnly, mini?: { open, why }, laptop: { alive, eligible, why, ageMin? }, cloud: { blocked, until?, minutesLeft?, reason?: "manual"|"refused"|"spent", why?, at?, owner?, note?, unread? }, start?: { route, hub, command } (laptop or fallback) }; report: { days, lanes, cloud, mini, remote, neededLocal, couldCloud, noHistory, byCoordinator, placements }; cloud-blocked: { until, repo, reason, at }; cloud-open: { blocks }',
+    exit: (r) => (r.place === 'wait' ? 'waited' : 'ok'),
     text: (r) => textOf(r),
     async run(input) {
       takes('place', ['ask', 'report', 'cloud-blocked', 'cloud-open'], input.action, 'shepherd place --local');
@@ -475,8 +514,22 @@ export const COMMANDS = [
       const id = input.action ?? 'ask';
       const repo = input.repo ?? null;
       if (id === 'report') { const r = await report(d, { days: input.days }); return withText(r, renderReport(r)); }
-      if (id === 'cloud-blocked') { const b = blockCloud(d, { repo, minutes: input.minutes }); return withText(b, `cloud is blocked ${repo ? `for ${repo}` : 'for every repository'} until ${new Date(b.until).toISOString()}`); }
-      if (id === 'cloud-open') { const kept = clearCloud(d, { repo }); return withText({ blocks: kept }, `cloud 403 windows left: ${kept.length}`); }
+      if (input.spent === true && id !== 'cloud-blocked') throw usage('place', '--spent goes with cloud-blocked', 'shepherd place cloud-blocked --spent');
+      if (id === 'cloud-blocked') {
+        if (input.spent === true && input.minutes !== undefined) throw usage('place', 'a spent block lasts until the compute resets, so it takes --spent or --minutes, not both', 'shepherd place cloud-blocked --spent');
+        const b = blockCloud(d, { repo, minutes: input.minutes, spent: input.spent === true });
+        const scope = repo ? `for ${repo}` : 'for every repository';
+        return withText(b, b.reason === 'spent'
+          ? `cloud is closed ${scope} until ${new Date(b.until).toISOString()}, when the included compute resets; after the budget changes, run shepherd place cloud-open`
+          : `cloud is blocked ${scope} until ${new Date(b.until).toISOString()}`);
+      }
+      if (id === 'cloud-open') {
+        const before = cloudBlocks(d).length;
+        const kept = clearCloud(d, { repo });
+        const still = repo ? cloudState(d, repo) : { blocked: false };
+        const own = before > kept.length ? `cleared ${repo}'s own block, but` : `${repo} has no block of its own;`;
+        return withText({ blocks: kept }, still.blocked ? `${own} ${still.why}; shepherd place cloud-open opens every repository` : `cloud is open ${repo ? `for ${repo}` : 'for every repository'}; blocks left: ${kept.length}`);
+      }
       const r = await place(d, { repo, local: input.local === true, miniOnly: input['mini-only'] === true });
       return withText(r, renderPlace(r));
     },
@@ -637,7 +690,7 @@ export const cli = defineCli({
   name: 'shepherd',
   about: ['keeps the flock: the GitHub Copilot app\'s sessions, as work.', 'The agent verbs (sessions … open) take flags, or one JSON object on stdin with --input -.'],
   waitExits: WAIT_EXIT_NAMES,
-  exits: defineExitCodes([...BASE_EXIT_CODES, { code: 3, name: 'waited', short: 'waited', meaning: 'waited: nothing happened before --timeout; the output has the command that resumes' }].map((e) => (e.name === 'error' ? { ...e, meaning: 'error: the app\'s data is unreadable, a history did not restore, the agent did not load, the app refused a sidebar change, or an agent verb was refused; the message says what to do' } : e))),
+  exits: defineExitCodes([...BASE_EXIT_CODES, { code: 3, name: 'waited', short: 'waited', meaning: 'waited: nothing happened before --timeout (the output has the command that resumes), or place found no eligible host' }].map((e) => (e.name === 'error' ? { ...e, meaning: 'error: the app\'s data is unreadable, a history did not restore, the agent did not load, the app refused a sidebar change, or an agent verb was refused; the message says what to do' } : e))),
   globalFlags: { 'copilot-home': { type: 'string', placeholder: '<dir>', description: 'the Copilot app\'s data folder (default ~/.copilot)' } },
   commands: COMMANDS,
 });

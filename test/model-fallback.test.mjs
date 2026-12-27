@@ -10,12 +10,14 @@ import { watchDuties } from '../src/resident.mjs';
 import { deps } from '../src/sessions.mjs';
 import { sendTo } from '../src/socket.mjs';
 import { deliver } from '../src/operate.mjs';
+import { recoverModels } from '../src/model-fallback.mjs';
 import { wakeSender } from '../src/wakes.mjs';
 import { startFakeApp } from './fake-app.mjs';
 
 const fallback = 'gpt-6.3-astra';
 
-async function fixture(t, reply = () => null) {
+// reply(m, db) answers a request with a frame, null for the default, or false to stay silent. waitMs shortens every wait.
+async function fixture(t, reply = () => null, { waitMs } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'models-'));
   const db = new DatabaseSync(':memory:');
   db.exec(`CREATE TABLE sessions (id TEXT, model TEXT, reasoning_effort TEXT, context_tier TEXT, archived_at TEXT);
@@ -24,7 +26,9 @@ async function fixture(t, reply = () => null) {
       ('unset',NULL,NULL,NULL,NULL), ('archived','retired',NULL,NULL,'yesterday'), ('closed','retired',NULL,NULL,NULL);
     INSERT INTO workspaces VALUES ('closed','yesterday')`);
   const app = await startFakeApp(home, { reply(m) {
-    const frame = reply(m, db) ?? {
+    const own = reply(m, db);
+    if (own === false) return [];
+    const frame = own ?? {
       list_models: { type: 'models', models: [{ id: fallback }, { id: 'available' }] },
       probe_session_liveness: { type: 'session_liveness_result', status: 'responsive', is_running: false },
       set_session_model: { type: 'session_model_result', model: m.model },
@@ -37,7 +41,9 @@ async function fixture(t, reply = () => null) {
   t.after(async () => { await app.close(); db.close(); fs.rmSync(home, { recursive: true, force: true }); });
   const logs = [];
   const config = path.join(home, 'create.json');
-  const makeDeps = () => ({ ...deps({ copilotHome: home, state: home }), log: (line) => logs.push(line), createConfigFile: config, sql: async (q) => db.prepare(q).all() });
+  const base = deps({ copilotHome: home, state: home });
+  const exchange = waitMs ? (msgs, o) => base.exchange(msgs, { ...o, waitMs }) : base.exchange;
+  const makeDeps = () => ({ ...base, exchange, log: (line) => logs.push(line), createConfigFile: config, sql: async (q) => db.prepare(q).all() });
   const duty = watchDuties({ copilotHome: home, makeDeps, log: (line) => logs.push(line) }).find((x) => x.name === 'model fallback');
   return { run: () => duty.run(), d: makeDeps(), app, logs, config, db, status: () => watchStatus(home, { signinCfg: { enabled: false } }) };
 }
@@ -103,6 +109,25 @@ test('an unloaded session is deferred, not broken, until a real send', async (t)
   assert.equal((await wakeSender(d)('old', 'wake', 'immediate')).ok, true);
   assert.deepEqual(app.received.slice(2).filter((m) => !['list_workspaces', 'list_general_chat_sessions'].includes(m.type)).map((m) => m.type),
     ['list_models', 'set_session_model', 'send_message']);
+});
+
+test('a probe or a model change the app does not answer in time is deferred, not broken; a refusal stays broken', async (t) => {
+  for (const silent of ['probe_session_liveness', 'set_session_model']) {
+    const { d, logs, status, db } = await fixture(t, (m) => {
+      if (m.type === silent && m.session_id === 'old') return false;
+      return m.session_id === 'gone' ? { type: 'error', message: 'session is not local' } : null;
+    }, { waitMs: 200 });
+    db.exec("INSERT INTO sessions VALUES ('gone','retired',NULL,NULL,NULL)");
+    await recoverModels(d, (line) => logs.push(line), false);
+    const s = status();
+    assert.deepEqual(s.models.deferred, ['old'], silent);
+    assert.deepEqual(s.models.unanswered, ['old']);
+    assert.deepEqual(s.models.failures.map((f) => f.id), ['gone']);
+    assert.equal(s.counts.broken, 1);
+    const text = renderWatch(s);
+    assert.match(text, /model fallback: 1 deferred, not broken \(1 no answer from the app\)/);
+    assert.match(text, /model fallback: 1 BROKEN\n {2}gone .*not local/);
+  }
 });
 
 test('an unavailable runtime is deferred until it responds on a later pass', async (t) => {

@@ -23,15 +23,15 @@ import { REMOTE_NODES, REMOTE_SHEPHERD } from './far.mjs';
 import { execFileGroup } from './group-exec.mjs';
 import { ShepherdError } from './error.mjs';
 import { rows } from './rows.mjs';
+import { OLD_SCHEDULE, legacyLanding, oldSchedule, scheduleId, scheduleReceipt } from './schedule-receipt.mjs';
 import { sendOnce } from './socket.mjs';
-import { readJson, writeJson } from './store.mjs';
+import { SEND_WAIT_MS, ownedLock, readJson, writeJson } from './store.mjs';
 import { stoppedReason } from './wakes.mjs';
 
 export const REMOTE_CONTRACT = 1;
 export const SSH_CONNECT_SECONDS = 10;
-// The app's own send wait (wakes.mjs WAKE_SEND_MS), and the whole ssh call's deadline around it.
-const SEND_MS = 120000;
-export const REMOTE_TIMEOUT_MS = SEND_MS + 60000;
+// The whole ssh call's deadline, around the far side's own wait for its app to take the message.
+export const REMOTE_TIMEOUT_MS = SEND_WAIT_MS + 60000;
 export const LAND_WAIT_MS = 5000;
 // The far Mac's Shepherd, as Housesitter deploys it, and the node it runs with (far.mjs keeps them for send --via too).
 export { REMOTE_NODES, REMOTE_SHEPHERD };
@@ -161,6 +161,33 @@ function reserveFile(file, data) {
   }
 }
 
+const scheduleFile = (stateDir, id) => path.join(stateDir, 'schedule-occurrences', `${id}.json`);
+export const scheduleBound = (stateDir, id) => stateDir && fs.existsSync(scheduleFile(stateDir, id));
+
+// No-replace publication arbitrates concurrent polls, including a local offer with no remote pin.
+// Keep this index separate from the offer files consumed by the Desk launcher.
+export function bindScheduleOccurrence(stateDir, wake) {
+  const id = scheduleId(wake);
+  const { occurrence } = wake;
+  if (!stateDir || !id || !occurrence) throw new Error('the schedule needs a state directory, an occurrence and a callback matching its receipt UUID');
+  const file = scheduleFile(stateDir, id);
+  if (!scheduleBound(stateDir, id)) {
+    updateRecord(stateDir, occurrence, (slot) => {
+      if (slot?.scheduleRetirement) throw new Error('this occurrence was set aside without a receipt');
+      try { reserveFile(file, { id, occurrence }); } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+      }
+    });
+  }
+  const matches = () => {
+    try { if (!fs.lstatSync(file).isFile()) return false; } catch { return false; }
+    const saved = readJson(file, null);
+    return saved?.id === id && saved.occurrence === occurrence;
+  };
+  if (!matches()) throw new Error('the schedule receipt belongs to a different occurrence or its binding is unreadable');
+  return matches;
+}
+
 // The far side of a remote wake: `shepherd deliver-wake`. input: { session_id, message, delivery_mode, occurrence, wake_id,
 // payload_digest }. check: read only. Returns { contract, state, session_id, occurrence, wake_id, payload_digest, dispatched?, error? }
 // with state present | absent (check, no evidence here) | uncertain | mismatch | refused (this call sent nothing).
@@ -204,7 +231,7 @@ export async function deliverWake(d, input, { check = false, landWaitMs = LAND_W
     if (e.code === 'EEXIST') return earlier();
     return refuse(`could not write the delivery journal (${e.code ?? e.message})`);
   }
-  const sent = await sendOnce(d, echo.session_id, markedText(v.message, id), SEND_MS, v.delivery_mode).catch((e) => ({ ok: false, reply: 'no reply', error: e.message }));
+  const sent = await sendOnce(d, echo.session_id, markedText(v.message, id), SEND_WAIT_MS, v.delivery_mode).catch((e) => ({ ok: false, reply: 'no reply', error: e.message }));
   if (sent.reply === 'model_fallback_failed') {
     fs.rmSync(journal, { force: true });
     return refuse(sent.error);
@@ -251,7 +278,7 @@ export function callRemote(ssh, record, hosts, { check = false, timeoutMs = REMO
 }
 
 // Both success and refusal require this contract and an exact match on session, occurrence, id and digest.
-export function judgeRemote(ran, record) {
+export function judgeRemote(ran, record, { check = false } = {}) {
   const lastJson = String(ran.stdout).trim().split('\n').reverse().find((l) => l.trim().startsWith('{'));
   let r = null;
   try { r = lastJson ? JSON.parse(lastJson) : null; } catch { r = null; }
@@ -277,6 +304,12 @@ export function judgeRemote(ran, record) {
     }
     if (ran.code !== 0 && ran.code !== 1) return transportError();
   }
+  // A failed command cannot prove arrival, but its matching reply can still contradict it.
+  if (r.state === 'present' && (scheduleReceipt(record) || oldSchedule(record)) &&
+      (r.error || r.ok === false || Object.hasOwn(r, 'journal') ||
+       (r.dispatched !== undefined && r.dispatched !== false && (check || r.dispatched !== true)))) {
+    return { state: 'uncertain', dispatched, conflicting: true, reason: `${record.host} gave conflicting evidence for the original schedule` };
+  }
   if (r.state === 'present' && ran.code !== 0) return transportError();
   return { state: r.state, reason: r.error ? firstLine(r.error) : null, dispatched };
 }
@@ -294,10 +327,14 @@ export function readRecord(stateDir, occurrence) {
   try {
     const rec = JSON.parse(text);
     if (!isRecord(rec) || rec.occurrence !== occurrence) throw new Error('wrong occurrence');
-    const slot = rec.version === 2 ? rec : { version: 2, occurrence, owner: rec.runner, pin: rec, held: [] };
+    const slot = rec.version === 2 ? rec.scheduleGuard ?? rec : { version: 2, occurrence, owner: rec.runner, pin: rec, held: [] };
     if (!slot.owner || !Array.isArray(slot.held) || (!slot.pin && slot.pin !== null) ||
         (slot.highest !== undefined && !Number.isSafeInteger(slot.highest))) throw new Error('incomplete');
-    for (const offer of [...(slot.pin ? [slot.pin] : []), ...slot.held]) {
+    if (rec.scheduleGuard !== undefined || slot.scheduleRetirement !== undefined) {
+      if (rec.version !== 2 || Object.keys(rec).length !== 3 || slot !== rec.scheduleGuard || slot.occurrence !== occurrence ||
+          !slot.scheduleRetirement || !legacyLanding(slot, slot.pin?.offerId)) throw new Error('invalid retirement');
+    }
+    for (const offer of [...(slot.pin ? [slot.pin] : []), ...slot.held, ...(slot.scheduleRetirement?.retired ?? [])]) {
       if (offer.occurrence !== occurrence || offer.runner !== slot.owner || typeof offer.message !== 'string' ||
           offer.digest !== payloadDigest(offer.message) || offer.wakeId !== wakeId(wireOccurrence(offer), offer.session, offer.digest) ||
           (offer === slot.pin && (!FULL_ID.test(offer.session) || (!(offer.offerId && offer.host === null) && !HOST.test(offer.host ?? '')))) ||
@@ -310,16 +347,20 @@ export function readRecord(stateDir, occurrence) {
   }
 }
 
-export const saveRecord = (stateDir, rec) => writeJson(recordFile(stateDir, rec.occurrence), rec, { strict: true });
+// Older v2 inventory readers enumerate only pin and held. An envelope with neither and no owner gives
+// those readers nothing to check, and their occurrence writer refuses it before changing any observation.
+export const saveRecord = (stateDir, rec) => writeJson(recordFile(stateDir, rec.occurrence),
+  rec.scheduleRetirement ? { version: 2, occurrence: rec.occurrence, scheduleGuard: rec } : rec, { strict: true });
 
-// Only the read/modify/write is exclusive. Never wait for SSH or a callback under this lock, or a newer poll
-// could not withdraw authority in time. A stranded lock is a hold, not permission to steal the reservation.
-export function updateRecord(stateDir, occurrence, change) {
+// Only the read/modify/write is exclusive. Never wait for SSH or a wake callback under this lock.
+export function updateRecord(stateDir, occurrence, change, { retiring = false } = {}) {
   const file = recordFile(stateDir, occurrence);
   const lock = `${file}.lock`;
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.mkdirSync(lock, { mode: 0o700 });
+  if (!retiring) fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const marker = retiring && ownedLock(lock, 'retire');
+  if (!retiring) fs.mkdirSync(lock, { mode: 0o700 });
   try {
+    if (retiring && !fs.lstatSync(file).isFile()) throw new Error('the original occurrence is not a regular file');
     const current = readRecord(stateDir, occurrence);
     if (current?.unreadable) throw new Error(current.unreadable);
     const next = change(current);
@@ -327,12 +368,13 @@ export function updateRecord(stateDir, occurrence, change) {
     else if (next) saveRecord(stateDir, next);
     return next;
   } finally {
+    if (marker) fs.unlinkSync(marker);
     fs.rmdirSync(lock);
   }
 }
 
 // Status is read-only. An old acknowledgement still guards against a second send for the same occurrence.
-export function readRecords(stateDir) {
+export function readRecords(stateDir, _now, retirements = null) {
   const dir = remoteWakesDir(stateDir);
   let names;
   try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')); } catch { return []; }
@@ -342,11 +384,38 @@ export function readRecords(stateDir) {
     if (!isRecord(rec) || !rec.occurrence) continue;
     if (rec.version !== 2) out.push(rec);
     else {
+      if (rec.scheduleGuard !== undefined && typeof rec.occurrence === 'string') {
+        const slot = readRecord(stateDir, rec.occurrence);
+        if (slot?.scheduleRetirement && path.basename(recordFile(stateDir, rec.occurrence)) === name) {
+          const { phase, offerId, reason, at, nextAt } = slot.scheduleRetirement;
+          retirements?.push({ occurrence: rec.occurrence, offerId, name: slot.pin.name, phase, reason, landedAt: slot.pin.landedAt, at, nextAt,
+            ...(phase === 'prepared' ? { retry: retirementRetry(slot.pin) } : {}) });
+          continue;
+        }
+        retirements?.push({ occurrence: rec.occurrence, phase: 'unreadable' });
+      }
       if (rec.pin) out.push(rec.pin);
       if (Array.isArray(rec.held)) out.push(...rec.held);
     }
   }
-  return out.sort((a, b) => String(a.firstAt).localeCompare(String(b.firstAt)));
+  return out.filter(isRecord).sort((a, b) => String(a.firstAt).localeCompare(String(b.firstAt)));
+}
+
+// Only validated schedule paths and identifiers belong in the retry command. Never print or run the callback.
+function retirementRetry({ done, occurrence, offerId }) {
+  const launcher = path.resolve(path.dirname(done[1]), '../../../../../../run.mjs');
+  const opts = done.at(-1) === '--json' ? done.slice(0, -1) : done;
+  return `node ${shQuote(launcher)} schedule retire --occurrence ${occurrence} --offer ${offerId}` +
+    (opts[4] === '--config' ? ` --config ${shQuote(opts[5])}` : '') +
+    (opts.at(-2) === '--state' ? ` --state ${shQuote(opts.at(-1))}` : '');
+}
+
+// Include the acknowledged original only while there is an unresolved copy to compare with it.
+export function remoteStatus(records, details) {
+  if (!details) return records.filter((r) => r.phase !== 'acked').map(({ manifest, ...record }) => record);
+  const open = new Set(records.filter((r) => r.phase !== 'acked').map((r) => r.occurrence));
+  return records.filter((r) => open.has(r.occurrence)).map((offer) =>
+    offer.phase !== 'acked' && oldSchedule(offer) && !offer.conflictingLanding ? { ...offer, lastError: OLD_SCHEDULE } : offer);
 }
 
 const ago = (iso, now) => {
@@ -358,11 +427,16 @@ const ago = (iso, now) => {
 export function remoteWakeLines(records, now) {
   return records.filter((r) => r.phase !== 'acked').map((r) => {
     const what = `remote wake ${r.name ?? '(unnamed)'} [${r.runner}] occurrence ${short(r.occurrence)} -> ${short(r.session)}${r.host ? ` on ${r.host}` : ''}`;
+    if (oldSchedule(r)) {
+      if (r.conflictingLanding) return `${what}: conflicting landing evidence; do not resend or retire it`;
+      const phase = r.blocked ? 'held, not sent' : r.phase === 'landed' ? 'landed, receipt held' : 'receipt held';
+      return `${what}: ${phase} (${OLD_SCHEDULE}); do not resend it`;
+    }
     if (r.blocked) return `${what}: offer ${short(r.offerId)} held, not sent (${r.lastError}); check the original destination before retrying`;
-    if (r.host === null) return `${what}: local replacement held${r.lastError ? ` (${r.lastError})` : ''}; check shepherd messages ${r.session} before retrying`;
+    if (r.host === null) return `${what}: local replacement held${r.lastError ? ` (${r.lastError})` : ''}; check shepherd messages ${r.session}, but not finding it there does not make sending again safe`;
     const phase = r.phase === 'landed' ? 'landed, receipt held' : `held since ${ago(r.firstAt, now)}`;
     const next = r.phase === 'landed'
-      ? 'check the current offer with the runner before reporting delivery'
+      ? 'compare the original offer and any held copies with shepherd wakes status --json'
       : `nothing is acked until ${r.host} shows it in that session's log; on ${r.host}, shepherd messages ${r.session} shows that session`;
     return `${what}: ${phase}${r.lastError ? ` (${r.lastError})` : ''}; ${next}`;
   });

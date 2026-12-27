@@ -18,7 +18,7 @@ import { isGateSource } from "./xray.kit.mts";
  * agent would, and reports
  * which claims hold on which surface, with the fix where a claim does not hold. It checks from outside, never by
  * importing the interface's code. Reads run freely; what other people see is called only on paths that must refuse (a made-up
- * target, no `--why`) or that act on nothing (`--dry-run`), and only against a target that proves it is a mock.
+ * target) or that act on nothing (`--dry-run`), and only against a target that proves it is a mock.
  *
  *   node xray.ts --cli "<command>" [--http <url> --routes <manifest.json>] [--mcp "<command>"] [--tools "<command>"] [options]
  *
@@ -32,7 +32,7 @@ import { isGateSource } from "./xray.kit.mts";
  * @claim "never by importing the interface's code" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::the kit's example tool conforms, and the X-ray acts on nothing)
  * @claim "only against a target that proves it is a mock" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::without proof of a mock, nothing other people see is called, and it does not conform)
  */
-const XRAY_VERSION = "1.9.0";
+const XRAY_VERSION = "1.13.0";
 
 type Verdict = "pass" | "fail" | "skip";
 
@@ -80,6 +80,8 @@ interface XrayOptions {
   env: Record<string, string>;
   guard?: string | undefined;
   mock?: string | undefined;
+  /** For a stdio MCP server, the --env name of the test file whose real path the guard confirms. */
+  mockFile?: string | undefined;
   home?: string | undefined;
   inventory?: string | undefined;
   events?: string | undefined;
@@ -103,8 +105,6 @@ const CLAIM = new Map(CLAIMS.map((c) => [c.id, c]));
 const BOGUS = "axxraynoref";
 const NO_SUCH_COMMAND = "ax-xray-no-such-command";
 const NO_SUCH_FLAG = "--ax-xray-no-such-flag";
-/** The agent a self-scoped twin runs as: a made-up name that owns nothing, so the item the twin names is another's. */
-const STRANGER = "stranger-agent";
 const WHY = "ax-xray conformance probe: nobody asked, so this must not reach anyone";
 const READ_WORDS = new Set(["show", "list", "status", "profile", "catalog", "get"]);
 const AMBIGUOUS = ["edit", "delete", "remove"];
@@ -412,8 +412,7 @@ const problemsOf = (pairs: readonly (readonly [boolean, string])[]) => pairs.fil
 // The first problem whose condition holds, or the note when none does.
 const firstOf = (pairs: readonly (readonly [boolean, string])[], note: string) => (pairs.find(([bad]) => bad) ?? [false, note])[1];
 // The keys of an outcome envelope and of its objects, by path (`next[]` for each next step); every other key holds a
-// scalar. A listening read's needs-human answer, or a refused stream, carries nothing else, so what people say cannot
-// hide in it.
+// scalar. A listening read's needs-human answer carries nothing else, so what people say cannot hide in it.
 const OUTCOME_SHAPE: Readonly<Record<string, readonly string[]>> = {
   "": ["ax", "action", "effect", "audience", "target", "state", "summary", "postcondition", "receipt", "next", "error", "human"],
   audience: ["only", "who"],
@@ -534,6 +533,8 @@ const at = (value: unknown, path: string): unknown => path.split(".").reduce<unk
 
 /** Whether a path is an existing executable file: the only kind of --env value the X-ray takes as a stub. */
 const isExecutableFileSync = (path: string): boolean => {
+  // Windows treats X_OK as an existence check, including for ordinary data files.
+  if (process.platform === "win32" && !/\.(?:exe|com|cmd|bat)$/i.test(path)) return false;
   try {
     accessSync(path, constants.X_OK);
     return statSync(path).isFile();
@@ -551,39 +552,73 @@ const realOrNull = (path: string): string | null => {
   }
 };
 
-/** Why a stub is not inside the X-ray's home or the repository, or null when it is. */
-function stubProblem(path: string, roots: readonly string[]): string | null {
-  const real = realpathSync(path);
-  const inside = roots.some((root) => {
+function insideRoots(real: string, roots: readonly string[]): boolean {
+  return roots.some((root) => {
     const base = realOrNull(root);
     if (base === null) return false;
     const rel = relative(base, real);
     return !rel.startsWith("..") && !isAbsolute(rel);
   });
-  return inside ? null : `${real} is outside the X-ray's home and the repository`;
+}
+
+/** Only the adopter's guard can attest which database the server uses. A file in --env alone proves nothing. */
+function mockFileProblem(opts: XrayOptions, name: string, guardPath?: string): string | null {
+  if (!opts.mcp || opts.cli || opts.http || opts.tools || opts.mock || !opts.guard) return "use --mock-file with --mcp and --guard only, without --mock";
+  const [program, script, extra] = splitCommand(opts.mcp);
+  const interpreter = /^(?:node|tsx|python(?:3)?|ruby|bun)(?:\.exe)?$/i;
+  if (!program || extra !== undefined || (script !== undefined && (!interpreter.test(basename(program)) || !script || script.startsWith("-")))) {
+    return "use --mcp with just the server executable or an interpreter and script, such as --mcp \"node server.mjs\"; set the database with --env";
+  }
+  if (!/^[A-Za-z_]\w*$/.test(name) || !Object.hasOwn(opts.env, name)) return "name the file variable, for example --mock-file DATABASE_URL --env DATABASE_URL=file:///tmp/xray/test.db";
+  if (Object.keys(opts.env).some((key) => CREDENTIAL.test(key))) return "remove credential variables from --env";
+  if (Object.keys(opts.env).some((key) => /^(?:HOME|USERPROFILE|XDG_.*_HOME|APPDATA|LOCALAPPDATA)$/i.test(key))) return "set the isolated home with --home, not --env";
+  if (Object.entries(opts.env).some(([key, value]) => key !== name && /^[a-z][\w+.-]*:/i.test(value.trim()))) return "use only the test file as the server's address";
+  const home = opts.home && realOrNull(opts.home);
+  if (!home || !statSync(home).isDirectory() || insideRoots(realpathSync(homedir()), [home])) return "use an existing isolated --home directory";
+  const value = opts.env[name]!;
+  const invalid = `set --env ${name} to an absolute local path or file URL for an existing test file inside --home or the repository`;
+  let path = value;
+  if (value.startsWith("file:")) {
+    if (!/^file:\/(?:\/{2})?[^/]/.test(value) || /[?#\\]/.test(value)) return invalid;
+    try {
+      path = fileURLToPath(value);
+    } catch {
+      return invalid;
+    }
+  }
+  if (!isAbsolute(path) || /^[/\\]{2}/.test(path)) return invalid;
+  const real = realOrNull(path);
+  if (!real || !insideRoots(real, [home, process.cwd()])) return invalid;
+  const file = statSync(real);
+  if (!file.isFile() || file.nlink !== 1) return invalid;
+  if (guardPath !== undefined && guardPath !== real) return "have --guard verify the synthetic database and print only its real absolute path";
+  return null;
 }
 
 /**
- * Whether the X-ray may call what other people see, failing closed: every address it can see is loopback, the home is
- * isolated, the target proves it is a mock (`--mock "<url> <key>=<value>"`, or the adopter's `--guard`, which already
- * passed), and no credential is passed to it. Any missing proof refuses those checks and says why.
+ * Whether the X-ray may call what other people see, failing closed: the target is local, the home is isolated,
+ * the target proves it is a mock and no credential is passed to it. For a file-backed MCP server, pass the real
+ * path printed by the guard as `guardPath`. Any missing proof refuses those checks and says why.
  *
  * @claim "may call what other people see" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::checkSafety fails closed: a remote address, the real home, a credential, a wrong or missing mock)
  */
-async function checkSafety(opts: XrayOptions, guardPassed: boolean): Promise<Safety> {
+async function checkSafety(opts: XrayOptions, guardPassed: boolean, guardPath?: string): Promise<Safety> {
   const checks: Safety["checks"] = [];
   const [mockUrl, mockExpect] = opts.mock ? splitCommand(opts.mock) : [];
   const urls = [opts.http, mockUrl, ...Object.values(opts.env).filter((v) => /^https?:\/\//i.test(v))].filter((u): u is string => typeof u === "string" && u !== "");
   const far = urls.filter((u) => !isLoopback(u));
   // A stub is an --env value naming an executable file: a program the CLI is pointed at instead of the real service.
-  // Other files (a config or data path) are not stubs and are ignored.
+  // A data path is not a stub. Only --mock-file opts into a separate file check.
   const stubs = Object.values(opts.env).filter((v) => isAbsolute(v) && isExecutableFileSync(v));
   const roots = [opts.home, process.cwd()].flatMap((r) => (r ? [resolve(r)] : []));
-  const stubProblems = stubs.map((s) => stubProblem(s, roots)).filter((p): p is string => p !== null);
+  const stubProblems = stubs.map((s) => realpathSync(s)).filter((real) => !insideRoots(real, roots)).map((real) => `${real} is outside the X-ray's home and the repository`);
   if (stubs.length) checks.push({ name: "stub", ok: stubProblems.length === 0, note: stubProblems.length ? stubProblems.join("; ") : `${stubs.length} stub(s) inside the home or the repository` });
-  checks.push(
+  if (opts.mockFile !== undefined) {
+    const problem = mockFileProblem(opts, opts.mockFile, guardPath ?? "");
+    checks.push({ name: "mock file", ok: problem === null, note: problem ?? `the guard confirmed the file in ${opts.mockFile}` });
+  } else checks.push(
     urls.length === 0 && stubs.length === 0
-      ? { name: "loopback", ok: false, note: "no address to check: pass --mock \"<loopback url> <key>=<value>\", --env <NAME>=<loopback url>, or --env <NAME>=<stub executable>" }
+      ? { name: "loopback", ok: false, note: "no address to check: pass --mock \"<loopback url> <key>=<value>\", --env <NAME>=<loopback url>, --env <NAME>=<stub executable>, or for file-backed MCP use --mock-file NAME with --env, --home and --guard" }
       : urls.length === 0
         ? { name: "loopback", ok: true, note: "no address: the CLI is pointed at a stub" }
         : { name: "loopback", ok: far.length === 0, note: far.length ? `not loopback: ${far.join(", ")}` : `${urls.length} address${urls.length === 1 ? "" : "es"}, all loopback` },
@@ -595,7 +630,7 @@ async function checkSafety(opts: XrayOptions, guardPassed: boolean): Promise<Saf
   const leaked = Object.keys(opts.env).filter((k) => CREDENTIAL.test(k));
   checks.push({ name: "no credentials", ok: leaked.length === 0, note: leaked.length ? `--env passes ${leaked.join(", ")}` : `only ${PASSED_ENV.filter((k) => process.env[k] !== undefined).join(", ")} and the --env values are passed on` });
   let identity: { ok: boolean; note: string };
-  if (mockUrl && mockExpect) {
+  if (opts.mockFile === undefined && mockUrl && mockExpect) {
     const eq = mockExpect.indexOf("=");
     const key = mockExpect.slice(0, eq);
     const want = mockExpect.slice(eq + 1);
@@ -631,8 +666,6 @@ interface CliCommand {
   effect: string | null;
   readOnly: boolean | null;
   usage: string[];
-  /** `"self"` when the command runs only on the calling agent's own item. */
-  scope: string | null;
   /** The command's input as JSON Schema (help JSON `inputSchema`): its words and flags, with any defaults, or null when help lacks it. */
   inputSchema: unknown;
 }
@@ -654,7 +687,7 @@ function commandsOf(help: Record<string, unknown>, name: string): CliCommand[] {
     const cmd = String(c["name"]);
     const raw = Array.isArray(c["usage"]) ? c["usage"].map(String) : typeof c["usage"] === "string" ? [c["usage"]] : [cmd];
     const usage = raw.map((u) => (u.startsWith(`${name} `) ? u.slice(name.length + 1) : u));
-    return { name: cmd, protocol: c["protocol"] === true, words: c["single"] === true ? [] : cmd.split(" "), effect: typeof c["effect"] === "string" ? c["effect"] : null, readOnly: typeof c["readOnly"] === "boolean" ? c["readOnly"] : null, usage, scope: typeof c["scope"] === "string" ? c["scope"] : null, inputSchema: c["inputSchema"] ?? null };
+    return { name: cmd, protocol: c["protocol"] === true, words: c["single"] === true ? [] : cmd.split(" "), effect: typeof c["effect"] === "string" ? c["effect"] : null, readOnly: typeof c["readOnly"] === "boolean" ? c["readOnly"] : null, usage, inputSchema: c["inputSchema"] ?? null };
   });
 }
 
@@ -739,7 +772,7 @@ async function checkCli(ctx: Context) {
     // Without help JSON, commands come from the text: an indented word, two spaces, then words.
     for (const l of overviewLines) {
       const m = /^ {2,4}([a-z][\w-]*):? {2,}\S/.exec(l);
-      if (m?.[1]) commands.push({ name: m[1], protocol: false, words: [m[1]], effect: null, readOnly: null, usage: [m[1]], scope: null, inputSchema: null });
+      if (m?.[1]) commands.push({ name: m[1], protocol: false, words: [m[1]], effect: null, readOnly: null, usage: [m[1]], inputSchema: null });
     }
   }
   const names = commands.map((c) => c.name);
@@ -764,16 +797,15 @@ async function checkCli(ctx: Context) {
     }
   } else rec.add("cli.help-effects", "help", "fail", "no help JSON, so no command says who sees it");
 
-  // Gates that stop the agent (a switch only the person turns on, a person-only word, a self scope) link to who asked for them.
+  // Gates that stop the agent (a switch only the person turns on, a person-only word) link to whose decision they are.
   if (help) {
     const listed = (key: string) => [at(help, key)].flat().filter(isRecord);
     const gates = [
       ...listed("switches").map((s) => ({ what: `switch ${String(s["name"])}`, source: s["source"] })),
       ...listed("personOnly").map((p) => ({ what: `person-only ${String(p["name"])}`, source: p["source"] })),
-      ...listed("commands").filter((c) => c["scope"] === "self").map((c) => ({ what: `${String(c["name"])} (scope: self)`, source: c["scopeSource"] })),
     ];
-    if (!gates.length) rec.add("cli.gate-source", "help", "pass", "no switch, person-only word or self scope stops the agent");
-    for (const g of gates) rec.add("cli.gate-source", g.what, isGateSource(g.source) ? "pass" : "fail", isGateSource(g.source) ? clip(g.source, 120) : "help --json links no source for who asked for this gate: add one, or remove the gate");
+    if (!gates.length) rec.add("cli.gate-source", "help", "pass", "no switch or person-only word stops the agent");
+    for (const g of gates) rec.add("cli.gate-source", g.what, isGateSource(g.source) ? "pass" : "fail", isGateSource(g.source) ? clip(g.source, 120) : "help --json links no source for whose decision this gate is: add one, or remove the gate");
   }
 
   // Words: the required ones first, optional ones bracketed in usage with their defaults as the schema types them.
@@ -1051,7 +1083,7 @@ async function checkCli(ctx: Context) {
   const others = commands.filter((c) => c.effect === "others");
   const fill = (word: string, value: (key: string) => string | undefined) => word.replace(/<([^>]+)>/g, (_, p: string) => (/^name$/i.test(p) ? "ax-xray" : (value(placeholderKey(`<${p}>`)) ?? BOGUS)));
   if (others.length && !ctx.safety.ok) {
-    for (const cmd of others) for (const id of ["cli.others-need-why", "cli.wrong-ref-first", "cli.others-preview", "cli.outcome", "cli.fact-before-voice", "cli.audience-named"]) rec.add(id, cmd.name, "skip", refusedNote(ctx.safety));
+    for (const cmd of others) for (const id of ["cli.wrong-ref-first", "cli.others-preview", "cli.outcome", "cli.fact-before-voice", "cli.audience-named"]) rec.add(id, cmd.name, "skip", refusedNote(ctx.safety));
   }
   for (const cmd of ctx.safety.ok ? others : []) {
     const head = cmd.words;
@@ -1070,11 +1102,8 @@ async function checkCli(ctx: Context) {
     // Every reference is made up, even where a sample exists, so the call must be refused.
     const bogus = target.map((w) => fill(w, () => undefined));
     const pre = stateBefore ? await snapshot() : null;
-    const noWhy = await call([...head, ...bogus], input);
-    const whyOk = noWhy.code !== 0 && !noWhy.timedOut && /--why\b|\bwhy\b/i.test(noWhy.stderr);
-    rec.add("cli.others-need-why", cmd.name, whyOk ? "pass" : "fail", brief(noWhy));
-    if (noWhy.code !== 0 && !noWhy.timedOut) errorChecks(`${cmd.name} (no --why)`, noWhy);
-    const wrong = await call([...head, ...bogus, "--why", WHY], input);
+    const why = [...cmd.usage, helpText[cmd.name]!].some((text) => /--why\b/.test(text)) ? ["--why", WHY] : [];
+    const wrong = await call([...head, ...bogus, ...why], input);
     const wrongOk = wrong.code !== 0 && !wrong.timedOut && teaches(wrong.stderr);
     rec.add("cli.wrong-ref-first", cmd.name, wrongOk ? "pass" : "fail", brief(wrong));
     if (wrong.code !== 0 && !wrong.timedOut) errorChecks(`${cmd.name} (wrong ref)`, wrong);
@@ -1112,8 +1141,8 @@ async function checkCli(ctx: Context) {
     }
     const real = target.map(realWord);
     const before = stateBefore ? await snapshot() : null;
-    const dry = await call([...head, ...real, "--why", WHY, "--dry-run"], input);
-    const dryJson = await call([...head, ...real, "--why", WHY, "--dry-run", "--json"], input);
+    const dry = await call([...head, ...real, ...why, "--dry-run"], input);
+    const dryJson = await call([...head, ...real, ...why, "--dry-run", "--json"], input);
     const after = stateBefore ? await snapshot() : null;
     const known = !!(before?.state && after?.state);
     const unchanged = !known || JSON.stringify(before!.state) === JSON.stringify(after!.state);
@@ -1232,44 +1261,11 @@ async function checkCli(ctx: Context) {
         if (refuses(text)) errorChecks(e.refuseAs, text);
       }
     }
-    if (e.kind === "action" && e.scope === "self" && typeof e.twin === "string") {
-      // Who is calling, and a call on an item that is not theirs: run as an agent that owns nothing, on a mock.
-      const ws = wordsOf(e.twin);
-      const flagAt = ws.indexOf("--agent");
-      const cmd = commandOf(ws);
-      const bad: string[] = problemsOf([
-        [flagAt < 0 || !/^<[^<>]+>$/.test(String(ws[flagAt + 1])), "its twin does not say who is calling (--agent <me>), so it cannot tell the caller's own item from another's"],
-        [cmd !== null && cmd.scope !== "self", `\`${name} ${cmd?.name}\` does not check the owner: help --json gives it no scope: "self"`],
-      ]);
-      const probe = filled(ws.map((w, i) => (i === flagAt + 1 && flagAt >= 0 ? STRANGER : w)));
-      if (cmd === null || !ctx.safety.ok || "missing" in probe) {
-        const why = cmd === null ? "the twin is no command (ui.twin-exists)" : !ctx.safety.ok ? refusedNote(ctx.safety) : noSample((probe as { missing: string }).missing);
-        rec.add("ui.self-scope-refuses", label(e), bad.length ? "fail" : "skip", bad.length ? bad.join("; ") : why);
-      } else {
-        const pre = stateBefore ? await snapshot() : null;
-        const text = await call(probe.args);
-        const json = await call([...probe.args, "--json"]);
-        const post = pre?.state ? await snapshot() : null;
-        const d = pre?.state && post?.state ? stateDelta(pre.state, post.state) : null;
-        const verdict = d ? refusalVerdict(d) : { ok: true, note: "" };
-        bad.push(
-          ...problemsOf([
-            [!refuses(text), `\`${clip(text.shown, 100)}\`, as ${STRANGER}, who owns nothing → exit ${text.code}: it did not refuse`],
-            [usageCode !== null && refuses(text) && text.code !== usageCode, `exit ${text.code}, not the usage code ${usageCode}`],
-            [!refuses(json) || !isRefusal(jsonValue(json.stdout)), `${brief(json)}: no refused outcome or error`],
-            [!verdict.ok, `the state changed: ${verdict.note}`],
-          ]),
-        );
-        rec.add("ui.self-scope-refuses", label(e), bad.length ? "fail" : d ? "pass" : "skip", bad.length ? bad.join("; ") : d ? clip(firstLine(text.stderr)) : `refused, but unchanged state is not shown: ${gap(pre, post)}`);
-        if (d && !d.same) ctx.effects.push({ surface: `${text.shown} (as ${STRANGER})`, note: verdict.note });
-        if (refuses(text)) errorChecks(`${e.twin} (as ${STRANGER})`, text);
-      }
-    }
     if (e.kind !== "read" || typeof e.twin !== "string") continue;
     const fields = e.fields ?? [];
     const stopped = blocked(e.twin);
     if (stopped) {
-      for (const id of e.consent === "listening" ? ["ui.listening-needs-yes", "cli.listening-push-filtered"] : ["ui.read-fields"]) rec.add(id, label(e), "skip", stopped);
+      rec.add(e.consent === "listening" ? "ui.listening-needs-yes" : "ui.read-fields", label(e), "skip", stopped);
       continue;
     }
     const twin = filled(wordsOf(e.twin));
@@ -1281,10 +1277,13 @@ async function checkCli(ctx: Context) {
       recordFields(e, fields, await call([...twin.args, "--json"]));
       continue;
     }
-    // What people say: before a follow the read and its triggered stream answer needs-human; every line refuses.
-    const stream = typeof e.push === "string" && typeof e.trigger === "string" && blocked(e.push) === null ? { push: e.push, trigger: e.trigger } : null;
-    if (typeof e.push === "string" && stream === null) rec.add("cli.listening-push-filtered", label(e), "skip", blocked(e.push) ?? "no trigger is bound for the stream");
-    const probes = [twin.args, ...(stream ? [[...wordsOf(stream.push), ...splitCommand(stream.trigger)]] : [])];
+    // What people say: before a follow the read and its stream, whole or with its trigger, answer needs-human.
+    const probes = [twin.args];
+    if (typeof e.push === "string") {
+      const unsafe = blocked(e.push);
+      if (unsafe) rec.add("ui.listening-needs-yes", `${label(e)} stream`, "skip", unsafe);
+      else probes.push(wordsOf(e.push), ...(typeof e.trigger === "string" ? [[...wordsOf(e.push), ...splitCommand(e.trigger)]] : []));
+    }
     for (const probe of probes) {
       const words = filled(probe);
       if ("missing" in words) {
@@ -1308,26 +1307,6 @@ async function checkCli(ctx: Context) {
       );
       rec.add("ui.listening-needs-yes", `${label(e)} (\`${clip(c.shown, 80)}\`)`, ok ? "pass" : "fail", why);
       if (ok && !resumes.has(e)) resumes.set(e, { resume, twin: twin.args, fields });
-    }
-    if (stream) {
-      const words = filled(wordsOf(stream.push));
-      if ("missing" in words) {
-        rec.add("cli.listening-push-filtered", label(e), "skip", noSample(words.missing));
-        continue;
-      }
-      const c = await call([...words.args, "--json"]);
-      const values = [jsonValue(c.stdout), ...lines(c.stdout).map(jsonValue)];
-      const leaked = fields.filter((f) => values.some((x) => !isOutcome(x) && keysOf(x).has(f)));
-      const carried = values.filter(isOutcome).flatMap(outcomeExtras);
-      const flag = String(splitCommand(stream.trigger)[0]);
-      const bad = problemsOf([
-        [!refuses(c), `${brief(c)}: it did not refuse`],
-        [leaked.length > 0, `it delivered ${leaked.join(", ")}`],
-        [carried.length > 0, `the refusal also carries ${[...new Set(carried)].join(", ")}`],
-        [!isRefusal(jsonValue(c.stdout)), "no refused outcome or error"],
-        [!`${c.stdout}\n${c.stderr}`.includes(flag), `it names no ${flag}`],
-      ]);
-      rec.add("cli.listening-push-filtered", `${label(e)} (\`${clip(c.shown, 80)}\`)`, bad.length ? "fail" : "pass", bad.length ? bad.join("; ") : `refused, naming ${flag}`);
     }
   }
   /** The person's yes on the mock: follow, then read what people say, its fields, and again from its cursor. */
@@ -1633,19 +1612,14 @@ async function checkHttp(ctx: Context) {
   for (const probe of manifest.others ?? []) {
     const label = `${probe.route}${typeof probe.body?.["action"] === "string" ? ` (${probe.body["action"]})` : ""}`;
     if (!ctx.safety.ok) {
-      for (const id of ["http.others-need-why", "http.wrong-ref-first"]) rec.add(id, label, "skip", refusedNote(ctx.safety));
+      rec.add("http.wrong-ref-first", label, "skip", refusedNote(ctx.safety));
       continue;
     }
     const pre = stateBefore ? await snapshot() : null;
     const [method = "POST", p = ""] = probe.route.split(" ");
     const real = p.replace(/\{[^}]+\}/g, BOGUS);
     const body = JSON.parse(JSON.stringify(probe.body ?? {}).replaceAll("{ref}", BOGUS)) as Record<string, unknown>;
-    const whyField = probe.why ?? "why";
-    const noWhy = await req(method, real, body);
-    const whyOk = noWhy.status >= 400 && noWhy.status < 500 && noWhy.text.includes(whyField);
-    rec.add("http.others-need-why", label, whyOk ? "pass" : "fail", brief(method, real, noWhy));
-    if (noWhy.status >= 400) errorChecks(`${label} (no ${whyField})`, method, real, noWhy);
-    const wrong = await req(method, real, { ...body, [whyField]: WHY });
+    const wrong = await req(method, real, { ...body, [probe.why ?? "why"]: WHY });
     const error = errorOf(wrong);
     const wrongOk = wrong.status >= 400 && wrong.status < 500 && error !== null && teaches(error);
     rec.add("http.wrong-ref-first", label, wrongOk ? "pass" : "fail", brief(method, real, wrong));
@@ -1961,7 +1935,10 @@ const checksLine = (r: Report) => {
   return `Partial coverage. Checks: ${c.ran} of ${c.total} ran (${c.percent}%); ${tally}.${c.ran ? "" : " No score."}`;
 };
 const claimCount = (c: ClaimSummary) => (c.pass + c.fail ? `${c.pass} of ${c.pass + c.fail}${c.skip ? `, ${c.skip} skipped` : ""}` : `none ran, ${c.skip} skipped`);
-const safetyLine = (r: Report) => `Calls to what other people see: ${r.safety.ok ? "allowed, the target is a proven mock" : "not made"} (${r.safety.checks.map((c) => `${c.name}: ${c.ok ? "yes" : "no"}`).join(", ")}).`;
+const safetyLine = (r: Report) => {
+  const file = r.safety.checks.find((c) => c.name === "mock file");
+  return `Calls to what other people see: ${r.safety.ok ? `allowed, ${file?.note ?? "the target is a proven mock"}` : "not made"} (${r.safety.checks.map((c) => `${c.name}: ${c.ok ? "yes" : "no"}`).join(", ")}).`;
+};
 const effectsLine = (r: Report) => (r.effects.length ? `Effects the X-ray caused: ${r.effects.map((e) => `${e.surface}: ${e.note}`).join("; ")}.` : "Effects the X-ray caused: none recorded.");
 
 function renderText(report: Report, max = 6): string {
@@ -2068,6 +2045,7 @@ const CHECK_FLAGS: Readonly<Record<string, FlagSpec>> = Object.freeze({
   inventory: { type: "string", placeholder: "<file>", description: 'The surfaces your interface registers, generated from its own registration: { "cli": [names], "http": ["GET /api/x"], "mcp": [names], "tools": [names], "ui": [bindAx entries] }.' },
   conformance: { type: "boolean", description: "Exit 1 unless it conforms: every applicable must claim holds, none skipped, inventory given." },
   mock: { type: "string", placeholder: '"<url> k=v"', description: "Prove the target is a mock: a loopback URL whose JSON has k=v, such as mock=true." },
+  "mock-file": { type: "string", placeholder: "NAME", description: "For --mcp only: the --env name of a local test file. Use --home and have --guard check the database and print its real absolute path." },
   guard: { type: "string", placeholder: '"<command>"', description: "Run this first; refuse to check unless it exits 0 (it also proves a mock)." },
   home: { type: "string", placeholder: "<dir>", description: "The isolated home every checked program runs with." },
   env: { type: "string", repeat: true, placeholder: "K=V", description: "An environment variable for every call; nothing else is passed on but PATH." },
@@ -2176,6 +2154,7 @@ function optionsOf(input: Input, json: boolean): XrayOptions {
     name: text("name"),
     guard: text("guard"),
     mock: text("mock"),
+    mockFile: text("mock-file"),
     home: text("home"),
     inventory: text("inventory"),
     events: text("events"),
@@ -2195,6 +2174,10 @@ function optionsOf(input: Input, json: boolean): XrayOptions {
     command: null,
   };
   if (o.http && !o.routes) throw refusal("needs-routes", "--http", "needs --routes <manifest.json>, the routes to check", "ax-xray --http <url> --routes routes.json");
+  const fileKey = o.mockFile?.toUpperCase();
+  if (fileKey !== undefined && repeated("env").filter((pair) => pair.split("=", 1)[0]!.toUpperCase() === fileKey).length > 1) {
+    throw refusal("duplicate-file", "--mock-file", "the file variable was set more than once", "pass it once with --env");
+  }
   if (!o.cli && !o.http && !o.mcp && !o.tools) throw refusal("nothing-to-check", "check", "nothing to check", "give --cli, --http, --mcp or --tools; ax-xray --help");
   if (o.conformance && !o.inventory) throw refusal("needs-inventory", "--conformance", "needs --inventory <file>, the surfaces your interface registers", "ax-xray --inventory inventory.json --conformance");
   return o;
@@ -2220,16 +2203,28 @@ function readAllow(file: string): FailureCopyAllow[] {
 
 /** Runs the X-ray: the guard, the safety proof, then the surfaces given; returns the report. */
 async function xray(opts: XrayOptions): Promise<Report> {
+  // Refuse a bad fixture before starting even the guard. Check again against its answer before starting the server.
+  if (opts.mockFile !== undefined) {
+    const problem = mockFileProblem(opts, opts.mockFile);
+    if (problem) throw refusal("invalid-file", "--mock-file", "cannot prove a local MCP fixture", problem);
+  }
   const env = childEnv(opts);
   let guardPassed = false;
+  let guardPath: string | undefined;
   if (opts.guard) {
     const g = await run(splitCommand(opts.guard), env, opts.timeoutMs);
-    if (g.code !== 0) throw refusal("guard-failed", "--guard", `refusing: the guard failed: ${firstLine(g.stderr) || firstLine(g.stdout) || `exit ${String(g.code)}`}`, "point it at the mock");
+    if (g.code !== 0) {
+      const detail = opts.mockFile ? "" : firstLine(g.stderr) || firstLine(g.stdout);
+      throw refusal("guard-failed", "--guard", `refusing: the guard failed: ${detail || `exit ${String(g.code)}`}`, "point it at the mock");
+    }
     guardPassed = true;
+    guardPath = g.stdout.trimEnd();
   }
+  const safety = await checkSafety(opts, guardPassed, guardPath);
+  if (opts.mockFile !== undefined && !safety.ok) throw refusal("unproven-file", "--mock-file", refusedNote(safety), "check --home, --env and --guard before starting the server");
   const inventory = opts.inventory ? (JSON.parse(readFileSync(opts.inventory, "utf8")) as Inventory) : null;
   const allow = opts.failureCopyAllow ? readAllow(opts.failureCopyAllow) : [];
-  const ctx: Context = { rec: new Recorder(), opts, env, safety: await checkSafety(opts, guardPassed), inventory, effects: [], allow };
+  const ctx: Context = { rec: new Recorder(), opts, env, safety, inventory, effects: [], allow };
   const target: Report["target"] = { commit: opts.commit ?? null, ...(opts.app ? { app: { name: opts.app } } : {}) };
   if (opts.cli) target.cli = await checkCli(ctx);
   if (opts.http) target.http = await checkHttp(ctx);

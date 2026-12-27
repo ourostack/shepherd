@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { historyFile } from '../src/index.mjs';
+import { waitingFor } from './watchdog.mjs';
 
 const frame = (text) => {
   const b = Buffer.from(text);
@@ -12,6 +13,7 @@ const frame = (text) => {
   return Buffer.concat([head, b]);
 };
 
+// The text of each frame in the chunk, and null for a close, which can share a chunk with the message before it.
 function* frames(buf) {
   let i = 0;
   while (i + 2 <= buf.length) {
@@ -23,16 +25,18 @@ function* frames(buf) {
     if (o + len > buf.length) return;
     const p = Buffer.from(buf.subarray(o, o + len));
     if (mask) for (let k = 0; k < p.length; k++) p[k] ^= mask[k % 4];
-    if ((buf[i] & 15) === 1) yield p.toString('utf8');
+    const op = buf[i] & 15;
+    if (op === 8) { yield null; return; }
+    if (op === 1) yield p.toString('utf8');
     i = o + len;
   }
 }
 
 // refuse: ids the app answers with an error. silent: ids it takes the message for but never confirms. turns: a send also
 // writes the session's history (a user message, then a new turn 30 ms later), except for ids in drop, which never take a turn.
-// reply(request) may answer any request with frames of its own (or null to fall through to the defaults below).
+// reply(request, say) may return frames, use say(frame) to reply later on the same connection, or return null for the defaults.
 // push(frame) sends a frame to every connected client, as the app announces a question or plan.
-export async function startFakeApp(home, { token = 'tok', refuse = [], silent = [], turns = false, drop = [], reply = null } = {}) {
+export async function startFakeApp(home, { token = 'tok', refuse = [], silent = [], turns = false, drop = [], reply = null, ignoreClose = false, ignoreUpgrade = false } = {}) {
   fs.mkdirSync(path.join(home, 'run'), { recursive: true });
   const received = [];
   const server = http.createServer();
@@ -44,16 +48,18 @@ export async function startFakeApp(home, { token = 'tok', refuse = [], silent = 
     open.add(socket);
     connections += 1;
     socket.on('close', () => open.delete(socket));
+    socket.on('end', () => socket.destroy());
     socket.on('error', () => {});
+    if (ignoreUpgrade) return;
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${key}\r\n\r\n`);
     socket.write(frame(JSON.stringify({ type: 'server_hello' })));
     const say = (o) => socket.write(frame(JSON.stringify(o)));
     socket.on('data', (buf) => {
-      if ((buf[0] & 15) === 8) { socket.destroy(); return; }
       for (const text of frames(buf)) {
+        if (text === null) { if (!ignoreClose) socket.destroy(); return; }
         const m = JSON.parse(text);
         received.push(m);
-        const own = reply?.(m);
+        const own = reply?.(m, say);
         if (own) { for (const f of own) say(f); continue; }
         const id = m.session_id || m.workspace_id;
         if (refuse.includes(id)) { say({ type: 'error', request_id: m.request_id, message: `${id} is archived` }); continue; }
@@ -67,11 +73,15 @@ export async function startFakeApp(home, { token = 'tok', refuse = [], silent = 
       }
     });
   });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await waitingFor('fake app listen', new Promise((r) => server.listen(0, '127.0.0.1', r)));
   fs.writeFileSync(path.join(home, 'run', 'ws.port'), String(server.address().port));
   fs.writeFileSync(path.join(home, 'run', 'ws.token'), token);
   const push = (o) => { for (const s of open) s.write(frame(JSON.stringify(o))); };
-  return { received, push, get connections() { return connections; }, close: () => new Promise((r) => { for (const s of open) s.destroy(); server.close(r); }) };
+  const close = () => waitingFor('fake app close', new Promise((r) => {
+    for (const s of open) s.destroy();
+    server.close(r);
+  }));
+  return { received, push, get connections() { return connections; }, get active() { return open.size; }, close };
 }
 
 function takeTurn(home, id, prompt, turnFollows) {

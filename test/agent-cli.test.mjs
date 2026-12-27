@@ -3,11 +3,12 @@
 import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { RETURN_ROUTE, toolArgs } from '../src/agent-cli.mjs';
 import { farCommand, refusal, remoteShepherd } from '../src/far.mjs';
 import { formatForApp } from '../src/format.mjs';
@@ -16,7 +17,7 @@ import { cliShim } from '../src/install.mjs';
 import { agentLabel } from '../src/sender.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { CHAT_SESSION, WORKSPACE_SESSION, copilotReplies } from './fake-copilot.mjs';
-import { writeHistory } from './fake-sidebar.mjs';
+import { sparseHistory, writeHistory } from './fake-sidebar.mjs';
 
 const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'shepherd.mjs');
 const IDLE = 'a3000000-0000-4000-8000-000000000003';
@@ -32,10 +33,10 @@ const lane = (id, sessionId, over = {}) => ({
 
 // The CLI as a child process (async, so the in-process app can answer it), with HOME in the test's folder for its state.
 const ACTIONS = ['send', 'create', 'answer', 'plan', 'archive', 'automation', 'run-workflow'];
-function cli(args, { home, stdin = null, why = true, env = {}, started }) {
+function cli(args, { home, stdin = null, why = true, env = {}, started, timeout }) {
   const argv = why && ACTIONS.includes(args[0]) ? [...args, '--why', 'a test asked for it'] : args;
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [bin, ...argv], { env: { ...process.env, HOME: home, ...env } });
+    const child = spawn(process.execPath, [bin, ...argv], { env: { ...process.env, HOME: home, ...env }, timeout });
     started?.(child);
     let stdout = '', stderr = '';
     child.stdout.on('data', (c) => { stdout += c; });
@@ -46,13 +47,13 @@ function cli(args, { home, stdin = null, why = true, env = {}, started }) {
 }
 
 // An app with a sidebar of four sessions and their histories, a project, and a question and a plan the tracker heard.
-async function withApp(fn, { refuse = [], reply = null } = {}) {
+async function withApp(fn, { refuse = [], reply = null, ignoreClose = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-agent-cli-'));
   const home = path.join(root, 'home');
   const appHome = path.join(root, 'app');
   const workspaces = [lane('w-idle', IDLE, { coordinatingCreatorSessionId: WORKING }), lane('w-work', WORKING, { session: { sessionId: WORKING, isRunning: true, updatedAt: new Date(at(1000)).toISOString(), executionLocation: 'local' } }), lane('w-wait', WAITING), lane('w-plan', PLANNING)];
   const base = copilotReplies({ workspaces, projects: [{ id: 'proj-1', name: 'Shepherd' }], refuse });
-  const app = await startFakeApp(appHome, { reply: (m) => reply?.(m, appHome) ?? base(m) });
+  const app = await startFakeApp(appHome, { reply: (m) => reply?.(m, appHome) ?? base(m), ignoreClose });
   writeHistory(appHome, IDLE, [{ type: 'user.message', data: { content: 'Carry on.' }, at: at(120_000) }, { type: 'assistant.message', data: { content: 'Done.' }, at: at(110_000) }, { type: 'assistant.turn_end', data: {}, at: at(100_000) }]);
   writeHistory(appHome, WORKING, [{ type: 'user.message', data: { content: 'Work.' }, at: at(30_000) }, { type: 'assistant.turn_start', data: {}, at: at(20_000) }]);
   writeHistory(appHome, WAITING, [{ type: 'assistant.message', data: { toolRequests: [{ name: 'ask_user' }] }, at: at(80_000) }, { type: 'tool.execution_start', data: { toolCallId: 'c1', toolName: 'ask_user' }, at: at(70_000) }]);
@@ -70,6 +71,8 @@ async function withApp(fn, { refuse = [], reply = null } = {}) {
 }
 
 const json = (r) => JSON.parse(r.stdout);
+const localEnv = { SSH_CONNECTION: '', SSH_CLIENT: '', SSH_TTY: '' };
+const sshEnv = { SSH_CONNECTION: '192.0.2.1 12345 192.0.2.2 22' };
 
 test('toolArgs reads flags into the tool argument names, and kickoff flags into kickoff', () => {
   const p = toolArgs('send', { id: IDLE, message: 'hi', delivery: 'enqueue' });
@@ -97,12 +100,28 @@ test('toolArgs refuses what it cannot read, with the verb\'s help as the fix', (
   bad('messages', { input: JSON.stringify({ session_id: IDLE, request_id: 'check', count: 3 }) }, '--request-id checks one delivery; omit --count and --sent');
 });
 
-test('a remote-only call has no local caller, and sender text cannot become an app identity', async () => {
+test('send help shows how a calling session can be named', async () => {
+  const help = await cli(['send', '--help'], { home: os.tmpdir() });
+  assert.equal(help.status, 0, help.stderr);
+  const text = help.stdout.replace(/\s+/g, ' ');
+  assert.match(text, /one live calling session/i);
+  assert.match(text, /shepherd send by itself.*literal message.*no PATH prefix, pipe or full path/i);
+  assert.match(text, /Examples shepherd send [a-z0-9-]+ --message '[^']+' --why '[^']+' --json/i);
+});
+
+test('a local caller without app evidence gets guidance, and sender text cannot become an app identity', async () => {
   await withApp(async ({ appHome, home, app }) => {
     const flags = ['--json', '--copilot-home', appHome];
-    const claimed = { session_id: WORKING, name: 'Ouroboros', machine: 'source.invalid' };
-    const sent = await cli(['send', IDLE, '--message', 'From Ouroboros', ...flags], { home, env: { COPILOT_SESSION_ID: WORKING, SHEPHERD_AGENT: 'ouroboros' } });
+    const claimed = { session_id: WORKING, name: 'Reviewer', machine: 'source.invalid' };
+    const sent = await cli(['send', IDLE, '--message', 'From Reviewer', ...flags], { home, env: { ...localEnv, COPILOT_SESSION_ID: WORKING, SHEPHERD_AGENT: 'reviewer' } });
     assert.equal(sent.status, 0, sent.stderr);
+    const { sender, sender_note, next } = json(sent);
+    assert.equal(sender, undefined);
+    assert.equal(next, `shepherd messages ${IDLE}`);
+    assert.match(sender_note, /recipient.*an unknown agent.*next message.*shepherd send by itself.*literal message.*no PATH prefix, pipe or full path/i);
+    assert.doesNotMatch(sender_note, /retry|resend|send again|--via|Reviewer/i);
+    assert.equal(sent.stderr, `shepherd: ${sender_note}\n`);
+    assert.equal(sent.stdout.trim().split('\n').length, 1);
     assert.match(app.received.at(-1).prompt.split('\n')[0], /unknown/i);
     const typed = await cli(['send', '--input', '-', ...flags], { home, stdin: JSON.stringify({ session_id: IDLE, message: 'Claim', sender: claimed }) });
     assert.equal(typed.status, 2);
@@ -113,6 +132,54 @@ test('a remote-only call has no local caller, and sender text cannot become an a
     assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
   });
 });
+
+test('a jq filter keeps the queued receipt on stdout and the local sender warning on stderr', async (t) => {
+  if (spawnSync('jq', ['--version']).error?.code === 'ENOENT') return t.skip('jq is not installed');
+  await withApp(async ({ appHome, home, app }) => {
+    const args = ['send', WORKING, '--why', 'handoff', '--delivery', 'enqueue', '--idempotency-key', 'review', '--json', '--message', 'Review the results', '--copilot-home', appHome];
+    const { stdout, stderr } = await promisify(execFile)('/bin/sh', ['-c', `"$@" | jq '{ok,status,request_id}'`, 'sh', process.execPath, bin, ...args],
+      { env: { ...process.env, ...localEnv, HOME: home } });
+    const sends = app.received.filter((m) => m.type === 'send_message');
+    assert.equal(sends.length, 1);
+    assert.deepEqual(JSON.parse(stdout), { ok: true, status: 'queued', request_id: sends[0].request_id });
+    assert.match(stderr, /^shepherd: .*an unknown agent.*next message.*shepherd send by itself.*\n$/i);
+  }, { reply: (m) => m.type === 'send_message' ? [{ type: 'session_message_queued', session_id: m.session_id, request_id: m.request_id, message_id: 'queued' }] : null });
+});
+
+test('local text sends warn once and keep the delivery check; previews, owner relays and refusals stay quiet', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const run = (id, ...flags) => cli(['send', id, '--message', 'Review the results', '--copilot-home', appHome, ...flags], { home, env: localEnv });
+    const text = await run(IDLE);
+    assert.equal(json(text).next, `shepherd messages ${IDLE}`);
+    assert.match(text.stderr, /^shepherd: .*an unknown agent.*next message.*\n$/i);
+    assert.doesNotMatch(text.stdout, /unknown agent/i);
+    for (const [id, flags, status] of [[IDLE, ['--dry-run'], 0], [IDLE, ['--as-user'], 0], [WORKING, [], 1]]) {
+      const r = await run(id, ...flags, '--json');
+      assert.equal(r.status, status);
+      assert.equal(json(r).sender_note, undefined);
+      assert.equal(r.stderr, '');
+    }
+  }, { refuse: [WORKING] });
+});
+
+for (const format of ['text', 'json']) {
+  test(`raw SSH send (${format}) labels the message once and tells only the caller how to send the next one`, async () => {
+    await withApp(async ({ appHome, home, app }) => {
+      const flags = format === 'json' ? ['--json'] : [];
+      const sent = await cli(['send', IDLE, '--message', 'Brief', '--copilot-home', appHome, ...flags], { home, env: sshEnv });
+      assert.equal(sent.status, 0, sent.stderr);
+      assert.equal(sent.stderr, '');
+      const r = json(sent); // The text result is indented JSON.
+      const sends = app.received.filter((m) => m.type === 'send_message');
+      assert.deepEqual(sends.map((m) => [m.session_id, m.prompt]), [[IDLE, `${agentLabel(null)}\nBrief`]]);
+      assert.deepEqual([r.ok, r.status, r.delivery_state, r.sender, r.request_id, r.next],
+        [true, 'accepted', 'accepted', undefined, sends[0].request_id, `shepherd messages ${IDLE}`]);
+      assert.match(r.sender_note, /recipient.*unknown agent/i);
+      assert.match(r.sender_note, /next message.*source machine.*shepherd send <id> --via <ssh-host> --message .* --why /i);
+      assert.doesNotMatch(r.sender_note, /resend|retry|send again|192\.0\.2\.|Brief/i);
+    });
+  });
+}
 
 // A far host for --via, offline: the pretend ssh (fake-ssh.mjs) runs the far line under a real login shell (`shell`, zsh by
 // default) in a fake far home, with `farPath` as its whole PATH, as a short non-interactive SSH PATH can be. Stub Shepherds
@@ -276,10 +343,12 @@ test('send --via delivers through a real far Shepherd from the install --cli shi
       h.node('node-bin');
       shareApp(h, appHome);
       install(h);
-      const sent = await cli(viaSend(appHome), { home, env: h.env });
+      const sent = await cli(viaSend(appHome), { home, env: { ...h.env, ...sshEnv } });
       assert.equal(sent.status, 0, `${layout}: ${sent.stdout}${sent.stderr}`);
+      assert.equal(sent.stderr, '', layout);
       const r = json(sent);
       assert.deepEqual([r.delivery_state, r.via, r.session_id], ['accepted', FAR, IDLE], layout);
+      assert.equal(r.sender_note, undefined, 'a handoff with no source is still a --via send');
       const sends = app.received.filter((m) => m.type === 'send_message');
       assert.equal(sends.length, 1, `${layout}: delivered once`);
       assert.ok(sends[0].prompt.includes('Second line'), layout);
@@ -691,11 +760,12 @@ test('a sender can check one enqueue after other turns without reading private m
     assert.ok(send.prompt.startsWith('[Relayed at the owner'));
     assert.equal(send.prompt.split('\n').slice(1).join('\n'), 'Private job');
     assert.equal(first.next, `shepherd messages ${WORKING} --request-id ${first.request_id}`);
-    const check = async () => {
+    const check = async (exit = 0) => {
       const read = await cli([...first.next.split(' ').slice(1), ...flags], { home });
-      assert.equal(read.status, 0, read.stderr);
+      assert.equal(read.status, exit, read.stderr);
       assert.doesNotMatch(read.stdout, /Private|messages":/);
       const result = json(read);
+      assert.equal(result.delivery_state, 'accepted');
       assert.equal(result.sent_at, first.sent_at);
       assert.equal(result.request_id, first.request_id);
       assert.equal(result.message_id, first.message_id);
@@ -712,13 +782,23 @@ test('a sender can check one enqueue after other turns without reading private m
     append({ requestId: first.request_id, content: 'Different' });
     append({ requestId: first.request_id }, { timestamp: '2000-01-01T00:00:00Z' });
     pending.shift();
-    assert.equal((await check()).ahead, 0);
-    pending.length = 0;
-    assert.equal((await check()).receipt_state, 'not_observed');
+    const queued = await check();
+    assert.equal(queued.receipt_state, 'queued');
+    assert.equal(queued.ahead, 0);
+    assert.equal(queued.receipt_note, undefined);
+    pending = null;
+    const unavailable = await check(1);
+    assert.equal(unavailable.receipt_state, 'unavailable');
+    assert.equal(unavailable.receipt_note, 'Shepherd could not check both the history and the queue for this request. Do not resend.');
+    pending = [];
+    const missing = await check();
+    assert.equal(missing.receipt_state, 'not_observed');
+    assert.equal(missing.receipt_note, 'Neither the history nor the queue showed an exact match for this request. Do not resend.');
     append({ message_id: first.message_id });
     const final = await check();
     assert.equal(final.receipt_state, 'received');
     assert.equal(final.ahead, undefined);
+    assert.equal(final.receipt_note, undefined);
     const wrong = await cli(['messages', IDLE, '--request-id', first.request_id, ...flags], { home });
     assert.equal(wrong.status, 1);
     assert.doesNotMatch(wrong.stdout, /Private|messages":/);
@@ -737,21 +817,31 @@ test('a fresh CLI retries a queued send by key without suppressing intentional r
   await withApp(async ({ appHome, home, app }) => {
     const args = ['--json', '--copilot-home', appHome];
     const input = { session_id: WORKING, message: 'The brief', delivery_mode: 'enqueue', idempotency_key: 'brief/1' };
-    const first = await cli(['send', '--input', '-', ...args], { home, stdin: JSON.stringify(input) });
+    const first = await cli(['send', '--input', '-', ...args], { home, env: sshEnv, stdin: JSON.stringify(input) });
     assert.equal(first.status, 0, first.stderr);
     const original = json(first);
     const sends = () => app.received.filter((m) => m.type === 'send_message');
     assert.equal(original.status, 'queued');
+    assert.match(original.sender_note, /unknown agent/i);
+    assert.equal(original.next, `shepherd messages ${WORKING} --request-id ${original.request_id}`);
     assert.equal(original.request_id, sends()[0].request_id);
-    const again = (key) => cli(['send', WORKING, '--message', input.message, '--delivery', 'enqueue', ...(key ? ['--idempotency-key', key] : []), ...args], { home });
-    const other = json(await again('brief/2'));
+    const again = (key) => cli(['send', WORKING, '--message', input.message, '--delivery', 'enqueue', ...(key ? ['--idempotency-key', key] : []), ...args], { home, env: localEnv });
+    const local = await again('brief/2');
+    const other = json(local);
     assert.equal(other.status, 'queued');
+    assert.match(other.sender_note, /unknown agent.*no PATH prefix/i);
+    assert.equal(local.stderr, `shepherd: ${other.sender_note}\n`);
     assert.notEqual(other.request_id, original.request_id);
+    const replay = await again('brief/2');
+    assert.equal(json(replay).reused, true);
+    assert.equal(json(replay).sender_note, undefined);
+    assert.equal(replay.stderr, '');
     const retry = json(await again(input.idempotency_key));
     assert.equal(retry.request_id, original.request_id);
     assert.equal(retry.message_id, original.message_id);
     assert.equal(retry.status, 'queued');
     assert.equal(retry.reused, true);
+    assert.equal(retry.sender_note, undefined, 'caller guidance is not part of the stored receipt');
     assert.equal(sends().length, 2);
     await again();
     await again();
@@ -857,11 +947,62 @@ test('shepherd messages <id> --json returns the last messages, oldest first', as
   });
 });
 
+test('messages prints local history and exits within five seconds when the app ignores both listing and close', async () => {
+  await withApp(async ({ appHome, home, app }) => {
+    const replies = Array.from({ length: 180 }, (_, i) => `${i}: ${'x'.repeat(2048)}`);
+    const tail = replies.map((content) => JSON.stringify({ type: 'assistant.message', data: { content } })).join('\n');
+    sparseHistory(appHome, IDLE, 96 * 1024 * 1024, `\n${tail}\n`);
+    const read = await cli(['messages', IDLE, '--count', '180', '--json', '--copilot-home', appHome], { home, timeout: 5000 });
+    assert.equal(read.signal, null, 'the CLI was still running at the deadline');
+    assert.equal(read.status, 0, read.stderr);
+    const r = json(read);
+    assert.equal(r.session_id, IDLE);
+    assert.equal(r.unlisted, true);
+    assert.match(r.note, /session list.*unavailable/i);
+    assert.match(r.note, /check.*successor/i);
+    for (const key of ['state', 'name', 'last_activity', 'is_running', 'followed_from']) assert.ok(!(key in r), key);
+    assert.equal(r.source, 'local_event_log');
+    assert.equal(r.requestedCount, 180);
+    assert.deepEqual(r.messages.map((m) => m.text), replies);
+    assert.equal(r.beginningReached, false);
+    assert.deepEqual(app.received.map((m) => m.type), ['list_workspaces', 'list_general_chat_sessions']);
+  }, { reply: () => [], ignoreClose: true });
+});
+
+test('a one-shot command exits when the app answers but ignores the close', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const flags = ['--json', '--copilot-home', appHome];
+    const read = await cli(['session', IDLE, ...flags], { home, timeout: 20_000 });
+    assert.equal(read.signal, null, 'session was still running at the deadline');
+    assert.equal(json(read).id, IDLE);
+    const sent = await cli(['send', IDLE, '--message', 'hello', ...flags], { home, timeout: 20_000 });
+    assert.equal(sent.signal, null, 'send was still running at the deadline');
+    assert.equal(json(sent).ok, true, sent.stdout);
+  }, { ignoreClose: true });
+});
+
+test('messages warns about unchecked successors in text, without substituting history for a receipt', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const args = ['messages', IDLE, '--copilot-home', appHome];
+    const read = await cli([...args, '--count', '1'], { home });
+    assert.equal(read.status, 0, read.stderr);
+    assert.match(read.stdout, /session list.*unavailable.*check.*successor/i);
+    assert.match(read.stdout, /assistant: Done\./);
+    assert.doesNotMatch(read.stdout, /Carry on/);
+    for (const flag of ['--request-id', '--sent']) {
+      const check = await cli([...args, flag, 'unknown', '--json'], { home });
+      assert.equal(check.status, 1);
+      assert.equal(json(check).messages, undefined);
+    }
+  }, { reply: () => [{ type: 'socket_error' }] });
+});
+
 test('shepherd send <id> --message --json delivers, and a refused send exits 1 with ok false', async () => {
   await withApp(async ({ appHome, home, app }) => {
-    const r = await cli(['send', WORKING, '--message', 'carry on', '--delivery', 'enqueue', '--as-user', '--json', '--copilot-home', appHome], { home });
+    const r = await cli(['send', WORKING, '--message', 'carry on', '--delivery', 'enqueue', '--as-user', '--json', '--copilot-home', appHome], { home, env: sshEnv });
     assert.equal(r.status, 0, r.stderr);
     assert.equal(json(r).status, 'accepted');
+    assert.equal(json(r).sender_note, undefined);
     assert.equal(app.received.find((m) => m.type === 'send_message').delivery_mode, 'enqueue');
   }, { refuse: [IDLE] });
   await withApp(async ({ appHome, home }) => {
@@ -887,6 +1028,34 @@ test('shepherd create --json makes a project session on the project and prints i
     assert.equal(c.session_id, WORKSPACE_SESSION);
     assert.equal(c.kind, 'session');
   });
+});
+
+test('create explains a malformed match in text and JSON and accepts the exact repository id without --add', async () => {
+  const repository = { id: 'orchard-root', name: 'Orchard', githubOwner: 'example', githubRepo: 'orchard' };
+  await withApp(async ({ appHome, home, app }) => {
+    const args = ['create', '--copilot-home', appHome, '--prompt', 'Inspect the fruit', '--as-user', '--branch', 'harvest'];
+    for (const flags of [[], ['--json']]) {
+      const failed = await cli([...args, '--project', 'example/orchard', '--add', ...flags], { home });
+      assert.equal(failed.status, 1);
+      assert.match(failed.stderr, /projects-unlisted: .*Orchard.*mainRepoPath/);
+      assert.match(failed.stderr, /Fix: .*--project.*orchard-root.*--add/);
+      assert.doesNotMatch(failed.stderr, /Inspect the fruit|unrelated/);
+      if (flags.length) {
+        assert.equal(json(failed).code, 'projects-unlisted');
+        assert.ok(failed.stderr.includes(json(failed).error));
+      }
+    }
+    assert.deepEqual(app.received.map((m) => m.type), ['list_repositories', 'list_repositories']);
+    const made = await cli([...args, '--project', repository.id, '--json'], { home });
+    assert.equal(made.status, 0, made.stderr);
+    assert.equal(json(made).session_id, WORKSPACE_SESSION);
+    assert.equal(app.received[2].prefer_hydrated, undefined);
+    assert.equal(app.received[3].repository_id, repository.id);
+    assert.equal(app.received[3].branch_name, 'harvest');
+    assert.match(app.received.find((m) => m.type === 'send_message').prompt, /Inspect the fruit$/);
+  }, { reply(m) {
+    if (m.type === 'list_repositories') return [{ type: 'repository_list', request_id: m.request_id, repositories: [{ id: 'unrelated' }, repository] }];
+  } });
 });
 
 test('shepherd create --project owner/repo asks before cloning, then starts work in the confirmed repository and reuses it', async () => {
@@ -930,7 +1099,7 @@ test('shepherd create --project owner/repo asks before cloning, then starts work
   }, { reply(m) {
     if (m.type === 'list_repositories') return [{ type: 'repository_list', repositories: m.prefer_hydrated ? repositories : [], hydration_complete: !!m.prefer_hydrated, request_id: m.request_id }];
     if (m.type !== 'create_repository_from_clone') return null;
-    repositories.push(repository);
+    repositories.push({ id: 'unrelated' }, repository);
     return [
       { type: 'repository_created', request_id: 'another-request', repository: repositories[0] },
       { type: 'repository_create_progress', request_id: m.request_id, percent: 50 },
@@ -1096,6 +1265,53 @@ test('shepherd archive --json reports the worktree check and can archive while k
   });
 });
 
+test('archive names every Desk schedule before sending, then leaves only the reviewed set behind', async () => {
+  await withApp(async ({ appHome, home, app }) => {
+    const dir = path.join(home, 'drains');
+    fs.mkdirSync(path.join(dir, 'schedules.d'), { recursive: true });
+    const save = (file, schedules) => fs.writeFileSync(path.join(dir, file), JSON.stringify({ schedules }));
+    const job = { session: IDLE, prompt: 'Private instructions', everyMinutes: 30 };
+    save('schedules.json', [{ ...job, name: 'Build monitor' }, { ...job, name: 'Other job', session: WORKING, alertSession: IDLE }]);
+    const owner = 'schedules.d/checks.json';
+    const checks = [{ ...job, name: 'Daily summary', session: 'w-idle' }, { ...job, session: IDLE.slice(0, 8) }];
+    save(owner, checks);
+    save('schedules.d/.draft.json', [{ ...job, name: 'Draft' }]);
+    writeHistory(appHome, WORKING, [{ type: 'user.message', data: { content: `Succeeds: ${IDLE}` } }, { type: 'assistant.turn_end' }]);
+    const options = { home, env: { DESK_DRAINS_DIR: dir } };
+    const args = ['archive', IDLE.slice(0, 8), '--keep-worktree', '--copilot-home', appHome];
+    const archives = () => app.received.filter(m => m.type.startsWith('archive_'));
+    const refused = await cli([...args, '--json'], options);
+    assert.deepEqual(archives(), [], 'the first warning must come before the archive frame');
+    assert.equal(refused.status, 1);
+    const warning = json(refused);
+    assert.equal(warning.code, 'desk-schedules');
+    assert.deepEqual(warning.desk_schedules.map(s => s.name), ['Build monitor', 'Daily summary', IDLE.slice(0, 8)]);
+    assert.equal(warning.successor_id, WORKING);
+    for (const text of [refused.stderr, warning.error]) {
+      for (const name of ['Build monitor', 'Daily summary', IDLE.slice(0, 8), owner, WORKING, '--keep-worktree', '--leave-schedules']) assert.ok(text.includes(name), text);
+      assert.match(text, /name.*old session/i);
+      assert.doesNotMatch(text, /Private instructions|Other job|Draft/);
+    }
+    assert.ok(warning.leave_schedules);
+    const preview = await cli([...args, '--dry-run'], options);
+    assert.match(preview.stdout, /Build monitor.*Daily summary/);
+    save(owner, [...checks, { ...job, name: 'New check' }]);
+    const stale = await cli([...args, '--leave-schedules', warning.leave_schedules, '--json'], options);
+    assert.equal(stale.status, 1);
+    assert.match(stale.stderr, /New check/);
+    assert.deepEqual(archives(), []);
+    const before = fs.readFileSync(path.join(dir, owner));
+    const result = await cli(['archive', '--input', '-', '--json', '--copilot-home', appHome], {
+      ...options, stdin: JSON.stringify({ session_id: IDLE, keep_worktree: true, leave_schedules: json(stale).leave_schedules }),
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(json(result).desk_schedules, json(stale).desk_schedules);
+    assert.match(json(result).note, /Build monitor.*Daily summary.*New check.*stop/i);
+    assert.deepEqual(archives().map(m => m.delete_worktree), [false]);
+    assert.deepEqual(fs.readFileSync(path.join(dir, owner)), before);
+  });
+});
+
 test('shepherd automation <id> --json saves, reads and clears a session\'s automation', async () => {
   await withApp(async ({ appHome, home }) => {
     const save = json(await cli(['automation', WORKING, '--prompt', 'Check the build', '--interval', 'minutes', '--every-minutes', '30', '--json', '--copilot-home', appHome], { home }));
@@ -1126,7 +1342,44 @@ test('shepherd open <id> --json shows the session in the app', async () => {
   });
 });
 
-test('a bad agent verb is a usage error with the fix, and an app that is not running says so', async () => {
+for (const type of ['error', 'socket_error']) test(`a hold reported by ${type} survives the sidebar error, without advice to send again`, async () => {
+  await withApp(async ({ appHome, home, app }) => {
+    const flags = ['--json', '--copilot-home', appHome];
+    const read = await cli(['session', IDLE, ...flags], { home });
+    assert.equal(read.status, 1);
+    assert.equal(json(read).code, 'sidebar-unlisted');
+    assert.match(read.stderr, /held down for maintenance/);
+    const sent = await cli(['send', IDLE, '--message', 'hello', ...flags], { home });
+    assert.equal(json(sent).delivery_state, 'not_sent');
+    assert.match(json(sent).error, /held down for maintenance/);
+    assert.doesNotMatch(json(sent).error, /running|try again|retry|restart|relaunch/i);
+    assert.ok(!app.received.some((m) => m.type === 'send_message'));
+  }, { reply: () => [{ type, message: 'the app is held down for maintenance' }] });
+});
+
+test('a refusal for another request cannot stop the sidebar lookup', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const read = await cli(['session', IDLE, '--json', '--copilot-home', appHome], { home });
+    assert.equal(read.status, 0, read.stderr);
+    assert.equal(json(read).id, IDLE);
+  }, { reply: (m) => m.type === 'list_general_chat_sessions' ? [
+    { type: 'error', request_id: 'other', message: 'unrelated refusal' },
+    { type: 'general_chat_sessions_list', sessions: [] },
+  ] : null });
+});
+
+test('losing the send acknowledgement leaves delivery unknown and calls for checking the session', async () => {
+  await withApp(async ({ appHome, home, app }) => {
+    const sent = await cli(['send', IDLE, '--message', 'hello', '--json', '--copilot-home', appHome], { home, env: sshEnv });
+    assert.equal(json(sent).delivery_state, 'unknown');
+    assert.equal(json(sent).sender_note, undefined);
+    assert.match(json(sent).error, /shepherd messages/);
+    assert.doesNotMatch(json(sent).error, /safe to (retry|try again)|held down/i);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  }, { reply: (m) => m.type === 'send_message' ? [{ type: 'socket_error', message: 'lost acknowledgement' }] : null });
+});
+
+test('a bad agent verb is a usage error with the fix, and a missing socket does not prove a hold', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-agent-none-'));
   try {
     const bad = await cli(['send', IDLE, '--delivery', 'sometimes'], { home });
@@ -1135,16 +1388,17 @@ test('a bad agent verb is a usage error with the fix, and an app that is not run
     const down = await cli(['sessions', '--json', '--copilot-home', path.join(home, 'nothing')], { home });
     assert.equal(down.status, 1);
     assert.match(down.stderr, /^shepherd: sidebar-unlisted: .*no ws\.port/m);
+    assert.doesNotMatch(down.stderr, /running|held down|hold is lifted/i);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
 
-test('an action refuses without --why before it looks for the id, and a missing id says where to get one', async () => {
+test('an action runs without --why, and a missing id says where to get one', async () => {
   await withApp(async ({ appHome, home }) => {
-    const noWhy = await cli(['send', '--json', '--copilot-home', appHome], { home, why: false });
-    assert.equal(noWhy.status, 2);
-    assert.match(noWhy.stderr, /needs --why/);
+    const noWhy = await cli(['create', '--name', 'Plans', '--json', '--copilot-home', appHome], { home, why: false });
+    assert.equal(noWhy.status, 0, noWhy.stderr);
+    assert.equal(json(noWhy).ok, true);
     const noId = await cli(['send', '--json', '--copilot-home', appHome], { home });
     assert.equal(noId.status, 2);
     assert.match(noId.stderr, /needs <id>.*Fix: shepherd sessions, then shepherd send <id>/);

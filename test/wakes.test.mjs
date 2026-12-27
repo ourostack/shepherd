@@ -4,13 +4,15 @@
 import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { UNANSWERED, UNANSWERED_KEEP_MS, WAKE_HOLD_MS, explicitStopReason, formatWakeDecision, parseWakeOutput, planWakes, readWakeDecisions, readWakeStates, recordWakeDecisions, resolveWakeTarget, runCommand, runDueWakes, runWakeRunner, runWakeRunners, runnerDeps, stoppedReason, unansweredWakes, wakeDelivered, wakeSender, wakeStatusLines, wakesConfig, withdrawQueued } from '../src/wakes.mjs';
 import { resolveRoleSession, send as operateSend } from '../src/operate.mjs';
-import { deps as realDeps } from '../src/sessions.mjs';
-import { drainTargets } from '../src/store.mjs';
+import { deps as realDeps, stateDir } from '../src/sessions.mjs';
+import { drainsDir, drainTargets } from '../src/store.mjs';
+import { remoteFile } from '../src/remote-wakes.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { fakeApp, NOW, row, sessionHistory, sparseHistory, testDeps, writeHistory } from './fake-sidebar.mjs';
 
@@ -74,6 +76,173 @@ test('a command runs with no shell and returns what it printed; a failure is nam
   assert.match(failed.error, /^node failed: first$/);
   assert.match((await runCommand(['/nonexistent/program'], 10_000)).error, /^program failed: .*ENOENT/);
   assert.equal((await runCommand([process.execPath, '-e', 'setTimeout(() => {}, 5000)'], 100)).ok, false);
+});
+
+const deskPoll = () => ({ ...RUNNER, name: 'drain', command: ['node', path.join(drainsDir(), 'run.mjs'), 'poll'] });
+const hostReading = (state, over = {}) => fs.writeFileSync(path.join(state, 'responsiveness.jsonl'), JSON.stringify({
+  at: NOW, pressure: 1, load1: 4, cores: 12, swapInsPerSec: 0, swapPct: 96, ...over,
+}));
+
+test('Desk issue polls get more time only for a fresh, measured overload, and callbacks keep their limit', async () => {
+  const state = tmp('wake-budget-');
+  const runner = deskPoll();
+  const runOnce = async (command, callback = false) => {
+    const budget = [];
+    const run = async (argv, ms) => {
+      budget.push(ms);
+      return printed({ wakes: callback && argv === command ? [{ message: 'Update', done: ['report'] }] : [] });
+    };
+    await runWakeRunner({ ...runner, command }, { ...world().deps(), state, run });
+    return budget;
+  };
+  assert.deepEqual(await runOnce(runner.command), [120000]);
+  for (const over of [
+    {}, { at: NOW - 120001, pressure: 2 }, { at: NOW + 1, pressure: 4 }, { pressure: null },
+    { swapInsPerSec: null }, { cores: 0, load1: 99 }, { appMs: null, list: 'unavailable' },
+  ]) {
+    hostReading(state, over);
+    assert.deepEqual(await runOnce(runner.command), [120000], JSON.stringify(over));
+  }
+  for (const over of [
+    { pressure: 2, appMs: null, list: 'unavailable' }, { load1: 76 }, { swapInsPerSec: 1000 },
+    { load1: 18, swapInsPerSec: 200 },
+  ]) {
+    hostReading(state, over);
+    assert.deepEqual(await runOnce(runner.command, true), [240000, 120000], JSON.stringify(over));
+  }
+  const script = path.join(drainsDir(), 'releases', 'v1', 'plugins/desk/mcp/scripts/drains.js');
+  assert.deepEqual(await runOnce([process.execPath, script, 'poll', '--json']), [240000]);
+  for (const command of [
+    RUNNER.command, ['node', '/other/run.mjs', 'poll'], ['node', runner.command[1], 'schedule', 'poll'],
+    ['node', script, 'ack'], ['other', runner.command[1], 'poll'], [...runner.command, '--bad-flag'],
+  ]) assert.deepEqual(await runOnce(command), [120000], JSON.stringify(command));
+  assert.equal(fs.existsSync(path.join(state, 'place-log.jsonl')), false);
+});
+
+test('Desk issue poll timeout wins over stderr, is dated at finish, and ages in both status formats', async () => {
+  const home = tmp('wake-status-');
+  const d = { state: stateDir(home), now: () => now };
+  let now = NOW;
+  fs.mkdirSync(d.state, { recursive: true });
+  hostReading(d.state, { pressure: 2 });
+  const runner = deskPoll();
+  const run = async (_argv, ms) => {
+    now += ms + 1000;
+    hostReading(d.state, { at: now, pressure: 2, swapInsPerSec: 1200, list: 'unavailable' });
+    return { ok: false, timedOut: true, error: 'private stderr: quota', stdout: 'private output' };
+  };
+  await runDueWakes(d, [runner], new Map(), NOW, 1000, run);
+  const saved = readWakeStates(d.state).drain;
+  assert.equal(saved.lastErrorCode, 'poll-timeout');
+  assert.match(saved.lastError, /^poll-timeout: host overloaded/);
+  assert.equal(saved.lastRunAt, new Date(NOW).toISOString());
+  assert.equal(saved.lastErrorAt, new Date(NOW + 241000).toISOString());
+  assert.equal(saved.lastErrorAgeSeconds, undefined);
+  assert.doesNotMatch(JSON.stringify(saved), /private|quota/);
+  const config = path.join(home, 'wakes.json');
+  fs.writeFileSync(config, JSON.stringify({ enabled: false, runners: [runner] }));
+  const status = (...flags) => {
+    const clock = `Date.now = () => ${now}`;
+    const bin = path.resolve(import.meta.dirname, '../bin/shepherd.mjs');
+    const result = spawnSync(process.execPath, [`--import=data:text/javascript,${encodeURIComponent(clock)}`, bin, 'wakes', 'status', ...flags], {
+      encoding: 'utf8', env: { HOME: home, SHEPHERD_HOME: home, SHEPHERD_WAKES_CONFIG: config, TMPDIR: os.tmpdir() },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stdout, /private stderr|private output|quota/);
+    return result.stdout;
+  };
+  now += 3 * 60000;
+  assert.match(status(), /poll-timeout: host overloaded.*3m ago/);
+  now += 10000;
+  assert.deepEqual(JSON.parse(status('--json')).runners[0].state, { ...saved, lastErrorAgeSeconds: 190 });
+  await runWakeRunners(d.state, [runner], runnerDeps(d, now, async () => printed({ wakes: [] })));
+  const recovered = readWakeStates(d.state).drain;
+  assert.equal(recovered.lastError, undefined);
+  assert.equal(recovered.lastErrorAt, undefined);
+  assert.equal(recovered.lastErrorCode, undefined);
+});
+
+test('Desk issue polls classify only the process group timeout and do not claim stale host pressure', async () => {
+  const state = tmp('wake-timeout-');
+  const runner = deskPoll();
+  for (const [failure, code, finish, reason] of [
+    [{ killed: true, code: null }, 'poll-timeout', 'healthy', /^poll-timeout: 240s limit/],
+    [{ killed: true, code: null }, 'poll-timeout', 'stale', /overloaded at poll start.*stale/],
+    [{ killed: true, code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }, 'poll-failed', 'busy', /output.*limit/],
+    [{ code: null, signal: 'SIGTERM' }, 'poll-failed', 'busy', /SIGTERM/],
+    [{ code: 17 }, 'poll-failed', 'busy', /exit.*17/],
+    [{ code: 'ENOENT' }, 'poll-failed', 'busy', /executable.*not found/],
+    [{ code: 'EACCES' }, 'poll-failed', 'busy', /permission denied/],
+    [{ code: 'EPERM' }, 'poll-failed', 'busy', /permission denied/],
+    [{ code: 'private code', signal: 'private signal' }, 'poll-failed', 'busy', /command failed/],
+  ]) {
+    let now = NOW;
+    hostReading(state, { pressure: 2 });
+    const fakeExec = (_file, _args, opts, cb) => {
+      now += opts.timeout;
+      if (finish !== 'stale') hostReading(state, { at: now, pressure: finish === 'healthy' ? 1 : 2 });
+      cb(failure, 'private output', 'private stderr: quota timed out');
+    };
+    const run = (_argv, ms) => runCommand(['/nonexistent/command'], ms, fakeExec);
+    const d = { state, now: () => now };
+    const r = (await runWakeRunners(state, [runner], runnerDeps(d, NOW, run))).drain;
+    assert.equal(r.lastErrorCode, code);
+    assert.match(r.lastError, reason);
+    assert.doesNotMatch(JSON.stringify(r), /private|quota|nonexistent/);
+    if (finish !== 'stale') assert.doesNotMatch(r.lastError, /overloaded/);
+  }
+});
+
+test('an unrelated poll keeps its own command error even when the exit code is known', async () => {
+  const run = async () => ({ ok: false, code: 9, error: 'first stderr line' });
+  assert.equal((await runWakeRunner(RUNNER, { ...world().deps(), run })).lastError, 'first stderr line');
+});
+
+for (const route of ['delivered', 'fallback', 'other runner']) test(`Desk issue poll send time follows confirmation: ${route}`, async () => {
+  const state = tmp('wake-confirm-');
+  hostReading(state, { pressure: 2 });
+  const runner = route === 'other runner' ? RUNNER : deskPoll();
+  let now = NOW;
+  const iso = (offset) => new Date(NOW + offset * 1000).toISOString();
+  const run = async (argv) => {
+    if (argv[0] === 'ack') { now += 20000; return printed({ ok: true }); }
+    now += 150000;
+    return printed({ wakes: [{ message: 'Update', fallback: OTHER, done: ['ack'], seenAt: iso(route === 'other runner' ? -10 : 120) }] });
+  };
+  const send = async (session) => {
+    now += 10000;
+    return route === 'fallback' && session === SESSION ? { ok: false, refused: true, error: 'not found' } : { ok: true };
+  };
+  const states = await runWakeRunners(state, [runner], { ...world().deps(), run, send, clock: () => now });
+  const saved = states[runner.name];
+  assert.equal(saved.lastRunAt, iso(0));
+  assert.equal(saved.open[route === 'fallback' ? OTHER : SESSION].at, iso(0));
+  const [entry] = readWakeDecisions(state);
+  const [sent, delay] = route === 'fallback' ? [170, 50] : route === 'delivered' ? [160, 40] : [0, 10];
+  assert.equal(entry.decision, route === 'fallback' ? 'fallback' : 'delivered');
+  assert.deepEqual([entry.at, entry.sentAt, entry.delaySeconds], [iso(sent), iso(sent), delay]);
+});
+
+test('a healthy Desk poll timeout and subsequent invalid response each report their own failure', async () => {
+  const state = tmp('wake-poll-error-');
+  const runner = deskPoll();
+  let now = NOW;
+  const d = { state, now: () => now };
+  hostReading(state);
+  const run = async (_argv, ms) => {
+    assert.equal(ms, 120000);
+    now += ms;
+    return { ok: false, timedOut: true, error: 'private details' };
+  };
+  const first = (await runWakeRunners(state, [runner], runnerDeps(d, now, run))).drain;
+  assert.equal(first.lastErrorCode, 'poll-timeout');
+  assert.doesNotMatch(first.lastError, /overloaded|private/);
+  const invalid = async () => { now += 500; return { ok: true, stdout: 'private invalid output' }; };
+  const next = (await runWakeRunners(state, [runner], runnerDeps(d, now, invalid))).drain;
+  assert.equal(next.lastErrorCode, 'poll-failed');
+  assert.equal(next.lastErrorAt, new Date(now).toISOString());
+  assert.match(next.lastError, /JSON/);
+  assert.doesNotMatch(JSON.stringify(next), /private|poll-timeout/);
 });
 
 test('each wake goes to its session, the runner\'s session when it names none, and each delivery is reported', async () => {
@@ -330,6 +499,82 @@ test('planWakes shows what each runner would send and sends nothing', async () =
   ]);
 });
 
+test('planWakes previews each named claim at observation, including claims on replies, without reporting delivery', async () => {
+  const repo = 'example/widgets';
+  const seenAt = '2026-11-16T16:00:00.000Z';
+  const commit = 'a'.repeat(40), handoff = 'b'.repeat(64);
+  const event = { number: 1, title: 'A widget', seenAt, why: 'carry on' };
+  const carryOn = { id: 101, at: '2026-11-16T13:30:00Z' };
+  const w = world({
+    wakes: [
+      { message: 'ordinary', events: [{ ...event, priorClaim: carryOn }] },
+      { repo, seenAt: '2026-11-16T12:00:00Z', message: 'Issue updates', done: ['report', 'ack'], events: [
+        { ...event, carryOn },
+        { ...event, number: 2, why: 'reply', carryOn: { ...carryOn, commit } },
+        { ...event, number: 3, carryOn: { ...carryOn, id: 103, handoff } },
+        { ...event, number: 4, seenAt: '2026-11-16T13:30:01Z', carryOn: { ...carryOn, commit, handoff } },
+      ] },
+    ],
+    pickups: [{ repo, number: 5, priorClaim: carryOn }],
+  });
+  const [plan] = await planWakes([RUNNER], w.run);
+  assert.match(plan.error, /shared pickup/);
+  assert.deepEqual(plan.wakes[0], { session: SESSION, message: 'ordinary', replaces: null });
+  assert.deepEqual(plan.wakes[1].claims, [
+    { number: 1, seenAt, quietSeconds: 9000, hasHandoff: false, url: 'https://github.com/example/widgets/issues/1#issuecomment-101' },
+    { number: 2, seenAt, quietSeconds: 9000, hasHandoff: false, url: `https://github.com/example/widgets/commit/${commit}` },
+    { number: 3, seenAt, quietSeconds: 9000, hasHandoff: true, url: 'https://github.com/example/widgets/issues/3#issuecomment-103' },
+    { number: 4, seenAt: '2026-11-16T13:30:01Z', quietSeconds: 1, hasHandoff: true, url: `https://github.com/example/widgets/commit/${commit}` },
+  ]);
+  assert.doesNotMatch(JSON.stringify(plan), /b{64}|priorClaim|carryOn|A widget|report/);
+  assert.deepEqual(w.reports, []);
+});
+
+test('planWakes flags malformed claims without losing valid claims or ordinary wakes or echoing unsafe fields', async () => {
+  const carryOn = { id: 4, at: '2026-02-01T06:00:00Z' };
+  const event = { number: 2, title: 'A widget', why: 'reply', seenAt: '2026-02-01T07:00:00Z', carryOn };
+  const bad = [
+    { carryOn: null }, { number: -1 }, { seenAt: '2026-02-30T08:00:00Z' }, { seenAt: '2026-02-01T05:00:00Z' },
+    ...[{ id: 0 }, { id: 'unsafe' }, { id: 1e20 }, { at: '2025' }, { commit: '../unsafe' },
+      { commit: 'A'.repeat(40) }, { handoff: ['b'.repeat(64)] }, { handoff: 'unsafe' }]
+      .map((fields) => ({ carryOn: { ...carryOn, ...fields } })),
+  ];
+  const badRepos = ['example/..', 'unsafe/path?query', 'example/widgets.git', undefined, 'example/widgets\n'];
+  const output = printed({ wakes: [
+    { repo: 'example/widgets', message: 'mixed', events: [...bad.map((fields) => ({ ...event, ...fields })), event] },
+    { message: 'ordinary' },
+    ...badRepos.map((repo) => ({ repo, message: 'bad repo', events: [event] })),
+  ] });
+  const [plan] = await planWakes([RUNNER], async () => output);
+  assert.equal(plan.error, null);
+  assert.equal(plan.deliveryBlocked, undefined);
+  assert.equal(plan.wakes[0].invalidClaims, bad.length);
+  assert.equal(plan.wakes[0].claims.length, 1);
+  assert.equal(plan.wakes[1].message, 'ordinary');
+  assert.deepEqual(plan.wakes.slice(2).map((wake) => wake.invalidClaims), badRepos.map(() => 1));
+  assert.doesNotMatch(JSON.stringify(plan), /unsafe|b{64}|example\/\.\./);
+});
+
+test('planWakes retains claim previews and the delivery error when one repository blocks the whole runner', async () => {
+  const event = { number: 2, title: 'A widget', why: 'reply', seenAt: '2026-02-01T07:00:00Z', carryOn: { id: 4, at: '2026-02-01T06:00:00Z' } };
+  for (const repo of [null, '  ', 42]) {
+    const output = printed({ wakes: [
+      { message: 'ordinary' },
+      { repo, message: 'invalid', events: [event] },
+      { repo: 'example/widgets', message: 'valid', events: [event] },
+    ], pickups: [{ repo: 'example/widgets', number: 8 }] });
+    const reason = /wakes\[1\]\.repo is not a repository name/;
+    assert.throws(() => parseWakeOutput(output.stdout), reason);
+    const [plan] = await planWakes([RUNNER], async () => output);
+    assert.match(plan.error, reason);
+    assert.match(plan.error, /shared pickup/);
+    assert.equal(plan.deliveryBlocked, true);
+    assert.equal(plan.wakes[0].message, 'ordinary');
+    assert.equal(plan.wakes[1].invalidClaims, 1);
+    assert.equal(plan.wakes[2].claims[0].quietSeconds, 3600);
+  }
+});
+
 test('the status line shows last run, wakes delivered, open wakes and last error per runner, then the command\'s own lines', () => {
   const states = {
     issues: { lastRunAt: new Date(NOW - 20_000).toISOString(), lastWakes: 1, lastDelivered: 1, status: ['polled just now, 7 open'] },
@@ -424,6 +669,1203 @@ const lane = (sessionId, name, { isRunning = false, wasInterrupted = false, arch
   id: `w-${sessionId.slice(0, 4)}`, name, branch: 'work', workspaceType: 'worktree', checkoutBindings: [{ repoFullName: 'example/widget' }],
   ...(archivedAt ? { archivedAt } : {}),
   session: { sessionId, isRunning, wasInterrupted, updatedAt: new Date(NOW - 60_000).toISOString(), executionLocation: 'local' },
+});
+
+function issuePoll(t, ack = () => printed({ ok: true, changed: true })) {
+  const home = tmp('wake-issues-');
+  const dir = drainsDir();
+  fs.mkdirSync(dir, { recursive: true });
+  t.after(() => {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const repo = 'example/widget';
+  const config = path.join(dir, 'config.json');
+  const state = path.join(dir, 'state.json');
+  const events = [{ number: 42, title: 'Repair build', updatedAt: '2026-11-16T15:58:00Z', seenAt: '2026-11-16T16:00:00.000Z', why: 'new issue' }];
+  fs.writeFileSync(config, JSON.stringify({ drains: [{ repo, session: DRAIN_1 }] }));
+  fs.writeFileSync(state, JSON.stringify({ [repo]: { pending: events } }));
+  const id = 'ed9064a9b15a41b9';
+  const script = path.join(dir, 'releases', 'a'.repeat(40), 'plugins/desk/mcp/scripts/drains.js');
+  const replaces = `New or changed issues in ${repo}:`;
+  const wake = {
+    id, repo, session: DRAIN_1, message: `${replaces} #42 Repair build (new issue). Drain them.`, replaces, events,
+    done: [process.execPath, script, 'ack', '--repo', repo, '--wake', id, `--session=${DRAIN_1}`, '--config', config, '--state', state],
+  };
+  const runner = { name: 'issues', command: ['node', path.join(dir, 'run.mjs'), 'poll'], everySeconds: 60, delivery: 'immediate' };
+  const workspaces = [lane(DRAIN_1, 'Worker', { wasInterrupted: true }), lane(OWNER, 'Owner')];
+  sessionHistory(home, DRAIN_1, 'First turn.', { turned: true });
+  const app = fakeApp({ workspaces });
+  const d = testDeps(home, { app });
+  const reports = [];
+  const poll = { wakes: [wake] };
+  const run = async (argv) => {
+    if (argv === runner.command) return printed(poll);
+    reports.push(argv);
+    return ack(argv);
+  };
+  const go = async (now = NOW) => (await runWakeRunners(d.state, [runner], runnerDeps(d, now, run))).issues;
+  return { home, config, state, workspaces, wake, runner, app, d, reports, poll, go };
+}
+
+function capturedIssue(t, reply, ack) {
+  const poll = issuePoll(t, ack);
+  const { d, app, wake } = poll;
+  d.sql = async () => [];
+  const file = path.join(d.state, 'issue-wakes', wake.id);
+  const sends = [];
+  const writes = [];
+  d.exchange = async (frames, options) => {
+    const [frame] = frames;
+    if (frame.type === 'remove_session_queue_item' || frame.type === 'set_session_model') writes.push(frame);
+    if (frame.type !== 'send_message') return app.exchange(frames, options);
+    sends.push(frame);
+    return reply ? reply(frame, sends.length) : [];
+  };
+  const land = (data = {}, { session = sends.at(-1).session_id, at = NOW + 1000, agentId } = {}) => {
+    const frame = sends.at(-1);
+    const event = { type: 'user.message', timestamp: new Date(at).toISOString(), agentId,
+      data: { content: frame.prompt, requestId: frame.request_id, ...data } };
+    fs.appendFileSync(d.historyPath(session), `${JSON.stringify(event)}\n`);
+  };
+  return { ...poll, file, sends, writes, land };
+}
+
+for (const accepted of [false, true]) test(`a late exact issue receipt clears only Desk pending after restart (accepted: ${accepted})`, async (t) => {
+  let beforeWrite;
+  let attempts = 0;
+  const { go, file, sends, reports, writes, d, wake, workspaces, land, runner, config, state } = capturedIssue(t, (m) => {
+    beforeWrite = fs.readFileSync(file, 'utf8');
+    if (!accepted) throw new Error('socket closed');
+    return [{ type: 'session_message_queued', request_id: m.request_id, message_id: 'app-message' }];
+  }, (argv) => {
+    if (argv.includes('--error') || ++attempts <= Number(accepted) + 1) return { ok: false, error: 'ack unavailable' };
+    return printed({ ok: true, changed: true });
+  });
+  runner.command.push('--pickup-receipts', '--config', config, '--state', state);
+  runner.delivery = accepted ? 'enqueue' : 'immediate';
+  const first = await go();
+  assert.equal(first.lastDelivered, Number(accepted));
+  assert.ok(beforeWrite.includes(sends[0].request_id));
+  assert.ok(!beforeWrite.includes('Repair build'));
+  fs.rmSync(path.join(d.state, 'wake-runners.json'));
+  workspaces[0].session.isRunning = true;
+  land(accepted ? { requestId: undefined, message_id: 'app-message' } : {});
+  const failed = await go(NOW + 2000);
+  assert.match(failed.lastError, /ack unavailable/);
+  const recovered = await go(NOW + 3000);
+  assert.equal(recovered.lastError, undefined);
+  assert.equal(recovered.lastDelivered, 0);
+  assert.equal(recovered.open, undefined);
+  const entry = readWakeDecisions(d.state).at(-1);
+  assert.equal(entry.decision, 'acknowledged');
+  assert.equal(entry.sentAt, undefined);
+  assert.equal(entry.resolvedSession, DRAIN_1);
+  await go(NOW + 4000);
+  assert.equal(sends.length, 1);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(reports.slice(1), [wake.done, wake.done]);
+});
+
+test('issue delivery stays unknown across empty, unavailable, queued and ambiguous evidence and shows the original age', async (t) => {
+  const { go, d, reports, sends, writes, land, runner } = capturedIssue(t);
+  runner.fallback = OWNER;
+  const exchange = d.exchange;
+  let items = [];
+  d.exchange = async (frames, opts) => frames[0].type === 'get_session_queue'
+    ? [{ type: 'session_queue', request_id: frames[0].request_id, data: { items } }] : exchange(frames, opts);
+  await go();
+  const [m] = sends;
+  const held = async (minutes) => {
+    const result = await go(NOW + minutes * 60000);
+    assert.match(result.lastError, /held: issue-delivery-unknown:/);
+    const reason = readWakeDecisions(d.state).at(-1).reason;
+    assert.doesNotMatch(reason, /Repair build|[a-f0-9]{8}|\.json/);
+    if (minutes > 30) assert.ok(reason.includes(`${minutes} min`), reason);
+  };
+  await held(1);
+  items = [{ id: 'pending', kind: 'message', source: 'user', display_text: m.prompt, request_id: m.request_id }];
+  await held(31);
+  items = undefined;
+  land({}, { at: NOW - 1 });
+  land({}, { agentId: 'child' });
+  land({ content: 'different' });
+  land({ requestId: 'unrelated' });
+  land({ requestId: undefined });
+  await held(45);
+  land();
+  land();
+  await held(100);
+  assert.equal(sends.length, 1);
+  assert.deepEqual(writes, []);
+  assert.ok(reports.every((argv) => argv.includes('--error')));
+});
+
+for (const kind of ['plain', 'broken', 'edited']) test(`an issue claim with ${kind} data never authorizes an ack or resend`, async (t) => {
+  const { file, go, land, sends, reports } = capturedIssue(t);
+  await go();
+  land();
+  const text = kind === 'plain' ? DRAIN_1 : kind === 'broken' ? '{' : fs.readFileSync(file, 'utf8').replace(sends[0].request_id, OTHER);
+  fs.writeFileSync(file, text);
+  assert.match((await go()).lastError, /issue-delivery-unknown:/);
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+  assert.ok(reports.every((argv) => argv.includes('--error')));
+  assert.equal(sends.length, 1);
+});
+
+test('only one concurrent poll can report the exact issue receipt, even while the callback waits', async (t) => {
+  const finish = Promise.withResolvers();
+  const { go, land, sends, reports } = capturedIssue(t, null, (argv) => argv.includes('--error') ? printed({}) : finish.promise);
+  await go();
+  land();
+  const first = go();
+  const second = go();
+  await Promise.race([first, second]);
+  finish.resolve(printed({ ok: true, changed: true }));
+  await Promise.all([first, second]);
+  assert.equal(sends.length, 1);
+  assert.equal(reports.filter((argv) => !argv.includes('--error')).length, 1);
+});
+
+test('a changed Desk offer, route, callback or pending list cannot settle an earlier issue delivery', async (t) => {
+  const { go, land, sends, reports, wake, workspaces, state, runner } = capturedIssue(t);
+  workspaces[0].session.wasInterrupted = false;
+  runner.fallback = OWNER;
+  await go();
+  land();
+  const original = structuredClone(wake);
+  for (const change of [
+    () => { delete wake.id; },
+    () => { wake.id = 'feedfeedfeedfeed'; },
+    () => { wake.message += ' Check first.'; },
+    () => { wake.events[0].title = 'Different'; },
+    () => { wake.done[1] = '/other/mcp/scripts/drains.js'; },
+    () => { wake.done[6] = 'other'; },
+    () => { delete wake.done; },
+    () => { wake.replaces = 'Other:'; wake.message = 'Other prompt'; },
+    () => { wake.session = OWNER; wake.done[7] = `--session=${OWNER}`; },
+    () => { workspaces[0].session.hostId = 'elsewhere'; },
+    () => { delete workspaces[0].session.hostId; workspaces[0].id = 'changed'; },
+    () => { workspaces[0].archivedAt = new Date(NOW).toISOString(); },
+    () => { delete workspaces[0].archivedAt; workspaces[0].id = 'w-1111'; fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: [] } })); },
+  ]) {
+    Object.assign(wake, structuredClone(original));
+    change();
+    assert.match((await go()).lastError, /held:/);
+  }
+  assert.equal(reports.length, 1);
+  assert.equal(sends.length, 1);
+});
+
+test('a correlated issue refusal permits one retry across concurrent polls and restarts', async (t) => {
+  const { go, d, sends, reports } = capturedIssue(t, (m) => [{ type: 'error', request_id: m.request_id, message: 'not found' }]);
+  await go();
+  fs.rmSync(path.join(d.state, 'wake-runners.json'));
+  await Promise.all([go(), go()]);
+  fs.rmSync(path.join(d.state, 'wake-runners.json'));
+  assert.match((await go()).lastError, /held:/);
+  assert.equal(sends.length, 2);
+  assert.notEqual(sends[0].request_id, sends[1].request_id);
+  assert.ok(reports.every((argv) => argv.includes('--error')));
+});
+
+for (const kind of ['late receipt', 'queued', 'ambiguous', 'immediate fallback']) test(`a retry cannot erase prior issue evidence: ${kind}`, async (t) => {
+  const { go, runner, d, workspaces, sends, writes, reports, land, wake } = capturedIssue(t,
+    (m) => [{ type: 'error', request_id: m.request_id, message: 'session not found' }]);
+  Object.assign(workspaces[0].session, { wasInterrupted: false, isRunning: true });
+  const fallback = kind === 'immediate fallback';
+  if (fallback) runner.fallback = OWNER;
+  const exchange = d.exchange;
+  let checks = 0;
+  d.exchange = (frames, opts) => {
+    const [m] = frames;
+    if (m.type === 'get_session_queue' && sends.length === 1 && ++checks === (fallback ? 1 : 2)) {
+      if (kind === 'queued' || kind === 'ambiguous') {
+        const item = { kind: 'message', source: 'user', display_text: wake.message, id: 'old',
+          ...(kind === 'queued' && { request_id: sends[0].request_id }) };
+        return [{ type: 'session_queue', request_id: m.request_id, data: { items: [item] } }];
+      }
+      land();
+    }
+    return exchange(frames, opts);
+  };
+  await go();
+  if (!fallback) await go();
+  assert.equal(sends.length, 1);
+  assert.deepEqual(writes, []);
+  if (kind === 'queued' || kind === 'ambiguous') {
+    await go();
+    assert.equal(sends.length, 1);
+    assert.ok(reports.every((argv) => argv.includes('--error')));
+    land();
+  }
+  await go();
+  assert.deepEqual(reports.filter((argv) => !argv.includes('--error')), [wake.done]);
+  assert.equal(sends.length, 1);
+});
+
+for (const [kind, error] of [
+  ['empty', {}], ['generic', { message: 'provider failed' }], ['unknown', { delivery_state: 'unknown' }],
+  ['nested', { message: 'session not found', data: { error: { delivery_state: 'unknown' } } }],
+  ['nested dispatch', { code: 'session_not_found', error: { dispatch_may_have_started: true } }],
+  ['conflicting dispatch', { code: 'session_not_found', message: 'dispatch may have started' }],
+  ['unrecognized qualifier', { code: 'session_not_found', data: { error: { reason: 'unexpected provider answer' } } }],
+  ['unknown field', { code: 'session_not_found', warning: 'dispatch may have started' }],
+]) test(`a correlated ${kind} error is not a proven issue refusal`, async (t) => {
+  const { go, runner, sends } = capturedIssue(t, (m) => [{ type: 'error', request_id: m.request_id, ...error }]);
+  runner.fallback = OWNER;
+  await go();
+  await go();
+  assert.equal(sends.length, 1);
+});
+
+for (const change of ['retry workspace', 'fallback host', 'fallback workspace', 'pending', 'alias', 'broken routing']) {
+  test(`an issue ${change} change before dispatch preserves a late primary receipt`, async (t) => {
+    const fallback = change !== 'retry workspace';
+    const remote = remoteFile();
+    fs.mkdirSync(path.dirname(remote), { recursive: true });
+    t.after(() => fs.rmSync(remote, { force: true }));
+    const { d, runner, workspaces, state, wake, sends, go, land, reports } = capturedIssue(t, (m) => {
+      if (change === 'pending') fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: [] } }));
+      if (change === 'alias') fs.writeFileSync(remote, JSON.stringify({ sessions: { [OTHER]: { host: 'elsewhere' } } }));
+      if (change === 'broken routing') fs.writeFileSync(remote, '{');
+      return [{ type: 'error', request_id: m.request_id, code: 'session_not_found' }];
+    });
+    if (fallback) runner.fallback = change === 'alias' ? OTHER : OWNER;
+    workspaces[1].sessionAliases = [OTHER];
+    const exchange = d.exchange;
+    let queries = 0;
+    d.exchange = (frames, opts) => {
+      const [m] = frames;
+      if (m.type === 'get_session_queue' && m.session_id === DRAIN_1 && sends.length && ++queries === (fallback ? 1 : 2)) {
+        if (change === 'retry workspace') workspaces[0].id = 'moved';
+        if (change === 'fallback host') workspaces[0].session.hostId = 'elsewhere';
+        if (change === 'fallback workspace') workspaces[1].id = 'moved';
+      }
+      return exchange(frames, opts);
+    };
+    await go();
+    if (!fallback) await go();
+    assert.equal(sends.length, 1);
+    assert.ok(reports.every((argv) => argv.includes('--error')));
+    workspaces[0].id = 'w-1111';
+    delete workspaces[0].session.hostId;
+    // A rejected fallback is no longer relevant to checking the primary receipt.
+    workspaces.pop();
+    fs.rmSync(remote, { force: true });
+    fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events } }));
+    land();
+    for (const type of ['assistant.turn_start', 'assistant.turn_end']) {
+      fs.appendFileSync(d.historyPath(DRAIN_1), `${JSON.stringify({ type, timestamp: new Date(NOW + 2000).toISOString(), data: {} })}\n`);
+    }
+    await go(NOW + 3000);
+    assert.deepEqual(reports.filter((argv) => !argv.includes('--error')), [wake.done]);
+    assert.equal(sends.length, 1);
+  });
+}
+
+test('an archived primary cannot send its initial fallback after Desk clears pending during queue lookup', async (t) => {
+  const { d, runner, state, workspaces, go, sends, reports } = capturedIssue(t);
+  runner.fallback = OWNER;
+  workspaces[0].archivedAt = new Date(NOW).toISOString();
+  const exchange = d.exchange;
+  d.exchange = (frames, opts) => {
+    if (frames[0].type === 'get_session_queue') fs.writeFileSync(state, '{}');
+    return exchange(frames, opts);
+  };
+  await go();
+  assert.deepEqual(sends, []);
+  assert.ok(reports.every((argv) => argv.includes('--error')));
+});
+
+for (const change of ['workspace', 'workspace host', 'session host']) {
+  test(`an archived primary changing ${change} during queue lookup blocks issue fallback`, async (t) => {
+    const { d, runner, workspaces, go, sends, writes, reports, wake } = capturedIssue(t);
+    runner.fallback = OWNER;
+    const archived = workspaces[0];
+    archived.archivedAt = new Date(NOW).toISOString();
+    const exchange = d.exchange;
+    d.exchange = (frames, opts) => {
+      const [m] = frames;
+      if (m.type === 'get_session_queue') {
+        if (change === 'workspace') archived.id = 'moved';
+        if (change === 'workspace host') archived.hostId = 'elsewhere';
+        if (change === 'session host') archived.session.hostId = 'elsewhere';
+        return [{ type: 'session_queue', request_id: m.request_id, data: { items: [
+          { id: 'old', kind: 'message', source: 'user', display_text: wake.message },
+        ] } }];
+      }
+      return exchange(frames, opts);
+    };
+    assert.match((await go()).lastError, /held:/);
+    assert.deepEqual(writes, []);
+    assert.deepEqual(sends, []);
+    assert.deepEqual(reports, []);
+  });
+}
+
+for (const change of ['workspace', 'host', 'pending', 'fallback primary']) test(`a changed ${change} during issue retry acceptance blocks only the ack`, async (t) => {
+  const fallback = change === 'fallback primary';
+  const { go, state, home, runner, wake, workspaces, land, reports, sends } = capturedIssue(t, (m, count) => {
+    if (count === 1) return [{ type: 'error', request_id: m.request_id, code: 'session_not_found' }];
+    if (change === 'pending') fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: [] } }));
+    else if (change === 'workspace') workspaces[0].id = 'changed';
+    else workspaces[0].session.hostId = 'elsewhere';
+    return [{ type: 'session_message_sent', request_id: m.request_id }];
+  });
+  if (fallback) {
+    runner.fallback = OWNER;
+    sessionHistory(home, OWNER, 'First turn.', { turned: true });
+  }
+  await go();
+  if (!fallback) await go();
+  assert.equal(sends.length, 2);
+  assert.ok(reports.every((argv) => argv.includes('--error')));
+  land();
+  assert.match((await go()).lastError, /held:/);
+  assert.ok(reports.every((argv) => argv.includes('--error')));
+  workspaces[0].id = 'w-1111';
+  delete workspaces[0].session.hostId;
+  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events } }));
+  await go();
+  assert.deepEqual(reports.filter((argv) => !argv.includes('--error')), [wake.done]);
+  assert.equal(sends.length, 2);
+});
+
+test('a busy issue lock still shows the original claim age without trusting a damaged timestamp', async (t) => {
+  const { go, file, sends } = capturedIssue(t);
+  await go();
+  fs.mkdirSync(`${file}.lock`);
+  assert.match((await go(NOW + 100 * 60000)).lastError, /100 min/);
+  fs.writeFileSync(file, JSON.stringify({ data: { since: 1 } }));
+  fs.utimesSync(file, new Date(NOW), new Date(NOW));
+  assert.match((await go(NOW + 110 * 60000)).lastError, /110 min/);
+  assert.equal(sends.length, 1);
+});
+
+test('a healthy Desk successor still acknowledges its initial handoff warning normally', async (t) => {
+  const { go, workspaces, state, wake, reports, app } = issuePoll(t);
+  workspaces.push(lane(DRAIN_2, 'Next worker'));
+  wake.session = DRAIN_2;
+  wake.done[7] = `--session=${DRAIN_2}`;
+  wake.message += ' Check which issues the earlier worker handled.';
+  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events, successor: { from: DRAIN_1, to: DRAIN_2 } } }));
+  assert.equal((await go()).lastDelivered, 1);
+  assert.deepEqual(app.sent, [{ id: DRAIN_2, text: wake.message }]);
+  assert.deepEqual(reports, [wake.done]);
+});
+
+for (const reason of ['dispatch', 'unrelated', 'session', 'timeout', 'message ID']) test(`an issue error with ${reason} evidence cannot authorize a retry or fallback`, async (t) => {
+  const { go, runner, sends } = capturedIssue(t, (m) => [
+    ...(reason === 'dispatch' ? [{ type: 'session_dispatch_state', request_id: m.request_id, dispatch_may_have_started: true }] : []),
+    { type: 'error', request_id: reason === 'unrelated' ? OTHER : m.request_id, session_id: reason === 'session' ? OTHER : m.session_id,
+      ...(reason === 'message ID' ? { message_id: 'app-message' } : {}),
+      message: reason === 'timeout' ? 'delivery timed out' : 'not found' },
+  ]);
+  runner.fallback = OWNER;
+  await go();
+  await go();
+  assert.equal(sends.length, 1);
+});
+
+test('an exact issue receipt overrides an earlier refusal even if the ack fails and the history rotates', async (t) => {
+  const { go, d, sends, land, reports, wake } = capturedIssue(t, (m) => [{ type: 'error', request_id: m.request_id, message: 'session not found' }],
+    () => printed({ ok: true, changed: false }));
+  await go();
+  land();
+  assert.match((await go()).lastError, /did not confirm/);
+  assert.deepEqual(reports[1], wake.done);
+  fs.unlinkSync(d.historyPath(DRAIN_1));
+  await go();
+  assert.equal(sends.length, 1);
+});
+
+test('an abandoned issue owner can be replaced to check a late receipt without retrying', async (t) => {
+  const { go, file, land, sends, reports, wake } = capturedIssue(t);
+  await go();
+  const lock = `${file}.lock`;
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, `issue-12345-${DRAIN_1}`), '');
+  t.mock.method(process, 'kill', (pid, signal) => {
+    assert.deepEqual([pid, signal], [12345, 0]);
+    throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+  });
+  land();
+  assert.equal((await go()).lastDelivered, 0);
+  assert.deepEqual(reports[1], wake.done);
+  assert.equal(sends.length, 1);
+  assert.equal(fs.existsSync(lock), false);
+});
+
+test('Desk can decline an exact issue receipt without consuming the next acknowledgement', async (t) => {
+  let answer;
+  const { go, d, sends, reports, land, wake } = capturedIssue(t, null, () => ({ ...printed(answer), code: 0 }));
+  await go();
+  land();
+  for (answer of [{ ok: true, changed: false }, { ok: false, changed: true }, { changed: true }]) {
+    assert.match((await go()).lastError, /did not confirm/);
+    const entry = readWakeDecisions(d.state).at(-1);
+    assert.equal(entry.decision, 'held');
+    assert.match(entry.reason, /^issue-ack-unconfirmed:/);
+    assert.equal(entry.sentAt, undefined);
+  }
+  answer = { ok: true, changed: true };
+  assert.equal((await go()).lastError, undefined);
+  assert.deepEqual(reports.slice(1), [wake.done, wake.done, wake.done, wake.done]);
+  assert.equal(sends.length, 1);
+});
+
+test('a failed pre-write retry stays spent after a restart', async (t) => {
+  const { go, d, app, home } = issuePoll(t);
+  const offline = realDeps({ copilotHome: home, state: d.state });
+  let attempts = 0;
+  d.exchange = (messages, opts) => {
+    if (messages[0].type !== 'send_message') return app.exchange(messages, opts);
+    attempts++;
+    return offline.exchange(messages, opts);
+  };
+  await go();
+  await go();
+  assert.equal(attempts, 2);
+  fs.rmSync(path.join(d.state, 'wake-runners.json'));
+  d.exchange = app.exchange;
+  assert.match((await go()).lastError, /held:/);
+  assert.deepEqual(app.sent, []);
+});
+
+test('immediate issue fallback consumes the one retry and checks its own destination on a later poll', async (t) => {
+  const { go, runner, home, wake, sends, land, reports } = capturedIssue(t, (m, number) => number === 1
+    ? [{ type: 'error', request_id: m.request_id, message: 'session not found' }] : []);
+  runner.fallback = OWNER;
+  sessionHistory(home, OWNER, 'First turn.', { turned: true });
+  await go();
+  land({}, { session: DRAIN_1 });
+  assert.match((await go()).lastError, /held:/);
+  land();
+  assert.equal((await go()).lastDelivered, 0);
+  assert.deepEqual(sends.map((frame) => frame.session_id), [DRAIN_1, OWNER]);
+  assert.deepEqual(reports.filter((argv) => !argv.includes('--error')), [wake.done]);
+});
+
+for (const phase of ['queue', 'reply', 'receipt']) test(`a replaced issue claim survives a stale ${phase} handle`, async (t) => {
+  const { go, d, file, sends, writes, reports, land } = capturedIssue(t, (m) => {
+    if (phase === 'reply') fs.writeFileSync(file, OTHER);
+    return [{ type: 'error', request_id: m.request_id, message: 'session not found' }];
+  });
+  if (phase === 'receipt') {
+    await go();
+    land();
+  }
+  const exchange = d.exchange;
+  let listed = 0;
+  d.exchange = (messages, options) => {
+    const [m] = messages;
+    if ((phase === 'queue' && m.type === 'get_session_queue') || (phase === 'receipt' && m.type === 'list_workspaces' && ++listed === 2)) {
+      fs.writeFileSync(file, OTHER);
+    }
+    return exchange(messages, options);
+  };
+  assert.match((await go()).lastError, /held:/);
+  await go();
+  assert.equal(fs.readFileSync(file, 'utf8'), OTHER);
+  assert.equal(sends.length, phase === 'queue' ? 0 : 1);
+  assert.deepEqual(writes, []);
+  assert.ok(reports.every((argv) => argv.includes('--error')));
+});
+
+test('wakes status shows the shared pickup Shepherd did not send alongside the ordinary Desk wake it delivered', async (t) => {
+  const repo = 'example/widgets';
+  const at = new Date(NOW).toISOString();
+  const updatedAt = '2026-11-16T15:58:00Z';
+  const marker = '<!-- ouro-drain-status -->\n<!-- ouro-pickup 00000000-0000-4000-8000-000000000007';
+  const pickup = {
+    repo, number: 7, title: 'Repair a widget', updatedAt, seenAt: at, why: 'new issue',
+    claimMarker: `${marker} claim -->`, answerMarker: `${marker} answer -->`, code: 'drains_pickup_unconfirmed',
+    message: `Read ${repo}#7 and check who is working on it. Use the draining-issues skill. End your visible claim or answer with claimMarker or answerMarker, then check pickupState for the comment ID.`,
+  };
+  const status = [`issue drain ${repo} -> shared pickup (1 unconfirmed): last ok poll ${at} (lag 0s), 1 open`];
+  const pickupState = { [repo]: [{ number: 7, updatedAt, offeredAt: at, status: 'unconfirmed', resume: ['poll', '--resume', `${repo}#7`] }] };
+  const { go, runner, app, d, wake, reports, poll } = issuePoll(t);
+  Object.assign(poll, { at, calls: 3, errors: [], status, pickupState, pickups: [pickup] });
+  await go();
+  const states = readWakeStates(d.state);
+  assert.match(states.issues.lastError, /cannot deliver 1 shared pickup: example\/widgets#7.*drains status/);
+  assert.deepEqual(states.issues.status, status);
+  assert.deepEqual([states.issues.lastDelivered, states.issues.lastWakes], [1, 1]);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+  assert.deepEqual(reports, [wake.done]);
+
+  poll.wakes = [];
+  poll.pickups = [];
+  const next = await go();
+  assert.equal(next.lastError, undefined);
+  const logged = readWakeDecisions(d.state, { limit: 20 });
+  const lines = wakeStatusLines([runner], readWakeStates(d.state), NOW, logged);
+  assert.deepEqual(logged.map((entry) => entry.decision), ['undeliverable', 'delivered']);
+  assert.ok(lines.some((line) => /undeliverable.*shared pickup.*example\/widgets#7.*drains status.*--config.*--state/.test(line)));
+  assert.doesNotMatch(JSON.stringify([states, logged]), /ouro-pickup|Repair a widget|draining-issues/);
+
+  poll.resumed = pickup;
+  assert.match((await go()).lastError, /shared pickup.*example\/widgets#7/);
+  poll.pickups = [{ ...pickup, number: 8 }];
+  assert.match((await go()).lastError, /2 shared pickups: example\/widgets#8 and 1 more/);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+  assert.deepEqual(reports, [wake.done]);
+});
+
+test('a shared pickup leaves an ordinary wake held with only its own reason in the callback', async () => {
+  const w = world({ wakes: [{ message: 'earlier' }] });
+  const previous = await w.go();
+  w.output = printed({ pickups: [{ repo: 'example/widgets', number: 7 }], wakes: [{ message: 'waiting', done: ['ack'] }] });
+  const held = await w.go(previous, NOW + 60_000);
+  assert.match(held.lastError, /shared pickup.*could not deliver a wake: held:/);
+  assert.deepEqual(held.open, previous.open);
+  assert.deepEqual(w.sent, [[SESSION, 'earlier']]);
+  assert.deepEqual(w.reports, [['ack', '--error', 'held: the wake sent 1 min ago has not reached the session yet']]);
+});
+
+test('malformed pickups cannot hide a wake failure, run a callback or leak private fields', async () => {
+  for (const fields of [
+    { pickups: null }, { pickups: { message: 'private' } }, { pickups: [null] },
+    { pickups: [{ repo: 'private\ntext', number: 7, done: ['private'] }] },
+    { pickups: [], resumed: { repo: '/private/path', number: 7, message: 'private' } },
+  ]) {
+    const w = world({ wakes: [{ message: 'ordinary', done: ['ack'] }], ...fields, status: ['poll complete'] },
+      async () => ({ ok: false, error: 'socket closed' }));
+    const state = await w.go();
+    assert.match(state.lastError, /pickup.*socket closed/);
+    assert.doesNotMatch(state.lastError, /private/);
+    assert.deepEqual(state.status, ['poll complete']);
+    assert.deepEqual(w.sent, [[SESSION, 'ordinary']]);
+    assert.deepEqual(w.reports, [['ack', '--error', 'socket closed']]);
+  }
+});
+
+test('an interrupted idle issue drain gets the actual Desk wake in one ordinary send', async (t) => {
+  const { go, wake, app, d, reports } = issuePoll(t);
+  const result = await go();
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+  assert.deepEqual(reports, [wake.done]);
+  assert.equal(result.lastDelivered, 1);
+  assert.equal(result.open[DRAIN_1].message, wake.message);
+  assert.equal(readWakeDecisions(d.state)[0].decision, 'delivered');
+});
+
+for (const interrupted of [false, true]) test(`a mixed Desk receipt poll sends the named batch only once (interrupted: ${interrupted})`, async (t) => {
+  const { runner, config, state, workspaces, poll, go, wake, reports, app } = issuePoll(t, () => ({ ok: false, error: 'ack unavailable' }));
+  workspaces[0].session.wasInterrupted = interrupted;
+  runner.command.push('--pickup-receipts', '--config', config, '--state', state);
+  poll.pickups = [{ repo: 'example/widgets', number: 7, message: 'Shared pickup', ack: ['unused'] }];
+  const first = await go();
+  assert.match(first.lastError, /cannot deliver 1 shared pickup: example\/widgets#7/);
+  assert.deepEqual(reports, [wake.done]);
+  const second = await go();
+  assert.deepEqual([first.lastDelivered, second.lastDelivered], [1, 0]);
+  assert.match(second.lastError, /already claimed/);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+});
+
+const remoteWorkspace = () => ({
+  id: 'remote-workspace', hostId: 'other', sessionAliases: [DRAIN_2],
+  session: { sessionId: DRAIN_2, isRunning: false, executionLocation: { remote: { host_id: 'other' } } },
+});
+const emptyWorkspace = () => ({ id: 'empty', hostId: 'local', session: null, sessionAliases: ['empty', OTHER] });
+
+for (const [kind, other] of [['remote', remoteWorkspace], ['sessionless', emptyWorkspace]]) {
+  for (const interrupted of [false, true]) test(`an unrelated ${kind} workspace cannot block an idle issue drain (interrupted: ${interrupted})`, async (t) => {
+    const { workspaces, app, wake, go, reports, d } = issuePoll(t);
+    workspaces[0].session.wasInterrupted = interrupted;
+    workspaces.push(other());
+    await go();
+    assert.equal(readWakeDecisions(d.state)[0].decision, 'delivered');
+    assert.deepEqual(reports, [wake.done]);
+    assert.match((await go()).lastError, /already claimed/);
+    assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+  });
+}
+
+test('a direct Desk poll can name its current drain by full project-session id', async (t) => {
+  const { go, runner, wake, workspaces, app, config, state } = issuePoll(t);
+  const project = '88888888-0000-4000-8000-000000000008';
+  workspaces[0].id = project;
+  wake.session = project;
+  wake.done[7] = `--session=${project}`;
+  runner.command = [...wake.done.slice(0, 2), '--json', 'poll', '--config', config, `--state=${state}`];
+  fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: project }] }));
+  assert.equal((await go()).lastDelivered, 1);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+});
+
+function checkIssueReason({ d, app, reports, wake, runner }, result, decision, token) {
+  const [entry] = readWakeDecisions(d.state);
+  assert.equal(entry.decision, decision);
+  assert.match(entry.reason, new RegExp(`^${decision === 'held' ? 'held: ' : ''}issue-${token}: .+`));
+  assert.doesNotMatch(entry.reason, /example\/|Worker|private|\.json|[0-9a-f]{8}/);
+  assert.ok(wakeStatusLines([runner], { issues: result }, NOW, [entry]).at(-1).includes(entry.reason));
+  assert.deepEqual(reports, wake.done ? [[...wake.done, '--error', entry.reason]] : []);
+  assert.deepEqual(app.sent, []);
+}
+
+for (const [kind, remoteFirst, localAlias, dbAlias] of [
+  ['configured alias, remote first', true, OTHER],
+  ['configured alias, local first', false, OTHER],
+  ['selected session ID', true, DRAIN_2],
+  ['selected session ID from a database alias', true, DRAIN_2, true],
+]) test(`an ordinary issue wake holds before routing a shared ${kind}`, async (t) => {
+  const poll = issuePoll(t);
+  const { workspaces, wake, runner, config, d, app } = poll;
+  workspaces[0].session.wasInterrupted = false;
+  workspaces[0].sessionAliases = [localAlias];
+  const remote = remoteWorkspace();
+  if (dbAlias) {
+    d.sql = async (q) => q.includes('workspace_session_aliases') ? [{ alias_id: OTHER, session_id: DRAIN_2 }] : [];
+  } else remote.sessionAliases = [OTHER];
+  if (remoteFirst) workspaces.unshift(remote);
+  else workspaces.push(remote);
+  wake.session = OTHER;
+  wake.done[7] = `--session=${OTHER}`;
+  fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: OTHER }] }));
+  runner.fallback = OWNER;
+  const requests = [];
+  d.exchange = async (messages, opts) => {
+    requests.push(...messages.map((m) => m.type));
+    return app.exchange(messages, opts);
+  };
+  checkIssueReason(poll, await poll.go(), 'held', 'identity-shared');
+  assert.deepEqual(requests, ['list_workspaces', 'list_general_chat_sessions']);
+  assert.equal(fs.existsSync(path.join(d.state, 'issue-wakes', wake.id)), false);
+});
+
+test('a selected row absent from the verified session IDs has its own hold reason', async (t) => {
+  const { d, wake } = issuePoll(t);
+  const deps = runnerDeps(d, NOW);
+  const listed = await deps.listSessions();
+  listed[0] = { ...listed[0], id: OTHER, aliases: [DRAIN_1] };
+  const result = await deps.resolveTarget(listed, wake, { check: () => null });
+  assert.equal(result.hold, true);
+  assert.match(result.reason, /^issue-identity-missing: /);
+});
+
+test('an ordinary issue wake can still queue behind a running drain', async (t) => {
+  const { workspaces, wake, runner, d, app, go } = issuePoll(t);
+  workspaces[0].session.wasInterrupted = false;
+  workspaces[0].session.isRunning = true;
+  workspaces.push(remoteWorkspace());
+  runner.delivery = 'enqueue';
+  const modes = [];
+  d.exchange = async (messages, opts) => {
+    for (const m of messages) if (m.type === 'send_message') modes.push(m.delivery_mode);
+    return app.exchange(messages, opts);
+  };
+  assert.equal((await go()).lastDelivered, 1);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+  assert.deepEqual(modes, ['enqueue']);
+});
+
+for (const phase of ['second listing', 'queue lookup']) for (const remoteFirst of [false, true]) {
+  test(`a running drain holds a shared alias at ${phase} (remote first: ${remoteFirst})`, async (t) => {
+    const poll = issuePoll(t);
+    const { workspaces, wake, runner, config, d, app } = poll;
+    Object.assign(workspaces[0].session, { wasInterrupted: false, isRunning: true });
+    workspaces[0].sessionAliases = [OTHER];
+    wake.session = OTHER;
+    wake.done[7] = `--session=${OTHER}`;
+    fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: OTHER }] }));
+    runner.delivery = 'enqueue';
+    runner.fallback = OWNER;
+    const writes = [];
+    let listings = 0;
+    d.exchange = async (messages, opts) => {
+      const [m] = messages;
+      if (m.type === 'list_workspaces') listings++;
+      if (phase === 'second listing' ? m.type === 'list_workspaces' && listings === 2 : m.type === 'get_session_queue') {
+        const remote = { ...remoteWorkspace(), sessionAliases: [OTHER] };
+        if (remoteFirst) workspaces.unshift(remote);
+        else workspaces.push(remote);
+      }
+      if (m.type === 'get_session_queue') {
+        return [{ request_id: m.request_id, data: { items: [{ id: 'old', kind: 'message', source: 'user', display_text: wake.message }] } }];
+      }
+      if (['remove_session_queue_item', 'send_message', 'set_session_model'].includes(m.type)) writes.push(m.type);
+      return app.exchange(messages, opts);
+    };
+    const result = await poll.go();
+    assert.deepEqual(writes, []);
+    checkIssueReason(poll, result, 'held', 'identity-shared');
+    assert.equal(fs.existsSync(path.join(d.state, 'issue-wakes', wake.id)), false);
+  });
+}
+
+for (const successor of [true, false]) test(`an archived drain still routes an issue batch to its ${successor ? 'successor' : 'fallback'}`, async (t) => {
+  const { workspaces, runner, home, app, go, reports, wake } = issuePoll(t);
+  workspaces[0].archivedAt = new Date(NOW).toISOString();
+  runner.fallback = OWNER;
+  if (successor) {
+    workspaces.push(lane(DRAIN_2, 'Next worker'));
+    sessionHistory(home, DRAIN_2, `Succeeds: ${DRAIN_1}`, { turned: true });
+  }
+  assert.equal((await go()).lastDelivered, 1);
+  assert.deepEqual(app.sent.map(({ id }) => id), [successor ? DRAIN_2 : OWNER]);
+  assert.deepEqual(reports, [wake.done]);
+});
+
+for (const [token, change] of [
+  ['role', (w) => { w.role = 'Worker'; }],
+  ['schedule', (w) => { w.name = 'schedule'; }],
+  ['manifest', (w) => { w.occurrence = 'other'; }],
+  ['ack-missing', (w) => { delete w.done; }],
+  ['repo', (w) => { w.repo = 'private'; }],
+  ['session', (w) => { w.session = DRAIN_1.slice(0, 8); }],
+  ['id', (w) => { delete w.id; }],
+  ['id-empty', (w) => { w.id = ''; }],
+  ['events', (w) => { delete w.events; }],
+  ['events-empty', (w) => { w.events = []; }],
+  ['number', (w) => { w.events[0].number = 1.5; }],
+  ['number-range', (w) => { w.events[0].number = 0; }],
+  ['title', (w) => { delete w.events[0].title; }],
+  ['prefix', (w) => { w.replaces = 'private'; }],
+  ['digest', (w) => { w.id = w.done[6] = 'feedfeedfeedfeed'; }],
+  ['poll-missing', (_, argv) => { argv.length = 1; }],
+  ['poll-node', (_, argv) => { argv[0] = 'other'; }],
+  ['ack-script', (w) => { w.done[1] = '/other/run.mjs'; }],
+  ['ack-path', (w) => { w.done[1] = 'private/mcp/scripts/drains.js'; }],
+  ['poll-script', (_, argv) => { argv[1] = '/other/run.mjs'; }],
+  ['poll-arguments', (_, argv) => { argv.push('--private'); }],
+  ['poll-arguments', (_, argv) => { argv.push('--pickup-receipts', '--private'); }],
+  ['poll-arguments', (_, argv) => { argv.push('--pickup-receipts', '--resume', 'example/widgets#7'); }],
+  ['poll-arguments', (_, argv) => { argv.push('--pickup-receipts=false'); }],
+  ['poll-arity', (_, argv) => { argv.push('--pickup-receipts', 'true'); }],
+  ['poll-arity', (_, argv) => { argv.splice(2, 0, 'schedule'); }],
+  ['poll-action', (_, argv) => { argv[2] = 'status'; }],
+  ['ack-node', (w) => { w.done[0] = 'other'; }],
+  ['ack-arity', (w) => { w.done.push('--private'); }],
+  ['ack-action', (w) => { w.done[2] = 'status'; }],
+  ['ack-repo-flag', (w) => { w.done[3] = '--private'; }],
+  ['ack-wake-flag', (w) => { w.done[5] = '--private'; }],
+  ['ack-session-flag', (w) => { w.done[7] = `--private=${DRAIN_1}`; }],
+  ['ack-config-flag', (w) => { w.done[8] = '--private'; }],
+  ['ack-state-flag', (w) => { w.done[10] = '--private'; }],
+  ['ack-repo', (w) => { w.done[4] = 'example/other'; }],
+  ['ack-batch', (w) => { w.done[6] = 'other'; }],
+  ['ack-session', (w) => { w.done[7] = `--session=${OWNER}`; }],
+  ['ack-config', (w) => { w.done[9] += '.old'; }],
+  ['ack-state', (w) => { w.done[11] += '.old'; }],
+  ['message', (w) => { w.message = `${w.replaces} #42 Unrelated task. Drain them.`; }],
+]) test(`an interrupted drain reports issue-${token} without lifting the stop`, async (t) => {
+  const poll = issuePoll(t);
+  change(poll.wake, poll.runner.command);
+  const result = await poll.go();
+  assert.match(result.lastError, /interrupted/);
+  checkIssueReason(poll, result, 'undeliverable', token);
+});
+
+test('an interrupted successor stays stopped even when Desk names it directly in the poll and ack', async (t) => {
+  const { go, wake, state, workspaces, home, app, d } = issuePoll(t);
+  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events, successor: { from: DRAIN_1, to: DRAIN_2 } } }));
+  assert.match((await go()).lastError, /interrupted/);
+  workspaces.push(lane(DRAIN_2, 'Next worker', { wasInterrupted: true }));
+  sessionHistory(home, DRAIN_2, `Succeeds: ${DRAIN_1}`, { turned: true });
+  assert.match((await go()).lastError, /issue-handoff: .*interrupted/);
+  assert.equal(readWakeDecisions(d.state).at(-1).resolvedSession, DRAIN_2);
+  wake.session = DRAIN_2;
+  wake.done[7] = `--session=${DRAIN_2}`;
+  assert.match((await go()).lastError, /issue-drain-changed: .*interrupted/);
+  assert.equal(readWakeDecisions(d.state).at(-1).resolvedSession, DRAIN_2);
+  assert.deepEqual(app.sent, []);
+});
+
+test('an interrupted remote drain cannot use the local issue exception', async (t) => {
+  const poll = issuePoll(t);
+  poll.workspaces[0].hostId = 'elsewhere';
+  checkIssueReason(poll, await poll.go(), 'undeliverable', 'row-remote');
+});
+
+test('a Desk successor warning cannot bypass the previous issue batch reservation', async (t) => {
+  const { go, wake, state, workspaces, app } = issuePoll(t, () => ({ ok: false, error: 'ack unavailable' }));
+  assert.equal((await go()).lastDelivered, 1);
+  workspaces.push(lane(DRAIN_2, 'Next worker'));
+  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: {
+    pending: wake.events, successor: { from: DRAIN_1, to: DRAIN_2, predecessor: DRAIN_1, unconfirmed: DRAIN_1 },
+  } }));
+  wake.session = DRAIN_2;
+  wake.done[7] = `--session=${DRAIN_2}`;
+  wake.message += ` Session ${DRAIN_1} may already have seen some of these: the app would not resume it to confirm delivery (history_preserved), so check each issue's latest comments and labels before acting on it.`;
+  assert.match((await go()).lastError, /held:/);
+  assert.match((await go()).lastError, /held:/);
+  workspaces.at(-1).session.wasInterrupted = true;
+  assert.match((await go()).lastError, /interrupted/);
+  assert.deepEqual(app.sent.map((send) => send.id), [DRAIN_1]);
+});
+
+for (const [index, [reason, alter]] of [
+  ['list-unavailable', ({ d }) => { d.exchange = async () => { throw new Error('private'); }; }],
+  ['list-archive', ({ workspaces }) => { workspaces[0].session.archivedAt = new Date(NOW).toISOString(); }],
+  ['list-host', ({ workspaces }) => { workspaces.push({ ...remoteWorkspace(), hostId: 'wrong' }); }],
+  ['list-host', ({ workspaces }) => {
+    const other = remoteWorkspace();
+    other.session.hostId = 'local';
+    workspaces.push(other);
+  }],
+  ['list-host', ({ workspaces }) => {
+    const other = remoteWorkspace();
+    other.hostId = other.session.executionLocation.remote.host_id = '  ';
+    workspaces.push(other);
+  }],
+  ['list-host', ({ workspaces }) => { workspaces.push({ ...remoteWorkspace(), executionLocation: 'local' }); }],
+  ['list-host', ({ workspaces }) => {
+    const other = remoteWorkspace();
+    other.session.executionLocation.local = true;
+    workspaces.push(other);
+  }],
+  ['list-host', ({ workspaces }) => { workspaces[0].session.executionLocation = { remote: { host_id: 'other' } }; }],
+  ['list-running', ({ workspaces }) => { workspaces.push({ ...emptyWorkspace(), isRunning: true }); }],
+  ['list-sessionless', ({ workspaces }) => { workspaces.push({ ...emptyWorkspace(), sessionId: DRAIN_1 }); }],
+  ['list-duplicate', ({ workspaces }) => { workspaces.push({ ...workspaces[0] }); }],
+  ['list-session', ({ workspaces }) => { workspaces.push({ id: 'other', session: true }); }],
+  ['list-id', ({ workspaces }) => { workspaces.push({ ...emptyWorkspace(), sessionAliases: [null] }); }],
+  ['list-id', ({ workspaces }) => { workspaces[0].session.sessionId = 'not an id'; }],
+  ['list-unidentified', ({ workspaces }) => { workspaces.push({ id: 'other' }); }],
+  ['list-incomplete', ({ d, app }) => {
+    d.exchange = async (...args) => (await app.exchange(...args)).map((f) => ({ ...f, partial: true }));
+  }],
+  ['list-incomplete', ({ d, app }) => {
+    d.exchange = async (...args) => (await app.exchange(...args)).map((f) => ({ ...f, hasMore: true }));
+  }],
+  ['list-incomplete', ({ d, app, workspaces }) => {
+    workspaces.shift();
+    d.exchange = async (...args) => {
+      d.exchange = app.exchange;
+      return (await app.exchange(...args)).map((f) => ({ ...f, truncated: true }));
+    };
+  }],
+  ['identity-shared', ({ workspaces }) => { workspaces.push({ ...emptyWorkspace(), sessionAliases: ['empty', DRAIN_1] }); }],
+  ['identity-shared', ({ workspaces }) => { workspaces.push({ ...remoteWorkspace(), sessionAliases: [workspaces[0].id] }); }],
+  ['host-remote', ({ workspaces }) => { workspaces[0].session.hostId = 'elsewhere'; }],
+  ['host-remote', ({ workspaces }) => { workspaces[0].executionLocation = 'cloud'; }],
+  ['host-remote', ({ workspaces }) => { workspaces[0].hostId = 'elsewhere'; }],
+  ['workspace-changed', ({ workspaces }) => { workspaces[0].id = 'different-workspace'; }],
+  ['project-changed', ({ workspaces }) => { workspaces[0].projectSessionId = 'different-project'; }],
+  ['session-missing', ({ workspaces }) => { workspaces[0].session.sessionId = DRAIN_2; }],
+  ['session-changed', ({ workspaces }) => {
+    workspaces[0].session.sessionId = DRAIN_2;
+    workspaces[0].sessionAliases = [DRAIN_1];
+  }],
+  ['redirected', ({ workspaces, home }) => {
+    workspaces.push(lane(DRAIN_2, 'Next worker'));
+    sessionHistory(home, DRAIN_2, `Succeeds: ${DRAIN_1}`, { turned: true });
+  }],
+  ['running', ({ workspaces }) => { workspaces[0].session.isRunning = true; }],
+  ['not-idle', ({ home }) => { writeHistory(home, DRAIN_1, [{ type: 'assistant.turn_start', at: NOW - 600_000 }]); }],
+  ['alias-changed', ({ workspaces }) => { delete workspaces[0].sessionAliases; }],
+  ['routing-unavailable', () => { fs.writeFileSync(remoteFile(), 'private'); }],
+  ['route-remote', () => { fs.writeFileSync(remoteFile(), JSON.stringify({ sessions: { [DRAIN_1]: { host: 'elsewhere' } } })); }],
+  ['resolved-remote', () => { fs.writeFileSync(remoteFile(), JSON.stringify({ sessions: { [DRAIN_1]: { host: 'elsewhere' } } })); }],
+  ['config-unavailable', ({ config }) => { fs.rmSync(config); }],
+  ['drains-invalid', ({ config }) => { fs.writeFileSync(config, '{}'); }],
+  ['drain-missing', ({ setDrains }) => setDrains([])],
+  ['drain-duplicate', ({ setDrains }) => setDrains([DRAIN_1, DRAIN_2])],
+  ['drain-invalid', ({ setDrains }) => setDrains([null])],
+  ['drain-changed', ({ setDrains }) => setDrains([DRAIN_2])],
+  ['state-unavailable', ({ state }) => { fs.rmSync(state); }],
+  ['state-missing', ({ state }) => { fs.writeFileSync(state, '{}'); }],
+  ['successor-from', ({ setState }) => setState({ successor: { from: DRAIN_1, to: DRAIN_2 } })],
+  ['successor-to', ({ setState }) => setState({ successor: { from: DRAIN_2, to: DRAIN_1 } })],
+  ['target-gone', ({ setState }) => setState({ targetGone: { candidate: DRAIN_2 } })],
+  ['pending-changed', ({ setState }) => setState({ pending: [] })],
+].entries()) test(`a changed issue drain reports issue-${reason} before any write (case ${index + 1})`, async (t) => {
+  const poll = issuePoll(t);
+  const { go, app, workspaces, d, config, state, wake, runner } = poll;
+  runner.fallback = OWNER;
+  const setDrains = (sessions) => fs.writeFileSync(config, JSON.stringify({ drains: sessions.map((session) => ({ repo: wake.repo, session })) }));
+  const setState = (fields) => fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events, ...fields } }));
+  if (reason === 'alias-changed' || reason === 'resolved-remote') {
+    workspaces[0].sessionAliases = [OTHER];
+    wake.session = OTHER;
+    wake.done[7] = `--session=${OTHER}`;
+    setDrains([OTHER]);
+  }
+  const remote = remoteFile();
+  fs.mkdirSync(path.dirname(remote), { recursive: true });
+  t.after(() => fs.rmSync(remote, { force: true }));
+  const writes = [];
+  d.exchange = async (messages, opts) => {
+    const [m] = messages;
+    if (m.type === 'get_session_queue') {
+      alter({ ...poll, setDrains, setState });
+      return [{ request_id: m.request_id, data: { items: [{ id: 'old', kind: 'message', source: 'user', display_text: wake.message }] } }];
+    }
+    if (['remove_session_queue_item', 'send_message', 'set_session_model'].includes(m.type)) writes.push(m.type);
+    return app.exchange(messages, opts);
+  };
+  checkIssueReason(poll, await go(), 'held', reason);
+  assert.deepEqual(writes, []);
+  assert.equal(fs.existsSync(path.join(d.state, 'issue-wakes', wake.id)), false);
+});
+
+test('an issue listing error stays private and prevents fallback', async (t) => {
+  const poll = issuePoll(t);
+  poll.runner.fallback = OWNER;
+  poll.d.exchange = async () => { throw new Error('private'); };
+  checkIssueReason(poll, await poll.go(), 'held', 'list-failed');
+});
+
+test('a Desk issue wake still respects an interrupted session’s stop, stuck loop, archive and resume cap', async (t) => {
+  const { go, home, workspaces, d, app } = issuePoll(t);
+  d.historySize = () => 501 * 1024 * 1024;
+  assert.match((await go()).lastError, /500 MB resume cap/);
+  d.historySize = () => 0;
+  for (const reason of ['user_initiated', 'remote_command', 'user_abort']) {
+    writeHistory(home, DRAIN_1, [{ type: 'abort', data: { reason }, at: NOW - 300_000 }]);
+    assert.match((await go()).lastError, /stopped by the person/, reason);
+    assert.deepEqual(app.sent, [], reason);
+  }
+  writeHistory(home, DRAIN_1, [{ type: 'assistant.turn_start', at: NOW - 600_000 }]);
+  assert.match((await go()).lastError, /loop stopped/);
+  workspaces[0].archivedAt = new Date(NOW).toISOString();
+  assert.match((await go()).lastError, /archived/);
+  assert.deepEqual(app.sent, []);
+});
+
+for (const interrupted of [true, false]) test(`uncertain issue wake delivery stays held on an interrupted drain (initial interruption: ${interrupted})`, async (t) => {
+  const { go, runner, wake, d, reports, app, workspaces } = issuePoll(t);
+  workspaces[0].session.wasInterrupted = interrupted;
+  runner.delivery = 'enqueue';
+  runner.fallback = OWNER;
+  const sent = [];
+  d.exchange = async (messages, opts) => {
+    const [m] = messages;
+    if (m.type !== 'send_message') return app.exchange(messages, opts);
+    sent.push(m);
+    return [{ type: 'session_message_delivery_unknown', request_id: m.request_id, message: 'delivery is unknown' }];
+  };
+  const result = await go();
+  assert.deepEqual(sent, [{ type: 'send_message', session_id: DRAIN_1, prompt: wake.message, delivery_mode: 'enqueue', request_id: sent[0]?.request_id }]);
+  assert.deepEqual(reports, [[...wake.done, '--error', 'delivery is unknown']]);
+  assert.equal(result.lastDelivered, 0);
+  assert.equal(result.open, undefined);
+  workspaces[0].session.wasInterrupted = true;
+  assert.match((await go()).lastError, /held:.*unknown/);
+  assert.equal(sent.length, 1, 'a later poll cannot redispatch the same unconfirmed batch');
+  assert.equal(reports[1].at(-2), '--error');
+});
+
+test('a failed issue ack cannot redispatch a batch, but a new multi-issue batch still goes', async (t) => {
+  const { go, wake, app, reports, d, state } = issuePoll(t, () => ({ ok: false, error: 'ack unavailable' }));
+  assert.match((await go()).lastError, /ack unavailable/);
+  fs.rmSync(path.join(d.state, 'wake-runners.json'));
+  assert.match((await go()).lastError, /held:/);
+  assert.equal(app.sent.length, 1);
+  assert.equal(reports[1].at(-2), '--error');
+
+  const first = wake.events[0];
+  wake.events = Array.from({ length: 21 }, (_, i) => ({
+    ...first, number: i + 1, title: i === 0 ? '  Fresh\n batch  ' : i === 1 ? 'x'.repeat(122) : 'Change',
+  }));
+  const rest = Array.from({ length: 18 }, (_, i) => `#${i + 3} Change (new issue)`).join(', ');
+  wake.message = `${wake.replaces} #1 Fresh batch (new issue), #2 ${'x'.repeat(119)}… (new issue), ${rest}, and 1 more. Drain them.`;
+  wake.id = 'f3b5dc83726078fc';
+  wake.done[6] = wake.id;
+  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events } }));
+  assert.equal((await go()).lastDelivered, 1);
+  assert.equal(app.sent.length, 2);
+  assert.equal(app.sent[1].text, wake.message);
+});
+
+test('overlapping Desk polls reserve one send before either gets a reply', async (t) => {
+  const { go, app, d, reports } = issuePoll(t);
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  d.exchange = async (messages, opts) => {
+    const reply = await app.exchange(messages, opts);
+    if (messages[0].type === 'send_message' && app.sent.length === 1) {
+      started.resolve();
+      await finish.promise;
+    }
+    return reply;
+  };
+  const first = go();
+  await started.promise;
+  const second = await go();
+  finish.resolve();
+  assert.equal((await first).lastDelivered, 1);
+  assert.equal(second.lastDelivered, 0);
+  assert.equal(app.sent.length, 1);
+  assert.equal(reports.filter((argv) => !argv.includes('--error')).length, 1);
+});
+
+test('an issue send that throws after dispatch cannot release its batch or trigger fallback', async (t) => {
+  const { go, app, runner, d } = issuePoll(t);
+  runner.fallback = OWNER;
+  d.exchange = async (messages, opts) => {
+    const reply = await app.exchange(messages, opts);
+    if (messages[0].type === 'send_message') throw new Error('socket closed');
+    return reply;
+  };
+  assert.match((await go()).lastError, /socket closed/);
+  assert.match((await go()).lastError, /held:/);
+  assert.deepEqual(app.sent.map((send) => send.id), [DRAIN_1]);
+});
+
+for (const interrupted of [true, false]) {
+  test(`an issue drain that moves during model lookup cannot change settings (interrupted: ${interrupted})`, async (t) => {
+    const { go, d, workspaces, app, home } = issuePoll(t);
+    workspaces[0].session.wasInterrupted = interrupted;
+    d.sql = async () => [{ id: DRAIN_1, model: 'retired' }];
+    d.createConfigFile = path.join(home, 'create.json');
+    fs.writeFileSync(d.createConfigFile, JSON.stringify({ model_fallback: 'available' }));
+    const writes = [];
+    d.exchange = async (messages, opts) => {
+      const [m] = messages;
+      if (m.type === 'list_models') {
+        workspaces[0].session.hostId = 'elsewhere';
+        return [{ type: 'models', request_id: m.request_id, models: ['available'] }];
+      }
+      if (!m.type.startsWith('list_') && m.type !== 'get_session_queue') writes.push(m.type);
+      return app.exchange(messages, opts);
+    };
+    const result = await go();
+    assert.deepEqual(writes, []);
+    assert.match(result.lastError, /held:/);
+  });
+
+  for (const [field, code] of [
+    ['code', interrupted ? { code: 'history_preserved' } : { error: { code: 'history_preserved' } }],
+    ['data.error', { data: { error: 'history_preserved' } }],
+  ]) test(`structured history_preserved in ${field} keeps the issue batch and blocks fallback (interrupted: ${interrupted})`, async (t) => {
+    const { go, d, runner, reports, workspaces, app } = issuePoll(t);
+    workspaces[0].session.wasInterrupted = interrupted;
+    runner.fallback = OWNER;
+    d.exchange = async (messages, opts) => {
+      const [m] = messages;
+      const reply = await app.exchange(messages, opts);
+      if (m.type !== 'send_message' || m.session_id !== DRAIN_1) return reply;
+      return [{ type: 'error', request_id: m.request_id, message: 'could not resume', ...code }];
+    };
+    assert.equal((await go()).lastDelivered, 0);
+    assert.match(reports[0].at(-1), /history_preserved/);
+    assert.match((await go()).lastError, /held:/);
+    assert.deepEqual(app.sent.map((send) => send.id), [DRAIN_1]);
+  });
+
+  test(`a missing socket before issue dispatch lets the next poll send (interrupted: ${interrupted})`, async (t) => {
+    const { go, d, workspaces, app, home, reports, wake } = issuePoll(t);
+    workspaces[0].session.wasInterrupted = interrupted;
+    const offline = realDeps({ copilotHome: home, state: d.state });
+    d.exchange = (messages, opts) => messages[0].type === 'send_message'
+      ? offline.exchange(messages, opts) : app.exchange(messages, opts);
+    d.exchange.supportsBeforeSend = true;
+    assert.match((await go()).lastError, /no ws.port/);
+    assert.equal(reports[0].at(-2), '--error');
+    d.exchange = app.exchange;
+    assert.equal((await go()).lastDelivered, 1);
+    assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+  });
+
+  test(`a ${interrupted ? 'timeout' : 'socket error without dispatch evidence'} keeps the issue batch reserved`, async (t) => {
+    const { go, d, workspaces, app } = issuePoll(t);
+    workspaces[0].session.wasInterrupted = interrupted;
+    d.exchange = async (messages, opts) => messages[0].type === 'send_message'
+      ? (interrupted ? [] : [{ type: 'socket_error' }]) : app.exchange(messages, opts);
+    assert.equal((await go()).lastDelivered, 0);
+    d.exchange = app.exchange;
+    assert.match((await go()).lastError, /held:/);
+    assert.deepEqual(app.sent, []);
+  });
+}
+
+test('a failed check on the active send socket holds the batch before dispatch', async (t) => {
+  const poll = issuePoll(t);
+  const { d, go, app, workspaces } = poll;
+  d.exchange = async (messages, opts) => {
+    if (messages[0].type === 'send_message') {
+      workspaces.push({ ...remoteWorkspace(), sessionAliases: [DRAIN_1] });
+      if (!await opts.beforeSend()) return [];
+    }
+    return app.exchange(messages, opts);
+  };
+  d.exchange.supportsBeforeSend = true;
+  checkIssueReason(poll, await go(), 'held', 'identity-shared');
+  workspaces.pop();
+  d.exchange = app.exchange;
+  assert.equal((await go()).lastDelivered, 1);
+});
+
+for (const running of [false, true]) for (const uncertain of [false, true]) {
+  test(`a late queue check cannot release a dispatched issue batch (running: ${running}, uncertain: ${uncertain})`, async (t) => {
+    const { go, wake, workspaces, d, app } = issuePoll(t);
+    Object.assign(workspaces[0].session, { isRunning: running, wasInterrupted: !running });
+    const stale = Promise.withResolvers();
+    let delayListing = false, queueCheck;
+    d.exchange = async (messages, opts) => {
+      const [m] = messages;
+      if (m.type === 'get_session_queue') {
+        return [{ request_id: m.request_id, data: { items: [{ id: 'old', kind: 'message', source: 'user', display_text: wake.message }] } }];
+      }
+      if (m.type === 'remove_session_queue_item') {
+        delayListing = true;
+        queueCheck = opts.beforeSend();
+        return [{ type: 'socket_error' }];
+      }
+      if (m.type === 'list_workspaces' && delayListing) {
+        delayListing = false;
+        return stale.promise;
+      }
+      if (m.type !== 'send_message') return app.exchange(messages, opts);
+      if (!await opts.beforeSend()) return [];
+      const reply = await app.exchange(messages, opts);
+      stale.resolve([]);
+      await queueCheck;
+      return uncertain ? [{ type: 'session_message_delivery_unknown', request_id: m.request_id, message: 'delivery is unknown' }] : reply;
+    };
+    d.exchange.supportsBeforeSend = true;
+    const first = await go();
+    d.exchange = app.exchange;
+    const second = await go();
+    assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+    assert.equal(first.lastDelivered, uncertain ? 0 : 1);
+    if (uncertain) assert.match(first.lastError, /delivery is unknown/);
+    assert.match(second.lastError, /already claimed/);
+  });
+}
+
+for (const phase of ['before open', 'during check', 'after write']) test(`an issue socket timeout ${phase} releases only a proven unwritten batch`, async (t) => {
+  const { go, home, d, app, reports } = issuePoll(t);
+  const original = globalThis.WebSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  const pending = Promise.withResolvers();
+  let socket, writes = 0, checking = false;
+  globalThis.WebSocket = class extends EventTarget {
+    constructor() {
+      super();
+      socket = this;
+      if (phase !== 'before open') queueMicrotask(() => this.dispatchEvent(new Event('open')));
+    }
+    send() { writes++; }
+    close() {}
+  };
+  fs.mkdirSync(path.join(home, 'run'));
+  fs.writeFileSync(path.join(home, 'run', 'ws.port'), '1234');
+  fs.writeFileSync(path.join(home, 'run', 'ws.token'), 'test');
+  const local = realDeps({ copilotHome: home, state: d.state });
+  d.exchange = (messages, opts) => {
+    if (messages[0].type !== 'send_message') return app.exchange(messages, opts);
+    return local.exchange(messages, { ...opts, waitMs: 15, beforeSend: async () => {
+      checking = true;
+      if (phase === 'during check') await pending.promise;
+      return opts.beforeSend();
+    } });
+  };
+  d.exchange.supportsBeforeSend = true;
+  assert.equal((await go()).lastDelivered, 0);
+  assert.equal(reports[0].at(-2), '--error');
+  assert.equal(checking, phase !== 'before open');
+  if (phase === 'before open') socket.dispatchEvent(new Event('open'));
+  pending.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(writes, phase === 'after write' ? 1 : 0);
+  d.exchange = app.exchange;
+  assert.equal((await go()).lastDelivered, phase === 'after write' ? 0 : 1);
+  assert.equal(writes + app.sent.length, 1);
 });
 
 test('resolveRoleSession matches exact, case-insensitive, numbered generations, delimited suffixes, and Succeeds chains while rejecting missing and ambiguous roles', () => {

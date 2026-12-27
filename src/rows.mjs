@@ -2,8 +2,8 @@
 // app's socket (list_workspaces, list_general_chat_sessions), which is where the coordinator, pull request and automation
 // fields are. The history's tail says whether the session is working, waiting on a person, stuck, or idle.
 import fs from 'node:fs';
-import { APP_DOWN, ShepherdError } from './error.mjs';
-import { readTail } from './history.mjs';
+import { APP_DOWN, ShepherdError, SidebarTimeout } from './error.mjs';
+import { isPersonAbort, readTail } from './history.mjs';
 
 export const HUNG_MS = 30 * 60000;
 const STUCK_GRACE_MS = 120000;
@@ -19,6 +19,136 @@ const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const str = (v) => (typeof v === 'string' && v.length > 0 ? v : null);
 const arr = (v) => (Array.isArray(v) ? v.filter(isRecord) : []);
 const strArr = (v) => (Array.isArray(v) ? v.map(str).filter(Boolean) : []);
+// A whole list the app sent without error: an array of records (empty is fine), not one page of more.
+export const usableList = (f, key) => Array.isArray(f[key]) && f[key].every(isRecord)
+  && !f.error && !f.error_code && f.ok !== false && f.success !== false && !f.partial && !f.truncated && !f.has_more && !f.next_cursor;
+
+// The one frame that answers a list request. Every frame of its type here is already this exchange's (its own id, the
+// other request's id, or none); exactly one must come, under its own id or none, and be a usable list. null when none
+// came; false when the answer is broken: under the other request's id, more than one, or not a usable list.
+export function answerTo(frames, id) {
+  if (!frames.length) return null;
+  const [only] = frames;
+  if (frames.length > 1 || (only.request_id && only.request_id !== id)) return false;
+  return usableList(only, only.type === 'workspace_list' ? 'workspaces' : 'sessions') ? only : false;
+}
+
+// What caller attribution needs from a listing, kept beside the rows it returned and only when the listing left nothing
+// out. Most readers can live with a listing that drops an entry it cannot read; attribution cannot, since the entry left
+// out may be the one holding a lock. So both lists must have come once each, whole (usableList, and no hasMore or
+// nextCursor either), and every entry must be read in full, on the entry itself and on its immediate session object
+// (nothing deeper, and no parent or creator ids):
+// - every id field in ID_KEYS that it supplies is one session id, and every id list a list of them;
+// - where it runs (hostId, executionLocation) is a non-empty string or absent;
+// - a live entry names its session; a workspace may instead say it has none: session null, and no id field but its own
+//   id present (no other id, not even an equal one, and no list with anything in it); one whose session is just missing
+//   may not be loaded yet;
+// - an entry the rows show as live (no archivedAt on the entry) carries no archive mark on either level, and no two
+//   live entries share an id, since the rows keep only the first;
+// - an entry that holds no live session (archived, or a workspace with none) says it is not running on either level:
+//   isRunning absent or false, never true or anything else.
+// For each live row it keeps every id its entry supplies, whatever the rows show (they drop an alias equal to the
+// workspace or project-session id). Those are only places a lock may be: a lock under any of them counts against
+// naming anyone else, and only one under the row's own session id can name it. It keeps which live rows say, on either
+// level, that they run elsewhere, and for entries that hold no live session the ids no live row has: a lock under any
+// of those means the activity is not where the listing says.
+const LISTED = new WeakMap();
+export const listedForAttribution = (listed) => LISTED.get(listed)?.attribution ?? null;
+export const listedForDrain = (listed) => LISTED.get(listed)?.drain ?? null;
+const ID_KEYS = [['id', 'copilotSessionId', 'sessionId', 'activeSessionId', 'projectSessionId'], ['sessionAliases', 'sessionIds', 'aliases']];
+const isId = (v) => typeof v === 'string' && SESSION_ID.test(v);
+function suppliedIds(item) {
+  const [scalars, lists] = ID_KEYS;
+  const ids = [];
+  for (const k of scalars) {
+    if (item[k] == null) continue;
+    if (!isId(item[k])) return null;
+    ids.push(item[k]);
+  }
+  for (const k of lists) {
+    if (item[k] == null) continue;
+    if (!Array.isArray(item[k]) || !item[k].every(isId)) return null;
+    ids.push(...item[k]);
+  }
+  return ids;
+}
+const archiveMark = (x) => !!(x.archivedAt || x.archived || x.isArchived);
+function listingFacts(workspaces, chats) {
+  if (![[workspaces, 'workspaces'], [chats, 'sessions']].every(([f, key]) => f && usableList(f, key) && !f.hasMore && !f.nextCursor)) return null;
+  const invalid = (reason) => ({ drain: { reason } });
+  const folders = new Map();
+  const remote = new Set();
+  const local = new Set();
+  const archivedRemote = new Set();
+  const elsewhere = new Set();
+  const seen = new Set();
+  const shared = new Set();
+  const permissionConflicts = new Set();
+  let callerComplete = true;
+  for (const [kind, list, meta] of [['workspace', workspaces.workspaces, workspaceMeta], ['chat', chats.sessions, chatMeta]]) {
+    for (const item of list) {
+      const { session } = item;
+      if (session != null && !isRecord(session)) return invalid('issue-list-session: the app listed a malformed session');
+      const levels = isRecord(session) ? [item, session] : [item];
+      const supplied = levels.map(suppliedIds);
+      if (supplied.includes(null)) return invalid('issue-list-id: the app listed an invalid session ID or alias');
+      const ids = [...new Set(supplied.flat())];
+      // A direct wake needs one unambiguous destination, not a caller's lock inventory.
+      // Keep every alias, including those retained by a workspace with no current session.
+      for (const id of new Set(ids.map((s) => s.toLowerCase()))) {
+        if (seen.has(id)) shared.add(id);
+        seen.add(id);
+      }
+      const host = str(item.hostId)?.trim();
+      const places = levels.flatMap((x) => {
+        const location = x.executionLocation;
+        if (kind === 'workspace' && x === session && host && host === item.hostId && host !== 'local' &&
+            (x.hostId == null || x.hostId === host) && (item.executionLocation == null || item.executionLocation === 'remote') &&
+            location?.remote?.host_id === host && Object.keys(location).length === 1 && Object.keys(location.remote).length === 1) {
+          callerComplete = false;
+          return [x.hostId, host];
+        }
+        return [x.hostId, location];
+      }).filter((v) => v != null);
+      if (!places.every((v) => typeof v === 'string' && v)) return invalid('issue-list-host: a listed host or execution location is invalid');
+      const m = meta(item);
+      // Read from the fields as supplied, before any fallback or merging of equal ids.
+      const [scalars, lists] = ID_KEYS;
+      const empty = kind === 'workspace' && session === null && scalars.every((k) => k === 'id' || item[k] == null)
+        && lists.every((k) => !item[k]?.length || (k === 'sessionAliases' && item.id));
+      if (empty && item.sessionAliases?.length) callerComplete = false;
+      if (session === null && kind === 'workspace' && !empty) return invalid('issue-list-sessionless: a workspace with no session has conflicting IDs');
+      if (!m && !empty) return invalid('issue-list-unidentified: the app listed an entry without a session ID');
+      if (!item.archivedAt) {
+        if (levels.some(archiveMark)) return invalid('issue-list-archive: a live entry is also marked archived');
+        if (m) {
+          if (folders.has(m.id)) return invalid('issue-list-duplicate: the app listed the same live session twice');
+          // Lookup accepts alternate current IDs. Only an explicit alias or
+          // project-session link can justify using one ID's permissions for another.
+          const related = [m.id, m.workspaceId, m.projectSessionId, ...levels.flatMap((x) => [...(x.sessionAliases ?? []), ...(x.aliases ?? [])])];
+          if (levels.some((x) => [x.copilotSessionId, x.sessionId, x.activeSessionId].some((id) => id != null && !related.includes(id)))) {
+            permissionConflicts.add(m.id);
+          }
+          folders.set(m.id, ids);
+          if (places.some((v) => v !== 'local')) remote.add(m.id);
+          else if (places.length) local.add(m.id);
+          continue;
+        }
+      }
+      if (!levels.every((x) => x.isRunning === undefined || x.isRunning === false)) {
+        return invalid('issue-list-running: an entry without a live session may be running');
+      }
+      if (m && places.some((v) => v !== 'local')) archivedRemote.add(m.id);
+      for (const id of ids) elsewhere.add(id);
+    }
+  }
+  for (const ids of folders.values()) for (const id of ids) elsewhere.delete(id);
+  return {
+    attribution: callerComplete ? { folders, remote, elsewhere: [...elsewhere] } : null,
+    drain: { folders, remote, local, archivedRemote, shared },
+    permissionConflicts,
+  };
+}
 
 // Every id that names a sidebar row: its Copilot session id first, then any project-session id, workspace id and aliases.
 export function rowIds(row) {
@@ -49,9 +179,13 @@ export function rowMatchesId(row, value, { prefixMin = 8, exactOnly = false } = 
 
 // Read-only lookup in data.db across workspaces (project-session ids), workspace_session_aliases, and sessions.
 // Safe against missing databases, older schemas without aliases, and non-SQL test doubles.
-export async function lookupSessionIds(d, value, { prefixMin = 8, exactOnly = false } = {}) {
+export async function lookupSessionIds(d, value, { prefixMin = 8, exactOnly = false, strict = false } = {}) {
   const wanted = str(value)?.trim() ?? '';
-  if (!wanted || !SESSION_ID.test(wanted) || typeof d?.sql !== 'function') return [];
+  if (!wanted || !SESSION_ID.test(wanted)) return [];
+  if (typeof d?.sql !== 'function') {
+    if (strict) throw new Error('session database unavailable');
+    return [];
+  }
   const lower = wanted.toLowerCase();
   const allowPrefix = !exactOnly && wanted.length >= prefixMin;
   const matches = (candidate) => {
@@ -63,8 +197,10 @@ export async function lookupSessionIds(d, value, { prefixMin = 8, exactOnly = fa
   const run = async (query) => {
     try {
       const res = await d.sql(query);
+      if (strict && !Array.isArray(res)) throw new Error('invalid session lookup result');
       return Array.isArray(res) ? res : [];
-    } catch {
+    } catch (error) {
+      if (strict) throw error;
       return [];
     }
   };
@@ -154,7 +290,7 @@ export function tailFacts(events) {
     turnEnded = type === 'assistant.turn_end' && !!turn && (turn.complete || (turn.answered && !turn.tools));
     if (type === 'assistant.turn_end') turn = null;
     // Only a person's stop counts; a runtime shutdown cancels sub-agents with other reasons.
-    if (type === 'abort' && str(data.reason) && data.reason !== 'user_initiated') continue;
+    if (type === 'abort' && !isPersonAbort(str(data.reason))) continue;
     if (type === 'assistant.message') { askedTools = Array.isArray(data.toolRequests) && data.toolRequests.length > 0; busyTools = askedTools; finished = false; }
     if (type === 'assistant.turn_start') busySince ??= str(event.timestamp);
     if (type === 'session.task_complete') finished = true;
@@ -210,20 +346,34 @@ function factsOf(d, id) {
 }
 
 async function sidebarItems(d) {
+  let opened = false;
+  // Neither list request carries an ID, so an error with a request ID belongs to another operation.
+  const refused = (f) => f.type === 'socket_error' || (f.type === 'error' && !f.request_id);
   const got = await d.exchange([{ type: 'list_workspaces' }, { type: 'list_general_chat_sessions' }], {
-    keep: (f) => /^(workspace_list|general_chat_sessions_list|socket_error)$/.test(String(f.type)),
-    done: (_f, all) => (all.some((f) => f.type === 'workspace_list') && all.some((f) => f.type === 'general_chat_sessions_list')) || all.some((f) => f.type === 'socket_error'),
+    beforeSend: () => { opened = true; return true; },
+    keep: (f) => refused(f) || /^(server_hello|workspace_list|general_chat_sessions_list)$/.test(String(f.type)),
+    done: (f, all) => refused(f) || (all.some((f) => f.type === 'workspace_list') && all.some((f) => f.type === 'general_chat_sessions_list')),
     waitMs: REQUEST_WAIT_MS,
   });
   const workspaces = got.find((f) => f.type === 'workspace_list');
   const chats = got.find((f) => f.type === 'general_chat_sessions_list');
   if (!workspaces || !chats) {
-    throw new ShepherdError({ code: 'sidebar-unlisted', problem: str(got.find((f) => f.type === 'socket_error')?.message) ?? 'the GitHub Copilot app did not list its sessions in time', fix: APP_DOWN });
+    const failure = got.find(refused);
+    const connected = opened || workspaces || chats || got.some((f) => f.type === 'server_hello');
+    if (connected && !failure) throw new SidebarTimeout();
+    const problem = str(failure?.message) ?? str(failure?.error?.message) ?? str(failure?.error) ?? str(failure?.reason) ?? str(failure?.detail)
+      ?? (failure?.type === 'error' ? 'the GitHub Copilot app refused to list its sessions'
+        : connected ? 'lost the connection to the GitHub Copilot app before it listed its sessions' : 'could not reach the GitHub Copilot app');
+    throw new ShepherdError({ code: 'sidebar-unlisted', problem, fix: APP_DOWN });
   }
-  return { workspaces: arr(workspaces.workspaces), chats: arr(chats.sessions) };
+  // For caller and drain checks: exactly one usable answer of each kind, as #1275's listing check requires. The rows
+  // themselves still come from the first of each, as before.
+  const one = (type) => answerTo(got.filter((f) => f.type === type));
+  const facts = listingFacts(one('workspace_list'), one('general_chat_sessions_list'));
+  return { workspaces: arr(workspaces.workspaces), chats: arr(chats.sessions), facts };
 }
 
-function workspaceMeta(workspace) {
+export function workspaceMeta(workspace) {
   const session = isRecord(workspace.session) ? workspace.session : {};
   const id = str(session.copilotSessionId) ?? str(session.sessionId) ?? str(workspace.activeSessionId) ?? str(workspace.sessionId);
   if (!id || !SESSION_ID.test(id)) return null;
@@ -255,7 +405,7 @@ function workspaceMeta(workspace) {
   };
 }
 
-function chatMeta(chat) {
+export function chatMeta(chat) {
   const id = str(chat.copilotSessionId) ?? str(chat.sessionId) ?? str(chat.id);
   if (!id || !SESSION_ID.test(id)) return null;
   const explicitProjectSessionId = str(chat.projectSessionId) ?? (str(chat.id) && str(chat.id) !== id ? str(chat.id) : null);
@@ -289,6 +439,33 @@ function fullRow(d, now, id, row, isRunning) {
   return { id, ...row, state, detail, lastActivity: facts.lastActivity ?? row.updatedAt, ...(facts.awaiting ? { awaiting: facts.awaiting } : {}), ...(facts.prompt ? { prompt: facts.prompt } : {}) };
 }
 
+export function permissionRow(listed, address) {
+  const facts = LISTED.get(listed);
+  const matches = listed.filter((r) => rowMatchesId(r, address));
+  if (matches.length !== 1) return null;
+  const [row] = matches;
+  const ids = facts?.drain?.folders?.get(row.id);
+  if (!ids || facts.permissionConflicts.has(row.id) || ids.some((key) => facts.drain.shared.has(key.toLowerCase()))) return null;
+  return row;
+}
+
+// The sidebar can narrow a recorded permission, never grant it. Keep the
+// strictest restriction across the entry and its nested session.
+export function permissionLimits(...sources) {
+  let manual = false;
+  for (const source of sources) {
+    if (!source) continue;
+    if (source.mode != null && !['autopilot', 'interactive'].includes(source.mode)) return { readOnly: true };
+    if ([source.readOnly, source.read_only].some((flag) => flag && flag !== 'false')) return { readOnly: true };
+    for (const mode of [source.permissionMode, source.permission_mode]) {
+      if (mode == null || mode === 'allow-all' || mode === 'on') continue;
+      if (mode !== 'manual') return { permissionMode: str(mode) ?? 'unknown' };
+      manual = true;
+    }
+  }
+  return manual ? { permissionMode: 'manual' } : {};
+}
+
 function workspaceRow(d, now, workspace, meta) {
   const session = meta.session;
   const binding = arr(workspace.checkoutBindings)[0];
@@ -300,6 +477,7 @@ function workspaceRow(d, now, workspace, meta) {
     coordinatingCreatorSessionId: str(workspace.coordinatingCreatorSessionId), wasInterrupted: session.wasInterrupted === true,
     isRunning: session.isRunning === true, remote: (str(workspace.hostId) ?? 'local') !== 'local' || (str(session.executionLocation) ?? 'local') !== 'local',
     updatedAt: str(session.updatedAt) ?? str(workspace.updatedAt),
+    ...permissionLimits(workspace, session),
     ...(openPr ? { openPullRequest: str(openPr.htmlUrl) ?? `#${String(openPr.number)}` } : {}),
     ...(meta.archived ? { archived: true } : {}),
     ...(session.sessionAutomation || workspace.agentMergeEnabled === true ? { automation: true } : {}),
@@ -313,6 +491,7 @@ function chatRow(d, now, chat, meta) {
     createdAt: str(chat.createdAt), creatorSessionId: null, coordinatingCreatorSessionId: str(chat.coordinatingCreatorSessionId), parentSessionId: str(chat.parentSessionId),
     wasInterrupted: chat.wasInterrupted === true,
     isRunning: chat.isRunning === true, remote: (str(chat.executionLocation) ?? 'local') !== 'local', updatedAt: str(chat.updatedAt),
+    ...permissionLimits(chat, chat.session),
     ...(meta.archived ? { archived: true } : {}),
     ...(chat.sessionAutomation || chat.session?.sessionAutomation ? { automation: true } : {}),
   }, chat.isRunning === true);
@@ -320,7 +499,7 @@ function chatRow(d, now, chat, meta) {
 
 // Live sidebar rows (with history state) plus lightweight archived metadata from one sidebar exchange, never reading archived histories.
 export async function rowsWithArchivedMeta(d, now = d.now()) {
-  const { workspaces, chats } = await sidebarItems(d);
+  const { workspaces, chats, facts } = await sidebarItems(d);
   const live = [];
   const archived = [];
   const liveIds = new Set();
@@ -348,13 +527,22 @@ export async function rowsWithArchivedMeta(d, now = d.now()) {
     liveIds.add(meta.id);
     live.push(chatRow(d, now, chat, meta));
   }
+  if (facts) LISTED.set(live, facts);
   return { live, archived };
+}
+
+// Wake routing needs archived predecessors as well as the live rows' original identity checks.
+export async function rowsForWakes(d, now) {
+  const { live, archived } = await rowsWithArchivedMeta(d, now);
+  const listed = [...live, ...archived];
+  LISTED.set(listed, { drain: listedForDrain(live) });
+  return listed;
 }
 
 // Every session in the app's sidebar (not archived, unless `archived` asks for those too, each marked archived: true), with its state, what the state rests on, and what its history says it
 // waits on. Throws ShepherdError when the app is not serving.
 export async function rows(d, now = d.now(), { archived = false } = {}) {
-  const { workspaces, chats } = await sidebarItems(d);
+  const { workspaces, chats, facts } = await sidebarItems(d);
   const out = [];
   const seen = new Set();
   for (const workspace of workspaces) {
@@ -371,6 +559,7 @@ export async function rows(d, now = d.now(), { archived = false } = {}) {
     seen.add(meta.id);
     out.push(chatRow(d, now, chat, meta));
   }
+  if (facts) LISTED.set(out, facts);
   return out;
 }
 

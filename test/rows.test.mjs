@@ -138,6 +138,23 @@ test('a sidebar the app does not answer for throws, with the reason', async () =
   fs.rmSync(home, { recursive: true, force: true });
 });
 
+test('a greeting or partial list proves the app answered, but silence alone proves nothing', async () => {
+  const d = { now: () => NOW, exchange: async () => [] };
+  await assert.rejects(rows(d), (e) => e.code === 'sidebar-unlisted' && !/running|held|hold|safe to retry/i.test(e.message));
+  for (const frame of [{ type: 'server_hello' }, { type: 'workspace_list', workspaces: [] }, { type: 'general_chat_sessions_list', sessions: [] }]) {
+    d.exchange = async () => [frame];
+    await assert.rejects(rows(d), (e) => e.code === 'sidebar-unlisted' && /running.*in time/.test(e.problem) && /retry.*lookup/.test(e.fix));
+  }
+});
+
+test('a partial listing followed by a disconnect or an explicit refusal is not a timeout', async () => {
+  const partial = { type: 'workspace_list', workspaces: [] };
+  const d = { now: () => NOW, exchange: async () => [partial, { type: 'socket_error' }] };
+  await assert.rejects(rows(d), (e) => /lost|dropped|closed/i.test(e.problem) && !/running|held|retry/i.test(e.message));
+  d.exchange = async () => [partial, { type: 'error', error: { message: 'app held for maintenance' } }];
+  await assert.rejects(rows(d), (e) => /held for maintenance/.test(e.problem) && !/running|retry/i.test(e.message));
+});
+
 test('rows capture explicit projectSessionId and aliases, and rowsWithArchivedMeta returns archived metadata without reading archived logs', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'rows-ids-'));
   const PS_WS = '11111111-0000-4000-8000-000000000011';

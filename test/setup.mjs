@@ -9,6 +9,7 @@ import path from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { after } from 'node:test';
+import { watchTests } from './watchdog.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const realHomes = [...new Set([process.env.HOME, os.userInfo().homedir].filter(Boolean).map((h) => path.resolve(h)))];
@@ -85,7 +86,9 @@ for (const [name, at] of Object.entries({ ...WRITES, open: [0] })) {
 wrap(fs, 'createWriteStream', [0], 'sync');
 syncBuiltinESMExports();
 
+const cleanup = () => fs.rmSync(sandbox, { recursive: true, force: true });
+watchTests(cleanup);
 after(() => {
-  fs.rmSync(sandbox, { recursive: true, force: true });
+  cleanup();
   if (realWrites.length) throw new Error(`tests wrote under the real home (refused): ${realWrites.join('; ')}`);
 });

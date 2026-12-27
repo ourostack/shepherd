@@ -1,5 +1,5 @@
-export { AGENT_FLAG, argUsage, BUILTIN_FLAGS, checkInput, checkOwner, checkSwitch, commandWords, defineCli, defineCommand, exampleArgv, findCommand, flagsOf, flagUsage, inputSchema, invocation, parse, switchStatus, toArgv, usageOf };
-export type { ArgSpec, Cli, CliDef, CommandDef, FlagSpec, FlagType, HelpAsked, Input, InputValue, JsonSchema, Meaning, Parsed, PersonOnly, PersonSwitch, RunContext, SelfScope, SwitchStatus };
+export { argUsage, BUILTIN_FLAGS, checkInput, checkSwitch, commandWords, defineCli, defineCommand, exampleArgv, findCommand, flagsOf, flagUsage, inputSchema, invocation, parse, switchStatus, toArgv, usageOf };
+export type { ArgSpec, Cli, CliDef, CommandDef, FlagSpec, FlagType, HelpAsked, Input, InputValue, JsonSchema, Meaning, Parsed, PersonOnly, PersonSwitch, RunContext, SwitchStatus };
 
 // The export list comes first because the shadcn CLI drops comments before a file's
 // first statement, which would take the JSDoc below with it.
@@ -130,8 +130,9 @@ interface PersonOnly {
   reason: string;
   how: string;
   /**
-   * A link to who asked that only the person do this: a maintainer's decision, a platform's policy or the account
-   * owner's setting. `help --json` carries it, and the X-ray fails a person-only word without one (`cli.gate-source`).
+   * A link to the page that shows the decision is a person's or a platform's: a maintainer's decision, a platform's
+   * policy or the account owner's setting. `help --json` carries it, and the X-ray fails a person-only word without
+   * one (`cli.gate-source`).
    */
   source?: string;
 }
@@ -149,7 +150,7 @@ interface PersonSwitch {
   reason: string;
   how: string;
   on(ctx: RunContext): boolean | Promise<boolean>;
-  /** A link to who asked for the switch; `help --json` carries it, and the X-ray fails a switch without one (`cli.gate-source`). */
+  /** A link to whose decision the switch is; `help --json` carries it, and the X-ray fails a switch without one (`cli.gate-source`). */
   source?: string;
 }
 
@@ -170,36 +171,6 @@ interface RunContext {
   json: boolean;
 }
 
-/**
- * A command an agent may run only on its own item, such as its own row in the person's list of listening agents (the
- * twin of a component action declared `scope: "self"`). The command takes `--agent <you>`, and the kit asks `owner`
- * whose item the call names, before plan() or run(): when it is not the calling agent's, the call is refused
- * (`not-yours`) and nothing runs. `help --json` marks the command `scope: "self"`.
- *
- * @claim "the kit asks `owner` whose item the call names, before plan() or run()" registry/ouro/ax/cli.test.mts verify:testExists(registry/ouro/ax/cli.test.mts::a self-scoped command runs on the calling agent's own item and refuses another agent's before plan() or run(), naming both)
- */
-interface SelfScope<C extends RunContext = RunContext> {
-  /**
-   * The agent that owns the item this call names, or null for an item no agent owns, which is refused too. It may throw,
-   * as for an item that does not exist.
-   *
-   * @claim "or null for an item no agent owns, which is refused too" registry/ouro/ax/cli.test.mts verify:testExists(registry/ouro/ax/cli.test.mts::a self-scoped command runs on the calling agent's own item and refuses another agent's before plan() or run(), naming both)
-   */
-  owner(input: Input, ctx: C): string | null | Promise<string | null>;
-  /**
-   * The command for the caller's own item instead, the refusal's fix, without the tool's name: `<name>` takes the
-   * call's input of that name, so `<agent>` is the calling agent (`"unfollow <meeting> <agent> --agent <agent>"`; for a
-   * tool defined with `command`, leave out the command's word: `"<agent> --agent <agent>"`).
-   * Without it, the refusal says to ask the person.
-   */
-  instead?: string;
-  /**
-   * A link to who asked that agents act only on their own items here; `help --json` carries it as the command's
-   * `scopeSource`, and the X-ray fails a self-scoped command without one (`cli.gate-source`).
-   */
-  source?: string;
-}
-
 /** A command's definition. `C` is the context run() and plan() get: RunContext, or an adopter's own that extends it. */
 interface CommandDef<R = unknown, C extends RunContext = RunContext> {
   /**
@@ -216,8 +187,8 @@ interface CommandDef<R = unknown, C extends RunContext = RunContext> {
   needs?: string;
   /** Marks a read, which changes nothing for anyone. */
   readOnly?: boolean;
-  /** Whether --why is asked for; by default it is required where other people see the effect. */
-  why?: "required" | "optional" | "none";
+  /** Whether it takes --why, the reason its receipt keeps; by default it does where other people see the effect. */
+  why?: "optional" | "none";
   args?: readonly ArgSpec[];
   flags?: Readonly<Record<string, FlagSpec>>;
   examples?: readonly string[];
@@ -244,8 +215,6 @@ interface CommandDef<R = unknown, C extends RunContext = RunContext> {
   summarizes?: boolean;
   /** Flags and extra words pass through unchecked: a command adopted before its flags were declared. */
   loose?: boolean;
-  /** Only on the calling agent's own item: the command takes `--agent <you>`, and the kit refuses another's item. */
-  self?: SelfScope<C>;
   run?(input: Input, ctx: C): R | Promise<R>;
   /**
    * The preview `--dry-run` runs instead of run(): what it would do and who would see it, as a `planned` outcome. ax-lint
@@ -356,12 +325,6 @@ const BUILTIN_FLAGS: Readonly<Record<string, FlagSpec>> = Object.freeze({
   help: { type: "boolean", description: "This command's help." },
 });
 
-/**
- * The flag a self-scoped command takes: who is calling. The kit compares it with the item's owner, so an agent acts on
- * its own item only.
- */
-const AGENT_FLAG: FlagSpec = Object.freeze({ type: "string", required: true, placeholder: "<you>", description: "Who you are, the agent calling, by the name the person knows you by; the call is refused on an item that is not yours." });
-
 /** The flag a tool with a voice takes to print the facts alone. */
 const QUIET_FLAG: FlagSpec = Object.freeze({ type: "boolean", description: "The facts only: no voice lines on a terminal." });
 
@@ -374,7 +337,7 @@ const unlessOf = (spec: { unless?: string | readonly string[] }): readonly strin
 
 /** A gate's `source`, refused when it is not one https link to a page. */
 function sourceOf(where: string, value: unknown): void {
-  if (!isGateSource(value)) throw new Error(`${where} is ${JSON.stringify(value)}, not a link to who asked for the gate. Fix: source: "https://<the decision, issue or policy that asked for it>", or remove the gate.`);
+  if (!isGateSource(value)) throw new Error(`${where} is ${JSON.stringify(value)}, not a link to whose decision the gate is. Fix: source: "https://<the person's decision or the platform's policy>", or remove the gate.`);
 }
 
 /**
@@ -392,16 +355,15 @@ function invocation(cli: Pick<Cli, "name" | "defaultCommand">, cmd: CommandDef):
 }
 
 /**
- * The flags a command takes: the built-ins, the tool's, --why where asked for, --dry-run on an "others" command, then
- * its own; a command's own flag replaces a generated one of the same name, except a self-scoped command's `--agent`,
- * which the owner check needs.
+ * The flags a command takes: the built-ins, the tool's, --why where it takes one, --dry-run on an "others" command, then
+ * its own; a command's own flag replaces a generated one of the same name.
  */
 function flagsOf(cli: Pick<Cli, "globalFlags">, cmd: CommandDef): Record<string, FlagSpec> {
-  const why = cmd.why ?? (cmd.effect === "others" ? "required" : "none");
+  const why = cmd.why ?? (cmd.effect === "others" ? "optional" : "none");
   const whyFlag: Record<string, FlagSpec> =
-    why === "none" ? {} : { [WHY_FLAG]: { type: "string", required: why === "required", placeholder: `"${WHY_PLACEHOLDER}"`, description: "Why you are acting and who requested it, if anyone. Logged with the action." } };
+    why === "none" ? {} : { [WHY_FLAG]: { type: "string", placeholder: `"${WHY_PLACEHOLDER}"`, description: "Why you are acting and who requested it, if anyone. Logged with the action." } };
   const dryRun: Record<string, FlagSpec> = cmd.effect === "others" ? { [DRY_RUN_FLAG]: { type: "boolean", description: "Show what it would do and who would see it, and do nothing." } } : {};
-  return { ...BUILTIN_FLAGS, ...cli.globalFlags, ...whyFlag, ...dryRun, ...cmd.flags, ...(cmd.self ? { agent: AGENT_FLAG } : {}) };
+  return { ...BUILTIN_FLAGS, ...cli.globalFlags, ...whyFlag, ...dryRun, ...cmd.flags };
 }
 
 /** Why a word's default does not fit the word, as the refusal's problem reads, or null when it fits. */
@@ -481,9 +443,6 @@ function defineCli<C extends RunContext = RunContext>(def: CliDef<C>): Cli<C> {
       const problem = spec.default === undefined ? null : flagDefaultProblem(name, spec);
       if (problem) throw new Error(`${where}: ${problem}`);
     }
-    if (cmd.self && typeof cmd.self.owner !== "function") throw new Error(`${where}: self needs owner, which says whose item a call names. Fix: self: { owner: (input) => <the agent that owns the item> }.`);
-    if (cmd.self?.instead !== undefined && (typeof cmd.self.instead !== "string" || !cmd.self.instead.trim() || /[\r\n]/.test(cmd.self.instead))) throw new Error(`${where}: self.instead needs one line. Fix: instead: "${[...commandWords(cli, cmd), "<agent>", "--agent", "<agent>"].join(" ")}", or leave it out.`);
-    if (cmd.self?.source !== undefined) sourceOf(`${where}: self.source`, cmd.self.source);
     args.forEach((a, i) => {
       if (a.rest && i !== args.length - 1) throw new Error(`${where}: <${a.name}> takes the rest of the words, so it must be the last argument. Fix: move it last.`);
       if (Object.hasOwn(flags, a.name)) throw new Error(`${where}: <${a.name}> and --${a.name} share one input key. Fix: rename one.`);
@@ -609,8 +568,8 @@ const usage = (cli: Cli) => cli.exits.code("usage");
 
 /**
  * Parses argv against the definitions. Throws an AxError (exit "usage") whose fix is the corrected command line: an
- * unknown flag names the nearest one, a missing argument shows where it goes and where to get it, a missing --why is
- * appended, an ambiguous word lists each meaning's command.
+ * unknown flag names the nearest one, a missing argument shows where it goes and where to get it, and an
+ * ambiguous word lists each meaning's command.
  *
  * @claim "whose fix is the corrected command line" registry/ouro/ax/ax-command.test.mts verify:testExists(registry/ouro/ax/ax-command.test.mts::every refusal names the exact command to run instead)
  */
@@ -745,17 +704,6 @@ function parse(cli: Cli, argv: readonly string[]): Parsed | HelpAsked {
   }
   const args = command.args ?? [];
   const given = [...positional];
-  // A required flag left out, and the refusal that names it; --why's refusal comes before a word outside its values,
-  // so an action other people see is asked for its reason first.
-  const missingFlag = (name: string, spec: FlagSpec) =>
-    new AxError({
-      code: name === WHY_FLAG ? "needs-why" : "missing-flag",
-      exit: usage(cli),
-      thing,
-      problem: name === WHY_FLAG ? whyProblem(command, "--why") : `needs --${name}: ${spec.description.replace(/[.\s]+$/, "")}`,
-      fix: commandLine([cli.name, ...words, ...shown, `--${name}`, placeholderOf(name, spec).replace(/^"(.*)"$/, "$1")]),
-    });
-  const left = (name: string, spec: FlagSpec | undefined) => spec?.required === true && !Object.hasOwn(input, name) && !unlessOf(spec).some((u) => Object.hasOwn(input, u));
   for (const a of args) {
     if (given.length === 0) break;
     // The words this argument takes start where the ones before it end; a rest argument takes all that are left.
@@ -764,7 +712,6 @@ function parse(cli: Cli, argv: readonly string[]): Parsed | HelpAsked {
     for (let k = first; a.values && a.rest !== true && k < first + taken; k++) {
       const word = positional[k]!;
       if (a.values.includes(word)) continue;
-      if (left(WHY_FLAG, flags[WHY_FLAG])) throw missingFlag(WHY_FLAG, flags[WHY_FLAG]!);
       const near = didYouMean(word, a.values);
       throw new AxError({
         code: "bad-value",
@@ -801,7 +748,16 @@ function parse(cli: Cli, argv: readonly string[]): Parsed | HelpAsked {
       fix: a.source ? `${cli.name} ${a.source}, then ${filled}` : filled,
     });
   }
-  for (const [name, spec] of Object.entries(flags)) if (left(name, spec)) throw missingFlag(name, spec);
+  for (const [name, spec] of Object.entries(flags)) {
+    if (!spec.required || Object.hasOwn(input, name) || unlessOf(spec).some((u) => Object.hasOwn(input, u))) continue;
+    throw new AxError({
+      code: "missing-flag",
+      exit: usage(cli),
+      thing,
+      problem: `needs --${name}: ${spec.description.replace(/[.\s]+$/, "")}`,
+      fix: commandLine([cli.name, ...words, ...shown, `--${name}`, placeholderOf(name, spec).replace(/^"(.*)"$/, "$1")]),
+    });
+  }
   return { kind: "run", command, input: withDefaults(command, input, flags), json, unchecked };
 }
 
@@ -863,32 +819,6 @@ async function checkSwitch<C extends RunContext>(cli: Cli<C>, cmd: CommandDef<un
 /** The switches the person owns, with their states and the commands that need them: what a status command shows. */
 async function switchStatus<C extends RunContext>(cli: Cli<C>, ctx: C): Promise<SwitchStatus[]> {
   return Promise.all(Object.entries(cli.switches).map(async ([name, s]) => ({ name, on: await s.on(ctx), how: s.how, commands: cli.commands.filter((c) => c.needs === name).map((c) => c.name) })));
-}
-
-/**
- * Refuses a self-scoped call on an item that is not the calling agent's (`not-yours`, the usage exit): it names whose
- * item it is and who called, and gives the command for the caller's own item (`self.instead`) or says to ask the
- * person. It passes a command without `self`, and the owner's own call. runCli, dispatch and the MCP server call it
- * before plan() or run(); a tool that runs commands its own way calls it too.
- *
- * @claim "Refuses a self-scoped call on an item that is not the calling agent's" registry/ouro/ax/cli.test.mts verify:testExists(registry/ouro/ax/cli.test.mts::a self-scoped command runs on the calling agent's own item and refuses another agent's before plan() or run(), naming both)
- * @claim "runCli, dispatch and the MCP server call it" registry/ouro/ax/mcp.test.mts verify:testExists(registry/ouro/ax/mcp.test.mts::a self-scoped tool refuses another agent's item as a tool error, before run())
- */
-async function checkOwner<C extends RunContext>(cli: Cli<C>, cmd: CommandDef<unknown, C>, input: Input, ctx: C): Promise<void> {
-  if (!cmd.self) return;
-  const agent = String(input["agent"] ?? "").trim();
-  if (!agent) throw new AxError({ code: "needs-agent", exit: usage(cli), thing: `${cmd.name} --agent`, problem: "it is empty, so the call does not say who you are", fix: `${cli.name} ${usageOf(cli, cmd)}` });
-  const owner = await cmd.self.owner(input, ctx);
-  if (owner === agent) return;
-  const whose = owner === null ? "that one is no agent's" : `that one is ${owner}'s`;
-  // A `<name>` the input has a text or number for takes it; any other word stays as written.
-  const fill = (word: string) => {
-    const value = input[/^<([^<>\s]+)>$/.exec(word)?.[1] ?? ""];
-    return typeof value === "string" || typeof value === "number" ? shellWord(String(value)) : word;
-  };
-  const instead = cmd.self.instead === undefined ? null : `${cli.name} ${cmd.self.instead.trim().split(/\s+/).map(fill).join(" ")}`;
-  const only = owner === null ? "only the person may do it" : `only ${owner} or the person may do it`;
-  throw new AxError({ code: "not-yours", exit: usage(cli), thing: cmd.name, problem: `${whose}, and you are ${agent}; ${only}. ${instead ? "Do it on your own instead" : "Ask the person if it should be done"}`, fix: instead });
 }
 
 /** The flags given after an ambiguous word, by name, with their values; and the words that are not flags or values. */
@@ -1021,10 +951,6 @@ function inputSchema(cli: Pick<Cli, "globalFlags">, cmd: CommandDef): JsonSchema
   return { type: "object", properties, required, additionalProperties: false };
 }
 
-/** Why --why is needed: other people will see it, or it acts on the person's own things for them. */
-const whyProblem = (cmd: CommandDef, flag: string) =>
-  cmd.effect === "others" ? `other people will see this as the person's, so it needs ${flag}: ${WHY_PLACEHOLDER.slice(1, -1)}` : `it acts on the person's own things for them, so it needs ${flag}: ${WHY_PLACEHOLDER.slice(1, -1)}`;
-
 const typeName = (value: unknown) => (Array.isArray(value) ? "array" : typeof value);
 
 /**
@@ -1043,7 +969,7 @@ function checkInput(cli: Cli, cmd: CommandDef, raw: unknown, thing: string = cmd
   for (const key of Object.keys(given)) {
     if (props[key]) continue;
     // With no name near it, the value goes to the one required argument left out, so the fix keeps what was sent.
-    const missing = schema.required.filter((name) => name !== WHY_FLAG && !Object.hasOwn(given, name));
+    const missing = schema.required.filter((name) => !Object.hasOwn(given, name));
     const near = didYouMean(key, Object.keys(props)) ?? (missing.length === 1 ? missing[0] : null);
     const value = fixed[key];
     delete fixed[key];
@@ -1077,8 +1003,8 @@ function checkInput(cli: Cli, cmd: CommandDef, raw: unknown, thing: string = cmd
   }
   for (const key of schema.required) {
     if (Object.hasOwn(input, key)) continue;
-    fixed[key] = key === WHY_FLAG ? WHY_PLACEHOLDER : `<${key}>`;
-    fail(key === WHY_FLAG ? "needs-why" : "missing-arg", key === WHY_FLAG ? whyProblem(cmd, '"why"') : `needs "${key}": ${props[key]?.description ?? ""}`);
+    fixed[key] = `<${key}>`;
+    fail("missing-arg", `needs "${key}": ${String(props[key]!.description)}`);
   }
   for (const a of cmd.args ?? []) {
     const unless = unlessOf(a);
@@ -1090,8 +1016,8 @@ function checkInput(cli: Cli, cmd: CommandDef, raw: unknown, thing: string = cmd
   for (const [name, spec] of Object.entries(flagsOf(cli, cmd))) {
     const unless = unlessOf(spec);
     if (spec.required && unless.length && !Object.hasOwn(input, name) && !unless.some((u) => Object.hasOwn(input, u))) {
-      fixed[name] = name === WHY_FLAG ? WHY_PLACEHOLDER : `<${name}>`;
-      fail(name === WHY_FLAG ? "needs-why" : "missing-arg", `needs "${name}" (or ${unless.map((u) => `"${u}"`).join(", ")})`);
+      fixed[name] = `<${name}>`;
+      fail("missing-arg", `needs "${name}" (or ${unless.map((u) => `"${u}"`).join(", ")})`);
     }
   }
   return withDefaults(cmd, input, flagsOf(cli, cmd));

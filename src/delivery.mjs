@@ -12,6 +12,7 @@ const CHECK_FILE = /^\d+-[a-f0-9]{64}\.json$/;
 const checkDir = (d) => path.join(d.state, 'send-checks');
 const suffix = (d, id, ref) => `-${promptHash(JSON.stringify([path.resolve(d.copilotHome), id, ref]))}.json`;
 const checkFiles = (dir) => fs.readdirSync(dir).filter((name) => CHECK_FILE.test(name));
+export { CHECK_FILE, MAX_CHECKS, checkDir, suffix };
 
 // Only these short-lived observations expire. The retry key's reservation
 // lives separately and never becomes eligible to send again.
@@ -50,7 +51,7 @@ export async function checkDelivery(d, id, ref) {
 
 // Ask on one connection. Only each request's own answer counts; an absent
 // queue is different from a queue the app explicitly reported empty.
-async function snapshot(d, id, waitMs, checkRuntime = false) {
+export async function sessionActivity(d, id, waitMs, checkRuntime = false) {
   const requests = ['get_session_queue'];
   if (checkRuntime) requests.push('probe_session_liveness');
   const frames = requests.map((type) => ({ type, session_id: id, request_id: randomUUID() }));
@@ -71,13 +72,16 @@ async function snapshot(d, id, waitMs, checkRuntime = false) {
   const items = queue?.type === 'session_queue'
     && Array.isArray(queue.data?.items) && queue.data.items.every((item) => typeof item?.kind === 'string') ? queue.data.items : undefined;
   const idle = live?.type === 'session_liveness_result' && live.status === 'responsive' && live.is_running === false;
-  return { items, idle };
+  return { items, idle, live };
 }
 
 // A completed async tool call can leave a shell running after the last
 // answer. Only the app can tell us whether the runtime still has work.
 function recentFacts(file, id, size) {
-  const lines = readTail(file, TAIL_BYTES);
+  return recentHistoryFacts(readTail(file, TAIL_BYTES), id, size);
+}
+
+export function recentHistoryFacts(lines, id, size) {
   if (lines.at(-1) !== '') return null;
   const events = parseLines(lines);
   if (events.length !== lines.filter(Boolean).length || events.some((e) => typeof e.type !== 'string'
@@ -114,7 +118,7 @@ export function checkpoint(d, id) {
 export async function canSendNow(d, row, remaining, size) {
   if (row.remote || row.awaiting || remaining <= 1) return false;
   if (!recentFacts(d.historyPath(row.id), row.id, size)?.turnEnded) return false;
-  const { idle, items } = await snapshot(d, row.id, Math.min(PROBE_MS, Math.floor(remaining / 2)), true);
+  const { idle, items } = await sessionActivity(d, row.id, Math.min(PROBE_MS, Math.floor(remaining / 2)), true);
   return idle && items?.length === 0;
 }
 
@@ -140,7 +144,7 @@ function match(check, data, text) {
 
 // The queue's item ID is not a socket message ID. Match the whole payload,
 // including its unique send label, and reject any conflicting app IDs.
-function historyMatches(d, check) {
+export function historyMatches(d, check) {
   const { session_id: id, cursor } = check;
   const before = checkpoint(d, id);
   if (!cursor || !before?.identity || (cursor.identity && before.identity !== cursor.identity)
@@ -177,7 +181,7 @@ function historyMatches(d, check) {
 
 export async function observeDelivery(d, check, remaining = PROBE_MS) {
   const { activity, hits, ambiguous } = historyMatches(d, check);
-  const { items } = !hits && remaining > 0 ? await snapshot(d, check.session_id, Math.min(PROBE_MS, remaining)) : {};
+  const { items } = !hits && remaining > 0 ? await sessionActivity(d, check.session_id, Math.min(PROBE_MS, remaining)) : {};
   const matches = items?.map((item) => item.kind === 'message' ? match(check, item, item.text ?? item.display_text) : 'different');
   const queued = matches?.flatMap((found, index) => found === 'matched' ? [index] : []);
   const checked = { checked_at: new Date(d.now()).toISOString(), history_activity: activity ?? 'unknown' };
@@ -185,6 +189,6 @@ export async function observeDelivery(d, check, remaining = PROBE_MS) {
   if (hits === 1) return { ...checked, receipt_state: 'received' };
   if (queued?.length === 1) return { ...checked, receipt_state: 'queued', ahead: queued[0] };
   if (ambiguous || matches?.includes('ambiguous')) return { ...checked, receipt_state: 'ambiguous', receipt_note: 'Matching text has no app ID tying it to this request. Do not resend.' };
-  if (hits === undefined || !items) return { ...checked, receipt_state: 'unavailable', receipt_note: 'The history or queue could not be checked. The message may still arrive. Do not resend.' };
-  return { ...checked, receipt_state: 'not_observed', receipt_note: 'No exact match in the history or queue. The message may still arrive. Do not resend.' };
+  if (hits === undefined || !items) return { ...checked, receipt_state: 'unavailable', receipt_note: 'Shepherd could not check both the history and the queue for this request. Do not resend.' };
+  return { ...checked, receipt_state: 'not_observed', receipt_note: 'Neither the history nor the queue showed an exact match for this request. Do not resend.' };
 }

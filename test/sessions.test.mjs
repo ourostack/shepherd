@@ -73,6 +73,21 @@ test('deps.sql: no database says where it looked and how to fix it', async () =>
   }
 });
 
+test('SQLite refusals point to database access, not the app socket', { skip: !fs.existsSync('/usr/bin/sqlite3') }, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-bad-db-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(home, 'data.db'));
+  const d = deps({ copilotHome: home });
+  for (const query of [d.sql, d.sqlWrite]) {
+    await assert.rejects(query('SELECT 1'), (e) => {
+      assert.equal(e.code, 'sqlite-refused');
+      assert.match(e.fix, /data\.db/);
+      assert.doesNotMatch(e.fix, /shepherd sessions|socket|held down/);
+      return true;
+    });
+  }
+});
+
 // The resident watch asks about every session each minute; reading and parsing megabytes of an unchanged one each time burned a core.
 test('snapshot: an unchanged history is read once however many passes ask, a changed or future-dated one is read again', async () => {
   const rows = Array.from({ length: 50 }, (_, i) => ({ id: `dddddddd-0000-4000-8000-${String(i).padStart(12, '0')}`, title: `s${i}`, running: 0, workspace_id: null }));

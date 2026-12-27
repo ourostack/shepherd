@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFER, READY, continuedSince, lastReply, lastTurnAt, loopState, readTail, tookTurnSince } from '../src/index.mjs';
-import { derivedFromHistory, linesUntilWindow } from '../src/history.mjs';
+import { derivedFromHistory, linesUntilWindow, unanswered } from '../src/history.mjs';
+import { parseLines, tailFacts } from '../src/rows.mjs';
 
 const ev = (type, data = {}, at = Date.now()) => JSON.stringify({ type, data, timestamp: new Date(at).toISOString() });
 
@@ -18,6 +19,13 @@ test('loopState: working mid-turn, between tool turns and on a running subagent;
   assert.equal(run('user.message', 'assistant.turn_start', ['abort', { reason: 'user_initiated' }]).working, false);
   assert.equal(run('user.message', 'assistant.turn_start', ['abort', { reason: 'subagent_cancelled' }]).working, true, 'only a person\'s stop counts');
   assert.equal(run().working, false);
+});
+
+test('a credit limit is not a person stopping an unanswered turn', () => {
+  const lines = [ev('user.message'), ev('assistant.turn_start'), ev('abort', { reason: 'autopilot_credit_limit' })];
+  assert.equal(loopState(lines).working, true);
+  assert.equal(unanswered(lines), true);
+  assert.equal(tailFacts(parseLines(lines)).loopCut, true);
 });
 
 test('loopState: a background shell that never reported back keeps the session working', () => {

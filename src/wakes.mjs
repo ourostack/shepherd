@@ -2,7 +2,7 @@
 // command watches whatever it likes and prints one JSON value:
 //
 //   {
-//     "wakes": [{ "id"?, "name"?, "occurrence"?, "generation"?, "session"?, "role"?, "fallback"?, "fallbackRole"?, "cutover"?: { "from", "to", "confirmedAt", "schedule"? }, "repo"?, "seenAt"?, "message", "done"?, "replaces"? }],
+//     "wakes": [{ "id"?, "name"?, "occurrence"?, "generation"?, "receipt"?, "session"?, "role"?, "fallback"?, "fallbackRole"?, "cutover"?: { "from", "to", "confirmedAt", "schedule"? }, "repo"?, "seenAt"?, "message", "done"?, "replaces"? }],
 //     "decisions": [{ "repo"?, "decision", "target"?, "role"?, "session"?, "seenAt"?, "sentAt"?, "at"?, "reason"? }],
 //     "status": ["…"]
 //   }
@@ -33,9 +33,11 @@
 // A remote wake's occurrence guards against a second send. Only its current, exact offer can report a matching
 // log entry or a confirmed refusal before dispatch (remote-wakes.mjs).
 //
+// A runner with `pickups` set delivers Desk's shared pickups instead, each to a new session of its own (pickups.mjs).
+//
 // Nothing runs unless ~/.config/shepherd/wakes.json (or SHEPHERD_WAKES_CONFIG) says "enabled": true. Each runner's command
 // runs at most every everySeconds (300 by default), and the watch's 60-second pass checks which ones are due. Its state is
-// <state>/wake-runners.json. A command gets WAKE_TIMEOUT_MS to print its wakes.
+// <state>/wake-runners.json. A Desk issue poll gets extra time under measured host overload.
 //
 // Each runner's state also keeps when, in the last UNANSWERED_KEEP_MS, a wake failed because the app did not answer in time
 // (`unanswered`). unansweredWakes() counts them across runners: an app whose socket still opens but takes no messages shows
@@ -48,19 +50,26 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { ShepherdError } from './error.mjs';
 import { allSuccessions, successorOf, verifySuccessionChain } from './handoff.mjs';
-import { loopState, readTail } from './history.mjs';
-import { sendTo } from './socket.mjs';
-import { followSession, resolveRoleSession, resolveSession } from './operate.mjs';
-import { lookupSessionIds, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
-import { isOversizeSession, readJson, writeJson } from './store.mjs';
-import { callRemote, judgeRemote, payloadDigest, readRecord, readRecords, remoteConfig, updateRecord, wakeId, wireOccurrence } from './remote-wakes.mjs';
+import { loopState, promptHash, readTail } from './history.mjs';
+import { sendOnce, sendTo } from './socket.mjs';
+import { isIssuePoll, issueWakeCheck, reserveIssueBatch } from './issue-wake.mjs';
+import { deliverPickups, pickupLines, pickupSource, savePickups } from './pickups.mjs';
+import { hostOverload } from './place.mjs';
+import { followSession, resolveListed, resolveRoleSession } from './operate.mjs';
+import { listedForDrain, lookupSessionIds, rowMatchesId, rowsForWakes, rowsWithArchivedMeta } from './rows.mjs';
+import { SEND_WAIT_MS, isOversizeSession, readJson, writeJson } from './store.mjs';
+import { bindScheduleOccurrence, callRemote, judgeRemote, payloadDigest, readRecord, readRecords, remoteConfig, scheduleBound, updateRecord, wakeId, wireOccurrence } from './remote-wakes.mjs';
+import { OLD_SCHEDULE, conflictingSchedules, missingScheduleProof, oldSchedule, sameScheduleSend, scheduleHold, scheduleReceipt } from './schedule-receipt.mjs';
 
 export const WAKE_DEFAULT_SECONDS = 300;
 export const WAKE_TIMEOUT_MS = 2 * 60000;
+const BUSY_ISSUE_POLL_MS = 4 * 60000;
 export const WAKE_HOLD_MS = 30 * 60000;
-export const WAKE_SEND_MS = 120000;
+export const WAKE_SEND_MS = SEND_WAIT_MS;
+// Reading or changing a queue loads no session, so it never gets a send's long wait.
+const QUEUE_WAIT_MS = 120000;
 export const MAX_WAKE_DECISIONS = 500;
-export const WAKE_DECISIONS = ['counted', 'infra', 'below_threshold', 'delivered', 'fallback', 'held', 'undeliverable'];
+export const WAKE_DECISIONS = ['counted', 'infra', 'below_threshold', 'delivered', 'acknowledged', 'fallback', 'held', 'undeliverable'];
 const DECISION_ALIASES = { 'below threshold': 'below_threshold', 'below-threshold': 'below_threshold' };
 const MAX_STATUS_LINES = 20;
 const MAX_OUTPUT_DECISIONS = 200;
@@ -72,6 +81,8 @@ const MINUTE = 60000;
 const SESSION_ID_LIKE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$/i;
 export const UNANSWERED = 'the app did not answer in time';
 export const UNANSWERED_KEEP_MS = 60 * MINUTE;
+
+const UNPOLLED = 'cannot deliver shared pickups, so it did not poll';
 
 const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const squash = (text) => text.replace(/\s+/g, ' ').trim();
@@ -193,6 +204,10 @@ function runnersOf(list, file) {
     if (r.fallbackRole !== undefined && (typeof r.fallbackRole !== 'string' || !r.fallbackRole.trim())) throw bad(`runners[${i}].fallbackRole must be a non-empty role name`);
     const cutovers = validateCutovers(r.cutovers, `runners[${i}]`, bad);
     if (r.delivery !== undefined && r.delivery !== 'immediate' && r.delivery !== 'enqueue') throw bad(`runners[${i}].delivery must be "immediate" or "enqueue"`);
+    if (r.pickups !== undefined && r.pickups !== true && r.pickups !== false
+      && !(isRecord(r.pickups) && Object.keys(r.pickups).every((key) => key === 'model') && typeof r.pickups.model === 'string' && r.pickups.model.trim())) {
+      throw bad(`runners[${i}].pickups must be true or { "model": "<model id>" }`);
+    }
     const name = r.name.trim();
     if (names.has(name)) throw bad(`runners[${i}].name ${name} is listed twice`);
     names.add(name);
@@ -206,12 +221,32 @@ function runnersOf(list, file) {
       ...(fallback !== undefined ? { fallback } : {}),
       ...(r.fallbackRole !== undefined ? { fallbackRole: r.fallbackRole.trim() } : {}),
       ...(cutovers?.length ? { cutovers } : {}),
+      ...(r.pickups ? { pickups: r.pickups === true ? {} : { model: r.pickups.model.trim() } } : {}),
     };
   });
 }
 
+// Desk offers shared work once, separately from wakes. A manual recovery returns one offer in
+// `resumed` alongside any new pickups. `pickupState` alone says nothing about delivery here.
+function sharedPickupProblem(record) {
+  const { pickups = [], resumed } = record;
+  const recovered = resumed !== undefined && (record.pickups !== undefined || resumed?.code === 'drains_pickup_unconfirmed');
+  let reason = 'invalid Desk pickups: expected an array';
+  if (Array.isArray(pickups)) {
+    const count = pickups.length + (recovered ? 1 : 0);
+    if (!count) return;
+    const { repo, number } = (pickups.length ? pickups[0] : resumed) ?? {};
+    const identifiable = typeof repo === 'string' && repo.length <= 140 && /^[\w-]+\/[\w-][\w.-]*$/.test(repo)
+      && Number.isSafeInteger(number) && number > 0;
+    const detail = identifiable ? `: ${repo}#${number}${count > 1 ? ` and ${count - 1} more` : ''}` : '';
+    reason = `Shepherd cannot deliver ${count} shared pickup${count === 1 ? '' : 's'}${detail}`;
+  }
+  reason += '. Run drains status on this machine with the same --config and --state';
+  return { reason, error: `${reason}. Check the issue and confirm nobody is working on it before recovery` };
+}
+
 // The command's output as wakes, status lines, and optional runner decisions, or the reason it is not one.
-export function parseWakeOutput(stdout) {
+export function parseWakeOutput(stdout, { preview = false, pickups = false } = {}) {
   let parsed;
   try {
     parsed = JSON.parse(stdout);
@@ -221,6 +256,7 @@ export function parseWakeOutput(stdout) {
   const err = (msg) => new Error(msg);
   const record = isRecord(parsed) ? parsed : {};
   if (!Array.isArray(record.wakes)) throw new Error('the command printed no "wakes" array');
+  let deliveryError;
   const wakes = record.wakes.map((entry, index) => {
     const wake = isRecord(entry) ? entry : {};
     if (typeof wake.message !== 'string' || !wake.message.trim()) throw new Error(`wakes[${index}] has no message`);
@@ -230,7 +266,14 @@ export function parseWakeOutput(stdout) {
     const fallback = validateFallback(wake.fallback, `wakes[${index}]`, err);
     if (wake.fallbackRole !== undefined && (typeof wake.fallbackRole !== 'string' || !wake.fallbackRole.trim())) throw new Error(`wakes[${index}].fallbackRole is not a role name`);
     const cutover = validateCutover(wake.cutover, `wakes[${index}].cutover`, err);
-    if (wake.repo !== undefined && (typeof wake.repo !== 'string' || !wake.repo.trim())) throw new Error(`wakes[${index}].repo is not a repository name`);
+    const previewingClaims = preview && Array.isArray(wake.events) && wake.events.some((event) => event?.carryOn !== undefined);
+    if (wake.repo !== undefined && (typeof wake.repo !== 'string' || !wake.repo.trim())) {
+      const problem = `wakes[${index}].repo is not a repository name`;
+      if (!previewingClaims) throw new Error(problem);
+      // Keep the rest of the preview, but report the first error that would stop the whole runner.
+      deliveryError ??= problem;
+    }
+    const repo = previewingClaims ? previewRepo(wake.repo) : wake.repo;
     const seenAt = validateTimestamp(wake.seenAt, `wakes[${index}].seenAt`, err);
     if (wake.done !== undefined && (!Array.isArray(wake.done) || wake.done.length === 0 || wake.done.some((part) => typeof part !== 'string'))) throw new Error(`wakes[${index}].done is not an argv`);
     if (wake.replaces !== undefined && (typeof wake.replaces !== 'string' || !wake.replaces.trim())) throw new Error(`wakes[${index}].replaces is not a message prefix`);
@@ -240,17 +283,19 @@ export function parseWakeOutput(stdout) {
     return {
       message: wake.message,
       ...(wake.id !== undefined ? { id: wake.id } : {}),
+      ...(Array.isArray(wake.events) ? { events: wake.events } : {}),
       ...(wake.name !== undefined ? { name: wake.name.trim() } : {}),
       ...(wake.session !== undefined ? { session: wake.session } : {}),
       ...(wake.role !== undefined ? { role: wake.role.trim() } : {}),
       ...(fallback !== undefined ? { fallback } : {}),
       ...(wake.fallbackRole !== undefined ? { fallbackRole: wake.fallbackRole.trim() } : {}),
       ...(cutover !== undefined ? { cutover } : {}),
-      ...(wake.repo !== undefined ? { repo: cleanLine(wake.repo) } : {}),
+      ...(repo !== undefined ? { repo: cleanLine(repo) } : {}),
       ...(seenAt !== undefined ? { seenAt } : {}),
       ...(done !== undefined ? { done } : {}),
       ...(wake.replaces !== undefined ? { replaces: wake.replaces } : {}),
-      ...(wake.occurrence !== undefined ? { occurrence: wake.occurrence, manifest } : {}),
+      ...(wake.occurrence !== undefined ? { occurrence: wake.occurrence } : {}),
+      ...(wake.occurrence !== undefined || scheduleReceipt({ manifest }) ? { manifest } : {}),
     };
   });
   let decisions = [];
@@ -285,18 +330,34 @@ export function parseWakeOutput(stdout) {
   const status = Array.isArray(record.status)
     ? record.status.filter((line) => typeof line === 'string').map(cleanLine).filter(Boolean).slice(0, MAX_STATUS_LINES)
     : [];
-  return { wakes, status, decisions };
+  // A runner set up for pickups delivers them. A recovered `resumed` offer never comes from its own poll.
+  const deliverable = pickups && record.resumed === undefined && (record.pickups === undefined || Array.isArray(record.pickups));
+  const pickupProblem = deliverable ? null : sharedPickupProblem(record);
+  return { wakes, status, decisions, ...(deliverable && { pickups: record.pickups ?? [], pickupState: isRecord(record.pickupState) ? record.pickupState : {}, pickupsComplete: Array.isArray(record.errors) && !record.errors.length }), ...(pickupProblem && { pickupProblem }), ...(deliveryError && { deliveryError }) };
 }
 
 // Runs an argv with no shell, returning what it printed. A non-zero exit, a timeout or a missing program is a failure with its reason.
-export const runCommand = (argv, timeoutMs) => new Promise((resolve) => {
+export const runCommand = (argv, timeoutMs, execute = execFile) => new Promise((resolve) => {
   const [program, ...args] = argv;
-  execFile(program, args, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: MAX_OUTPUT, env: process.env }, (error, stdout, stderr) => {
+  execute(program, args, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: MAX_OUTPUT, env: process.env }, (error, stdout, stderr) => {
     if (!error) return resolve({ ok: true, stdout, error: null });
+    if (error.killed === true && error.code === null) {
+      return resolve({ ok: false, stdout, timedOut: true, error: `${path.basename(program)} timed out after ${timeoutMs}ms` });
+    }
     const reason = String(stderr).trim().split('\n')[0] || error.message;
-    resolve({ ok: false, stdout, error: `${path.basename(program)} failed: ${reason}`.slice(0, MAX_LINE) });
+    resolve({ ok: false, stdout, code: error.code, signal: error.signal, error: `${path.basename(program)} failed: ${reason}`.slice(0, MAX_LINE) });
   });
 });
+
+// Stderr can contain private data from an earlier step of the poll. Report only process evidence.
+function issuePollFailure({ code, signal }) {
+  if (code === 'ENOENT') return 'executable not found (ENOENT)';
+  if (code === 'EACCES' || code === 'EPERM') return `permission denied (${code})`;
+  if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return 'command output exceeded the size limit';
+  if (Number.isSafeInteger(code) && code !== 0) return `command exited with code ${code}`;
+  if (typeof signal === 'string' && Object.hasOwn(os.constants.signals, signal)) return `command terminated by ${signal}`;
+  return 'the issue poll command failed';
+}
 
 // One request on the app's socket and the reply to it (the last frame, which is the request's own or a socket error).
 async function request(d, frame) {
@@ -304,7 +365,7 @@ async function request(d, frame) {
   const got = await d.exchange([{ ...frame, request_id: requestId }], {
     keep: (j) => j.request_id === requestId || j.type === 'socket_error',
     done: (j) => j.request_id === requestId || j.type === 'socket_error',
-    waitMs: WAKE_SEND_MS,
+    waitMs: QUEUE_WAIT_MS,
   });
   return { requestId, last: got.at(-1) };
 }
@@ -366,7 +427,7 @@ function historyLinesOf(d, id) {
 }
 
 // Why a sidebar session was explicitly stopped by a person (or is in an ambiguous stopped state), or null.
-// Non-person crash/kill stops (such as state "stopped" with detail "killed" and no user_initiated abort in history)
+// Crashes (such as state "stopped" with detail "killed" and no stop requested by a person in history)
 // return null so verified abrupt-loss cutovers can route past an unarchived crashed predecessor while still holding
 // closed on every explicit person stop and on every stopped target (via stoppedReason).
 export function explicitStopReason(row, d = null) {
@@ -386,6 +447,8 @@ export function explicitStopReason(row, d = null) {
   return null;
 }
 
+const INTERRUPTED = 'was interrupted and has not resumed';
+
 // Why a sidebar session cannot receive a wake right now (stopped, archived, loop stopped, interrupted, or oversize while idle),
 // or null when the session is healthy (working, waiting, or idle after a normal turn).
 export function stoppedReason(d, row) {
@@ -395,7 +458,7 @@ export function stoppedReason(d, row) {
   if (explicit) return explicit;
   if (row.state === 'stopped') return row.detail ? `is stopped (${row.detail})` : 'is stopped';
   if (row.state === 'stuck') return row.detail || 'loop stopped';
-  if (row.state === 'idle' && row.wasInterrupted === true) return 'was interrupted and has not resumed';
+  if (row.state === 'idle' && row.wasInterrupted === true) return INTERRUPTED;
   if (!row.isRunning && d && isOversizeSession(d, row.id)) return 'history is over the 500 MB resume cap';
   return null;
 }
@@ -413,7 +476,7 @@ function normalizeFallbackSpec(fallback, fallbackRole) {
   return spec.role || spec.session || spec.stringTarget ? spec : null;
 }
 
-function matchingRunnerCutovers(wake, runner) {
+export function matchingRunnerCutovers(wake, runner) {
   if (!Array.isArray(runner?.cutovers) || runner.cutovers.length === 0) return [];
   return runner.cutovers.filter((entry) => (entry.schedule !== undefined ? entry.schedule === wake.name : true));
 }
@@ -470,6 +533,19 @@ function matchesRoleTitle(rowName, role) {
   if (!name.startsWith(wanted)) return false;
   const rest = name.slice(wanted.length);
   return /^(?:\s*\(\d+\)|\s+#?\d+|\s+v\d+|\s*[-—–:]\s+.+)$/.test(rest);
+}
+
+// Only unscoped hops connected to this address or its explicit cutover can affect it.
+export function connectedCutovers(startId, explicit, unscoped) {
+  const connected = new Set([startId, ...explicit.flatMap(e => [e.from, e.to])]);
+  let size;
+  do {
+    size = connected.size;
+    for (const { from, to } of unscoped) {
+      if (connected.has(from) || connected.has(to)) connected.add(from).add(to);
+    }
+  } while (connected.size !== size);
+  return [...explicit, ...unscoped.filter(e => connected.has(e.from))];
 }
 
 function resolveCutoverTarget(d, all, live, spec, { write = false, now = d?.now?.() ?? Date.now() } = {}) {
@@ -567,41 +643,8 @@ function resolveCutoverTarget(d, all, live, spec, { write = false, now = d?.now?
   }
 
   const explicitEntries = [...canonicalScoped, ...(canonicalWake ? [canonicalWake.value] : [])];
-  let activeEntries;
-  if (explicitEntries.length > 0) {
-    const seeds = new Set([startId, ...explicitEntries.flatMap((e) => [e.from, e.to])]);
-    const connected = new Set(seeds);
-    let grew = true;
-    while (grew) {
-      grew = false;
-      for (const e of canonicalUnscoped) {
-        if ((connected.has(e.from) || connected.has(e.to)) && (!connected.has(e.from) || !connected.has(e.to))) {
-          connected.add(e.from);
-          connected.add(e.to);
-          grew = true;
-        }
-      }
-    }
-    activeEntries = [
-      ...explicitEntries,
-      ...canonicalUnscoped.filter((e) => connected.has(e.from) || connected.has(e.to)),
-    ];
-  } else {
-    // Unscoped runner cutovers apply only to wakes whose addressed session participates in their connected component.
-    const connected = new Set([startId]);
-    let grew = true;
-    while (grew) {
-      grew = false;
-      for (const e of canonicalUnscoped) {
-        if (connected.has(e.from) || connected.has(e.to)) {
-          if (!connected.has(e.from)) { connected.add(e.from); grew = true; }
-          if (!connected.has(e.to)) { connected.add(e.to); grew = true; }
-        }
-      }
-    }
-    activeEntries = canonicalUnscoped.filter((e) => connected.has(e.from) || connected.has(e.to));
-    if (activeEntries.length === 0) return null;
-  }
+  const activeEntries = connectedCutovers(startId, explicitEntries, canonicalUnscoped);
+  if (!activeEntries.length) return null;
 
   const outgoing = new Map();
   const incoming = new Map();
@@ -739,7 +782,19 @@ function resolveCutoverTarget(d, all, live, spec, { write = false, now = d?.now?
 // Resolves a wake target spec ({ role?, session?, stringTarget?, name?, cutover?, cutovers? }) against the sidebar rows,
 // verifying confirmed scoped cutovers when declared, otherwise following hand-off chains for archived/oversize/drain targets
 // and flagging archived or stopped sessions so non-cutover wakes can fall through immediately to an owner fallback.
-export function resolveWakeTarget(d, listed, spec, { write = false, now = d?.now?.() ?? Date.now() } = {}) {
+export function resolveWakeTarget(d, listed, spec, options) {
+  return resolveListedWake(d, listed, spec, options);
+}
+
+const SHARED_DRAIN_ID = 'issue-identity-shared: another entry shares a drain ID';
+const drainListing = (listed) => listedForDrain(listed) ?? { reason: 'issue-list-incomplete: the app did not provide a complete, consistent session list' };
+function drainIdentityProblem(facts, session) {
+  const ids = facts.folders.get(session);
+  if (!ids) return 'issue-identity-missing: the listed drain has no matching session entry';
+  return ids.some((id) => facts.shared.has(id.toLowerCase())) ? SHARED_DRAIN_ID : null;
+}
+
+function resolveListedWake(d, listed, spec, { write = false, now = d?.now?.() ?? Date.now() } = {}, issue = null) {
   const all = Array.isArray(listed) ? listed : [];
   const live = all.filter((r) => !r.archived);
 
@@ -748,13 +803,32 @@ export function resolveWakeTarget(d, listed, spec, { write = false, now = d?.now
     if (cutoverResult !== null) return cutoverResult;
   }
 
+  // A shared alias must not let row order choose an ordinary delivery or a fallback.
+  const facts = issue?.check && drainListing(listed);
+  const hold = (reason) => ({ ok: false, hold: true, target: spec.session, targetKind: 'session', reason });
+  if (facts?.reason) return hold(facts.reason);
+  if (facts?.shared.has(spec.session.toLowerCase())) return hold(SHARED_DRAIN_ID);
+
   const checkLiveRow = (row, target, targetKind, extra = {}) => {
-    const why = stoppedReason(d, row);
+    const conflict = facts && drainIdentityProblem(facts, row.id);
+    if (conflict) return hold(conflict);
+    const check = targetKind === 'session' && !extra.from ? issue?.check : null;
+    const blocked = issue?.check && extra.from
+      ? 'issue-handoff: the drain was handed off to a successor'
+      : issue?.reason ?? check?.(row);
+    const directDrain = check && blocked === null;
+    const why = stoppedReason(d, directDrain ? { ...row, wasInterrupted: false } : row);
     if (why) {
       const prefix = targetKind === 'role' ? `role "${target}" -> ` : '';
-      return { ok: false, code: 'stopped', row, session: row.id, name: row.name, target, targetKind, reason: `${prefix}session "${row.name}" (${shortId(row.id)}) ${why}` };
+      const reason = blocked && why === INTERRUPTED ? `${blocked}; the session is interrupted` : `${prefix}session "${row.name}" (${shortId(row.id)}) ${why}`;
+      return { ok: false, code: 'stopped', row, session: row.id, name: row.name, target, targetKind, reason };
     }
-    return { ok: true, row, session: row.id, name: row.name, target, targetKind, ...extra };
+    const stillCurrent = (current) => {
+      if (current && current.workspaceId !== row.workspaceId) return 'issue-workspace-changed: the drain moved to another workspace';
+      if (current && current.projectSessionId !== row.projectSessionId) return 'issue-project-changed: the drain changed project sessions';
+      return check(current);
+    };
+    return { ok: true, row, session: row.id, name: row.name, target, targetKind, ...extra, ...(directDrain ? { issue: stillCurrent } : {}) };
   };
 
   if (spec.role) {
@@ -768,7 +842,7 @@ export function resolveWakeTarget(d, listed, spec, { write = false, now = d?.now
   if (spec.session) {
     const archivedRows = all.filter((r) => r.archived);
     try {
-      const found = followSession(d, live, spec.session, { archived: archivedRows });
+      const found = followSession(d, live, spec.session, { archived: archivedRows, write });
       return checkLiveRow(found.row, spec.session, 'session', found.from ? { from: found.from, note: found.note } : {});
     } catch (error) {
       const archived = archivedRows.find((r) => rowMatchesId(r, spec.session));
@@ -781,7 +855,9 @@ export function resolveWakeTarget(d, listed, spec, { write = false, now = d?.now
         : error?.code === 'no-session'
           ? `session ${shortId(spec.session)} is archived or missing`
           : error?.problem ?? error?.message ?? `session ${shortId(spec.session)} is unavailable`;
-      return { ok: false, code: archived ? 'archived' : error?.code ?? 'no-session', session: archived?.id ?? spec.session, name: archived?.name, target: spec.session, targetKind: 'session', reason };
+      // The issue fallback binds the archived primary's workspace and host as well as its own.
+      const row = facts && archived && { ...archived, remote: facts.archivedRemote.has(archived.id) };
+      return { ok: false, code: archived ? 'archived' : error?.code ?? 'no-session', session: archived?.id ?? spec.session, name: archived?.name, target: spec.session, targetKind: 'session', reason, ...(row && { row }) };
     }
   }
 
@@ -823,26 +899,78 @@ function isDefiniteSendRefusal(sent) {
 export const wakeSender = (d) => async (session, message, delivery, replaces, opts = null) => {
   // Resolves Copilot session ids, project-session ids, aliases and hand-off chains to the live Copilot session id;
   // falls back to sending as named when the sidebar has no match (for example in unit tests with an empty fake sidebar).
-  let found = null;
-  let lookupError = null;
-  try {
-    found = await resolveSession(d, session, { follow: opts?.resolved !== true });
-  } catch (error) {
-    if (error instanceof ShepherdError && error.code === 'no-session') lookupError = error;
+  const lookup = async () => {
+    let listing;
+    try {
+      listing = await rowsWithArchivedMeta(d);
+      return await resolveListed(d, session, listing, opts?.resolved !== true);
+    } catch (error) {
+      return { listed: listing?.live, error };
+    }
+  };
+  const found = await lookup();
+  const target = found.row?.id ?? session;
+  const issue = opts?.issue;
+  // Every issue batch needs a unique destination. Only a verified idle drain may bypass interruption.
+  const guardIssue = opts?.issueBatch || issue;
+  const checkDrain = ({ listed, row, from, error }) => {
+    // The display row omits some host and archive fields. Require a complete listing checked at both levels.
+    if (!listed) return 'issue-list-unavailable: the drain lookup failed';
+    const facts = drainListing(listed);
+    if (facts.reason) return facts.reason;
+    if (!row) return error?.code === 'no-session' ? 'issue-session-missing: the drain session is no longer listed' : 'issue-list-unavailable: the drain lookup failed';
+    if (issue && from) return 'issue-redirected: the app resolved the drain to a successor';
+    if (row.id !== session) return 'issue-session-changed: the drain ID now resolves to another session';
+    const conflict = drainIdentityProblem(facts, row.id);
+    if (conflict) return conflict;
+    if (opts?.issueBatch && !opts.issueBatch.current(row)) return 'issue-claim-changed: the issue batch changed before dispatch';
+    if (!issue) return stoppedReason(d, row);
+    if (facts.remote.has(session)) return 'issue-host-remote: the app marked the drain host as remote';
+    return issue(row) ?? stoppedReason(d, { ...row, wasInterrupted: false });
+  };
+  let blocked = guardIssue && checkDrain(found);
+  const held = () => ({ ok: false, held: true, notSent: true, error: `held: ${blocked}` });
+  if (blocked) return held();
+  if (found.error instanceof ShepherdError && found.error.code === 'no-session' && /project-session id of|is archived/.test(found.error.problem)) {
+    return { ok: false, error: found.error.problem, refused: true };
   }
-  if (!found && lookupError && /project-session id of|is archived/.test(lookupError.problem)) {
-    return { ok: false, error: lookupError.problem, refused: true };
-  }
-  const target = found?.row?.id ?? session;
-  if (replaces) {
+  // Looking up a queue and opening the socket both wait. Recheck at each write, even after a session redirect.
+  const guarded = !guardIssue && !opts?.beforeSend ? d : { ...d, exchange: async (messages, options) => {
+    if (!messages.some((m) => m.type === 'send_message' || m.type === 'remove_session_queue_item' || (guardIssue && m.type === 'set_session_model'))) return d.exchange(messages, options);
+    // A socket can close while its check is pending. Only a denial known when this exchange ends counts.
+    let denied;
+    const beforeSend = guardIssue ? async () => {
+      denied = blocked ?? checkDrain(await lookup());
+      if (!denied && opts?.issueBatch?.beforeRetry && !await opts.issueBatch.beforeRetry()) {
+        denied = 'issue-delivery-unknown: the earlier request or its route changed before retry';
+      }
+      return !denied;
+    } : opts.beforeSend;
+    try {
+      if (d.exchange.supportsBeforeSend) return await d.exchange(messages, { ...options, beforeSend });
+      const allowed = beforeSend();
+      return (allowed?.then ? await allowed : allowed) ? d.exchange(messages, options) : [];
+    } finally {
+      if (denied) blocked = denied;
+    }
+  } };
+  // A retry to the same session must never withdraw its own first request.
+  if (replaces && opts?.issueBatch?.retrySession !== target) {
     const withdrawIds = new Set([target, ...(Array.isArray(opts?.withdrawFrom) ? opts.withdrawFrom : [])]);
-    for (const wid of withdrawIds) await withdrawQueued(d, wid, replaces).catch(() => 0);
+    for (const wid of withdrawIds) await withdrawQueued(guarded, wid, replaces).catch(() => 0);
+    if (blocked) return held();
   }
-  const sent = await sendTo(d, target, message, WAKE_SEND_MS, delivery);
-  if (sent.ok) return { ok: true, error: null, ...(found?.from ? { note: found.note } : {}) };
+  // A verified drain already names one Copilot session. A not-found reply cannot authorize an alias retry.
+  const sent = opts?.issueBatch
+    ? await sendOnce(guarded, target, message, WAKE_SEND_MS, delivery, { deliveryEvidence: true, requestId: opts.issueBatch.requestId })
+    : await sendTo(guarded, target, message, WAKE_SEND_MS, delivery);
+  if (blocked) return held();
+  if (sent.ok) return { ok: true, error: null, ...(sent.message_id && { message_id: sent.message_id }), ...(found?.from ? { note: found.note } : {}) };
   return {
     ok: false,
     reply: sent.reply,
+    ...(sent.message_id && { message_id: sent.message_id }),
+    ...(sent.notSent ? { notSent: true } : {}),
     error: sent.error ?? (sent.reply === 'no reply' ? UNANSWERED : `the app answered ${sent.reply}, not that it took the message`),
     ...(sent.reply === 'error' ? { refused: true } : {}),
   };
@@ -857,7 +985,7 @@ async function enrichIdFromDb(d, listed, raw) {
 }
 
 // Resolves a wake target with a data.db fallback for aliases or project-session ids not present in the sidebar.
-async function resolveWakeTargetWithDb(d, listed, spec, { write = false, now = d?.now?.() ?? Date.now() } = {}) {
+async function resolveWakeTargetWithDb(d, listed, spec, { write = false, now = d?.now?.() ?? Date.now(), issue } = {}) {
   if (hasCutoverSpec(spec)) {
     const enriched = { ...spec };
     if (spec.session) enriched.session = await enrichIdFromDb(d, listed, spec.session);
@@ -878,16 +1006,15 @@ async function resolveWakeTargetWithDb(d, listed, spec, { write = false, now = d
     const res = resolveWakeTarget(d, listed, enriched, { write, now });
     return spec.session ? { ...res, target: spec.session } : res;
   }
-  const first = resolveWakeTarget(d, listed, spec, { write, now });
+  const first = resolveListedWake(d, listed, spec, { write, now }, issue);
   if (first.ok || (first.code !== 'no-session' && first.code !== 'no-role')) return first;
   const rawId = spec.session ?? (!spec.role ? spec.stringTarget : null);
   if (!rawId) return first;
   const dbMatches = await lookupSessionIds(d, rawId);
   if (dbMatches.length !== 1) return first;
   const match = dbMatches[0];
-  const retry = resolveWakeTarget(d, listed, { session: match.sessionId }, { write, now });
-  if (retry.ok) return { ...retry, target: rawId };
-  if (retry.code === 'stopped' || retry.code === 'archived') return { ...retry, target: rawId };
+  const retry = resolveListedWake(d, listed, { session: match.sessionId }, { write, now }, issue);
+  if (retry.ok || retry.hold || retry.code === 'stopped' || retry.code === 'archived') return { ...retry, target: rawId };
   const label = match.name ? `"${match.name}" (${match.sessionId})` : match.sessionId;
   const reason = match.matchedBy !== 'session'
     ? (match.archived
@@ -906,11 +1033,13 @@ const remoteConfigOrError = () => {
 };
 export const runnerDeps = (d, now, run = runCommand, { remote, ssh = ['ssh'], remoteTimeoutMs } = {}) => ({
   run,
-  remote: { ...(remote ? { config: remote } : remoteConfigOrError()), state: d.state, ssh, ...(remoteTimeoutMs ? { timeoutMs: remoteTimeoutMs } : {}) },
+  clock: d.now,
+  issueApp: d,
+  remote: { ...(remote ? { config: remote } : { ...remoteConfigOrError(), refresh: remoteConfigOrError }), state: d.state, ssh, ...(remoteTimeoutMs ? { timeoutMs: remoteTimeoutMs } : {}) },
   send: wakeSender(d),
   delivered: (session, message, sinceMs) => wakeDelivered(d, session, message, sinceMs),
-  listSessions: () => rowsWithArchivedMeta(d, now).then(({ live, archived }) => [...live, ...archived]),
-  resolveTarget: (listed, spec) => resolveWakeTargetWithDb(d, listed, spec, { write: true, now }),
+  listSessions: () => rowsForWakes(d, now),
+  resolveTarget: (listed, spec, issue) => resolveWakeTargetWithDb(d, listed, spec, { write: true, now, issue }),
   now,
 });
 
@@ -1035,23 +1164,48 @@ export async function runWakeRunner(runner, deps, previous = {}) {
   const decisions = [];
   const problems = [];
   const remote = remoteWakes(runner, deps, state, nowIso, decisions, problems);
-  const failed = async (reason) => {
+  const issuePoll = isIssuePoll(runner.command);
+  const hostState = deps.state ?? deps.issueApp?.state;
+  const busyAtStart = issuePoll && hostOverload(hostState, deps.now).overloaded;
+  const timeoutMs = busyAtStart ? BUSY_ISSUE_POLL_MS : WAKE_TIMEOUT_MS;
+  const failed = async (reason, timedOut = false, polled = true) => {
+    if (issuePoll && polled) {
+      const finished = deps.clock?.() ?? deps.now;
+      state.lastErrorAt = new Date(finished).toISOString();
+      state.lastErrorCode = timedOut ? 'poll-timeout' : 'poll-failed';
+      if (timedOut) {
+        // A four-minute poll can outlive the reading that set its budget.
+        const { overloaded, stale } = hostOverload(hostState, finished);
+        reason = `${overloaded ? 'host overloaded, ' : ''}${timeoutMs / 1000}s limit reached`;
+        if (stale && busyAtStart) reason += '; host was overloaded at poll start, reading now stale';
+      }
+      reason = `${state.lastErrorCode}: ${reason}`;
+    }
     remote.prepare([]);
     await remote.settle();
     if (decisions.length && typeof deps.onDecisions === 'function') deps.onDecisions(decisions);
     return fail(state, reason);
   };
-  const ran = await deps.run(runner.command, WAKE_TIMEOUT_MS);
-  if (!ran.ok) return failed(ran.error ?? 'the command failed');
+  const pickupStore = runner.pickups && (deps.state ?? deps.issueApp?.state);
+  const source = runner.pickups && (pickupStore && deps.issueApp ? pickupSource(runner) : { problem: 'Shepherd has no app or state folder to deliver them with' });
+  // Set up wrongly, it would win work it cannot deliver. Desk keeps every pickup it is not asked for.
+  if (source?.problem) return failed(`${UNPOLLED}: ${source.problem}`, false, false);
+  const ran = await deps.run(runner.command, timeoutMs);
+  if (!ran.ok) return failed(issuePoll ? issuePollFailure(ran) : ran.error ?? 'the command failed', ran.timedOut === true);
   let output;
   try {
-    output = parseWakeOutput(ran.stdout);
+    output = parseWakeOutput(ran.stdout, { pickups: Boolean(source) });
   } catch (error) {
     return failed(error.message);
   }
   state.status = output.status;
   state.lastWakes = output.wakes.length;
   state.lastDelivered = 0;
+  if (output.pickups) problems.push(...savePickups(runner, source, output, pickupStore, nowIso));
+  if (output.pickupProblem) {
+    // Keep the observation across quiet polls, even if an unrelated wake stalls. This is not a delivery receipt.
+    recordWakeDecisions(deps.state, [{ at: nowIso, runner: runner.name, decision: 'undeliverable', seenAt: nowIso, reason: output.pickupProblem.reason }]);
+  }
 
   decisions.push(...output.decisions.map((item) => makeDecision({
     at: item.at ?? nowIso,
@@ -1075,17 +1229,18 @@ export async function runWakeRunner(runner, deps, previous = {}) {
       listError = error instanceof Error ? error.message : String(error);
     }
   }
-  const resolveTarget = (spec) => {
+  const resolveTarget = (spec, issue = null) => {
     const cutoverRequired = hasCutoverSpec(spec);
     if (typeof deps.listSessions === 'function') {
       if (listError) {
+        if (issue?.check) return { ok: false, hold: true, target: spec.session, targetKind: 'session', reason: 'issue-list-failed: the app could not list the drain sessions' };
         if (cutoverRequired) {
           return { ok: false, hold: true, code: 'cutover-unverified', target: spec.session ?? spec.role ?? spec.stringTarget, targetKind: spec.session ? 'session' : 'role', reason: `cannot verify cutover because session listing failed: ${listError}` };
         }
         if (!spec.role && spec.session) return { ok: true, session: spec.session, target: spec.session, targetKind: 'session' };
         return { ok: false, code: 'sidebar-unlisted', target: spec.role ?? spec.stringTarget ?? spec.session, targetKind: spec.role ? 'role' : 'session', reason: `could not list sessions: ${listError}` };
       }
-      return typeof deps.resolveTarget === 'function' ? deps.resolveTarget(listed, spec) : resolveWakeTarget(null, listed, spec, { now: deps.now });
+      return typeof deps.resolveTarget === 'function' ? deps.resolveTarget(listed, spec, issue) : resolveWakeTarget(null, listed, spec, { now: deps.now });
     }
     if (cutoverRequired) {
       return { ok: false, hold: true, code: 'cutover-unverified', target: spec.session ?? spec.role ?? spec.stringTarget, targetKind: spec.session ? 'session' : 'role', reason: 'cannot verify cutover: session listing is unavailable' };
@@ -1098,23 +1253,114 @@ export async function runWakeRunner(runner, deps, previous = {}) {
   };
 
   const finishWake = async (wake, reason) => {
+    if (!remote.authorized(wake)) return;
     if (reason === UNANSWERED) (state.unanswered ??= []).push(nowIso);
     if (reason) problems.push(`could not deliver a wake: ${reason}`);
     await reportWake(deps, problems, wake.done, reason);
   };
 
-  for (const wake of output.wakes) {
-    if (await remote.deliver(wake, resolveTarget)) continue;
-    const primarySpec = targetSpecOf(wake, runner);
+  const deliverLocal = async (wake, primarySpec, issue, batch) => {
     const fallbackSpec = fallbackSpecOf(wake, runner);
+    const primary = primarySpec && await resolveTarget(primarySpec, issue);
+    const holdIssue = async (report = false) => {
+      const age = deps.now - batch.since;
+      const elapsed = age >= WAKE_HOLD_MS ? ` ${ageLabel(age)} ago` : '';
+      const stopped = primary?.reason?.includes('interrupted') ? '; the session is interrupted' : '';
+      const reason = `held: issue-delivery-unknown: this issue batch was already claimed${elapsed}${stopped}. Leave it pending while Shepherd checks for a receipt`;
+      decisions.push(makeDecision({ at: nowIso, runner: runner.name, decision: 'held', repo: wake.repo, target: wake.session,
+        resolvedSession: batch.prior?.check.session_id, seenAt: wake.seenAt, reason }));
+      if (report) await finishWake(wake, reason);
+      else problems.push(`could not deliver a wake: ${reason}`);
+    };
+    if (batch?.held) return holdIssue();
     if (!primarySpec) {
       const reason = 'the wake names no session and the runner has none';
       decisions.push(makeDecision({ at: nowIso, runner: runner.name, decision: 'undeliverable', repo: wake.repo, seenAt: wake.seenAt, reason }));
       await finishWake(wake, reason);
-      continue;
+      return;
     }
 
-    const primary = await resolveTarget(primarySpec);
+    const matches = (listing, target, route) => {
+      const facts = drainListing(listing);
+      return !facts.reason && !route.hold && !facts.remote.has(route.session) && !facts.remote.has(target.session)
+        && !drainIdentityProblem(facts, target.session) && batch.matches(target, batch.fallback && route);
+    };
+    const freshTarget = async () => {
+      try {
+        const fresh = await deps.listSessions();
+        const route = await deps.resolveTarget(fresh, primarySpec, issue);
+        const target = batch.fallback ? await deps.resolveTarget(fresh, fallbackSpec) : route;
+        if (matches(fresh, target, route) && batch.current() && remote.authorized(wake)) return target;
+      } catch { /* A failed lookup cannot authorize a write. */ }
+      return null;
+    };
+    const acknowledge = async () => {
+      if (!batch.current() || !remote.authorized(wake)) return false;
+      const reported = await reportWake(deps, problems, wake.done).catch(() => {
+        problems.push('could not report the issue wake to Desk');
+        return { ok: false };
+      });
+      if (!reported.ok) return false;
+      let receipt;
+      try { receipt = JSON.parse(reported.stdout); } catch { /* No confirmation. */ }
+      if (receipt?.changed !== true || receipt.ok !== true || receipt.error || reported.error || reported.signal || reported.killed || reported.code) {
+        problems.push('Desk did not confirm clearing this issue batch');
+        return false;
+      }
+      if (!batch.ack()) {
+        problems.push('could not save the issue acknowledgement');
+        return false;
+      }
+      return true;
+    };
+    const prior = batch?.prior;
+    if (prior) {
+      const target = prior.fallback && fallbackSpec ? await resolveTarget(fallbackSpec) : primary;
+      if (!matches(listed, target, primary)) return holdIssue();
+      let observed;
+      try { observed = await batch.observe(); } catch { return holdIssue(); }
+      // The queue lookup can overlap a handoff, a changed pending list or a different claim.
+      const current = await freshTarget();
+      if (!current) return holdIssue();
+      if (observed === 'received') {
+        const ok = await acknowledge();
+        decisions.push(makeDecision({ at: nowIso, runner: runner.name, decision: ok ? 'acknowledged' : 'held', repo: wake.repo,
+          target: current.target, targetKind: current.targetKind, resolvedSession: current.session, seenAt: wake.seenAt,
+          reason: ok ? 'The destination received the earlier issue wake. Desk cleared the batch.' : 'issue-ack-unconfirmed: Desk did not confirm clearing the batch' }));
+        return;
+      }
+      if (observed !== 'retry') return holdIssue(true);
+    }
+
+    // A thrown transport error can say "closed" without proving the app refused this batch.
+    const refused = (sent) => (!issue?.check || sent?.reply === 'error' || sent?.refused === true) && isDefiniteSendRefusal(sent);
+    // Keep holds on the original run clock. Date delivery at confirmation, before any recheck or callback.
+    let sentAt = nowIso;
+    const confirmed = (sent) => {
+      if (issuePoll && sent?.ok) sentAt = new Date(deps.clock?.() ?? deps.now).toISOString();
+      return sent;
+    };
+    const sendLocal = async (target, message, options, fallback = false) => {
+      if (!batch) return confirmed(await remote.sendLocal(wake, target.session, message, options));
+      const from = fallback && primary;
+      if (prior && (!batch.matches(target, from) || prior.check.hash !== promptHash(message))) return holdIssue();
+      const requestId = batch.begin(target, message, from);
+      if (!requestId) return holdIssue();
+      const current = (row) => batch.current() && (!(batch.retry || fallback) || batch.matches({ ...target, row }, from));
+      // Read history again after the queue and route lookups: either can outlive the first send.
+      const beforeRetry = (batch.retry || fallback) && (async () => {
+        if (batch.retry && !await batch.retryClear()) return false;
+        const destination = await freshTarget();
+        return destination && (!batch.retry || batch.historyClear()) && current(destination.row);
+      });
+      const issueBatch = { requestId, current, beforeRetry, retrySession: batch.retry?.session_id };
+      const sent = confirmed(await remote.sendLocal(wake, target.session, message, { ...options, issueBatch }));
+      if (!batch.finish(sent, refused(sent))) return holdIssue();
+      if (sent?.held && issueBatch.beforeRetry) return holdIssue();
+      // A normal handoff warning can be sent and acknowledged, but never authorizes recovery.
+      if (sent?.ok && (batch.trusted || batch.retry) && !await freshTarget()) return holdIssue();
+      return sent;
+    };
     let fallbackReason = null;
     let primaryFailedId = null;
     let supersededIds = null;
@@ -1130,16 +1376,14 @@ export async function runWakeRunner(runner, deps, previous = {}) {
           seenAt: wake.seenAt, reason,
         }));
         await finishWake(wake, reason);
-        continue;
+        return;
       }
 
       const sendOpts = primary.cutover
         ? { resolved: true, ...(primary.withdrawFrom?.length ? { withdrawFrom: primary.withdrawFrom } : {}) }
-        : null;
-      const sent = await (sendOpts
-        ? deps.send(primary.session, wake.message, runner.delivery ?? 'immediate', wake.replaces, sendOpts)
-        : deps.send(primary.session, wake.message, runner.delivery ?? 'immediate', wake.replaces)
-      ).catch((error) => ({ ok: false, error: error.message }));
+        : primary.issue ? { issue: primary.issue } : null;
+      const sent = await sendLocal(primary, wake.message, sendOpts);
+      if (!sent) return;
       if (sent.ok) {
         if (primary.withdrawFrom?.length && state.open) {
           for (const oldId of primary.withdrawFrom) {
@@ -1152,16 +1396,17 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         (state.open ??= {})[primary.session] = { at: nowIso, message: wake.message };
         state.lastDelivered += 1;
         decisions.push(makeDecision({
-          at: nowIso, runner: runner.name, decision: 'delivered', repo: wake.repo,
+          at: sentAt, runner: runner.name, decision: 'delivered', repo: wake.repo,
           target: primary.target, targetKind: primary.targetKind, resolvedSession: primary.session, resolvedName: primary.name,
-          seenAt: wake.seenAt, sentAt: nowIso, reason: primary.note ?? sent.note,
+          seenAt: wake.seenAt, sentAt, reason: primary.note ?? sent.note,
         }));
-        await finishWake(wake, null);
-        continue;
+        if (batch) await acknowledge();
+        else await finishWake(wake, null);
+        return;
       }
 
       const sendErr = sent.error ?? 'the app refused the message';
-      if (fallbackSpec && isDefiniteSendRefusal(sent)) {
+      if (!prior && fallbackSpec && refused(sent)) {
         const label = primary.name ? `session "${primary.name}" (${shortId(primary.session)})` : `session ${shortId(primary.session)}`;
         fallbackReason = `${primary.targetKind === 'role' ? `role "${primary.target}" -> ` : ''}${label} refused the wake: ${sendErr}`;
         primaryFailedId = primary.session;
@@ -1173,7 +1418,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
           seenAt: wake.seenAt, reason: sendErr,
         }));
         await finishWake(wake, sendErr);
-        continue;
+        return;
       }
     } else if (primary.hold) {
       const reason = primary.reason?.startsWith('held:') ? primary.reason : `held: ${primary.reason}`;
@@ -1183,7 +1428,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         seenAt: wake.seenAt, reason,
       }));
       await finishWake(wake, reason);
-      continue;
+      return;
     } else {
       fallbackReason = primary.reason;
       primaryFailedId = primary.session ?? null;
@@ -1196,7 +1441,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         seenAt: wake.seenAt, reason: fallbackReason,
       }));
       await finishWake(wake, fallbackReason);
-      continue;
+      return;
     }
 
     const fb = await resolveTarget(fallbackSpec);
@@ -1207,7 +1452,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         target: primary.target, targetKind: primary.targetKind, fallbackFrom: primary.target, seenAt: wake.seenAt, reason,
       }));
       await finishWake(wake, reason);
-      continue;
+      return;
     }
 
     if ((primaryFailedId && fb.session === primaryFailedId) || supersededIds?.has(fb.session)) {
@@ -1219,7 +1464,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         target: primary.target, targetKind: primary.targetKind, resolvedSession: fb.session, resolvedName: fb.name, fallbackFrom: primary.target, seenAt: wake.seenAt, reason,
       }));
       await finishWake(wake, reason);
-      continue;
+      return;
     }
 
     const fbHolding = !wake.replaces ? state.open?.[fb.session] : undefined;
@@ -1230,20 +1475,22 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         target: fb.target, targetKind: fb.targetKind, resolvedSession: fb.session, resolvedName: fb.name, fallbackFrom: primary.target, seenAt: wake.seenAt, reason,
       }));
       await finishWake(wake, reason);
-      continue;
+      return;
     }
 
     const fallbackMessage = formatFallbackMessage(fallbackReason, wake.message);
-    const sentFb = await deps.send(fb.session, fallbackMessage, runner.delivery ?? 'immediate', wake.replaces).catch((error) => ({ ok: false, error: error.message }));
+    const sentFb = await sendLocal(fb, fallbackMessage, null, true);
+    if (!sentFb) return;
     if (sentFb.ok) {
       (state.open ??= {})[fb.session] = { at: nowIso, message: fallbackMessage };
       state.lastDelivered += 1;
       decisions.push(makeDecision({
-        at: nowIso, runner: runner.name, decision: 'fallback', repo: wake.repo,
+        at: sentAt, runner: runner.name, decision: 'fallback', repo: wake.repo,
         target: fb.target, targetKind: fb.targetKind, resolvedSession: fb.session, resolvedName: fb.name,
-        fallbackFrom: primary.target, seenAt: wake.seenAt, sentAt: nowIso, reason: fallbackReason,
+        fallbackFrom: primary.target, seenAt: wake.seenAt, sentAt, reason: fallbackReason,
       }));
-      await finishWake(wake, null);
+      if (batch) await acknowledge();
+      else await finishWake(wake, null);
     } else {
       const fbErr = sentFb.error ?? 'the app refused the message';
       const reason = `${fallbackReason}; fallback failed: ${fbErr}`;
@@ -1255,11 +1502,26 @@ export async function runWakeRunner(runner, deps, previous = {}) {
       }));
       await finishWake(wake, reason);
     }
+  };
+
+  for (const wake of output.wakes) {
+    if (await remote.deliver(wake, resolveTarget)) continue;
+    const spec = targetSpecOf(wake, runner);
+    const issue = spec && !hasCutoverSpec(spec) ? issueWakeCheck(runner, wake, deps.remote) : null;
+    const batch = (issue || wake.events) && reserveIssueBatch(deps.state ?? deps.remote?.state, runner, wake, issue, deps.issueApp, deps.now);
+    try { await deliverLocal(wake, spec, issue, batch); }
+    finally { batch?.close?.(); }
   }
 
+  if (output.pickups) {
+    const work = await deliverPickups(runner, source, output, deps, pickupStore);
+    state.lastPickupsDelivered = work.delivered;
+    problems.push(...work.problems);
+    decisions.push(...work.decisions.map((entry) => makeDecision({ runner: runner.name, ...entry })));
+  }
   await remote.settle();
   if (decisions.length && typeof deps.onDecisions === 'function') deps.onDecisions(decisions);
-  if (problems.length) state.lastError = problems[0];
+  if (output.pickupProblem || problems.length) state.lastError = [output.pickupProblem?.error, problems[0]].filter(Boolean).join('; ');
   return state;
 }
 
@@ -1307,6 +1569,7 @@ function offeredWake(offers) {
 const STALE_OFFER = 'stale offer generation; the receipt was not accepted';
 const NO_OFFER = 'no current offer authorizes this receipt';
 const REJECTED_RECEIPT = 'the runner rejected the receipt; check its current offer';
+const CONFLICTING_SCHEDULE = 'the same schedule receipt ID was offered for different or missing occurrences';
 
 // A generation comes from the producer. For older producers the sequence only orders changes we actually saw.
 function observeOffer(slot, wake, runner, session, host, nowIso, local) {
@@ -1358,20 +1621,30 @@ function observeOffer(slot, wake, runner, session, host, nowIso, local) {
   return null;
 }
 
-function receiptError(reported, versioned) {
+function receiptError(reported, rec, refused) {
   let receipt;
   try { receipt = JSON.parse(reported.stdout); } catch { /* Legacy callbacks need only exit successfully. */ }
+  if (scheduleReceipt(rec)) {
+    if (reported.ok !== true || reported.error || reported.killed || reported.signal ||
+        (reported.code !== undefined && reported.code !== 0) || receipt?.ok !== true ||
+        receipt.changed !== true || (!refused && (receipt.id !== rec.manifest.id || typeof receipt.reason !== 'string')) || receipt.error) {
+      return 'the runner did not confirm the exact schedule receipt; it will not be retried';
+    }
+    return null;
+  }
   if (receipt?.changed === false || receipt?.ok === false) return REJECTED_RECEIPT;
   if (!reported.ok) return reported.error ?? 'the command failed';
-  if (versioned && (receipt?.changed !== true || receipt?.ok !== true)) return 'the runner did not confirm the receipt for this generation';
+  if (rec.manifest.generation !== undefined && (receipt?.changed !== true || receipt?.ok !== true)) return 'the runner did not confirm the receipt for this generation';
   return null;
 }
 
 // A stable occurrence guards one possible effect. A different offer can be recorded behind it, never substituted for it.
 function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
   const remote = deps.remote;
-  if (!remote?.state) return { prepare() {}, deliver: async () => false, settle: async () => {} };
+  const stateDir = remote?.state ?? deps.state;
   const jobs = new Map();
+  const bindings = new Map();
+  const unroutable = new Set();
   const checks = [];
   const decide = (rec, decision, reason, wake) => decisions.push(makeDecision({
     at: nowIso, runner: runner.name, decision, repo: wake?.repo, target: rec.session, targetKind: 'session', resolvedSession: rec.session,
@@ -1396,18 +1669,39 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
     return slot;
   };
 
-  const reserve = (occurrence, batch, existing) => {
+  const reserve = (occurrence, batch, existing, collision = false) => {
     const token = randomUUID();
     const wake = batch && offeredWake(batch);
     let rejection;
+    let scheduleReport;
+    let revoked = false;
     const where = `occurrence ${shortId(occurrence)}`;
+    const revoke = (slot, reason) => {
+      revoked = true;
+      rejection = reason;
+      slot.conflict = 'unversioned';
+      slot.observation = token;
+      delete slot.sendOwner;
+      if (slot.pin && slot.pin.phase !== 'acked') slot.pin.lastError = reason;
+      return slot;
+    };
     try {
       const reserved = updateRecord(remote.state, occurrence, (prior) => {
         if (!prior && existing) throw new Error('the earlier reservation is missing');
+        if (prior?.scheduleRetirement) return;
+        if (prior?.pin?.conflictingLanding) throw new Error('conflicting landing evidence prevents checking or retiring this schedule');
         const slot = prior ?? { version: 2, occurrence, owner: runner.name, held: [], pin: null };
-        if (slot.owner !== runner.name) throw new Error('another runner owns this occurrence');
+        if (slot.owner !== runner.name) {
+          if (scheduleReceipt(slot.pin)) return revoke(slot, 'another runner offered this schedule; its original receipt is held');
+          throw new Error('another runner owns this occurrence');
+        }
+        if (collision && prior) return revoke(slot, CONFLICTING_SCHEDULE);
         const hadPin = !!slot.pin;
         const session = wake && sessionOf(wake);
+        const host = remote.configError ? undefined : hostOf(session);
+        // Keep the acknowledged pin as the occurrence guard. A replay of a retired release is not a new hold.
+        if (slot.scheduleReport && slot.pin?.phase === 'acked' && !slot.held.length && batch &&
+            !scheduleHold(slot, batch, runner, host)) return;
         const local = !remote.configError && !!slot.releasedSession && slot.releasedSession !== session &&
           wake?.session && !wake.role && session.length === 36 && SESSION_ID_LIKE.test(session);
         rejection = observeOffer(slot, wake, runner, session, hostOf(session), nowIso, local);
@@ -1423,29 +1717,53 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
             rejection = wake.error;
           }
         }
+        if (collision) return revoke(slot, CONFLICTING_SCHEDULE);
+        // An older runner may have recorded a failed callback only in the landing's diagnostic.
+        if ((scheduleReceipt(slot.pin) || oldSchedule(slot.pin)) && String(slot.pin.lastError).startsWith('could not report this offer:')) slot.pin.rejected = true;
+        if (batch && scheduleReceipt(slot.pin)) {
+          rejection = scheduleHold(slot, batch, runner, host);
+          if (slot.held.some((other) => legacyDispatch(other.lastError))) rejection = 'a held schedule has dispatch evidence';
+          if (!rejection) {
+            scheduleReport = payloadDigest(JSON.stringify(wake.done));
+            if (slot.scheduleReport !== undefined && (!slot.reporting || slot.scheduleReport !== scheduleReport)) {
+              rejection = 'the original schedule receipt was already attempted; it will not be retried';
+            }
+          }
+        } else if ((hadPin || slot.pin?.manifest?.receipt !== undefined) && oldSchedule(slot.pin)) {
+          rejection = OLD_SCHEDULE;
+        }
         if (slot.reporting && !rejection) throw new Error('a receipt for this offer is already in progress');
+        if (rejection && slot.claimed === false && slot.pin) slot.pin.lastError = rejection;
         // An identical check need not cancel the send owner's answer. Any loss of authority does, permanently.
-        if (rejection) delete slot.sendOwner;
+        if (rejection || (scheduleReport && slot.held.length)) delete slot.sendOwner;
         slot.observation = token;
         // A newer offer arrived before anyone claimed the send. Retire this reservation under the same lock;
         // the next poll must still confirm the replacement before it can go out.
-        if (hadPin && slot.claimed === false && slot.held.length && slot.conflict === undefined &&
+        if (hadPin && !scheduleReceipt(slot.pin) && !oldSchedule(slot.pin) && slot.claimed === false && slot.held.length && slot.conflict === undefined &&
             batch?.every((other) => samePollCopy(wake, other)) && sameOffer(slot.held.at(-1), wake, session, runner.delivery ?? 'immediate')) {
           rejection = 'the earlier offer was not dispatched; waiting for the next poll';
           return release(slot);
         }
         return slot;
       });
-      if (!reserved.pin || reserved.reporting) return hold(where, rejection ?? NO_OFFER, wake, reserved.pin);
-      return { occurrence, wake, rec: reserved.pin, token, highest: reserved.highest, rejection };
+      if (!reserved) return;
+      if (revoked || !reserved.pin || reserved.reporting || (scheduleReceipt(reserved.pin) && reserved.pin.phase === 'acked')) {
+        return hold(where, rejection ?? NO_OFFER, wake, reserved.pin);
+      }
+      return { occurrence, wake, rec: reserved.pin, token, highest: reserved.highest, rejection, scheduleReport, reserved };
     } catch (error) {
       hold(where, error.message, wake);
     }
   };
 
-  const settleOne = async ({ occurrence, wake, rec, token, highest, rejection }, resolveTarget) => {
+  const settleOne = async ({ occurrence, wake, rec, token, highest, rejection, scheduleReport, reserved }, resolveTarget) => {
     const where = rec.host ? `${shortId(rec.session)} on ${rec.host}` : shortId(rec.session);
-    const currentOffer = (slot) => slot?.observation === token && slot.highest === highest && slot.pin?.wakeId === rec.wakeId;
+    let legacySend = false;
+    const currentOffer = (slot) => !slot?.scheduleRetirement && slot?.observation === token && slot.highest === highest && slot.pin?.wakeId === rec.wakeId;
+    const scheduleChanged = (slot, before, ownerAnswer = false) => scheduleReport && (!bindings.get(occurrence)?.() ||
+      remote.configError || hostOf(rec.session) !== rec.host ||
+      runner.name !== rec.runner || (runner.delivery ?? 'immediate') !== rec.delivery ||
+      (!isDeepStrictEqual(slot, before) && !(ownerAnswer && sameScheduleSend(slot, before))));
     try {
       if (rec.host === null && !rejection && rec.phase === 'pending') {
         const primary = await resolveTarget(targetSpecOf(wake, runner));
@@ -1455,21 +1773,25 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
       // Listing may overlap a second poll. Only the current observer may turn a reservation into a possible send.
       // A missing claim field is an older pin: never infer non-dispatch from it.
       let check = true;
-      updateRecord(remote.state, occurrence, (slot) => {
+      const claimed = updateRecord(remote.state, occurrence, (slot) => {
         if (!currentOffer(slot)) throw new Error(STALE_OFFER);
+        if (scheduleChanged(slot, reserved)) throw new Error(STALE_OFFER);
         if (slot.claimed !== false || !rec.offerId || rec.phase !== 'pending' || rec.attempts || rec.dispatched) return;
         if (rejection) throw new Error(rejection);
         slot.claimed = true;
         slot.sendOwner = token;
+        // A later check can see the landing and revoke sendOwner before the sender returns.
+        if (oldSchedule(rec)) slot.legacySending = token;
         check = false;
         return slot;
       });
+      legacySend = claimed?.legacySending === token;
       let verdict;
       if (rec.host !== null) {
         const ran = await (remote.call ?? callRemote)(remote.ssh, rec, remote.config?.hosts, { check, ...(remote.timeoutMs ? { timeoutMs: remote.timeoutMs } : {}) });
-        verdict = judgeRemote(ran, rec);
+        verdict = judgeRemote(ran, rec, { check });
       } else if (check) {
-        if (rec.phase === 'pending') return hold(where, rejection ?? 'the local send is unconfirmed; check the session before retrying', wake, rec);
+        if (rec.phase === 'pending') return hold(where, rejection ?? 'the local send is unconfirmed; check the session, but not finding it there does not make sending again safe', wake, rec);
         verdict = { state: 'present' };
       } else {
         const sent = await deps.send(rec.session, rec.message, rec.delivery, wake.replaces, { resolved: true });
@@ -1485,9 +1807,21 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
       let report = false;
       const observed = updateRecord(remote.state, occurrence, (slot) => {
         const pin = slot?.pin;
-        if (!pin || pin.wakeId !== rec.wakeId || pin.offerId !== rec.offerId || slot.reporting) throw new Error(STALE_OFFER);
+        if (!pin || pin.wakeId !== rec.wakeId || pin.offerId !== rec.offerId || slot.reporting || slot.scheduleRetirement) throw new Error(STALE_OFFER);
+        if (pin.conflictingLanding) throw new Error(STALE_OFFER);
+        if (verdict.conflicting && oldSchedule(pin)) {
+          // A contradictory answer about this pin survives later observations, including a concurrent clean check.
+          pin.conflictingLanding = true;
+          pin.lastError = rejection = verdict.reason;
+          if (verdict.dispatched) pin.dispatched = true;
+          pin.attempts++;
+          pin.lastTriedAt = nowIso;
+          return slot;
+        }
+        const ownerAnswer = slot.sendOwner === token && (refused || verdict.state === 'present');
+        if (scheduleChanged(slot, claimed ?? reserved, ownerAnswer)) throw new Error(STALE_OFFER);
         if (refused && (pin.dispatched || pin.phase !== 'pending')) throw new Error('the refusal conflicts with earlier dispatch evidence');
-        if (slot.sendOwner === token && slot.highest === highest && (refused || verdict.state === 'present') && pin.phase === 'pending') {
+        if (ownerAnswer && slot.highest === highest && pin.phase === 'pending') {
           slot.observation = token;
         }
         if (!currentOffer(slot)) {
@@ -1510,9 +1844,9 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
           pin.phase = 'landed';
           pin.landedAt ??= nowIso;
           delete pin.lastError;
-          if (slot.held.length) rejection ??= STALE_OFFER;
+          if (slot.held.length && !scheduleReport) rejection ??= STALE_OFFER;
         }
-        if (rejection === NO_OFFER && !pin.done && pin.offerId) rejection = null;
+        if (rejection === NO_OFFER && !pin.done && pin.offerId && !scheduleReceipt(pin)) rejection = null;
         if (rejection) {
           pin.lastError = rejection;
           return refused ? release(slot) : slot;
@@ -1520,6 +1854,11 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
         if (pin.done) {
           report = true;
           slot.reporting = token;
+          // Write before invoking the original argv. A lost answer is not permission to run it again.
+          if (scheduleReport) {
+            slot.scheduleReport = scheduleReport;
+            pin.lastError = 'the original schedule receipt was requested but has not been confirmed';
+          }
         } else if (refused) return release(slot, true);
         else {
           pin.phase = 'acked';
@@ -1529,21 +1868,27 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
       });
       if (report) {
         const result = await reportWake(deps, problems, rec.done, reason);
-        const error = receiptError(result, rec.manifest.generation !== undefined);
+        const error = receiptError(result, rec, refused);
         updateRecord(remote.state, occurrence, (slot) => {
           if (slot?.reporting !== token || slot.pin?.wakeId !== rec.wakeId) throw new Error(STALE_OFFER);
+          const stale = !currentOffer(slot) || scheduleChanged(slot, observed);
           delete slot.reporting;
-          if (!currentOffer(slot)) rejection = STALE_OFFER;
+          if (stale) rejection = scheduleReport ? 'the schedule or its landing changed before the receipt was confirmed' : STALE_OFFER;
           else if (error) rejection = `could not report this offer: ${error}`;
-          if (refused) {
+          if (refused && !(scheduleReport && rejection)) {
             if (error === REJECTED_RECEIPT && rec.manifest.generation === undefined) {
               (slot.declined ??= []).push(payloadDigest(JSON.stringify(rec.done)));
             }
-            return release(slot, currentOffer(slot));
+            return release(slot, !stale);
           }
-          if (error === REJECTED_RECEIPT || !currentOffer(slot)) slot.pin.rejected = true;
+          if (error === REJECTED_RECEIPT || (scheduleReport && error) || stale) slot.pin.rejected = true;
           if (rejection) slot.pin.lastError = rejection;
           else {
+            if (scheduleReport) {
+              slot.scheduleSettlement = { id: rec.manifest.id, retired: slot.held };
+              slot.held = [];
+              delete slot.pin.lastError;
+            }
             slot.pin.phase = 'acked';
             slot.pin.ackedAt = nowIso;
           }
@@ -1561,6 +1906,16 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
       }
     } catch (error) {
       hold(where, error.message, wake);
+    } finally {
+      if (legacySend) {
+        try {
+          updateRecord(remote.state, occurrence, (slot) => {
+            if (slot?.legacySending !== token) return;
+            delete slot.legacySending;
+            return slot;
+          });
+        } catch (error) { hold(where, error.message, wake, rec); }
+      }
     }
   };
 
@@ -1568,9 +1923,40 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
   // the authority of an earlier poll whose SSH or callback is still in flight.
   const prepare = (wakes) => {
     const batches = Map.groupBy(wakes, (wake) => wake.occurrence);
+    const records = stateDir ? readRecords(stateDir) : [];
+    for (const offer of conflictingSchedules(wakes, records, (id) => scheduleBound(stateDir, id))) {
+      const { occurrence } = offer;
+      const missing = missingScheduleProof(offer);
+      if (!remote?.state || !occurrence || (missing && !readRecord(stateDir, occurrence))) {
+        unroutable.add(offer);
+        if (occurrence) jobs.set(occurrence, null);
+        hold('a schedule', missing ? 'the Desk schedule callback uses a UUID without its required receipt protocol' : CONFLICTING_SCHEDULE, offer);
+      } else if (!jobs.has(occurrence)) {
+        reserve(occurrence, batches.get(occurrence), !batches.has(occurrence), true);
+        jobs.set(occurrence, null);
+      }
+    }
     for (const [occurrence, batch] of batches) {
-      if (!occurrence) continue;
-      const prior = readRecord(remote.state, occurrence);
+      if (!occurrence || jobs.has(occurrence)) continue;
+      const prior = stateDir && readRecord(stateDir, occurrence);
+      if (prior?.scheduleRetirement) {
+        jobs.set(occurrence, null);
+        continue;
+      }
+      const schedules = batch.filter(scheduleReceipt);
+      if (schedules.length) {
+        try {
+          if (prior && !remote?.state) throw new Error('the original remote record cannot be checked by this runner');
+          const claims = schedules.map((wake) => bindScheduleOccurrence(stateDir, wake));
+          bindings.set(occurrence, () => claims.every((matches) => matches()));
+        } catch (error) {
+          hold(`occurrence ${shortId(occurrence)}`, `cannot verify the schedule receipt: ${error.message}`, schedules[0]);
+          if (prior && remote?.state) reserve(occurrence, batch, true, true);
+          jobs.set(occurrence, null);
+          continue;
+        }
+      }
+      if (!remote?.state) continue;
       if (!prior && remote.configError) {
         hold(`occurrence ${shortId(occurrence)}`, `${remote.configError}; fix remote.json, and the next pass delivers it`, batch[0]);
         jobs.set(occurrence, null);
@@ -1578,14 +1964,33 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
         jobs.set(occurrence, reserve(occurrence, batch, !!prior));
       }
     }
-    for (const rec of readRecords(remote.state)) {
+    if (!remote?.state) return;
+    for (const rec of records) {
       if (rec.runner !== runner.name || rec.phase === 'acked' || rec.blocked || jobs.has(rec.occurrence)) continue;
       const job = reserve(rec.occurrence, null, true);
       if (job) checks.push(job);
     }
   };
 
+  const authorized = (wake) => {
+    const matches = bindings.get(wake.occurrence);
+    if (!matches || matches()) return true;
+    hold('a schedule', 'the schedule receipt lost its occurrence binding; delivery cannot be confirmed', wake);
+    return false;
+  };
+
+  const sendLocal = async (wake, session, message, options) => {
+    if (!authorized(wake)) return null;
+    const beforeSend = bindings.get(wake.occurrence);
+    if (beforeSend) options = { ...options, beforeSend };
+    const sent = await deps.send(session, message, runner.delivery ?? 'immediate', wake.replaces, ...(options ? [options] : []))
+      .catch((error) => ({ ok: false, error: error.message }));
+    return authorized(wake) ? sent : null;
+  };
+
   const deliver = async (wake, resolveTarget) => {
+    if (unroutable.has(wake) || jobs.get(wake.occurrence) === null || !authorized(wake)) return true;
+    if (!remote?.state) return false;
     if (!wake.occurrence) {
       const session = sessionOf(wake);
       const host = hostOf(session);
@@ -1604,7 +2009,7 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
     return true;
   };
   const settle = async () => { for (const job of checks) await settleOne(job); };
-  return { prepare, deliver, settle };
+  return { prepare, deliver, settle, authorized, sendLocal };
 }
 
 // Runs the runners named in `only` (all by default) at the same time, so a slow one never holds up the rest, and writes their states.
@@ -1619,6 +2024,7 @@ export async function runWakeRunners(stateDir, runners, deps, only) {
   await Promise.all(chosen.map(async (runner) => {
     let recorded = [];
     const runnerSpecificDeps = {
+      state: stateDir,
       ...deps,
       onDecisions: (entries) => {
         recorded = entries;
@@ -1660,22 +2066,71 @@ export async function runDueWakes(d, runners, due, now = d.now(), waitMs = WAKE_
   return ran;
 }
 
+// Validate link components before cleanLine can turn a malformed repository into a plausible one.
+function previewRepo(repo) {
+  const match = typeof repo === 'string' && /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\/([\w.-]{1,100})$/i.exec(repo);
+  if (match && !/^\.{1,2}$|\.git$/i.test(match[1])) return repo;
+}
+
+function claimTime(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(value)) return NaN;
+  const ms = Date.parse(value);
+  // Date.parse normalizes dates such as February 30.
+  const day = value.slice(0, 10);
+  return Number.isFinite(ms) && new Date(day).toISOString().startsWith(day) ? ms : NaN;
+}
+
+function previewClaims({ repo, events = [] }) {
+  const claims = [];
+  let invalidClaims = 0;
+  for (const event of events) {
+    if (event?.carryOn === undefined) continue;
+    const { number, seenAt, carryOn } = event;
+    const { id, at, commit, handoff } = carryOn ?? {};
+    const quietMs = claimTime(seenAt) - claimTime(at);
+    if (!repo || !Number.isSafeInteger(number) || number <= 0 || !Number.isSafeInteger(id) || id <= 0
+      || !Number.isFinite(quietMs) || quietMs < 0
+      || (commit !== undefined && (typeof commit !== 'string' || !/^[a-f0-9]{40}$/.test(commit)))
+      || (handoff !== undefined && (typeof handoff !== 'string' || !/^[a-f0-9]{64}$/.test(handoff)))) {
+      invalidClaims++;
+      continue;
+    }
+    const link = commit ? `commit/${commit}` : `issues/${number}#issuecomment-${id}`;
+    claims.push({ number, seenAt, quietSeconds: Math.floor(quietMs / 1000), hasHandoff: handoff !== undefined, url: `https://github.com/${repo}/${link}` });
+  }
+  return { ...(claims.length ? { claims } : {}), ...(invalidClaims ? { invalidClaims } : {}) };
+}
+
+export function previewClaimLines({ repo, claims = [], invalidClaims }) {
+  const lines = claims.map(({ number, seenAt, quietSeconds, hasHandoff, url }) =>
+    `    ${repo}#${number}: ${hasHandoff ? 'handoff ready for review' : 'check claim'}; status quiet ${delayLabel(quietSeconds)} at ${seenAt}  ${url}`);
+  if (invalidClaims) lines.push(`    Skipped ${invalidClaims} invalid claim${invalidClaims === 1 ? '' : 's'}. Check the runner's issue events.`);
+  return lines;
+}
+
 // What each runner would deliver now, with nothing sent or reported: `shepherd wakes poll` when wakes.json is off.
 export async function planWakes(runners, run = runCommand) {
   const plans = [];
   for (const runner of runners) {
+    const setup = runner.pickups && pickupSource(runner).problem;
+    if (setup) {
+      plans.push({ name: runner.name, error: `${UNPOLLED}: ${setup}`, wakes: [], status: [] });
+      continue;
+    }
     const ran = await run(runner.command, WAKE_TIMEOUT_MS);
     if (!ran.ok) {
       plans.push({ name: runner.name, error: ran.error ?? 'the command failed', wakes: [], status: [] });
       continue;
     }
     try {
-      const out = parseWakeOutput(ran.stdout);
+      const out = parseWakeOutput(ran.stdout, { preview: true, pickups: Boolean(runner.pickups) });
       plans.push({
         name: runner.name,
-        error: null,
+        error: [out.deliveryError, out.pickupProblem?.error].filter(Boolean).join('. ') || null,
+        ...(out.deliveryError && { deliveryBlocked: true }),
         status: out.status,
         ...(out.decisions.length ? { decisions: out.decisions } : {}),
+        ...(out.pickups?.length ? { pickups: out.pickups.map((offer) => ({ repo: previewRepo(offer?.repo) ?? null, number: Number.isSafeInteger(offer?.number) ? offer.number : null })) } : {}),
         wakes: out.wakes.map((wake) => {
           const role = wake.role ?? (wake.session ? undefined : runner.role);
           const session = wake.session ?? (wake.role ? null : runner.session ?? null);
@@ -1692,6 +2147,7 @@ export async function planWakes(runners, run = runCommand) {
             ...(runnerCutovers.length ? { cutovers: runnerCutovers } : {}),
             ...(wake.repo !== undefined ? { repo: wake.repo } : {}),
             ...(wake.seenAt !== undefined ? { seenAt: wake.seenAt } : {}),
+            ...previewClaims(wake),
             message: wake.message,
             replaces: wake.replaces ?? null,
           };
@@ -1705,18 +2161,19 @@ export async function planWakes(runners, run = runCommand) {
 }
 
 // One `shepherd wakes` line per runner (last run, wakes delivered, open wakes, last error), then the lines its command reported,
-// and optionally the recent wake decisions.
-export function wakeStatusLines(runners, states, now, decisions = []) {
+// the open shared pickups, and optionally the recent wake decisions.
+export function wakeStatusLines(runners, states, now, decisions = [], pickups = []) {
   const runnerLines = runners.flatMap((runner) => {
     const state = states[runner.name];
     if (!state?.lastRunAt) return [`wake runner ${runner.name}: not run yet`];
     const delivered = state.lastWakes === undefined ? '' : `, ${state.lastDelivered}/${state.lastWakes} wake${state.lastWakes === 1 ? '' : 's'} delivered`;
     const open = Object.keys(state.open ?? {}).length;
     const openLabel = open ? `, ${open} open` : '';
-    return [`wake runner ${runner.name}: ran ${ago(state.lastRunAt, now)}${delivered}${openLabel}${state.lastError ? `, last error: ${state.lastError}` : ''}`, ...(state.status ?? [])];
+    const age = Number.isFinite(Date.parse(state.lastErrorAt)) ? ` (${ago(state.lastErrorAt, now)})` : '';
+    return [`wake runner ${runner.name}: ran ${ago(state.lastRunAt, now)}${delivered}${openLabel}${state.lastError ? `, last error: ${state.lastError}${age}` : ''}`, ...(state.status ?? [])];
   });
   const decisionLines = Array.isArray(decisions) ? decisions.map(formatWakeDecision) : [];
-  return [...runnerLines, ...decisionLines];
+  return [...runnerLines, ...pickupLines(pickups), ...decisionLines];
 }
 
 export const readWakeStates = (stateDir) => readJson(wakeStateFile(stateDir), {});

@@ -11,13 +11,40 @@ import { MAX_HISTORY_BYTES } from './sessions.mjs';
 import { ALREADY_ARCHIVED, archive, deleteWorkspace } from './socket.mjs';
 
 export const FILES = { successions: 'successions.json', oversize: 'oversize.json', retireLog: 'retire-log.jsonl', retireSupersessions: 'retire-supersessions.json', probes: 'probes.json', pending: 'pending.json', lineage: 'lineage.json', abruptRecovery: 'abrupt-recovery.json', sidebarUnsupported: 'sidebar-unsupported.json' };
-export const DELIVER_MS = 60000;
+// How long one send waits for the app to take the message. A session that is asleep loads first, which took over 120 s on a
+// busy Mac (#1295), and closing the connection sooner appears to make the app cancel the send. A session that is awake
+// answers at once, so only a slow load or an app that does not answer uses this up.
+export const SEND_WAIT_MS = 10 * 60000;
 
 export const statePath = (d, name) => path.join(d.state, FILES[name]);
 export const sessionsRoot = (d) => path.join(d.copilotHome, 'session-state');
 
 export function readJson(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
+}
+
+// A later pass can recover a dead owner's lock. Never remove a live, anonymous or ambiguous lock.
+export function ownedLock(lock, kind) {
+  const marker = `${kind}-${process.pid}-${randomUUID()}`;
+  try {
+    fs.mkdirSync(lock, { mode: 0o700 });
+  } catch (error) {
+    if (error.code !== 'EEXIST' || !fs.lstatSync(lock).isDirectory()) throw error;
+    const entries = fs.readdirSync(lock);
+    const owner = entries.length === 1 && /^([a-z]+)-([1-9]\d*)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.exec(entries[0]);
+    if (!owner || owner[1] !== kind || !fs.lstatSync(path.join(lock, entries[0])).isFile()) throw error;
+    try { process.kill(Number(owner[2]), 0); throw error; } catch (probe) {
+      if (probe.code !== 'ESRCH') throw error;
+    }
+    // Exactly one retry can unlink this unique name. A later writer's marker can never match.
+    fs.unlinkSync(path.join(lock, entries[0]));
+  }
+  const file = path.join(lock, marker);
+  try { fs.writeFileSync(file, '', { flag: 'wx' }); } catch (error) {
+    fs.rmdirSync(lock);
+    throw error;
+  }
+  return file;
 }
 
 // The agent's CLI: on PATH, or where its installer puts it (launchd's PATH is short).
@@ -126,10 +153,14 @@ export async function isDrainProtected(d, id, { reason = null, listed = null } =
 }
 
 // Archive through the app, keeping the worktree and compressing the history. Logged when the app confirms. Resolves to ok.
-export async function archiveRow(d, row, reason, note) {
+export async function archiveRow(d, row, reason, note, listed = null, beforeSend = null, onScheduleHold = null) {
   // The one door every duty archives through: an active issue drain's session stays unless oversize with a verified live successor.
-  if (await isDrainProtected(d, row.id, { reason })) return false;
-  const r = await archive(d, row, { keepWorktree: true });
+  if (await isDrainProtected(d, row.id, { reason, listed })) return false;
+  const r = await archive(d, row, { keepWorktree: true, beforeSend, listed: listed ?? undefined });
+  if (r.code === 'desk-schedules') {
+    onScheduleHold?.(r);
+    return false;
+  }
   if (r.ok) appendLog(statePath(d, 'retireLog'), { at: new Date(d.now()).toISOString(), id: row.id, name: row.name, reason, note });
   // The app refuses to archive a cloud session whose GitHub task is already archived and keeps it listed: drop the entry instead.
   if (!r.ok && row.remote && ALREADY_ARCHIVED.test(r.error ?? '')) {
