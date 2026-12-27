@@ -250,7 +250,7 @@ test('a hold on this Mac leads the owner\'s message, which then asks for no arch
   await underHold(HOLD, () => noticeOversizedSessions(rows, d));
   await noticeOversizedSessions(rows, d);
   assert.deepEqual([told[0], told[2]], [OWNER_TODAY, OWNER_TODAY]);
-  assert.ok(told[1].startsWith('A hold is on for this Mac: archive, read or delete no session history. Why: a sign-in incident is being looked into (example/repo#12). Who lifts it: the incident lead. Until it is lifted, leave the old session and its history as they are'), told[1]);
+  assert.ok(told[1].startsWith('A hold is on for this Mac: archive, read or delete no session history. Why: a sign-in incident is being looked into (example/repo#12). Who lifts it: the incident lead. Until it is lifted, leave every session named below, and its history, as it is. A fresh'), told[1]);
   assert.match(told[1], /A fresh session can still start[\s\S]*"Lane" \(614 MB\)/);
   assert.doesNotMatch(told[1], /checkpoint, tail, archive/);
   assert.deepEqual(archived, []);
@@ -270,8 +270,9 @@ test('a hold leads both asks a running session gets, and neither asks for its ol
     assert.equal(await ask(), today);
     const held = await underHold(HOLD, ask);
     assert.match(held, /^A hold is on for this Mac: /);
-    assert.match(held, new RegExp(`Succeeds: ${GIANT}[\\s\\S]*work from that checkpoint, not the old log[\\s\\S]*do not run that until the hold is lifted`));
-    assert.doesNotMatch(held, /tail of the old log|Shepherd retire this session/);
+    assert.match(held, /not from the old log[\s\S]*leave out the usual line that starts with `Succeeds:`/);
+    assert.ok(held.includes(`Name the old session (${GIANT})`));
+    assert.doesNotMatch(held, /Succeeds: |tail of the old log|Shepherd retire this session/);
   }
 });
 
@@ -282,5 +283,25 @@ test('a damaged or half-filled hold still counts as one, and the message says wh
     assert.ok(holdNotice(macHold()).includes(`(${file} is not valid JSON; find out from whoever set it.)`));
   });
   await underHold({ what: 'archive nothing', who: ' ' }, () => assert.match(holdNotice(macHold()), /archive nothing\. \([^)]*does not say "why", "who"; find out/));
+  await underHold('\uFEFF{"what":"a","why":"b","who":"c"}', () => assert.deepEqual(macHold(), { what: 'a', why: 'b', who: 'c', problem: null }));
+  const dir = tmp('size-hold-dir-');
+  assert.match(macHold(dir).problem, /could not be read/);
+  assert.match(holdNotice(macHold(dir)), /do not archive, delete or open it/);
+  fs.rmSync(dir, { recursive: true, force: true });
   await underHold('null', () => assert.match(macHold().problem, /"what", "why", "who"/));
+});
+
+test('a hold switches nothing off: the watch hands a stopped giant off just as it does without one', async () => {
+  const results = [];
+  for (const held of [false, true]) {
+    const home = tmp('size-hold-stops-nothing-');
+    sparseHistory(home, COLD, 614 * MB);
+    const { d } = watchDeps(home);
+    const pass = () => noticeOversizedSessions([row(COLD, { name: 'Lane', state: 'idle', isRunning: false })], d, { autoHandoff: true, handoff: async () => ({ ok: true, successor_id: GIANT, archived: true }) });
+    const { actions } = held ? await underHold(HOLD, pass) : await pass();
+    results.push(actions);
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+  assert.equal(results[0].filter((a) => a.what === 'handoff' && a.done).length, 1);
+  assert.deepEqual(results[1], results[0]);
 });

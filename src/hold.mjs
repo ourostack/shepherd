@@ -13,7 +13,8 @@ function line(value) {
   if (typeof value !== 'string') return null;
   const flat = value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\s]+/gu, ' ').trim().replace(/[.\s]+$/, '');
   if (!flat) return null;
-  return flat.length <= 400 ? flat : `${flat.slice(0, 399).trimEnd()}…`;
+  const chars = [...flat];
+  return chars.length <= 400 ? flat : `${chars.slice(0, 399).join('').trimEnd()}…`;
 }
 
 // The hold on this Mac, or null: { what, why, who, problem }, each null when absent. A file that cannot be read still counts
@@ -21,7 +22,7 @@ function line(value) {
 export function macHold(file = holdFile()) {
   let text;
   try {
-    text = fs.readFileSync(file, 'utf8');
+    text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
   } catch (e) {
     if (e.code === 'ENOENT') return null;
     return { what: null, why: null, who: null, problem: `${file} could not be read (${line(e.message)})` };
@@ -40,7 +41,7 @@ export function holdNotice(hold) {
     ...(hold.why ? [`Why: ${hold.why}.`] : []),
     ...(hold.who ? [`Who lifts it: ${hold.who}.`] : []),
     ...(hold.problem ? [`(${hold.problem}; find out from whoever set it.)`] : []),
-    'Until it is lifted, leave the old session and its history as they are: do not archive, delete or open them. A fresh session can still start and carry on the work.',
+    `Until it is lifted, leave every session named below, and its history, as it is${hold.what ? '' : ': do not archive, delete or open it'}. A fresh session can still start and carry on the work.`,
   ];
   return `${parts.join(' ')}\n\n`;
 }

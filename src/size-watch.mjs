@@ -32,13 +32,14 @@ const PUSH_SCAN_BYTES = 64 * 1024 * 1024;
 
 export const readOversize = (d) => readJson(statePath(d, 'oversize'), { sessions: {} }).sessions || {};
 
-// How to hand off while a hold is on: the successor works from the checkpoint alone, and the old session stays put.
-const heldHandoff = (id) => `write a checkpoint of its purpose and open work, then start a fresh successor session whose first message begins with the line \`Succeeds: ${id}\` and have it work from that checkpoint, not the old log. That line passes messages on to the successor. It also lets \`shepherd retire apply\` archive the old session, so do not run that until the hold is lifted.`;
+// How to hand off while a hold is on. The usual `Succeeds:` line is left out, because this watch and `retire apply` both
+// archive a session that a successor names in one.
+const heldHandoff = (id) => `if you are that session, write a checkpoint of its purpose and open work in a file outside its session folder. Then a fresh session carries on from that checkpoint, or from the card, issue or pull request if there is none, and not from the old log. Name the old session (${id}) in its first message, but leave out the usual line that starts with \`Succeeds:\`: Shepherd archives a session once a successor with that line has taken a turn. Without it, messages to the old session do not follow to the new one, so tell whoever writes to it. Archive the old session once the hold is lifted.`;
 const NO_IMAGES = 'Keep images out of chat (save screenshots and art as files and link the path)';
 
 export function handoffNudge(name, bytes, asked = 0, askedAtBytes, id = '<its session id>', hold = null) {
   const again = asked ? ` This is ask ${asked + 1}${askedAtBytes ? `: it was ${mb(askedAtBytes)} at the last one and is still growing` : ''}.` : '';
-  if (hold) return `${holdNotice(hold)}The session "${plain(name, 60)}" has a ${mb(bytes)} history, over the ${mb(OVERSIZE_BYTES)} limit: the app loads all of it into memory every time that session resumes.${again} Please hand the work off now: ${heldHandoff(id)} This goes to the session and to its coordinator; the coordinator starts the successor when there is one. ${NO_IMAGES}: inline images are nearly all of the size.`;
+  if (hold) return `${holdNotice(hold)}The session "${plain(name, 60)}" has a ${mb(bytes)} history, over the ${mb(OVERSIZE_BYTES)} limit: the app loads all of it into memory every time that session resumes.${again} Please hand the work off now: ${heldHandoff(id)} This goes to the session and to its coordinator; the coordinator starts the fresh session when there is one. ${NO_IMAGES}: inline images are nearly all of the size.`;
   return `The session "${plain(name, 60)}" has a ${mb(bytes)} history, over the ${mb(OVERSIZE_BYTES)} limit: the app loads all of it into memory every time that session resumes, and a few like it froze this Mac.${again} Please hand it off now: write a checkpoint of its purpose and open work, then start a fresh successor session whose first message begins with the line \`Succeeds: ${id}\` and has it read that checkpoint plus the tail of the old log. That line is how the old session is retired. This goes to the session and to its coordinator; the coordinator starts the successor when there is one. Keep images out of chat (save screenshots and art as files and link the path): inline images are nearly all of the size.`;
 }
 
@@ -254,9 +255,9 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
   }
 
   if (fallbackOwnerRows.length) {
-    const lines = fallbackOwnerRows.map((row) => `- "${plain(row.name, 60)}" (${mb(next[row.id].bytes)})${unverified.has(row.id) ? ': check its activity before handing it off' : ''}`);
+    const lines = fallbackOwnerRows.map((row) => `- "${plain(row.name, 60)}" (${mb(next[row.id].bytes)})${unverified.has(row.id) ? (hold ? ': check in the sidebar whether it is still running first' : ': check its activity before handing it off') : ''}`);
     const request = hold
-      ? 'Their work needs a fresh session each, started from what is already written down (a card, an issue, a pull request), with the old session left where it is'
+      ? 'Their work needs a fresh session each, started from what is already written down (a card, an issue, a pull request), with the old session left where it is until the hold is lifted'
       : 'They need a hand-off to a fresh successor session (checkpoint, tail, archive)';
     const text = `${hold ? holdNotice(hold) : ''}These sessions have histories over ${mb(OVERSIZE_BYTES)} and cannot be nudged without reloading them. ${request}; keep images out of chat:\n${lines.join('\n')}`;
     let told = false;
