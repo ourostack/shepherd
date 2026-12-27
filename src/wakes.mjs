@@ -1681,18 +1681,25 @@ export async function confirmScheduleReceipt({ occurrence, offerId, authorize })
     verifyExclusiveSchedule(state, slot);
   };
   const update = (change) => updateRecord(state, occurrence, change, { existing: true });
-  const authorized = (slot) => {
-    verify(slot, original);
+  const authorized = (slot, expected) => {
+    verify(slot, expected);
     if (authorize(structuredClone(pin)) !== true) throw new Error(NO_OFFER);
-    verify(readRecord(state, occurrence), original);
+    verify(readRecord(state, occurrence), expected);
   };
-  update(authorized);
+  // A later observation supersedes this one even if its check never confirms the landing.
+  const observed = update((slot) => {
+    authorized(slot, original);
+    slot.observation = randomUUID();
+    return slot;
+  });
   const ran = await callRemote(['ssh'], pin, { [pin.host]: origin.endpoint }, { check: true });
-  const verdict = judgeRemote(ran, pin, { check: true });
+  let answer;
+  try { answer = JSON.parse(ran.stdout); } catch { throw new Error('expected one check-only answer; the receipt stays held'); }
+  const verdict = judgeRemote({ ...ran, stdout: JSON.stringify(answer) }, pin, { check: true });
   if (verdict.state !== 'present') throw new Error('the original landing was not confirmed; the receipt stays held');
 
   const claimed = update((slot) => {
-    authorized(slot);
+    authorized(slot, observed);
     slot.reporting = randomUUID();
     slot.scheduleReport = payloadDigest(JSON.stringify(pin.done));
     slot.pin.lastError = 'the original schedule receipt was requested but has not been confirmed';

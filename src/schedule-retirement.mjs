@@ -18,6 +18,8 @@ export function verifyExclusiveSchedule(state, slot) {
   if (fs.lstatSync(index, { throwIfNoEntry: false })) {
     if (!fs.lstatSync(index).isDirectory()) refuse();
     for (const entry of fs.readdirSync(index, { withFileTypes: true })) {
+      // reserveFile publishes the .json link only once its temporary sibling is complete.
+      if (confirm && entry.isFile() && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.json\.\d+\.\d+\.[0-9a-f]+$/.test(entry.name)) continue;
       if (!entry.isFile() || !entry.name.endsWith('.json')) refuse();
       const other = JSON.parse(fs.readFileSync(path.join(index, entry.name), 'utf8'));
       if (confirm && entry.name === `${pin.manifest.id}.json` && other?.id === pin.manifest.id && other.occurrence === occurrence) {

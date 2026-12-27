@@ -169,11 +169,24 @@ function confirmationHome(t) {
     fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ check, id: input.wake_id }) + '\\n');
     if (!check) process.exit(2);
     const file = process.env.HOME + '/reply';
-    console.log(JSON.stringify({ ...input, contract: 1, state: 'present', ...(fs.existsSync(file) && JSON.parse(fs.readFileSync(file))) }));
+    const answer = reply => console.log(JSON.stringify({ ...input, contract: 1, state: 'present', ...reply }));
+    const replies = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file)) : {};
+    if (replies.pause) {
+      fs.writeFileSync(file + '.ready', '');
+      const until = Date.now() + 15000;
+      const wait = () => {
+        if (fs.existsSync(file + '.resume')) return answer({});
+        if (Date.now() > until) process.exit(3);
+        setTimeout(wait, 20);
+      };
+      wait();
+    } else if (Array.isArray(replies)) replies.forEach(answer);
+    else answer(replies);
   `);
   fs.writeFileSync(script, `
     const fs = require('node:fs');
     fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv) + '\\n');
+    if (fs.existsSync(process.env.HOME + '/publishing')) fs.writeFileSync(fs.readFileSync(process.env.HOME + '/publishing', 'utf8'), '{');
     const file = process.env.HOME + '/receipt';
     console.log(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : JSON.stringify({ ok: true, changed: true, reason: 'recorded', id: process.argv[process.argv.indexOf('--wake') + 1] }));
   `);
@@ -229,6 +242,39 @@ test('origin confirmation races can consume the original callback only once', as
   assert.deepEqual(w.effects().filter(Array.isArray), [pin.done]);
   assert.ok(w.effects().filter((effect) => !Array.isArray(effect)).every((effect) => effect.check));
   assert.equal(readRecord(w.state, pin.occurrence).pin.phase, 'acked');
+});
+
+test('origin confirmation invalidates a pending positive check when a later check contradicts it', async (t) => {
+  const w = confirmationHome(t);
+  const pin = await w.land(1);
+  const file = path.join(w.home, 'reply');
+  fs.writeFileSync(file, JSON.stringify({ pause: true }));
+  const first = assert.rejects(w.confirm(pin));
+  await settle(() => fs.existsSync(`${file}.ready`));
+  fs.writeFileSync(file, JSON.stringify({ state: 'mismatch' }));
+  await assert.rejects(w.confirm(pin));
+  fs.writeFileSync(`${file}.resume`, '');
+  await first;
+  assert.deepEqual(w.effects().filter(Array.isArray), []);
+  assert.equal(readRecord(w.state, pin.occurrence).pin.phase, 'landed');
+});
+
+test('origin confirmation rejects multiple transport answers', async (t) => {
+  const w = confirmationHome(t);
+  const pin = await w.land(1);
+  fs.writeFileSync(path.join(w.home, 'reply'), JSON.stringify([{ state: 'mismatch' }, { state: 'present' }]));
+  await assert.rejects(w.confirm(pin));
+  assert.deepEqual(w.effects().filter(Array.isArray), []);
+});
+
+test('origin confirmation ignores an unpublished unrelated binding while recording a receipt', async (t) => {
+  const w = confirmationHome(t);
+  const pin = await w.land(1);
+  const staged = path.join(w.state, 'schedule-occurrences', `${randomUUID()}.json.123.1234567890.abcdef`);
+  fs.writeFileSync(path.join(w.home, 'publishing'), staged);
+  assert.equal((await w.confirm(pin)).changed, true);
+  assert.equal(readRecord(w.state, pin.occurrence).pin.phase, 'acked');
+  assert.deepEqual(w.effects().filter(Array.isArray), [pin.done]);
 });
 
 test('origin confirmation refuses missing evidence and changed authority without making a new pin or binding', async (t) => {
