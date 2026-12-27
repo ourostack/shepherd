@@ -137,7 +137,7 @@ test('leave consent is invalid if a short destination becomes ambiguous or disap
   const conflict = await archive(d, target, { ...options, listed: [target, row(`${SESS.slice(0, 8)}-other`)], leaveSchedules: leave_schedules });
   assert.equal(conflict.ok, false);
   assert.match(conflict.error, /ambiguous/i);
-  assert.equal(conflict.leave_schedules, undefined);
+  assert.notEqual(conflict.leave_schedules, leave_schedules);
   save([]);
   const stale = await archive(d, target, { ...options, leaveSchedules: leave_schedules });
   assert.equal(stale.ok, false);
@@ -164,7 +164,8 @@ test('archive rechecks Desk at dispatch and never reports a stopped wake on an a
     const broken = await archive(d, row, { leaveSchedules: warning.leave_schedules });
     assert.match(broken.error, /Could not verify.*schedules\.json/);
     assert.doesNotMatch(broken.error, /Private/);
-    assert.equal(broken.leave_schedules, undefined);
+    assert.equal(broken.unchecked, true);
+    assert.notEqual(broken.leave_schedules, warning.leave_schedules);
     assert.deepEqual(app.received, []);
     fs.writeFileSync(file, JSON.stringify({ schedules: [job] }));
     const refused = await archive(d, row, { leaveSchedules: warning.leave_schedules });

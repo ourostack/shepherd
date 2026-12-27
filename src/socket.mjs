@@ -288,7 +288,8 @@ export async function archive(deps, row, { keepWorktree = false, waitMs = ARCHIV
   };
   if (ok && warning) {
     out.desk_schedules = warning.desk_schedules;
-    out.note = `Archived ${row.id}. Desk schedules unchanged: ${scheduleNames(out.desk_schedules)}. ${wakeConsequence}`;
+    const known = out.desk_schedules.length ? ` Desk schedules unchanged: ${scheduleNames(out.desk_schedules)}.` : '';
+    out.note = `Archived ${row.id}.${known}${warning.unchecked ? ' Its Desk schedules could not all be checked, so there may be others.' : ''} ${wakeConsequence}`;
   }
   if (ok && compress) {
     await waitForArchive(deps, row.id);

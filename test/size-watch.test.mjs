@@ -492,6 +492,35 @@ test('a hold and a Desk schedule both reach the owner and a running session', as
   for (const text of [told[0], sent.at(-1)?.text]) {
     assert.match(text, /^A hold is on for this Mac:/);
     assert.match(text, /leave out the usual line that starts with `Succeeds:`/);
-    assert.match(text, /Before handing off: Desk schedules: "Builds"/);
+    assert.match(text, /Desk schedules still wake the old session: "Builds"/);
+    assert.doesNotMatch(text, /verified successor/, 'a fresh session under a hold is not one');
+  }
+});
+
+test('a schedule that turns up after a hand-off reaches the owner once, and keeps the old session', async (t) => {
+  for (const hold of [null, HOLD]) {
+    const home = tmp('size-late-schedule-');
+    process.env.DESK_DRAINS_DIR = home;
+    t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+    sparseHistory(home, COLD, 614 * MB);
+    const told = [];
+    let down = true;
+    const { d, archived } = watchDeps(home, { tell: async (text) => { told.push(text); return down ? { ok: false, error: 'down' } : { ok: true }; } });
+    const rows = [row(COLD, { name: 'Lane', state: 'idle', isRunning: false })];
+    const handoff = async () => {
+      fs.writeFileSync(path.join(home, 'schedules.json'), JSON.stringify({ schedules: [{ name: 'Builds', session: COLD, everyMinutes: 30, prompt: 'Check' }] }));
+      return { ok: true, successor_id: 'fresh', archived: false, desk_schedules: [{ name: 'Builds', session: COLD, source: 'schedules.json' }], note: 'Desk schedules: "Builds" in "schedules.json".' };
+    };
+    const pass = () => (hold ? underHold(hold, () => noticeOversizedSessions(rows, d, { autoHandoff: true, handoff })) : noticeOversizedSessions(rows, d, { autoHandoff: true, handoff }));
+    await pass();
+    rows.push(row('fresh'));
+    down = false;
+    await pass();
+    await pass();
+    const about = told.filter((text) => /Desk schedules still wake the old session/.test(text));
+    assert.equal(about.length, 2, 'the pass that could not reach the owner is made up for, then it stays quiet');
+    for (const text of about) assert.match(text, /handed off to fresh: .*"Builds"/);
+    assert.equal(about.every((text) => text.startsWith('A hold is on')), Boolean(hold));
+    assert.deepEqual(archived, []);
   }
 });

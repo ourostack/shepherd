@@ -3602,10 +3602,14 @@ test('archive protects a Desk destination known only to the database and holds i
     d.sql = async () => { throw new Error('Private path'); };
     const unknown = await archiveSession(d, { ...args, leave_schedules: held.leave_schedules });
     assert.equal(unknown.ok, false);
-    assert.equal(unknown.leave_schedules, undefined);
     assert.match(unknown.error, /could not verify.*destination/i);
     assert.doesNotMatch(unknown.error, /Private path/);
+    assert.equal(unknown.unchecked, true);
+    assert.notEqual(unknown.leave_schedules, held.leave_schedules, 'the owner agreed to something else');
     assert.equal(app.received.some(m => m.type.startsWith('archive_')), false);
+    const anyway = await archiveSession(d, { ...args, leave_schedules: unknown.leave_schedules });
+    assert.equal(anyway.ok, true, anyway.error);
+    assert.match(anyway.note, /could not all be checked/);
   });
 });
 

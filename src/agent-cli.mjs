@@ -209,7 +209,7 @@ export function agentCommands({ guard, copilotHome }) {
       flags,
       output: verb === 'messages' ? '{ session_id, messages: [{ role, text, request_id?, message_id?, prompt_sha256? }], unlisted?, note?, … }; unlisted: true means the app did not return its session list, so Shepherd did not check for a successor and session state is unknown. Retry the same read later. --request-id: { ok, receipt_state: received|queued|not_observed|ambiguous|unavailable, sent_at?, checked_at?, ahead?, history_activity?, receipt_note?, error? }; --sent: { ok, evidence: recorded_intent|recorded_send|unverifiable, requested_session_id?, to?, followed_from?, via?, prompt_sha256?, delivery_state?, reply_state?, error? }'
         : verb === 'send' ? '{ ok, session_id, requested_session_id?, resolved_session_id?, followed_from?, status, delivery_state, effective_delivery_mode?, receipt_state?, sent_at?, checked_at?, ahead?, history_activity?, receipt_note?, sender?, sender_note?, via?, request_id?, message_id?, prompt_sha256?, reply?, next?, error? }'
-        : verb === 'archive' ? '{ ok, session_id, code?, error?, note?, desk_schedules?: [{ name, session, source, unnamed?, routing?, effective_session? }], successor_id?, leave_schedules? }'
+        : verb === 'archive' ? '{ ok, session_id, code?, error?, note?, desk_schedules?: [{ name, session, source, unnamed?, routing?, effective_session? }], unchecked?, successor_id?, leave_schedules? }'
         : '{ ok, … } as the operation answers; { ok: false, code, error } with the reason when the app refused or did not answer',
       exit: (r) => (failed(r) ? 'error' : 'ok'),
       text: (r) => renderText(verb, r),

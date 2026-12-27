@@ -176,26 +176,28 @@ export async function scheduleWarning(d, row, listed = [row], { keepWorktree, co
   if (!schedules.length && !config.problems.length && !unavailable) return leaveSchedules === undefined ? null : changedScheduleWarning(row);
   const details = { code: 'desk-schedules', desk_schedules: schedules };
   const names = schedules.length ? `Desk schedules: ${scheduleNames(schedules)}. ` : '';
+  // A duty can direct the owner to a preview. Only an explicit archive can leave schedules behind, whether they are
+  // known or could not be checked. The confirmation covers exactly what the owner was shown.
+  const review = (warning, problem, shown, after) => {
+    if (keepWorktree === undefined) return { ...warning, error: `${problem} Review the choice with shepherd archive ${row.id} --keep-worktree --dry-run.` };
+    const confirmation = createHash('sha256').update(JSON.stringify([row.id, schedules, ...shown])).digest('hex').slice(0, 16);
+    const retry = `shepherd archive ${row.id}${keepWorktree ? ' --keep-worktree' : ''} --leave-schedules ${confirmation} --why "<reason>"`;
+    return { ...warning, leave_schedules: confirmation, error: `${problem} ${after} To archive anyway with the owner's approval, run ${retry}.` };
+  };
+  const unchecked = (problem) => review({ ...details, unchecked: true }, `${names}${problem}`, ['unchecked', problem],
+    'Until then, a schedule nobody has named here could still wake this session.');
   if (config.problems.length) {
-    return { ...details, error: `${names}Could not verify Desk schedules in ${config.problems.map(quoted).join(', ')}. Fix: have the owner check the files with Desk's schedule status, then retry.` };
+    return unchecked(`Could not verify Desk schedules in ${config.problems.map(quoted).join(', ')}. Fix: have the owner check the files with Desk's schedule status, then retry.`);
   }
-  if (unavailable) return { ...details, error: `${names}Could not verify Desk schedule destinations. Fix: check the session database and retry the preview.` };
-  if (uncertain) return { ...details, error: `${names}The destination is ambiguous or the cutover is unverified. Fix: check shepherd sessions and the Desk runner, then retry with full IDs.` };
+  if (unavailable) return unchecked('Could not verify Desk schedule destinations. Fix: check the session database and retry the preview.');
+  if (uncertain) return unchecked('The destination is ambiguous or the cutover is unverified. Fix: check shepherd sessions and the Desk runner, then retry with full IDs.');
   const successor = confirmedSuccessor(d, row, listed);
   const move = successor
     ? `To move them, have the owner approve the transfer in Desk and set session to ${successor}.`
     : 'No verified successor yet. Have the owner check or prepare one before changing session in Desk.';
   const preserve = schedules.some(s => s.unnamed) ? ' For unnamed schedules, set name to the old session value first.' : '';
   const route = schedules.some(s => s.routing === 'cutover') ? ' Check the scheduled wake cutover as well as the Desk destination.' : '';
-  const warning = { ...details, ...(successor ? { successor_id: successor } : {}) };
-  const problem = `${names}${wakeConsequence} Fix: ${move}${preserve}${route}`;
-  // A duty can direct the owner to a preview. Only an explicit archive can leave schedules behind.
-  if (keepWorktree === undefined) {
-    return { ...warning, error: `${problem} Review the choice with shepherd archive ${row.id} --keep-worktree --dry-run.` };
-  }
-  const confirmation = createHash('sha256').update(JSON.stringify([row.id, schedules, successor])).digest('hex').slice(0, 16);
-  const retry = `shepherd archive ${row.id}${keepWorktree ? ' --keep-worktree' : ''} --leave-schedules ${confirmation} --why "<reason>"`;
-  return { ...warning, leave_schedules: confirmation, error: `${problem} Retry after the move. To archive anyway with the owner's approval, run ${retry}.` };
+  return review({ ...details, ...(successor ? { successor_id: successor } : {}) }, `${names}${wakeConsequence} Fix: ${move}${preserve}${route}`, [successor], 'Retry after the move.');
 }
 
 export function scheduleHold(row, warning, apply) {

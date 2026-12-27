@@ -166,6 +166,8 @@ export interface ScheduleReview {
   desk_schedules?: DeskScheduleDestination[];
   /** Pass back only after the owner agrees to leave these destinations unchanged. */
   leave_schedules?: string;
+  /** Some schedules could not be checked, so desk_schedules may be incomplete. */
+  unchecked?: boolean;
   successor_id?: string | null;
   note?: string;
 }
