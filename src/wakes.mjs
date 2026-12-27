@@ -476,7 +476,7 @@ function normalizeFallbackSpec(fallback, fallbackRole) {
   return spec.role || spec.session || spec.stringTarget ? spec : null;
 }
 
-function matchingRunnerCutovers(wake, runner) {
+export function matchingRunnerCutovers(wake, runner) {
   if (!Array.isArray(runner?.cutovers) || runner.cutovers.length === 0) return [];
   return runner.cutovers.filter((entry) => (entry.schedule !== undefined ? entry.schedule === wake.name : true));
 }
@@ -533,6 +533,19 @@ function matchesRoleTitle(rowName, role) {
   if (!name.startsWith(wanted)) return false;
   const rest = name.slice(wanted.length);
   return /^(?:\s*\(\d+\)|\s+#?\d+|\s+v\d+|\s*[-—–:]\s+.+)$/.test(rest);
+}
+
+// Only unscoped hops connected to this address or its explicit cutover can affect it.
+export function connectedCutovers(startId, explicit, unscoped) {
+  const connected = new Set([startId, ...explicit.flatMap(e => [e.from, e.to])]);
+  let size;
+  do {
+    size = connected.size;
+    for (const { from, to } of unscoped) {
+      if (connected.has(from) || connected.has(to)) connected.add(from).add(to);
+    }
+  } while (connected.size !== size);
+  return [...explicit, ...unscoped.filter(e => connected.has(e.from))];
 }
 
 function resolveCutoverTarget(d, all, live, spec, { write = false, now = d?.now?.() ?? Date.now() } = {}) {
@@ -630,41 +643,8 @@ function resolveCutoverTarget(d, all, live, spec, { write = false, now = d?.now?
   }
 
   const explicitEntries = [...canonicalScoped, ...(canonicalWake ? [canonicalWake.value] : [])];
-  let activeEntries;
-  if (explicitEntries.length > 0) {
-    const seeds = new Set([startId, ...explicitEntries.flatMap((e) => [e.from, e.to])]);
-    const connected = new Set(seeds);
-    let grew = true;
-    while (grew) {
-      grew = false;
-      for (const e of canonicalUnscoped) {
-        if ((connected.has(e.from) || connected.has(e.to)) && (!connected.has(e.from) || !connected.has(e.to))) {
-          connected.add(e.from);
-          connected.add(e.to);
-          grew = true;
-        }
-      }
-    }
-    activeEntries = [
-      ...explicitEntries,
-      ...canonicalUnscoped.filter((e) => connected.has(e.from) || connected.has(e.to)),
-    ];
-  } else {
-    // Unscoped runner cutovers apply only to wakes whose addressed session participates in their connected component.
-    const connected = new Set([startId]);
-    let grew = true;
-    while (grew) {
-      grew = false;
-      for (const e of canonicalUnscoped) {
-        if (connected.has(e.from) || connected.has(e.to)) {
-          if (!connected.has(e.from)) { connected.add(e.from); grew = true; }
-          if (!connected.has(e.to)) { connected.add(e.to); grew = true; }
-        }
-      }
-    }
-    activeEntries = canonicalUnscoped.filter((e) => connected.has(e.from) || connected.has(e.to));
-    if (activeEntries.length === 0) return null;
-  }
+  const activeEntries = connectedCutovers(startId, explicitEntries, canonicalUnscoped);
+  if (!activeEntries.length) return null;
 
   const outgoing = new Map();
   const incoming = new Map();
@@ -862,7 +842,7 @@ function resolveListedWake(d, listed, spec, { write = false, now = d?.now?.() ??
   if (spec.session) {
     const archivedRows = all.filter((r) => r.archived);
     try {
-      const found = followSession(d, live, spec.session, { archived: archivedRows });
+      const found = followSession(d, live, spec.session, { archived: archivedRows, write });
       return checkLiveRow(found.row, spec.session, 'session', found.from ? { from: found.from, note: found.note } : {});
     } catch (error) {
       const archived = archivedRows.find((r) => rowMatchesId(r, spec.session));

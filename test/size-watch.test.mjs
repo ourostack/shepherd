@@ -476,3 +476,56 @@ test('an ask gives a sleeping coordinator as long to load as any send', async ()
   assert.deepEqual(waits, [600_000]);
   fs.rmSync(home, { recursive: true, force: true });
 });
+
+test('a hold and a Desk schedule both reach the owner and a running session', async (t) => {
+  const home = tmp('size-hold-schedule-');
+  process.env.DESK_DRAINS_DIR = home;
+  t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+  sparseHistory(home, COLD, 614 * MB);
+  fs.writeFileSync(path.join(home, 'schedules.json'), JSON.stringify({ schedules: [{ name: 'Builds', session: COLD, everyMinutes: 30, prompt: 'Check' }] }));
+  const told = [];
+  const { d, sent } = watchDeps(home, { tell: async (text) => { told.push(text); return { ok: true }; } });
+  for (const running of [false, true]) {
+    await underHold(HOLD, () => noticeOversizedSessions([row(COLD, { name: 'Lane', state: running ? 'working' : 'idle', isRunning: running })], d, { autoHandoff: !running }));
+  }
+  assert.equal(told.length, 1);
+  for (const text of [told[0], sent.at(-1)?.text]) {
+    assert.match(text, /^A hold is on for this Mac:/);
+    assert.match(text, /leave out the usual line that starts with `Succeeds:`/);
+    assert.match(text, /Desk schedules still wake the old session: "Builds"/);
+    assert.doesNotMatch(text, /verified successor/, 'a fresh session under a hold is not one');
+  }
+});
+
+test('a schedule that turns up after a hand-off reaches the owner once, and keeps the old session', async (t) => {
+  for (const hold of [null, HOLD]) {
+    const home = tmp('size-late-schedule-');
+    process.env.DESK_DRAINS_DIR = home;
+    t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+    sparseHistory(home, COLD, 614 * MB);
+    const told = [];
+    let down = true;
+    const { d, archived } = watchDeps(home, { tell: async (text) => { told.push(text); return down ? { ok: false, error: 'down' } : { ok: true }; } });
+    const rows = [row(COLD, { name: 'Lane', state: 'idle', isRunning: false })];
+    const handoff = async () => {
+      fs.writeFileSync(path.join(home, 'schedules.json'), JSON.stringify({ schedules: [{ name: 'Builds', session: COLD, everyMinutes: 30, prompt: 'Check' }] }));
+      return { ok: true, successor_id: CHAT_SESSION, archived: false, desk_schedules: [{ name: 'Builds', session: COLD, source: 'schedules.json' }], note: 'Desk schedules: "Builds" in "schedules.json".' };
+    };
+    const pass = () => (hold ? underHold(hold, () => noticeOversizedSessions(rows, d, { autoHandoff: true, handoff })) : noticeOversizedSessions(rows, d, { autoHandoff: true, handoff }));
+    await pass();
+    rows.push(row(CHAT_SESSION));
+    down = false;
+    await pass();
+    await pass();
+    // Once the successor has worked, the same schedule is also shown as redirected to it. That is not news.
+    sessionHistory(home, CHAT_SESSION, `Succeeds: ${COLD}\n\nCarry on.`, { turned: true });
+    const after = await pass();
+    assert.ok(after.actions.some((action) => action.reason === 'desk-schedules' && action.desk_schedules[0].routing), 'the redirect is what this checks');
+    await pass();
+    const about = told.filter((text) => /Desk schedules still wake the old session/.test(text));
+    assert.equal(about.length, 2, 'the pass that could not reach the owner is made up for, then it stays quiet');
+    for (const text of about) assert.match(text, /handed off to [\w-]+: .*"Builds"/);
+    assert.equal(about.every((text) => text.startsWith('A hold is on')), Boolean(hold));
+    assert.deepEqual(archived, []);
+  }
+});

@@ -15,6 +15,7 @@
 import { ShepherdError } from './error.mjs';
 import { tellAgent } from './health-watch.mjs';
 import { coordinatorOf } from './coordinator.mjs';
+import { scheduleHold, scheduleWarning } from './desk-schedules.mjs';
 import { liveRivalClaimants, liveSuccessorOf, mergeSuccessions, readLineage, refreshSuccessions, succeedsAny, successorOf, verifySuccessionChain } from './handoff.mjs';
 import { plain } from './notice.mjs';
 import { rowIds } from './rows.mjs';
@@ -237,7 +238,7 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
     entries.push({ what: 'hold', id: row.id, name: row.name, reason: 'unverified', done: false, why, ...(apply ? { error: why } : {}) });
   };
   const archiveIfSafe = async (row, reason, why, successor = null, authorization = null, chain = []) => {
-    let gate, holdReason, authorized = false;
+    let gate, holdReason, schedules, authorized = false;
     const checkWork = async () => {
       gate = row.remote ? null : await landedGate(row, d);
       return !gate && (!verify || !await isDrainProtected(d, row.id, { reason, listed }));
@@ -245,6 +246,9 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
     // The socket may take time to open. On apply run the same checks as a plan
     // at the write boundary, then reread the exact authorization last.
     const check = async () => {
+      // The socket handles its own review before calling this final check.
+      if (!apply || d.archive) schedules = await scheduleWarning(d, row, listed);
+      if (schedules) return false;
       const ok = verify ? await verify(row, { successor, chain, authorization, checkWork, children: childrenOf(row.id),
         orphan: !successor, quietBefore: now - (successor ? HANDOFF_QUIET_MS : FINISHED_IDLE_MS),
         explain: (message) => { holdReason = message; } }) : await checkWork();
@@ -257,12 +261,13 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
       } else {
         attempted.add(row.id);
         if (d.archive ? await check() && await d.archive(row, reason, why) === true
-          : await archiveRow(d, row, reason, why, listed, check)) return true;
+          : await archiveRow(d, row, reason, why, listed, check, warning => { schedules = warning; })) return true;
       }
     } catch { /* Missing evidence or an unanswered archive keeps the session. */ }
     gated.add(row.id);
     if (row.identityHold) return false;
-    if (gate) entries.push(gate);
+    if (schedules) entries.push(scheduleHold(row, schedules, apply));
+    else if (gate) entries.push(gate);
     else if (holdReason) hold(row, holdReason);
     else if (verify || oversize) hold(row, authorized ? 'the app did not confirm the archive; check the session before retrying'
       : 'could not confirm that the session and its dependencies are safe to archive; retry shepherd retire plan');

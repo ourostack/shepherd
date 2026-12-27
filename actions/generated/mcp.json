@@ -395,6 +395,10 @@
           "keepWorktree": {
             "type": "boolean",
             "description": "Archive without deleting the worktree."
+          },
+          "leave_schedules": {
+            "type": "string",
+            "description": "Use the reviewed confirmation only with owner approval. Wakes may follow a successor or fallback, or fail."
           }
         },
         "required": [

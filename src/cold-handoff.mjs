@@ -4,11 +4,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { allSuccessions, liveSuccessorOf, readLineage, readSuccessions } from './handoff.mjs';
+import { scheduleWarning } from './desk-schedules.mjs';
 import { readTail } from './history.mjs';
 import { holdNotice } from './hold.mjs';
 import { mb, plain } from './notice.mjs';
 import { create } from './operate.mjs';
-import { permissionLimits, permissionRow, rowMatchesId, rows } from './rows.mjs';
+import { permissionLimits, permissionRow, rowMatchesId, rowsWithArchivedMeta } from './rows.mjs';
 import { MAX_HISTORY_BYTES } from './sessions.mjs';
 import { archiveRow, sessionsRoot, statePath, writeJson } from './store.mjs';
 import { whereItLeftOff } from './size-watch.mjs';
@@ -189,7 +190,7 @@ export function coldHandoffPrompt({ id, name, nextName, bytes, where, checkpoint
       lines.push(a.prompt.split('\n').map((l) => `  > ${l}`).join('\n'));
     }
   }
-  lines.push('', 'Pick up the open work cleanly from the checkpoint and recent tail above. Shepherd\'s `Succeeds:` lineage routes messages and wakes addressed to the predecessor to you.');
+  lines.push('', 'Pick up the open work cleanly from the checkpoint and recent tail above. The `Succeeds:` line alone does not transfer Desk schedules.');
   return lines.join('\n');
 }
 
@@ -209,18 +210,22 @@ function recordHandoffLineage(d, predecessorId, successorId) {
 export async function coldHandoff(d, id, { row = null, why = null, name = null, bytes = null, archive = true, listed = null, hold = null, createSession = create, archivePredecessor = archiveRow } = {}) {
   if (!SAFE_ID.test(String(id || ''))) return { ok: false, error: `invalid session id: ${id}` };
   // The size watch's inventory is not evidence of current sidebar permissions.
-  let sidebar;
-  try { sidebar = await rows(d); } catch (e) {
+  let roster;
+  try { roster = await rowsWithArchivedMeta(d); } catch (e) {
     return { ok: false, predecessor_id: id, error: `Cannot check the session's sidebar restrictions: ${e.message}` };
   }
-  const current = permissionRow(sidebar, id);
-  const liveRows = listed ?? sidebar;
+  const current = permissionRow(roster.live, id);
+  const liveRows = listed ?? roster.live;
   const candidates = listed?.filter((r) => rowMatchesId(r, id) || rowMatchesId(r, current?.id, { exactOnly: true })) ?? [];
   const targetRow = row ?? candidates[0] ?? current;
   if (!current || targetRow.id !== current.id || candidates.length > 1 || candidates.some((r) => r.id !== current.id)) {
     return { ok: false, predecessor_id: id, error: 'Cannot verify one matching session in a complete sidebar. Check the original session before handing it off.' };
   }
   const sessionId = current.id;
+  const destinations = [...roster.live, ...roster.archived];
+  const checkSchedules = () => scheduleWarning(d, targetRow, destinations);
+  const warning = await checkSchedules();
+  if (warning) return { ok: false, predecessor_id: sessionId, archived: false, ...warning };
   // Guard against creating a second successor when one is already live.
   if (liveRows) {
     const liveIds = liveRows.map((r) => r.id);
@@ -282,11 +287,30 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
     },
   };
 
-  let created;
+  let created, blocked;
+  const pending = await checkSchedules();
+  if (pending) return { ok: false, predecessor_id: sessionId, archived: false, ...pending };
+  // Creating a workspace, configuring a session and sending its kickoff are separate writes.
+  // An owner can add a schedule while any of those sockets is opening.
+  const watched = { ...d, exchange: async (frames, { beforeSend: allow, ...options } = {}) => {
+    const beforeSend = async () => {
+      blocked ??= await checkSchedules();
+      if (blocked) return false;
+      return allow?.() ?? true;
+    };
+    if (d.exchange.supportsBeforeSend) return d.exchange(frames, { ...options, beforeSend });
+    return await beforeSend() ? d.exchange(frames, options) : [];
+  } };
+  watched.exchange.supportsBeforeSend = true;
   try {
-    created = await createSession(d, createArgs);
+    created = await createSession(watched, createArgs);
   } catch (e) {
-    return { ok: false, predecessor_id: sessionId, error: e?.message || String(e) };
+    created = { ok: false, error: e?.message || String(e) };
+  }
+  if (blocked) {
+    const partial = created?.session_id ?? created?.workspace_id;
+    const note = partial ? ` The app already created ${partial}. Check shepherd sessions before retrying; do not create a duplicate.` : '';
+    return { ok: false, predecessor_id: sessionId, archived: false, ...blocked, error: blocked.error + note };
   }
   if (!created?.ok || !created?.session_id) {
     return { ok: false, predecessor_id: sessionId, successor_id: created?.session_id ?? null, error: created?.error || 'could not create successor session' };
@@ -295,7 +319,8 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
   recordHandoffLineage(d, sessionId, created.session_id);
 
   let archived = false;
-  if (archive) {
+  let added = await checkSchedules();
+  if (archive && !added) {
     const archiveTarget = targetRow ?? {
       id: sessionId,
       name: oldName,
@@ -305,7 +330,7 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
     };
     const note = `handed off to "${nextName}" (${created.session_id.slice(0, 8)}); ${mb(sizeBytes)}; ${where}`;
     try {
-      archived = (await archivePredecessor(d, archiveTarget, 'oversize-handoff', note)) === true;
+      archived = (await archivePredecessor(d, archiveTarget, 'oversize-handoff', note, null, null, warning => { added = warning; })) === true;
     } catch {
       archived = false;
     }
@@ -318,6 +343,7 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
     successor_id: created.session_id,
     name: nextName,
     archived,
+    ...(added ? { desk_schedules: added.desk_schedules, ...(added.unchecked ? { unchecked: added.unchecked } : {}), note: added.error } : {}),
     checkpoint: checkpointPath,
     automations: meta.automations.length,
   };

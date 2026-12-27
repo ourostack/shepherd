@@ -18,7 +18,7 @@ import { coordinatorPreview, renderCoordinatorPreview, validCoordinatorId } from
 import { healthDeps, pass, renderWatch, watchStatus } from './health-watch.mjs';
 import * as signin from './signin.mjs';
 import { install, installCli, renderCliInstall } from './install.mjs';
-import { blockCloud, clearCloud, place, renderPlace, renderReport, report } from './place.mjs';
+import { blockCloud, clearCloud, cloudBlocks, cloudState, place, renderPlace, renderReport, report } from './place.mjs';
 import { renderQuota, renderReadings } from './quota.mjs';
 import { remoteStatus } from './remote-wakes.mjs';
 import { previewClaimLines } from './wakes.mjs';
@@ -489,16 +489,17 @@ export const COMMANDS = [
     },
   }),
   command({
-    name: 'place', summary: 'where to run a lane: cloud first, otherwise the mini, then the laptop. Each local host needs a fresh health check and 20 GiB free. Wait (exit 3) if none qualify. Report counts where lanes ran; cloud-blocked and cloud-open record a cloud 403 window', effect: 'private',
+    name: 'place', summary: 'where to run a lane: cloud first, otherwise the mini, then the laptop. Each local host needs a fresh health check and 20 GiB free. Wait (exit 3) if none qualify. A cloud start that was refused or found the included compute spent closes cloud by itself. Report counts where lanes ran; cloud-blocked and cloud-open close and open cloud by hand', effect: 'private',
     args: [sub('place', ['ask', 'report', 'cloud-blocked', 'cloud-open'], 'ask')],
     flags: {
-      repo: { type: 'string', placeholder: '<owner/name>', description: 'the lane\'s repository (for a repository\'s cloud 403 window)' },
+      repo: { type: 'string', placeholder: '<owner/name>', description: 'the lane\'s repository: a block for one repository or its owner holds only its lanes' },
       local: { type: 'boolean', description: 'the lane needs local tools or state, so cloud is not an answer' },
       'mini-only': { type: 'boolean', description: 'the lane needs state only the mini has: recommend the mini or wait' },
-      minutes: { type: 'number', min: 1, placeholder: '<minutes>', description: 'cloud-blocked: how long the 403 window lasts (60 by default)' },
+      minutes: { type: 'number', min: 1, placeholder: '<minutes>', description: 'cloud-blocked: how long the block lasts (60 by default)' },
+      spent: { type: 'boolean', description: 'cloud-blocked: the included compute is spent, so the block lasts until it resets (00:00 UTC on the 1st), or until cloud-open after the budget changes' },
       days: { type: 'number', min: 1, placeholder: '<days>', description: 'report: how many days back (7 by default)' },
     },
-    output: 'ask: { place: "cloud"|"mini"|"laptop"|"wait", reason?: "no-eligible-host" (wait, exit 3), why, fallback?: "laptop", repo, local, miniOnly, mini?: { open, why }, laptop: { alive, eligible, why, ageMin? }, cloud, start?: { route, hub, command } (laptop or fallback) }; report: { days, lanes, cloud, mini, remote, neededLocal, couldCloud, noHistory, byCoordinator, placements }; cloud-blocked: { until, repo }',
+    output: 'ask: { place: "cloud"|"mini"|"laptop"|"wait", reason?: "no-eligible-host" (wait, exit 3), why, fallback?: "laptop", repo, local, miniOnly, mini?: { open, why }, laptop: { alive, eligible, why, ageMin? }, cloud: { blocked, until?, minutesLeft?, reason?: "manual"|"refused"|"spent", why?, at?, owner?, note?, unread? }, start?: { route, hub, command } (laptop or fallback) }; report: { days, lanes, cloud, mini, remote, neededLocal, couldCloud, noHistory, byCoordinator, placements }; cloud-blocked: { until, repo, reason, at }; cloud-open: { blocks }',
     exit: (r) => (r.place === 'wait' ? 'waited' : 'ok'),
     text: (r) => textOf(r),
     async run(input) {
@@ -507,8 +508,22 @@ export const COMMANDS = [
       const id = input.action ?? 'ask';
       const repo = input.repo ?? null;
       if (id === 'report') { const r = await report(d, { days: input.days }); return withText(r, renderReport(r)); }
-      if (id === 'cloud-blocked') { const b = blockCloud(d, { repo, minutes: input.minutes }); return withText(b, `cloud is blocked ${repo ? `for ${repo}` : 'for every repository'} until ${new Date(b.until).toISOString()}`); }
-      if (id === 'cloud-open') { const kept = clearCloud(d, { repo }); return withText({ blocks: kept }, `cloud 403 windows left: ${kept.length}`); }
+      if (input.spent === true && id !== 'cloud-blocked') throw usage('place', '--spent goes with cloud-blocked', 'shepherd place cloud-blocked --spent');
+      if (id === 'cloud-blocked') {
+        if (input.spent === true && input.minutes !== undefined) throw usage('place', 'a spent block lasts until the compute resets, so it takes --spent or --minutes, not both', 'shepherd place cloud-blocked --spent');
+        const b = blockCloud(d, { repo, minutes: input.minutes, spent: input.spent === true });
+        const scope = repo ? `for ${repo}` : 'for every repository';
+        return withText(b, b.reason === 'spent'
+          ? `cloud is closed ${scope} until ${new Date(b.until).toISOString()}, when the included compute resets; after the budget changes, run shepherd place cloud-open`
+          : `cloud is blocked ${scope} until ${new Date(b.until).toISOString()}`);
+      }
+      if (id === 'cloud-open') {
+        const before = cloudBlocks(d).length;
+        const kept = clearCloud(d, { repo });
+        const still = repo ? cloudState(d, repo) : { blocked: false };
+        const own = before > kept.length ? `cleared ${repo}'s own block, but` : `${repo} has no block of its own;`;
+        return withText({ blocks: kept }, still.blocked ? `${own} ${still.why}; shepherd place cloud-open opens every repository` : `cloud is open ${repo ? `for ${repo}` : 'for every repository'}; blocks left: ${kept.length}`);
+      }
       const r = await place(d, { repo, local: input.local === true, miniOnly: input['mini-only'] === true });
       return withText(r, renderPlace(r));
     },
