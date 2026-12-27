@@ -67,7 +67,7 @@ test('coldHandoff creates a Succeeds successor with checkpoint + automations, re
   const createdCalls = [];
   const archivedCalls = [];
   const d = {
-    ...testDeps(home, { app: fakeApp() }),
+    ...testDeps(home, { app: fakeApp({ workspaces: [sidebarLane(OLD, 'Ops coordinator (4)')] }) }),
     sql: async (q) => {
       if (q.includes('FROM sessions s')) {
         return [{
@@ -112,7 +112,7 @@ test('coldHandoff creates a Succeeds successor with checkpoint + automations, re
   fs.rmSync(home, { recursive: true, force: true });
 });
 
-async function handoffFromSidebar(t, { permission, autoApprove, workspace = {}, session = {}, row, mode = 'autopilot' }) {
+async function handoffFromSidebar(t, { permission, autoApprove, workspace = {}, session = {}, row, listed, listing, mode = 'autopilot' }) {
   const home = tmp('cold-manual-');
   const db = retirementDb(t);
   db.exec(`
@@ -123,16 +123,16 @@ async function handoffFromSidebar(t, { permission, autoApprove, workspace = {}, 
     INSERT INTO workspaces (id, session_id, project_id, workspace_type, branch) VALUES ('w-old', '${OLD}', 'proj-1', 'branch', 'main');
   `);
   db.prepare("INSERT INTO sessions (id, session_type, mode, permission_mode, auto_approve) VALUES (?, 'project', ?, ?, ?)").run(OLD, mode, permission, autoApprove);
-  const app = await startFakeApp(home, { reply: copilotReplies({
+  const reply = copilotReplies({
     projects: [{ id: 'proj-1', name: 'Project' }],
     workspaces: [{ id: 'w-old', projectId: 'proj-1', ...workspace, session: { sessionId: OLD, ...session } }],
-  }) });
+  });
+  const app = await startFakeApp(home, { reply: (m) => listing && m.type === 'list_workspaces' ? [{ type: 'workspace_list', ...listing }] : reply(m) });
   t.after(async () => { await app.close(); fs.rmSync(home, { recursive: true, force: true }); });
   const d = { ...deps({ copilotHome: home, state: path.join(home, 'state') }), sql: async (q) => db.prepare(q).all() };
 
   const archived = [];
-  const result = await coldHandoff(d, OLD, { row, archivePredecessor: async (_d, old) => { archived.push(old.id); return true; } });
-  assert.ok(app.received.some((m) => m.type === 'list_workspaces'));
+  const result = await coldHandoff(d, OLD, { row, listed, archivePredecessor: async (_d, old) => { archived.push(old.id); return true; } });
   return { result, frames: app.received, archived, d };
 }
 
@@ -140,6 +140,7 @@ test('coldHandoff keeps asking for approval when a manual session still has auto
   for (const fixture of [
     { permission: 'manual', autoApprove: 1 },
     { permission: null, autoApprove: 1, session: { permissionMode: 'manual' } },
+    { permission: null, autoApprove: 1, session: { permissionMode: 'manual' }, row: row(OLD), listed: [row(OLD)] },
     { permission: 'allow-all', autoApprove: 1, workspace: { permission_mode: 'manual' }, session: { permissionMode: 'allow-all' }, row: row(OLD) },
   ]) {
     const { result, frames } = await handoffFromSidebar(t, fixture);
@@ -148,6 +149,7 @@ test('coldHandoff keeps asking for approval when a manual session still has auto
     const workspace = frames.find((m) => m.type === 'create_branch_workspace');
     const session = frames.find((m) => m.type === 'create_session');
     assert.deepEqual([workspace.kickoff_permission_mode, session.permission_mode], ['manual', 'manual'], JSON.stringify(fixture));
+    assert.ok(frames.some((m) => m.type === 'list_workspaces'));
   }
 });
 
@@ -156,6 +158,7 @@ test('coldHandoff stops before creating a workspace or session if it cannot pres
     { permission: 'read-only', autoApprove: 0 },
     { permission: 'read-only', autoApprove: 1, session: { permissionMode: 'manual' } },
     { permission: 'allow-all', autoApprove: 1, session: { readOnly: true } },
+    { permission: 'allow-all', autoApprove: 1, session: { readOnly: true }, listed: [row(OLD)] },
     { permission: 'manual', autoApprove: 0, workspace: { read_only: 1 } },
     { permission: 'allow-all', autoApprove: 1, session: { permission_mode: 'read-only' }, row: row(OLD) },
     { permission: 'manual', autoApprove: 0, mode: 'plan' },
@@ -170,6 +173,26 @@ test('coldHandoff stops before creating a workspace or session if it cannot pres
     assert.deepEqual(readLineage(d), {});
     assert.deepEqual(archived, []);
   }
+});
+
+test('coldHandoff needs one unambiguous predecessor in a complete live sidebar', async (t) => {
+  const lane = { id: 'w-old', session: { sessionId: OLD } };
+  for (const listing of [
+    { workspaces: [lane, { id: 'w-other', session: { sessionId: OLD, readOnly: true } }] },
+    { workspaces: [lane, { id: 'w-other', session: { sessionId: NEXT, aliases: [OLD] } }] },
+    { workspaces: [lane], partial: true },
+    { workspaces: [] },
+  ]) {
+    const { result, frames, archived } = await handoffFromSidebar(t, { permission: 'allow-all', autoApprove: 1, listing });
+    assert.deepEqual(frames.filter((m) => m.type.startsWith('create_')).map((m) => m.type), []);
+    assert.equal(result.ok, false);
+    assert.match(result.error, /sidebar/i);
+    assert.deepEqual(archived, []);
+  }
+  const listed = [row(OLD), row(OLD, { readOnly: true })];
+  const { result, frames } = await handoffFromSidebar(t, { permission: 'allow-all', autoApprove: 1, listed });
+  assert.equal(result.ok, false);
+  assert.equal(frames.some((m) => m.type.startsWith('create_')), false);
 });
 
 test('coldHandoff grants automatic approval only when the predecessor records it', async (t) => {
@@ -219,12 +242,13 @@ test('coldHandoff keeps the predecessor model even when ordinary new sessions wo
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const createConfigFile = path.join(home, 'create.json');
   fs.writeFileSync(createConfigFile, JSON.stringify({ model: 'other-model', blocked_models: ['old-*'], reasoning_effort: 'low' }));
+  const reply = copilotReplies({ chats: [{ id: OLD }] });
   for (const model of ['old-model', 'auto', 'claude-sonnet-5.5']) {
     const requests = [];
     const d = {
       ...testDeps(home), createConfigFile,
       sql: async (q) => q.includes('FROM sessions s') ? [{ id: OLD, session_type: 'general_chat', permission_mode: 'manual', model, reasoning_effort: 'high' }] : [],
-      exchange: async (frames) => { requests.push(...frames); return []; },
+      exchange: async (frames) => { requests.push(...frames); return frames.flatMap((m) => reply(m) ?? []); },
     };
     await coldHandoff(d, OLD, { listed: [], archive: false });
     const request = requests.find((m) => m.type === 'create_session');
@@ -236,7 +260,8 @@ test('coldHandoff keeps the predecessor model even when ordinary new sessions wo
 test('coldHandoff is idempotent when a live successor already exists, and does not archive if creation fails', async () => {
   const home = tmp('cold-idem-');
   sessionHistory(home, NEXT, `Succeeds: ${OLD}\n\nCarry on.`, { turned: true });
-  const d = { ...testDeps(home), sql: async (q) => q.includes('FROM sessions s') ? [{ permission_mode: 'manual' }] : [] };
+  const other = '88888888-0000-4000-8000-000000000008';
+  const d = { ...testDeps(home, { app: fakeApp({ chats: [{ id: OLD }, { id: other }] }) }), sql: async (q) => q.includes('FROM sessions s') ? [{ permission_mode: 'manual' }] : [] };
   let createCalled = false;
   const skip = await coldHandoff(d, OLD, {
     listed: [row(OLD, { state: 'idle' }), row(NEXT, { name: 'Ops coordinator (5)', ...working })],
@@ -248,8 +273,8 @@ test('coldHandoff is idempotent when a live successor already exists, and does n
   assert.equal(createCalled, false);
 
   let archived = false;
-  const fail = await coldHandoff(d, '88888888-0000-4000-8000-000000000008', {
-    listed: [row('88888888-0000-4000-8000-000000000008', { state: 'idle' })],
+  const fail = await coldHandoff(d, other, {
+    listed: [row(other, { state: 'idle' })],
     createSession: async () => ({ ok: false, error: 'socket closed' }),
     archivePredecessor: async () => { archived = true; return true; },
   });
