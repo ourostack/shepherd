@@ -166,11 +166,11 @@ export async function resume(deps, { targets, startedAt, restartedAt, why = null
     const text = resumeText({ at: restartedAt, why, lanes: lanes.get(tg.id) || null, dead });
     for (let tries = 1; tries <= tt.tries; tries++) {
       const at = deps.now();
-      const s = await sendTo(deps, tg.id, text, tt.delivery);
-      log(`${short(tg.id)}: send ${tries}: ${s.ok ? s.reply : `refused (${s.error || s.reply})`}`);
+      const s = await sendTo(deps, tg.id, text, tt.delivery, 'immediate', { deliveryEvidence: true });
+      log(`${short(tg.id)}: send ${tries}: ${s.ok ? s.reply : `${unconfirmed(s) ? 'not confirmed' : 'refused'} (${s.said || s.error || s.reply})`}`);
       if (!s.ok) {
         if (s.held) return { ...rec, outcome: `NOT RESUMED (${s.error})` };
-        rec.last = s.error || s.reply;
+        rec.last = s.said || s.error || s.reply;
         // Nobody can say whether a send the app did not confirm or refuse arrives, so it is not sent a second time: only its turn counts.
         if (unconfirmed(s)) {
           for (const end = deps.now() + tt.retry; deps.now() < end;) {
@@ -202,9 +202,8 @@ export async function resume(deps, { targets, startedAt, restartedAt, why = null
   return results;
 }
 
-// The app neither took nor refused the message, and it may have been sent. A socket that never opened sent nothing.
-const unconfirmed = (s) => ['no reply', 'session_message_delivery_unknown'].includes(s.reply)
-  || /history_preserved|delivery may have started|delivery is unknown/i.test(s.error ?? '');
+// Everything but a message that was never written (notSent) or that the app clearly refused may have arrived.
+const unconfirmed = (s) => !s.ok && !s.held && !s.notSent && s.reply !== 'error';
 
 // A test fixture's session id: one hex digit eight times, then -0000-4000-8000-. No real session id looks like this.
 const isFixtureId = (id) => /^([0-9a-f])\1{7}-0000-4000-8000-[0-9a-f]{12}$/i.test(String(id));

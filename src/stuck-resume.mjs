@@ -112,7 +112,7 @@ export async function resumeStuck(rows, d, now = d.now(), { send = (id, text) =>
     tried += 1;
     const at = new Date(now).toISOString();
     const times = [...(resumed[row.id]?.times ?? []), at];
-    // Written before the send too: if Shepherd stops while the app is loading the session, the next one does not send it again.
+    // Written before the send too: if Shepherd stops while the app is loading the session, the next run still counts this try.
     resumed[row.id] = { name: row.name, lastActivity: row.lastActivity, at, ok: false, times };
     writeJson(statePath(d), { resumed });
     const asked = await send(row.id, textFor(row, d)).catch((error) => ({ ok: false, error: error.message }));

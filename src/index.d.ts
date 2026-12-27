@@ -168,7 +168,7 @@ export function snapshot(deps: Deps, now?: number, skip?: string[]): Promise<Sna
 /** beforeSend runs once the socket opens; false or a timeout closes without writing. */
 export function exchange(copilotHome: string, messages: object[], opts?: { done?: (j: any, got: any[]) => boolean; keep?: (j: any) => boolean; waitMs?: number; beforeSend?: () => boolean | Promise<boolean> }): Promise<any[]>;
 export function appReady(deps: Deps): Promise<boolean>;
-export function sendTo(deps: Deps, id: string, prompt: string, waitMs?: number, delivery?: 'immediate' | 'enqueue'): Promise<{ ok: boolean; reply: string; error: string | null; held?: boolean }>;
+export function sendTo(deps: Deps, id: string, prompt: string, waitMs?: number, delivery?: 'immediate' | 'enqueue', options?: { deliveryEvidence?: boolean }): Promise<{ ok: boolean; reply: string; error: string | null; held?: boolean; notSent?: boolean; said?: string | null }>;
 /** Once the app confirms, compresses the session's history (unless compress is false); compressed is null otherwise. */
 export function archive(deps: Deps, row: ArchiveRow, opts?: { keepWorktree?: boolean; waitMs?: number; compress?: boolean }): Promise<{ ok: boolean; session_id: string; error: string | null; compressed: CompressResult | null }>;
 export function compressHistory(deps: Deps, id: string, opts?: { dryRun?: boolean }): Promise<CompressResult>;

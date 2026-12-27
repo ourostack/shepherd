@@ -607,7 +607,7 @@ export async function deliver(d, id, message, mode, request_id) {
   }, waitMs).finally(() => clearTimeout(slow));
   if (!sent.ok && [sent.error, sent.frame?.code, sent.frame?.reason, sent.frame?.error?.code].includes('history_preserved')) {
     const detail = sent.error === 'history_preserved' ? '' : `: ${sent.error}`;
-    return { ...sent, delivery_state: 'unknown', error: `the app reported history_preserved for session ${id}${detail}; delivery is unknown. Run shepherd messages ${id}, then shepherd open ${id} to inspect the conversation and the app's resume error before retrying. Confirm whether the request ran before sending it again; no automatic retry was made` };
+    return { ...sent, delivery_state: 'unknown', error: `the app reported history_preserved for session ${id}${detail}; delivery is unknown. Run shepherd messages ${id}, then shepherd open ${id} to inspect the conversation and the app's resume error. Not finding the request there does not make sending again safe; no automatic retry was made` };
   }
   const unconfirmed = !sent.ok && interim && sent.frame?.type === 'session_dispatch_state';
   if (!sent.ok && (unconfirmed || !sent.frame)) {
@@ -726,7 +726,7 @@ async function waitForReply(d, row, result, cursor, since, timeoutMs, answerIn, 
   let offset = cursor.offset, identity = cursor.identity, snapshotEnd = null;
   const fail = (state, error) => ({
     ...result, ok: false, reply_state: state,
-    error: `${error}; delivery remains ${result.delivery_state}. A later answer will be in shepherd messages ${row.id}; read it before sending again. No automatic resend was made`,
+    error: `${error}; delivery remains ${result.delivery_state}. A later answer will be in shepherd messages ${row.id}; read it there. Not finding it does not make sending again safe. No automatic resend was made`,
   });
   while (true) {
     try {
@@ -955,7 +955,7 @@ export async function send(d, args) {
   };
   if (receipt && requestId) {
     try { receipt.save(result, cursor, check); }
-    catch (error) { return forCaller({ ...result, ok: false, error: `delivery is ${result.delivery_state}; could not save the receipt (${error.message}). Run shepherd messages ${row.id} before sending again` }); }
+    catch (error) { return forCaller({ ...result, ok: false, error: `delivery is ${result.delivery_state}; could not save the receipt (${error.message}). Run shepherd messages ${row.id} to look for it. Not finding it there does not make sending again safe` }); }
   }
   return forCaller(await finish({ result, cursor, check }));
 }
@@ -1613,7 +1613,7 @@ async function finishCreate(d, args, session, registration, receipt) {
   if (prompt) {
     let concurrent, reserved = false;
     const reserve = () => {
-      concurrent = receipt.claim(receipt.kickoffStage, { ...result, ok: false, delivery_state: 'unknown', error: `Kickoff delivery is unknown. Run shepherd messages ${id} before sending again; do not create another session` });
+      concurrent = receipt.claim(receipt.kickoffStage, { ...result, ok: false, delivery_state: 'unknown', error: `Kickoff delivery is unknown. Run shepherd messages ${id} to look for it. Not finding it there does not make sending again safe; do not create another session` });
       reserved = !concurrent;
       return reserved;
     };

@@ -1617,6 +1617,9 @@ test('a wait that moves to the background can report accepted delivery after a n
     const pending = start + entry('tool.execution_complete', { toolCallId: 'sync', result: '<shellId: 11>' });
     fs.writeFileSync(history, pending);
     assert.equal((await check()).evidence, 'recorded_intent');
+    const slow = start + entry('tool.execution_complete', { toolCallId: 'sync', result: `shepherd: ${slowSendNotice()}\n<shellId: 11>` });
+    fs.writeFileSync(history, slow + entry('tool.execution_start', { toolCallId: 'read', toolName: 'read_bash', arguments: { shellId: '11' } }) + end('read', output));
+    assert.equal((await check()).evidence, 'recorded_send', 'the notice before a shell handle is not the result');
     const reading = pending + entry('tool.execution_start', { toolCallId: 'read', toolName: 'read_bash', arguments: { shellId: '11' } });
     fs.writeFileSync(history, reading + end('read', output.slice(8)));
     assert.equal((await check()).evidence, 'unverifiable');

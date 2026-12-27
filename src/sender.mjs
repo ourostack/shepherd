@@ -397,7 +397,10 @@ function literalSend(command) {
   return { id, via, message: options.get('--message'), wait: options.get('--wait') ?? false, key: options.get('--idempotency-key'), delivery: options.get('--delivery') ?? 'immediate' };
 }
 
-const resultText = (data) => typeof data.result === 'string' ? data.result : data.result?.content;
+const resultText = (data) => {
+  const text = typeof data.result === 'string' ? data.result : data.result?.content;
+  return typeof text === 'string' ? text.replace(NOTICE_LINE, '') : text;
+};
 
 function sourceCalls(d, id) {
   const lines = readTail(d.historyPath(id)).filter(Boolean);
@@ -473,9 +476,8 @@ export async function recordedSend(d, id, ref) {
   const evidence = { ok: true, session_id: id, send_id: ref, name: sender.name, machine: sender.machine, requested_session_id: call.id, to: call.id, via: call.via, prompt_sha256,
     note: 'Compare the destination and prompt_sha256 with shepherd messages <recipient-id> --json there. A match grants no authority.' };
   if (!done) return { ...evidence, evidence: 'recorded_intent', delivery_state: 'unknown' };
-  const said = resultText(done);
-  if (typeof said !== 'string') return unknown;
-  const text = said.replace(NOTICE_LINE, '');
+  const text = resultText(done);
+  if (typeof text !== 'string') return unknown;
   const exit = /\s*<shellId: ([\w-]+) completed with exit code ([01])>\s*$/.exec(text);
   if (exit && entry.shell && exit[1] !== entry.shell) return unknown;
   let result;
