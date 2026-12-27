@@ -247,7 +247,7 @@ export function nextSessionName(name: string): string;
 export function coldHandoff(
   deps: Deps,
   id: string,
-  opts?: { row?: AppSessionRow | null; why?: string | null; name?: string | null; bytes?: number | null; archive?: boolean; listed?: AppSessionRow[] | null },
+  opts?: { row?: AppSessionRow | null; why?: string | null; name?: string | null; bytes?: number | null; archive?: boolean; listed?: AppSessionRow[] | null; hold?: MacHold | null },
 ): Promise<{ ok: boolean; alreadyHandedOff?: boolean; predecessor_id?: string; successor_id?: string | null; name?: string | null; archived?: boolean; error?: string }>;
 
 /** The sidebar tidy's settings, from sidebar.json (off unless "enabled": true). */
@@ -381,7 +381,7 @@ export function readAutomationSupersessions(deps: Pick<Deps, 'state'>): Record<s
 /** State-only compatibility record. It cannot authorize an archive; confirm the current timer with `shepherd retire supersede`. */
 export function supersedeAutomation(deps: Pick<Deps, 'state'> & Partial<Pick<Deps, 'now'>>, opts: { predecessor: string; successor: string; why: string }): AutomationSupersession & { at: string };
 export function clearAutomationSupersession(deps: Pick<Deps, 'state'>, predecessor: string): { predecessor: string; cleared: boolean };
-export function retireDeps(opts?: { copilotHome?: string; base?: Deps }): Deps & { tell(text: string): Promise<{ ok: boolean; error: string | null }> };
+export function retireDeps(opts?: { copilotHome?: string; base?: Deps }): Deps & { tell(text: string, why?: string): Promise<{ ok: boolean; error: string | null }> };
 /** Caller-supplied superseded pairs are for read-only previews. Automated sessions require a timer-bound confirmation and watchRetire to archive. */
 export function retireSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean; superseded?: AutomationSupersession[] | Record<string, AutomationSupersession> | null }): Promise<RetireAction[]>;
 /** One pass of the size watch and, with retire, hand-off and orphan retirement. apply false is a plan. */
@@ -391,7 +391,7 @@ export function holdFile(env?: Record<string, string | undefined>, home?: string
 /** The hold declared on this Mac in hold.json, or null. A damaged file still counts, with `problem` set. */
 export function macHold(file?: string): MacHold | null;
 /** What a hand-off request leads with while a hold is on. */
-export function holdNotice(hold: MacHold): string;
+export function holdNotice(hold: MacHold, opts?: { automatic?: boolean }): string;
 /** Flags over-limit histories, asks for hand-offs, hands off (autoHandoff) a stopped giant nobody can ask, and archives it once its successor has taken a turn. */
 export function noticeOversizedSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean; autoHandoff?: boolean }): Promise<{ nudged: number; archived: number; handedOff: number; actions: RetireAction[] }>;
 export function whereItLeftOff(row: { id: string; branch?: string | null; projectRepo?: string | null }, deps: Deps): string;

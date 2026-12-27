@@ -1,10 +1,11 @@
 // Cold hand-off for an over-cap session: reads only its metadata, active automations, latest checkpoint, and recent history tail
-// (never loading the full oversize events.jsonl), creates a fresh successor whose first message begins with `Succeeds: <id>`,
+// (never loading the full oversize events.jsonl), creates a fresh successor whose first message includes `Succeeds: <id>`,
 // records lineage, and reversibly archives the predecessor so its old schedules stop reloading the giant log.
 import fs from 'node:fs';
 import path from 'node:path';
 import { allSuccessions, liveSuccessorOf, readLineage, readSuccessions } from './handoff.mjs';
 import { readTail } from './history.mjs';
+import { holdNotice } from './hold.mjs';
 import { mb, plain } from './notice.mjs';
 import { create } from './operate.mjs';
 import { permissionLimits, permissionRow, rowMatchesId, rows } from './rows.mjs';
@@ -155,16 +156,25 @@ function formatSchedule(a) {
   return 'scheduled';
 }
 
-export function coldHandoffPrompt({ id, name, nextName, bytes, where, checkpointPath, recent = [], automations = [], why = null, previousPath = null }) {
+export function coldHandoffPrompt({ id, name, nextName, bytes, where, checkpointPath, recent = [], automations = [], why = null, previousPath = null, hold = null }) {
   const lines = [
-    `Succeeds: ${id}`,
+    `${hold ? holdNotice(hold, { automatic: true }) : ''}Succeeds: ${id}`,
     '',
     `You are "${nextName}", the automatic successor to "${plain(name || id, 80)}" (\`${id}\`).`,
     `Its history reached ${mb(bytes || MAX_HISTORY_BYTES)} (over the ${mb(MAX_HISTORY_BYTES)} resume cap)${why ? ` during ${why}` : ''}, so Shepherd rotated it to this fresh session without reloading the oversize log.`,
     '',
-    '### Where it left off (do NOT read the full oversize events.jsonl)',
-    `- Status: ${where}`,
   ];
+  if (hold) {
+    if (where && where !== 'unknown') lines.push(`- Status: ${where}`);
+    lines.push('Carry on from the card, issue or pull request, not the old session, its checkpoint folder or its log. If you need more context, ask the owner.',
+      'The `Succeeds:` line routes messages and wakes to you. The hold does not stop Shepherd from archiving the old session after your first turn if retirement checks pass.');
+    if (automations.length) {
+      lines.push('', 'The hand-off does not move these automations. Check with the owner before scheduling them here so they do not run twice:');
+      for (const a of automations) lines.push(`- ${plain(a.name || 'Automation', 80)} (${formatSchedule(a)})`);
+    }
+    return lines.join('\n');
+  }
+  lines.push('### Where it left off (do NOT read the full oversize events.jsonl)', `- Status: ${where}`);
   if (previousPath) lines.push(`- Previous workspace path: \`${previousPath}\``);
   if (checkpointPath) lines.push(`- Read its latest checkpoint first: \`${checkpointPath}\``);
   if (recent.length) {
@@ -196,7 +206,7 @@ function recordHandoffLineage(d, predecessorId, successorId) {
 
 // Hands off an oversize session to a fresh `Succeeds:` successor without loading its full log.
 // Idempotent: if a live successor already exists, returns it without creating a duplicate.
-export async function coldHandoff(d, id, { row = null, why = null, name = null, bytes = null, archive = true, listed = null, createSession = create, archivePredecessor = archiveRow } = {}) {
+export async function coldHandoff(d, id, { row = null, why = null, name = null, bytes = null, archive = true, listed = null, hold = null, createSession = create, archivePredecessor = archiveRow } = {}) {
   if (!SAFE_ID.test(String(id || ''))) return { ok: false, error: `invalid session id: ${id}` };
   // The size watch's inventory is not evidence of current sidebar permissions.
   let sidebar;
@@ -233,9 +243,9 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
   const oldName = name ?? meta.name ?? sessionId;
   const nextName = nextSessionName(oldName);
   const sizeBytes = bytes ?? d.historySize?.(sessionId) ?? 0;
-  const checkpointPath = latestCheckpoint(d.copilotHome, sessionId);
-  const recent = d.historyPath ? tailSummary(d.historyPath(sessionId)) : [];
-  const where = d.historyPath ? whereItLeftOff({ id: sessionId, branch: meta.branch, projectRepo: meta.projectRepo }, d) : (meta.branch ? `branch ${meta.branch}` : 'unknown');
+  const checkpointPath = hold ? null : latestCheckpoint(d.copilotHome, sessionId);
+  const recent = !hold && d.historyPath ? tailSummary(d.historyPath(sessionId)) : [];
+  const where = !hold && d.historyPath ? whereItLeftOff({ id: sessionId, branch: meta.branch, projectRepo: meta.projectRepo }, d) : (meta.branch ? `branch ${meta.branch}` : 'unknown');
   const prompt = coldHandoffPrompt({
     id: sessionId,
     name: oldName,
@@ -246,6 +256,7 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
     recent,
     automations: meta.automations,
     why,
+    hold,
     previousPath: meta.workspaceType === 'worktree' ? meta.path : null,
   });
 

@@ -34,14 +34,14 @@ export function macHold(file = holdFile()) {
   return { ...hold, problem: missing.length ? `${file} does not say ${missing.map((key) => `"${key}"`).join(', ')}` : null };
 }
 
-// What a message that asks for a hand-off leads with while a hold is on.
-export function holdNotice(hold) {
+// An automatic hand-off names the new session too. Only the old one is to be left alone.
+export function holdNotice(hold, { automatic = false } = {}) {
   const parts = [
     hold.what ? `A hold is on for this Mac: ${hold.what}.` : 'A hold is on for this Mac, but its record does not say what it covers.',
     ...(hold.why ? [`Why: ${hold.why}.`] : []),
     ...(hold.who ? [`Who lifts it: ${hold.who}.`] : []),
     ...(hold.problem ? [`(${hold.problem}; find out from whoever set it.)`] : []),
-    `Until it is lifted, leave every session named below, and its history, as it is${hold.what ? '' : ': do not archive, delete or open it'}. A fresh session can still start and carry on the work.`,
+    `Until it is lifted, leave ${automatic ? 'the old session and its history alone' : 'every session named below, and its history, as it is'}${hold.what ? '' : ': do not archive, delete or open it'}. A fresh session can still start and carry on the work.`,
   ];
   return `${parts.join(' ')}\n\n`;
 }
