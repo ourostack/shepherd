@@ -1788,7 +1788,7 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
         const ran = await (remote.call ?? callRemote)(remote.ssh, rec, remote.config?.hosts, { check, ...(remote.timeoutMs ? { timeoutMs: remote.timeoutMs } : {}) });
         verdict = judgeRemote(ran, rec, { check });
       } else if (check) {
-        if (rec.phase === 'pending') return hold(where, rejection ?? 'the local send is unconfirmed; check the session before retrying', wake, rec);
+        if (rec.phase === 'pending') return hold(where, rejection ?? 'the local send is unconfirmed; check the session, but not finding it there does not make sending again safe', wake, rec);
         verdict = { state: 'present' };
       } else {
         const sent = await deps.send(rec.session, rec.message, rec.delivery, wake.replaces, { resolved: true });

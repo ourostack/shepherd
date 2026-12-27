@@ -433,7 +433,7 @@ export function remoteWakeLines(records, now) {
       return `${what}: ${phase} (${OLD_SCHEDULE}); do not resend it`;
     }
     if (r.blocked) return `${what}: offer ${short(r.offerId)} held, not sent (${r.lastError}); check the original destination before retrying`;
-    if (r.host === null) return `${what}: local replacement held${r.lastError ? ` (${r.lastError})` : ''}; check shepherd messages ${r.session} before retrying`;
+    if (r.host === null) return `${what}: local replacement held${r.lastError ? ` (${r.lastError})` : ''}; check shepherd messages ${r.session}, but not finding it there does not make sending again safe`;
     const phase = r.phase === 'landed' ? 'landed, receipt held' : `held since ${ago(r.firstAt, now)}`;
     const next = r.phase === 'landed'
       ? 'compare the original offer and any held copies with shepherd wakes status --json'

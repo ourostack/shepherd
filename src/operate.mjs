@@ -793,7 +793,7 @@ function sendReceipt(d, args, mode) {
       if (!saved?.fingerprint || !saved.result?.request_id || !saved.result.session_id) throw new Error('incomplete receipt');
     } catch (error) {
       if (error.code === 'ENOENT') return null;
-      return failure('unknown', `delivery is unknown: could not read ${file}. Run shepherd messages ${args.session_id} before retrying with the same key`);
+      return failure('unknown', `delivery is unknown: could not read ${file}. Run shepherd messages ${args.session_id} to look for it. Not finding it there does not make sending again safe`);
     }
     if (saved.fingerprint !== fingerprint) return failure('not_sent', 'not sent: this key belongs to a different request. Repeat the original inputs or use a new key for a new send');
     return { ...saved, result: { ...saved.result, reused: true } };
