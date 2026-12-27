@@ -89,9 +89,9 @@ export function readFrom(f, from, maxBytes, chunkBytes = 256 * 1024, onSkip = ()
   } finally { fs.closeSync(fd); }
 }
 
-// Whether a person's stop still stands at the end of a whole history, however far back it is. Only a later message to the
-// session lifts it: an app relaunch, the turn's own last events or a sub-agent's messages don't. `read` is 'whole', or why
-// nobody can tell: 'missing', 'compressed' or 'unreadable'. Pass the last answer as `seen` to read only what was added since.
+// Whether a person's stop still stands at the end of a whole history, however far back it is. Only a later message from a
+// person lifts it: an app relaunch, the turn's own last events, autopilot's next prompt or another agent's message don't.
+// `read` is 'whole', or why nobody can tell: 'missing', 'compressed' or 'unreadable'. Pass the last answer as `seen` to read only what was added since.
 const STOP_SCAN_BYTES = 16 * 1024 * 1024;
 export function standingStop(file, seen = null) {
   try {
@@ -102,12 +102,12 @@ export function standingStop(file, seen = null) {
     let offset = same ? seen.offset : 0;
     let settled = same ? seen.settled : false;
     const after = (stopped, line) => {
-      if (!line.includes('"abort"') && !line.includes('"user.message"')) return stopped;
+      if (!line.includes('"ab') && !line.includes('"user.message"')) return stopped;
       const e = parse(line);
       if (!e) return stopped || tornStop(line);
       if (e.agentId !== undefined) return stopped;
-      if (e.type === 'user.message') return false;
-      return stopped || (e.type === 'abort' && (!e.data?.reason || e.data.reason === 'user_initiated'));
+      if (e.type === 'user.message') return stopped && !fromPerson(e.data);
+      return stopped || (e.type === 'abort' && e.data?.reason !== AUTOMATIC_ABORT);
     };
     for (;;) {
       const batch = readFrom(file, offset, STOP_SCAN_BYTES, undefined, undefined, true);
@@ -121,11 +121,21 @@ export function standingStop(file, seen = null) {
   } catch { return { read: 'unreadable', stopped: false }; }
 }
 
-// A crash can cut the stop's own line short. It is still a stop unless what is left names another reason.
+// The one reason the app records for an abort nobody asked for. The others are a person's, at the keyboard or from afar.
+const AUTOMATIC_ABORT = 'autopilot_credit_limit';
+
+// The app marks what autopilot, a skill or another agent sent. Shepherd's own sends carry a label or a wake's marker.
+function fromPerson(data) {
+  if (data?.isAutopilotContinuation || data?.agentAuthored || (data?.source && data.source !== 'user')) return false;
+  const text = typeof data?.content === 'string' ? data.content : '';
+  return !/^\[(?:Relayed (?:at|by) |(?:From|Forwarded, unverified) [^\n]*, not the owner\.)/.test(text) && !text.includes('<!-- shepherd-wake: ');
+}
+
+// A crash can cut a line short, and the next event can land on the same line. A stop anywhere on it is still a stop unless
+// it names the automatic reason in full.
 function tornStop(line) {
-  if (!/^\{"type"\s*:\s*"abort"/.test(line)) return false;
-  const reason = /"reason"\s*:\s*"([^"]*)/.exec(line)?.[1] ?? '';
-  return 'user_initiated'.startsWith(reason);
+  const automatic = new RegExp(`^"abort"\\s*,\\s*"data"\\s*:\\s*\\{\\s*"reason"\\s*:\\s*"${AUTOMATIC_ABORT}"`);
+  return line.split(/"type"\s*:\s*(?="ab)/).slice(1).some((rest) => !automatic.test(rest));
 }
 
 // When the session's agent loop last did something (the time of its last loop event in these lines), or null.

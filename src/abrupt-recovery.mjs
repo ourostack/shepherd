@@ -1108,6 +1108,22 @@ export async function inspectHostRelease(d, opts = {}) {
     });
   }
 
+  // Someone may act on this receipt alone, so it can't call the loss verified while a stop may be hidden.
+  if (standing && standing.read !== 'whole') {
+    return finalize({
+      processGroup: observedPgid,
+      processStartRaw: observedStartRaw,
+      descendantsChecked: true,
+      descendantsGone: true,
+      livePids: [],
+      hostRelease: 'released',
+      loss: 'unknown',
+      reasonCode: 'stop-unverified',
+      reason: `writer exited, but ${stopUnverified(sessionId, standing.read)}`,
+      diagnostics,
+    });
+  }
+
   return finalize({
     processGroup: observedPgid,
     processStartRaw: observedStartRaw,
@@ -2184,6 +2200,11 @@ function hasObservedContinuation(d, id, entry, historyLines = null) {
 }
 
 // Why the chosen worker's own history forbids continuing it, or null. A live worker with no history yet was never stopped.
+function stopUnverified(id, read) {
+  const fix = read === 'compressed' ? `run shepherd restore-history ${id} first` : 'find out whether they did, and if not start the work again by hand';
+  return `the history of ${id} is ${read}, so nobody can tell whether the person stopped it; ${fix}`;
+}
+
 function workerStopReason({ read, stopped }) {
   if (stopped) return 'was stopped by the person';
   if (read === 'compressed' || read === 'unreadable') return `has a history that is ${read}, so a stop in it cannot be ruled out`;
@@ -2785,10 +2806,9 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       const listedRow = Array.isArray(opts.listed) ? opts.listed.find((r) => rowMatchesId(r, id, { exactOnly: true })) : null;
       const signals = own ? { stopSignal: opts.stopSignal, explicitStop: opts.explicitStop, assignment: opts.assignment } : {};
       const why = hasExplicitStopEvidence({ row: own ? opts.row ?? listedRow : listedRow, d, standing, historySignals: classifyHistorySignals(lines), ...signals });
-      if (why) return { code: 'explicit-stop', loss: 'explicit-stop', why: `${why}; preserving explicit user stop` };
+      if (why) return { code: 'explicit-stop', loss: 'explicit-stop', why: `${own ? 'lost' : 'replaced'} worker ${id}: ${why}; preserving explicit user stop` };
       if (standing.read !== 'whole') {
-        const fix = standing.read === 'compressed' ? `run shepherd restore-history ${id} first` : 'recover on the Mac that has it, or start the work again by hand';
-        return { code: 'stop-unverified', loss: 'unknown', why: `the history of ${id} is ${standing.read}, so nobody can tell whether the person stopped it; ${fix}` };
+        return { code: 'stop-unverified', loss: 'unknown', why: stopUnverified(id, standing.read) };
       }
     }
     return null;
@@ -2827,8 +2847,9 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     if (!effectiveSessionId) effectiveSessionId = auth.fromOwner;
     if (!receipt) receipt = auth.receipt;
 
+    // A history nobody can read sends nothing, but first say what an earlier delivery came to (gate 7).
     const stopBefore = stopOnWork(auth.supersededOwners);
-    if (stopBefore) return heldForStop(stopBefore);
+    if (stopBefore?.code === 'explicit-stop') return heldForStop(stopBefore);
 
     // Cross-check caller-supplied receipt against Desk's verified fromToken, fromOwner, and fromHost.
     if (hasExplicitReceipt) {
@@ -2896,7 +2917,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       standingOf,
     });
     const stopSince = stopOnWork(auth.supersededOwners);
-    if (stopSince) return heldForStop(stopSince);
+    if (stopSince?.code === 'explicit-stop') return heldForStop(stopSince);
     if (!workerCheck.ok) {
       return held(workerCheck.code, workerCheck.reason, {
         receipt,
@@ -3037,6 +3058,8 @@ async function evaluateAndMaybeApply(d, opts, apply) {
         deliveryState: 'unknown',
       });
     }
+
+    if (stopSince) return heldForStop(stopSince);
 
     const exhaustedBudget = (currentBudget) => held(
       'budget-exhausted',
@@ -3401,9 +3424,27 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   const stopSince = stopOnWork();
   if (stopSince) return heldForStop(stopSince);
   const createSession = opts.createSession ?? create;
+  // Creating a session takes several requests, its first message last. Look for a stop before each one leaves.
+  let stopAtSend = null;
+  let written = false;
+  const clear = () => {
+    stopAtSend ??= stopOnWork();
+    return !stopAtSend;
+  };
+  const watched = typeof d?.exchange === 'function' ? { ...d, exchange: async (frames, options = {}) => {
+    const send = () => {
+      if (!clear()) return false;
+      const allowed = options.beforeSend?.() ?? true;
+      const note = (yes) => { written ||= Boolean(yes) && frames.length > 0; return yes; };
+      return allowed?.then ? allowed.then(note) : note(allowed);
+    };
+    if (d.exchange.supportsBeforeSend) return d.exchange(frames, { ...options, beforeSend: send });
+    return await send() ? d.exchange(frames, options) : [];
+  } } : d;
+  if (watched !== d) watched.exchange.supportsBeforeSend = d.exchange.supportsBeforeSend;
   let created;
   try {
-    created = await createSession(d, createArgs);
+    created = await createSession(watched, createArgs);
   } catch (error) {
     created = { ok: false, error: error?.message || String(error) };
   }
@@ -3425,6 +3466,16 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     const used = state.scopes[scopeKey].attempts;
     return { attempts: used, maxAttempts, remaining: Math.max(0, maxAttempts - used) };
   };
+
+  if (stopAtSend) {
+    const id = created?.session_id ?? null;
+    const left = id ? `; read-only candidate ${id} was created but not started, so archive it with shepherd archive ${id}`
+      : written ? '; the app may have made an empty session, so check shepherd sessions' : '';
+    const updatedBudget = written ? persistCandidate({
+      at: attemptAt, predecessorId: effectiveSessionId, successorId: id, outcome: 'held', error: stopAtSend.why, authorityMode: 'read-only-candidate', receiptPath,
+    }) : budget;
+    return heldForStop({ ...stopAtSend, why: `${stopAtSend.why}${left}` }, { deliveryState: 'not_sent', budget: updatedBudget, successor_id: id });
+  }
 
   if (!created?.ok || !created?.session_id) {
     const updatedBudget = persistCandidate({
