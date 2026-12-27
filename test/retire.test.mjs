@@ -2543,6 +2543,28 @@ test('an oversized session whose runtime started before the history tail is repo
   assert.deepEqual(app.sent, []);
 });
 
+test('the owner still learns where the history went when retirement archives a size hand-off first', async (t) => {
+  const { d, add } = inventory(t);
+  add(S, null, `Succeeds: ${P}`);
+  writeJson(statePath(d, 'oversize'), { sessions: { [P]: { successorId: GONE, handedOffAt: quiet.updatedAt, to: 'handoff' } } });
+  d.archive = async () => {
+    // A resident pass no longer sees the compressed history while retirement is still running.
+    const overlap = await watchRetire(d, { apply: true, autoHandoff: true });
+    assert.deepEqual(overlap.errors, []);
+    return true;
+  };
+  const told = [];
+  d.tell = async (text) => { told.push(text); return { ok: true }; };
+  const run = (apply) => watchRetire(d, { retire: true, apply });
+  await run(false);
+  assert.deepEqual(told, []);
+  const result = await run(true);
+  assert.ok(result.retire.some((a) => a.what === 'archive' && a.id === P && a.done));
+  assert.equal(told.length, 1);
+  assert.ok(told[0].includes(S), 'report the successor retirement verified, not the one in the old size record');
+  assert.ok(told[0].includes(`shepherd restore-history ${P}`));
+});
+
 test('the size watch rechecks the original work, successor and liveness before an automatic archive', async (t) => {
   let answer = false;
   const { home, db, d, app, frames, add } = inventory(t, {

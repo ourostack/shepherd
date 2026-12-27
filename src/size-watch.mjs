@@ -6,20 +6,18 @@
 // once its successor has taken its first turn: never one for sitting idle, and never for the Mac's memory. An over-cap
 // history is the app's to load well. Each flagged entry in oversize.json says when a pass last saw it (`checkedAt`) and what
 // came of it (`to`), so a flag nothing acted on shows. A successor counts only while the sidebar lists it.
-// While hold.json declares a hold on this Mac (hold.mjs), every ask leads with it and no longer asks for the old session to be
-// read or archived. The owner also hears about automatic hand-offs. The hold does not change retirement decisions.
 import fs from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import os from 'node:os';
 import path from 'node:path';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
-import { scheduleHold, scheduleKey, scheduleNames, scheduleWarning } from './desk-schedules.mjs';
+import { scheduleHold, scheduleKey, scheduleWarning } from './desk-schedules.mjs';
 import { retireSessions } from './retire.mjs';
 import { readTail } from './history.mjs';
 import { MAX_HISTORY_BYTES } from './sessions.mjs';
 import { mb, plain } from './notice.mjs';
 import { coldHandoff } from './cold-handoff.mjs';
-import { holdNotice, macHold } from './hold.mjs';
-import { SEND_WAIT_MS, readJson, sessionsRoot, statePath, writeJson } from './store.mjs';
+import { SEND_WAIT_MS, ownedLock, readJson, sessionsRoot, statePath, writeJson } from './store.mjs';
 import { sendOnce } from './socket.mjs';
 
 export const OVERSIZE_BYTES = MAX_HISTORY_BYTES;
@@ -32,22 +30,14 @@ export const HANDOFF_LISTED_MS = 10 * 60_000;
 /** How far back from the end of a history to look for where the session last pushed and opened a pull request. */
 const PUSH_SCAN_BYTES = 64 * 1024 * 1024;
 
-export const readOversize = (d) => readJson(statePath(d, 'oversize'), { sessions: {} }).sessions || {};
+export const readOversize = (d) => readJson(statePath(d, 'oversize'), {}).sessions || {};
 
-// How to hand off while a hold is on. The usual `Succeeds:` line is left out, because this watch and `retire apply` both
-// archive a session that a successor names in one.
-const NO_SUCCEEDS = 'leave out the usual line that starts with `Succeeds:`, because Shepherd archives a session once a successor with that line has taken a turn. Without it, messages to the old session do not follow to the new one, so tell whoever writes to it. Archive the old session once the hold is lifted.';
-const heldHandoff = (id) => `if you are that session, write a checkpoint of its purpose and open work in a file outside its session folder. Then a fresh session carries on from that checkpoint, or from the card, issue or pull request if there is none, and not from the old log. The coordinator starts it, or that session does if it has no coordinator. Name the old session (${id}) in its first message, but ${NO_SUCCEEDS}`;
-const NO_IMAGES = 'Keep images out of chat (save screenshots and art as files and link the path)';
-
-export function handoffNudge(name, bytes, asked = 0, askedAtBytes, id = '<its session id>', hold = null) {
+export function handoffNudge(name, bytes, asked = 0, askedAtBytes, id = '<its session id>') {
   const again = asked ? ` This is ask ${asked + 1}${askedAtBytes ? `: it was ${mb(askedAtBytes)} at the last one and is still growing` : ''}.` : '';
-  if (hold) return `${holdNotice(hold)}The session "${plain(name, 60)}" has a ${mb(bytes)} history, over the ${mb(OVERSIZE_BYTES)} limit: the app loads all of it into memory every time that session resumes.${again} Please hand the work off now: ${heldHandoff(id)} This goes to the session and to its coordinator. ${NO_IMAGES}: inline images are nearly all of the size.`;
   return `The session "${plain(name, 60)}" has a ${mb(bytes)} history, over the ${mb(OVERSIZE_BYTES)} limit: the app loads all of it into memory every time that session resumes, and a few like it froze this Mac.${again} Please hand it off now: write a checkpoint of its purpose and open work, then start a fresh successor session whose first message begins with the line \`Succeeds: ${id}\` and has it read that checkpoint plus the tail of the old log. That line is how the old session is retired. This goes to the session and to its coordinator; the coordinator starts the successor when there is one. Keep images out of chat (save screenshots and art as files and link the path): inline images are nearly all of the size.`;
 }
 
-export function softRotateNudge(name, bytes, id = '<its session id>', hold = null) {
-  if (hold) return `${holdNotice(hold)}The session "${plain(name, 60)}" has reached a ${mb(bytes)} history (approaching the ${mb(OVERSIZE_BYTES)} resume cap). While it is still healthy, please plan a clean hand-off at your next safe point: ${heldHandoff(id)} ${NO_IMAGES}.`;
+export function softRotateNudge(name, bytes, id = '<its session id>') {
   return `The session "${plain(name, 60)}" has reached a ${mb(bytes)} history (approaching the ${mb(OVERSIZE_BYTES)} resume cap). While it is still healthy, please plan a clean hand-off at your next safe point: write a concise checkpoint of open work, then start a fresh successor session whose first message begins with the line \`Succeeds: ${id}\` and points to that checkpoint. That lets Shepherd retire this session smoothly before it hits the ${mb(OVERSIZE_BYTES)} limit. Keep images out of chat (save screenshots and art as files and link the path).`;
 }
 
@@ -94,27 +84,13 @@ async function tellOwner(d, text, why) {
   return res?.ok === true ? null : plain(res?.error || '', 300) || 'the agent was not told';
 }
 
-function handoffReport(id, entry) {
-  const session = `"${plain(entry.name, 60)}" (${mb(entry.bytes)}, session ${id})`;
-  if (entry.archivedAt) {
-    return `- The size watch archived ${session} after the hand-off to ${entry.successorId}. If the history was compressed, \`shepherd restore-history ${id}\` brings it back when the hold allows. It does not unarchive the session.`;
-  }
-  const successor = `successor ${entry.successorId}`;
-  const change = entry.holdNotice === 'started' ? `started a new ${successor}`
-    : entry.holdNotice === 'found' ? `found an existing ${successor} and sent it no new message`
-    : `previously recorded ${successor}`;
-  const archive = entry.handedOffAt ? 'Even during this hold the watch can archive the old session after the successor finishes its first turn if retirement checks pass.'
-    : 'The watch did not schedule an archive. A separate retirement pass can still archive the old session during this hold.';
-  return `- ${session}: the size watch ${change}. ${archive}`;
-}
-
 // Told once for each set of schedules, and again next pass if the owner was not reached.
-async function reportSchedules(d, hold, leftBehind, next, actions) {
+async function reportSchedules(d, leftBehind, next, actions) {
   const notices = [...leftBehind].map(([id, left]) => ({ id, why: left.why, entry: next[id], notice: scheduleKey(left) }))
     .filter(({ entry, notice }) => entry.scheduleNotice !== notice);
   if (!notices.length) return;
   const lines = notices.map(({ id, entry, why }) => `- "${plain(entry.name, 60)}" (session ${id}), handed off to ${entry.successorId}: ${why}`);
-  const text = `${hold ? holdNotice(hold, { automatic: true }) : ''}The size watch handed this work off, but Desk schedules still wake the old session, or could not be checked, so it will not archive it until that is settled:\n${lines.join('\n')}`;
+  const text = `The size watch handed this work off, but Desk schedules still wake the old session, or could not be checked, so it will not archive it until that is settled:\n${lines.join('\n')}`;
   const error = await tellOwner(d, text, "Shepherd's size watch found Desk schedules left on a handed-off session");
   for (const { id, entry, notice } of notices) {
     if (error) entry.leftSchedules = leftBehind.get(id);
@@ -124,38 +100,52 @@ async function reportSchedules(d, hold, leftBehind, next, actions) {
   }
 }
 
-async function reportHandoffs(d, hold, big, listedIds, before, next, actions) {
-  const pending = (entry) => entry.holdNotice && entry.holdNotice !== 'sent';
-  const reports = new Map();
-  for (const row of big) {
-    if (!row.identityHold && pending(next[row.id])) reports.set(row.id, next[row.id]);
+// A resident pass and retire apply can overlap. Each archive owns its notice until delivery, independently of size flags.
+async function reportArchives(d, dir, listed, actions) {
+  if (!fs.existsSync(dir)) return;
+  const lock = path.join(dir, 'sending.lock');
+  let marker;
+  try { marker = ownedLock(lock, 'archive'); } catch (e) {
+    if (e.code === 'EEXIST') return;
+    throw e;
   }
-  // An archive can remove both the sidebar row and the local log before a failed notice is retried.
-  for (const [id, entry] of Object.entries(before)) {
-    if (!listedIds.has(id) && entry.archivedAt && pending(entry)) reports.set(id, next[id] ?? entry);
-  }
-  if (!reports.size) return;
-  const text = holdNotice(hold, { automatic: true }) + [...reports].map(([id, entry]) => handoffReport(id, entry)).join('\n');
-  const error = await tellOwner(d, text, "Shepherd's size watch reports an automatic hand-off during a hold");
-  for (const [id, entry] of reports) {
-    if (error) next[id] ??= { ...entry, unlisted: true };
-    else entry.holdNotice = 'sent';
-    const event = entry.archivedAt ? 'archive' : 'hand-off';
-    actions.push({ what: 'owner', id, name: entry.name, done: !error, ...(error ? { error } : {}),
-      why: error ? `could not tell the owner about the ${event} during a hold (${error}); tried again next pass` : `told the owner about the ${event} during a hold` });
+  try {
+    const reports = [];
+    for (const file of fs.readdirSync(dir)) {
+      if (!/^[\da-f-]{36}\.json$/.test(file)) continue;
+      const { id, name, successorId, home } = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'));
+      if (listed.some((row) => row.id === id && row.identityHold)) continue;
+      const option = home === path.join(os.homedir(), '.copilot') ? '' : ` --copilot-home '${home.replaceAll("'", "'\\''")}'`;
+      const text = `Shepherd archived "${plain(name, 60)}" after the hand-off to ${successorId}. Look under the Copilot home for \`session-state/${id}/events.jsonl\`. If it was compressed to \`events.jsonl.gz\`, run \`shepherd restore-history ${id}${option}\`. This does not unarchive the session.`;
+      reports.push({ file, id, name, text });
+    }
+    if (!reports.length) return;
+    const error = await tellOwner(d, reports.map((r) => r.text).join('\n'), "Shepherd's size watch reports an archive");
+    for (const { file, id, name } of reports) {
+      if (!error) fs.unlinkSync(path.join(dir, file));
+      actions.push({ what: 'owner', id, name, done: !error, ...(error ? { error } : {}),
+        why: error ? `could not tell the owner about the archive (${error}); tried again next pass` : 'told the owner where to find the archived history' });
+    }
+  } finally {
+    fs.unlinkSync(marker);
+    fs.rmdirSync(lock);
   }
 }
 
 // Flags every over-limit session, asks for a hand-off as one grows, proactively nudges running sessions past SOFT_ROTATE_BYTES,
 // and optionally hands off stopped giants with no smaller coordinator (`autoHandoff`).
 // apply: false computes the same actions and changes nothing. Each action is { what, id, name, done, why, ... }.
-export async function noticeOversizedSessions(listed, d, { apply = true, autoHandoff = false, handoff = null, verify = null, attempted } = {}) {
+export async function noticeOversizedSessions(listed, d, { apply = true, autoHandoff = false, handoff = null, verify = null, attempted, retired = [] } = {}) {
   const at = new Date(d.now()).toISOString();
-  const hold = macHold();
   const before = readOversize(d);
   const sizes = localLogSizes(d);
   const listedById = new Map(listed.filter((row) => !row.remote).map((row) => [row.id, row]));
   const next = {};
+  const notices = path.join(d.state, 'archive-notices');
+  const recordArchive = (id, name, successorId) => {
+    writeJson(path.join(notices, `${randomUUID()}.json`), { id, name, successorId, home: path.resolve(d.copilotHome) }, { strict: true });
+    if (next[id]) Object.assign(next[id], { archivedAt: at, successorId });
+  };
   const held = new Set(listed.filter((row) => row.identityHold).map((row) => row.id));
   for (const id of held) if (before[id]) next[id] = before[id];
   for (const [id, bytes] of sizes) {
@@ -199,10 +189,6 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     const warning = ownerWarnings.get(row.id) ?? await scheduleWarning(d, row, listed);
     if (!warning) return '';
     actions.push(scheduleHold(row, warning, apply));
-    if (hold) {
-      const known = warning.desk_schedules?.length ? `Desk schedules still wake the old session: ${scheduleNames(warning.desk_schedules)}.` : 'The Desk schedules that wake the old session could not be checked.';
-      return `\n${known} A fresh session does not take them over by itself. Ask their owner whether to point them at it now, which leaves the old session as it is.`;
-    }
     return `\nBefore handing off: ${warning.error} Do not change Desk or archive the predecessor automatically.`;
   };
   for (const row of big) {
@@ -223,7 +209,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     const boss = reachable(row);
     if (row.identityHold) continue;
     const to = [...(boss && boss.id !== row.id ? [boss.id] : []), row.id];
-    const text = softRotateNudge(row.name, bytes, row.id, hold) + await handoffAdvice(row);
+    const text = softRotateNudge(row.name, bytes, row.id) + await handoffAdvice(row);
     if (!apply) {
       actions.push({ what: 'soft-ask', id: row.id, name: row.name, done: false, to, why: `history is ${mb(bytes)}, approaching the ${mb(OVERSIZE_BYTES)} cap: asks ${to.map((id) => id.slice(0, 8)).join(', ')} to rotate` });
       continue;
@@ -251,18 +237,13 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     const lapsed = !heir && (entry.handedOffAt ? d.now() - Date.parse(entry.handedOffAt) >= HANDOFF_LISTED_MS : entry.to === 'successor');
     if (lapsed) {
       const gone = entry.successorId;
-      for (const key of ['to', 'successorId', 'handedOffAt', 'archivedAt', 'holdNotice', 'nudgedAt', 'nudgedBytes']) delete entry[key];
+      for (const key of ['to', 'successorId', 'handedOffAt', 'archivedAt', 'nudgedAt', 'nudgedBytes']) delete entry[key];
       if (gone) entry.lapsedSuccessorId = gone;
     }
-    if (entry.handedOffAt) {
-      if (hold && autoHandoff && !row.isRunning && entry.successorId && !entry.archivedAt) entry.holdNotice ??= 'recorded';
-      continue;
-    }
+    if (entry.handedOffAt) continue;
     if (heir) {
       delete entry.lapsedSuccessorId;
-      if (entry.successorId !== heir) delete entry.holdNotice;
       Object.assign(entry, { to: 'successor', successorId: heir });
-      if (hold && autoHandoff && !row.isRunning) entry.holdNotice ??= 'found';
       continue;
     }
     const due = row.isRunning ? entry.nudgedBytes === undefined || entry.bytes >= entry.nudgedBytes * RENUDGE_GROWTH : !entry.nudgedAt;
@@ -280,7 +261,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     if (!to.length) { ownerRows.push(row); continue; }
     // An entry from before asks were counted had one ask.
     const asked = entry.nudges ?? (entry.nudgedAt ? 1 : 0);
-    const text = handoffNudge(row.name, entry.bytes, asked, entry.nudgedBytes, row.id, hold) + await handoffAdvice(row);
+    const text = handoffNudge(row.name, entry.bytes, asked, entry.nudgedBytes, row.id) + await handoffAdvice(row);
     if (!apply) { actions.push({ what: 'ask', id: row.id, name: row.name, done: false, to, why: `asks ${to.map((id) => id.slice(0, 8)).join(', ')} to hand off` }); continue; }
     const { reached, misses } = await ask(row, to, text);
     if (!reached.length) {
@@ -304,7 +285,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
   const leftBehind = new Map();
   if (ownerRows.length && autoHandoff) {
     // The predecessor is not archived here: the pass below archives it once its successor is listed and has taken its first turn.
-    const runHandoff = handoff ?? d.handoff ?? ((r, bytes) => coldHandoff(d, r.id, { row: r, name: r.name, bytes, why: 'the size watch', listed, archive: false, hold }));
+    const runHandoff = handoff ?? d.handoff ?? ((r, bytes) => coldHandoff(d, r.id, { row: r, name: r.name, bytes, why: 'the size watch', listed, archive: false }));
     for (const row of ownerRows) {
       const entry = next[row.id];
       // An earlier hand-off can change the identities in the queue.
@@ -331,11 +312,11 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
         handedOff += 1;
         handedOffThisPass.add(row.id);
         delete entry.handoffError;
-        Object.assign(entry, { handedOffAt: at, successorId: res.successor_id, to: 'handoff', ...(res.archived ? { archivedAt: at } : {}) });
+        Object.assign(entry, { handedOffAt: at, successorId: res.successor_id, to: 'handoff' });
         if (res.desk_schedules) leftBehind.set(row.id, { desk_schedules: res.desk_schedules, unchecked: res.unchecked, why: res.note });
-        if (hold) entry.holdNotice = res.alreadyHandedOff ? 'found' : 'started';
-        const outcome = hold && res.alreadyHandedOff ? 'found existing successor' : 'handed off to';
-        const archive = res.archived ? 'predecessor archived' : res.note ? res.note : hold ? 'may archive after its first turn and retirement checks' : 'archived once it has taken its first turn';
+        if (res.archived === true) recordArchive(row.id, entry.name, res.successor_id);
+        const outcome = res.alreadyHandedOff ? 'found existing successor' : 'handed off to';
+        const archive = res.archived === true ? 'predecessor archived' : res.note || 'may archive after its first turn and retirement checks';
         actions.push({ what: 'handoff', id: row.id, name: row.name, successorId: res.successor_id, done: true, why: `${outcome} ${res.name ? `"${plain(res.name, 60)}" ` : ''}(${res.successor_id.slice(0, 8)}); ${archive}` });
       } else {
         if (res?.code === 'desk-schedules') ownerWarnings.set(row.id, res);
@@ -358,12 +339,9 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
       const notice = advice && createHash('sha256').update(advice).digest('hex');
       if (notice && next[row.id].scheduleNotice === notice) continue;
       pending.set(row, notice);
-      lines.push(`- "${plain(row.name, 60)}" (${mb(next[row.id].bytes)})${hold ? `, session ${row.id}` : ''}${unverified.has(row.id) ? (hold ? ': check in the sidebar whether it is still running first' : ': check its activity before handing it off') : ''}${advice}`);
+      lines.push(`- "${plain(row.name, 60)}" (${mb(next[row.id].bytes)})${unverified.has(row.id) ? ': check its activity before handing it off' : ''}${advice}`);
     }
-    const request = hold
-      ? `Their work needs a fresh session each, started from what is already written down (a card, an issue, a pull request), with the old session left where it is. Name the old session in the first message, but ${NO_SUCCEEDS} Also`
-      : 'They need a hand-off to a fresh successor session (checkpoint, tail, archive);';
-    const text = `${hold ? holdNotice(hold) : ''}These sessions have histories over ${mb(OVERSIZE_BYTES)} and cannot be nudged without reloading them. ${request} keep images out of chat:\n${lines.join('\n')}`;
+    const text = `These sessions have histories over ${mb(OVERSIZE_BYTES)} and cannot be nudged without reloading them. They need a hand-off to a fresh successor session (checkpoint, tail, archive); keep images out of chat:\n${lines.join('\n')}`;
     const error = apply && pending.size ? await tellOwner(d, text) : null;
     const told = apply && !error;
     for (const [row, notice] of pending) {
@@ -395,17 +373,18 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
         actions.push(action);
         if (action.what === 'hold' && action.reason === 'desk-schedules') leftBehind.set(action.id, { desk_schedules: action.desk_schedules, unchecked: action.unchecked, why: action.why });
         if (action.what === 'archive' && action.done) {
-          next[action.id].archivedAt = at;
-          if (hold) next[action.id].holdNotice = 'archived';
+          recordArchive(action.id, action.name, action.successorId);
           archived += 1;
         }
       }
     }
   }
   for (const { id } of big) if (next[id].leftSchedules && next[id].handedOffAt && !next[id].archivedAt && !leftBehind.has(id)) leftBehind.set(id, next[id].leftSchedules);
-  if (apply && leftBehind.size) await reportSchedules(d, hold, leftBehind, next, actions);
-  // A confirmed archive replaces any undelivered advance notice for the same session.
-  if (apply && autoHandoff && hold) await reportHandoffs(d, hold, big, listedIds, before, next, actions);
-  if (apply) writeJson(statePath(d, 'oversize'), { sessions: next });
+  if (apply && leftBehind.size) await reportSchedules(d, leftBehind, next, actions);
+  if (apply) {
+    for (const { id, name, successorId } of retired) recordArchive(id, name, successorId);
+    writeJson(statePath(d, 'oversize'), { sessions: next });
+    await reportArchives(d, notices, listed, actions);
+  }
   return { nudged, archived, handedOff, actions };
 }

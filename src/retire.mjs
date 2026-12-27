@@ -29,7 +29,7 @@ import { explicitStopReason, stoppedReason } from './wakes.mjs';
 
 export { drainTargets, drainsDir };
 
-import { noticeOversizedSessions, whereItLeftOff } from './size-watch.mjs';
+import { noticeOversizedSessions, readOversize, whereItLeftOff } from './size-watch.mjs';
 
 export const HANDOFF_QUIET_MS = 5 * 60_000;
 /** A day: an orphan quiet this long has had a full day for its coordinator's successor to pick it up. */
@@ -358,7 +358,7 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
       try { clearAutomationSupersession(d, row.id); } catch { /* best effort cleanup */ }
     }
     gone.add(row.id);
-    entries.push({ what: 'archive', id: row.id, name: row.name, reason, done: apply, why });
+    entries.push({ what: 'archive', id: row.id, name: row.name, successorId: successor, reason, done: apply, why });
     const orphans = childrenOf(row.id).filter((child) => child.id !== direct && child.id !== successor);
     if (apply && orphans.length && heir) await doSend(d, successor, childrenNote(row, orphans)).catch(() => undefined);
   }
@@ -423,11 +423,14 @@ export async function watchRetire(d, { apply = false, retire = false, autoHandof
   }
   const { listed, verify, orphanBlocker } = inventory;
   const attempted = new Set();
+  // Compression can clear the size flag on a concurrent watch pass before retirement returns.
+  const watched = retire && apply ? readOversize(d) : {};
   if (retire) {
     try { out.retire = await retireSessions(listed, d, { apply, verify, orphanBlocker, attempted, plan }); } catch (e) { out.errors.push(`retire: ${e.message}`); }
   }
   const removed = new Set(out.retire.filter((e) => e.what === 'archive').map((e) => e.id));
-  try { out.size = (await noticeOversizedSessions(listed.filter((r) => !removed.has(r.id)), d, { apply, autoHandoff, verify, attempted })).actions; } catch (e) { out.errors.push(`size watch: ${e.message}`); }
+  const retired = out.retire.filter((e) => e.what === 'archive' && e.done && e.reason === 'handed-off' && watched[e.id]?.handedOffAt && !watched[e.id].archivedAt);
+  try { out.size = (await noticeOversizedSessions(listed.filter((r) => !removed.has(r.id)), d, { apply, autoHandoff, verify, attempted, retired })).actions; } catch (e) { out.errors.push(`size watch: ${e.message}`); }
   // A later probe can dispute a session already held by either duty. Keep
   // one decision with all reasons, without copying titles or work details.
   const disputed = new Map();
