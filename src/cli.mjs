@@ -11,7 +11,7 @@ import { BASE_EXIT_CODES, defineExitCodes } from '../lib/ouro-ui/registry/ouro/a
 import { runCli } from '../lib/ouro-ui/registry/ouro/ax/cli.ts';
 import { AxError } from '../lib/ouro-ui/registry/ouro/ax/problem.ts';
 import { outcome } from '../lib/ouro-ui/registry/ouro/ax/outcome.ts';
-import { ShepherdError, deliverWake, readRemoteWakes, remoteWakeLines, abruptRecoveryConfig, abruptRecoveryFile, applyAbruptRecovery, deps, inboxConfig, inboxFile, inboxStatus, inspectHostRelease, pollInboxes, renderAbruptRecovery, renderInbox, planAbruptRecovery, planWakes, quotaConfig, quotaRead, quotaStatus, quotaTick, readWakeDecisions, readWakeStates, rows, restoreHistory, runWakeRunners, runnerDeps, sidebarConfig, sidebarFile, sidebarTidy, renderSidebar, snapshot, stateDir, stuckPlan, stuckResumeConfig, stuckResumeFile, trustAll, trustConfig, trustFile, untrusted, verifyHostReleaseReceipt, wakeStatusLines, wakesConfig, wakesFile } from './index.mjs';
+import { ShepherdError, deliverWake, readRemoteWakes, remoteWakeLines, abruptRecoveryConfig, abruptRecoveryFile, applyAbruptRecovery, deps, inboxConfig, inboxFile, inboxStatus, inspectHostRelease, pollInboxes, renderAbruptRecovery, renderInbox, planAbruptRecovery, planWakes, quotaConfig, quotaRead, quotaStatus, quotaTick, readPickups, readWakeDecisions, readWakeStates, rows, restoreHistory, runWakeRunners, runnerDeps, sidebarConfig, sidebarFile, sidebarTidy, renderSidebar, snapshot, stateDir, stuckPlan, stuckResumeConfig, stuckResumeFile, trustAll, trustConfig, trustFile, untrusted, verifyHostReleaseReceipt, wakeStatusLines, wakesConfig, wakesFile } from './index.mjs';
 import { render as renderResponsiveness, status as responsivenessStatus } from './responsiveness.mjs';
 import { clearAutomationSupersession, renderRetire, retireDeps, supersedeCurrentAutomation, watchRetire } from './retire.mjs';
 import { coordinatorPreview, renderCoordinatorPreview, validCoordinatorId } from './retire-preview.mjs';
@@ -250,6 +250,7 @@ export const COMMANDS = [
           p.error ? `wake runner ${p.name}: ${p.deliveryBlocked ? 'delivery blocked: ' : ''}${p.error}` : null,
           p.error ? p.status : [],
           !p.deliveryBlocked && (!p.error || p.wakes.length) ? `wake runner ${p.name}: would send ${p.wakes.length} wake(s)` : null,
+          p.pickups?.map((x) => `wake runner ${p.name}: would start a worker for ${x.repo ?? 'an unnamed repository'}#${x.number ?? '?'}`),
           p.wakes.map((w) => lines(`  ${targetOf(w)}: ${w.message.slice(0, 80)}`, previewClaimLines(w))),
         );
         const note = plans.some((p) => p.wakes.some((w) => w.claims)) ? 'A quiet status comment does not mean the worker stopped or that you can release the claim.' : null;
@@ -265,17 +266,18 @@ export const COMMANDS = [
         return { name, state: { ...state, lastErrorAgeSeconds: Math.max(0, Math.floor((asOf - failedAt) / 1000)) } };
       });
       const decisions = readWakeDecisions(d.state, { limit: 20 });
+      const pickups = readPickups(d.state);
       const retirements = [];
       const records = readRemoteWakes(d.state, now, retirements);
       const remote = remoteStatus(records, id === 'status' && ctx.json);
       const retired = retirements.map(({ name, occurrence, phase, retry }) => phase === 'unreadable'
         ? `schedule occurrence ${occurrence}: unreadable retirement record; do not resend or acknowledge it`
         : `schedule ${name} occurrence ${occurrence}: landing recorded without verified receipt or delivery credit; ${phase === 'retired' ? 'retired' : `finish with ${retry}`}`);
-      return withText({ enabled: cfg.enabled, file, runners, decisions, remote, placement, ...(retirements.length ? { retirements } : {}) }, lines(
+      return withText({ enabled: cfg.enabled, file, runners, decisions, remote, placement, ...(pickups.length ? { pickups } : {}), ...(retirements.length ? { retirements } : {}) }, lines(
         !cfg.enabled ? `wakes are off: ${file} does not say "enabled": true` : null,
         !cfg.runners.length ? `no wake runners in ${file}` : null,
         placement && renderPlacementStatus(placement),
-        wakeStatusLines(cfg.runners, states, asOf, decisions), remoteWakeLines(records, now), retired,
+        wakeStatusLines(cfg.runners, states, asOf, decisions, pickups), remoteWakeLines(records, now), retired,
       ));
     },
   }),

@@ -161,11 +161,14 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
         if (!cfg.enabled || !cfg.runners.length) return;
         const states = await runDueWakes(deps({ copilotHome }), cfg.runners, wakeDue);
         let delivered = 0;
+        let pickups = 0;
         for (const [name, state] of Object.entries(states)) {
           delivered += state.lastDelivered ?? 0;
+          pickups += state.lastPickupsDelivered ?? 0;
           if (state.lastError) log(`shepherd: wake runner ${name}: ${state.lastError}`);
         }
         if (!quiet && delivered) say(`wake runners: ${delivered} wake(s) delivered`);
+        if (!quiet && pickups) say(`wake runners: ${pickups} shared pickup(s) delivered`);
       },
     },
     {

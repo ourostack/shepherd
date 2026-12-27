@@ -21,6 +21,8 @@ import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsForWakes,
 
 const REQUEST_WAIT_MS = 30000;
 const CREATE_WAIT_MS = 300000;
+// A repeated create has one question to answer before it can finish. On a busy Mac the app can take longer than a read allows.
+const RECOVER_WAIT_MS = 120000;
 const ARCHIVE_WAIT_MS = 60000;
 const ANSWER_WAIT_MS = 15000;
 // With --wait and no --timeout, how long the session has to answer once the app has taken the message.
@@ -770,8 +772,11 @@ function reserveJson(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const staged = `${file}.${randomUUID()}`;
   try {
-    fs.writeFileSync(staged, JSON.stringify(data), { flag: 'wx', mode: 0o600 });
+    fs.writeFileSync(staged, JSON.stringify(data), { flag: 'wx', mode: 0o600, flush: true });
     fs.linkSync(staged, file);
+    // On disk before the request goes out, so a power loss cannot forget it.
+    const dir = fs.openSync(path.dirname(file), 'r');
+    try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
   } finally {
     fs.rmSync(staged, { force: true });
   }
@@ -1329,11 +1334,16 @@ function createReceipt(d, args, key) {
   return { read, claim, kickoffStage, previous };
 }
 
+// Whether this key's receipts still name the session it made.
+export const createdSession = (d, key) => fs.existsSync(path.join(d.state, 'create-receipts', digest(key), 'session.json'));
+
 // The native transport can reserve only once the socket opens. An injected
 // transport without that hook might write as soon as it receives the frames.
 function guardedExchange(d, frames, options, reserve) {
   if (d.exchange.supportsBeforeSend) return d.exchange(frames, { ...options, beforeSend: reserve });
-  return reserve() ? d.exchange(frames, options) : [];
+  const allowed = reserve();
+  if (allowed?.then) return allowed.then((ok) => (ok ? d.exchange(frames, options) : []));
+  return allowed ? d.exchange(frames, options) : [];
 }
 
 async function askCreate(d, frame, success, waitMs, claim) {
@@ -1378,25 +1388,41 @@ function sessionEvidence(w) {
   return { id, conflict, ids };
 }
 
-// A workspace can exist before it has a session, so it is not necessarily in rows() yet.
+// A workspace can exist before it has a session, so it is not necessarily in rows() yet. When ownership cannot be confirmed,
+// `problem` says why, and `candidate` is the one session the workspace names when nothing listed contradicts it. A candidate
+// never gets the first message.
 async function lateWorkspace(d, request, workspaceId) {
-  if (!workspaceId && !recoverableBranch(request)) return null;
+  if (!workspaceId && !recoverableBranch(request)) return { problem: 'nothing identifies the workspace the app may have made' };
   const listed = await ask(d, { type: 'list_workspaces' }, (reply, id) => (
     reply.type === 'workspace_list' && (!reply.request_id || reply.request_id === id) ? 'ok' : 'ignore'
-  ), REQUEST_WAIT_MS);
-  if (!listed.ok || !Array.isArray(listed.frame.workspaces) || listed.frame.partial || listed.frame.has_more || listed.frame.next_cursor) return null;
+  ), RECOVER_WAIT_MS);
+  if (!listed.ok) {
+    // The app's own records can still name the session to look at. They are not proof enough to write to it.
+    const known = workspaceId ? await lookupSessionIds(d, workspaceId, { exactOnly: true }) : [];
+    return { candidate: known.length === 1 && !known[0].archived ? known[0].sessionId : undefined, problem: `the app did not list its workspaces (${listed.error})` };
+  }
+  if (!Array.isArray(listed.frame.workspaces)) return { problem: 'the app sent an unusable list of workspaces' };
   const matches = listed.frame.workspaces.filter((w) => isRecord(w) && (workspaceId ? w.id === workspaceId
     : w.branch === request.branch_name && (w.repositoryId ?? w.projectId) === request.project_id && w.workspaceType === 'worktree'));
-  if (matches.length !== 1) return null;
+  const wanted = workspaceId ? `workspace ${workspaceId}` : `a worktree on ${request.branch_name}`;
+  if (!matches.length) return { problem: `the app's list does not show ${wanted}` };
+  if (matches.length > 1) return { problem: `the app lists ${matches.length} entries for ${wanted}` };
   const [workspace] = matches;
+  const evidence = sessionEvidence(workspace);
+  if (evidence.conflict) return { problem: 'the workspace reports conflicting session ids' };
+  // Read every entry before naming a session: a later one can show that it is a duplicate or belongs elsewhere.
   const others = new Set();
+  let unreadable = false;
   for (const row of listed.frame.workspaces) {
     if (row === workspace) continue;
-    if (!isRecord(row) || row.id === workspace.id) return null;
+    if (!isRecord(row)) { unreadable = true; continue; }
+    if (row.id === workspace.id) return { problem: `the app lists more than one entry for workspace ${workspace.id}` };
     for (const id of sessionEvidence(row).ids) others.add(id.toLowerCase());
   }
-  const evidence = sessionEvidence(workspace);
-  if (evidence.conflict || (evidence.id && others.has(evidence.id.toLowerCase()))) return null;
+  if (evidence.id && others.has(evidence.id.toLowerCase())) return { problem: 'another workspace reports the same session id' };
+  const candidate = SESSION_ID.test(evidence.id ?? '') && matchesCreate(workspace, request, true) ? evidence.id : undefined;
+  if (listed.frame.partial || listed.frame.has_more || listed.frame.next_cursor) return { candidate, problem: "the app's list is incomplete, so another workspace could claim the same session" };
+  if (unreadable) return { candidate, problem: "the app's list has an unreadable entry, so another workspace could claim the same session" };
   return { workspace, evidence, others };
 }
 
@@ -1421,7 +1447,9 @@ export function emptyWorkspace(workspace, recovered) {
 }
 
 // Starts a session or resumes the same create. Never open a second session to resolve a missing reply.
-export async function create(d, args) {
+// `first` is for a caller inside Shepherd that writes its own first message: it is sent as written under `first.request_id`,
+// and only after `first.beforeSend(sessionId, text)` finds no reason to hold it. Its text is the reason when it does.
+export async function create(d, args, first = null) {
   const kickoff = isRecord(args.kickoff) ? args.kickoff : {};
   const name = str(args.name);
   const project = str(args.project_id);
@@ -1455,9 +1483,13 @@ export async function create(d, args) {
       registration: target?.receipt,
       branch_name: generated ? `shepherd-${randomUUID()}` : str(args.branch_name),
     });
-    if (receipt?.claim('plan', request)) return create(d, args);
+    if (receipt?.claim('plan', request)) return create(d, args, first);
   }
-  const unknown = (reason) => {
+  // Every caller of this stops before the kickoff is reserved, so the first message was not sent.
+  const unknown = (reason, candidate) => {
+    // An overlapping call may have reached the kickoff while this one waited for the app.
+    const done = receipt && createReceipt(d, args, args.idempotency_key).previous;
+    if (done) return { ...done, reused: true };
     const canFind = knownWorkspace || recoverableBranch(request);
     let key, warning;
     if (!receipt && canFind) {
@@ -1478,8 +1510,9 @@ export async function create(d, args) {
       : 'Check shepherd sessions before taking any further action';
     return compact({
       ok: false, created: 'unknown', ...request.registration, request_id: open?.request_id ?? request.request_id, branch_name: request.branch_name,
-      workspace_id: knownWorkspace, idempotency_key: key, reused: reused || undefined,
-      error: `${reason}; creation is unknown. ${next}; do not create another session`,
+      workspace_id: knownWorkspace, candidate_session_id: candidate, idempotency_key: key, reused: reused || undefined,
+      delivery_state: str(kickoff.prompt) ? 'not_sent' : undefined,
+      error: `${reason}; creation is unknown. ${candidate ? `Session ${candidate} looks like the one this made. ` : ''}${str(kickoff.prompt) ? `${candidate ? 'It still needs its first message, which' : 'The first message'} was not sent. ` : ''}${next}; do not create another session`,
     });
   };
   const finish = (result) => {
@@ -1488,14 +1521,15 @@ export async function create(d, args) {
     // The app can echo the prompt in an error. Keep the dispatch reservation, not its error text.
     if (result.delivery_state === 'unknown') return { ...result, ...(reused ? { reused: true } : {}) };
     const existing = receipt.claim(result.delivery_state === 'not_sent' ? receipt.kickoffStage : 'result', result);
-    if (existing) return { ...(receipt.read('result') ?? existing), reused: true };
+    // Another caller may have started a later attempt since this one read the receipt. Report that, never an older "not sent".
+    if (existing) return { ...(createReceipt(d, args, args.idempotency_key).previous ?? receipt.read('result') ?? existing), reused: true };
     return reused ? { ...result, reused: true } : result;
   };
   const failed = (reply, requestId) => {
-    if (reply.concurrent) return create(d, args);
+    if (reply.concurrent) return create(d, args, first);
     if (!reply.dispatched) {
       if (knownWorkspace) return unknown(`Session request not sent (${reply.error})`);
-      if (receipt?.read('request')) return create(d, args);
+      if (receipt?.read('request')) return create(d, args, first);
       const retry = receipt ? 'repeat shepherd create with the same inputs and the same --idempotency-key' : 'retry shepherd create';
       return compact({ ok: false, created: false, ...request.registration, branch_name: request.branch_name, request_id: requestId,
         error: `Creation request not sent (${reply.error}). After fixing the error, ${retry}` });
@@ -1512,10 +1546,10 @@ export async function create(d, args) {
     recovered = await lateWorkspace(d, request, knownWorkspace);
     workspace = recovered?.workspace;
     if (session && (!workspace || !matchesCreate(workspace, request, true) || workspace.id !== session.workspace_id || recovered.evidence.id !== session.session_id)) {
-      const blocked = { ok: false, created: true, ...request.registration, ...session, error: 'The app did not confirm which workspace owns this session. Check shepherd sessions before retrying with the same --idempotency-key; do not create another session' };
+      const blocked = { ok: false, created: true, ...request.registration, ...session, error: `The app did not confirm which workspace owns session ${session.session_id}${recovered?.problem ? ` (${recovered.problem})` : ''}.${kickoff.prompt ? ' It still needs its first message, which was not sent.' : ''} Check shepherd sessions before retrying with the same --idempotency-key; do not create another session` };
       return kickoff.prompt ? finish({ ...blocked, delivery_state: 'not_sent' }) : { ...blocked, reused: true };
     }
-    if (!workspace) return unknown('the app did not confirm a unique workspace and session owner');
+    if (!workspace) return unknown(recovered.problem, recovered.candidate);
   } else if (dispatched && !session) {
     return unknown('the app did not confirm the chat id');
   } else if (!session && !chat) {
@@ -1554,7 +1588,7 @@ export async function create(d, args) {
       id = evidence.id;
       if (!id && (open || !emptyWorkspace(workspace, Boolean(recovered)))) return unknown('the workspace has no confirmed session yet');
       if (!id && !cwd) return unknown('the workspace has no checkout path yet');
-      if (id && !open && receipt?.claim('open', { workspace_id: workspaceId, request_id: request.request_id })) return create(d, args);
+      if (id && !open && receipt?.claim('open', { workspace_id: workspaceId, request_id: request.request_id })) return create(d, args, first);
     }
     if (!id) {
       const request_id = chat ? request.request_id : randomUUID();
@@ -1574,13 +1608,13 @@ export async function create(d, args) {
     if (!id || !SESSION_ID.test(id)) return unknown('the app did not return a valid session id');
     if (recovered?.others.has(id.toLowerCase())) return unknown('another workspace reports the same session id');
     session = compact({ session_id: id, workspace_id: knownWorkspace });
-    if (receipt?.claim('session', session)) return create(d, args);
+    if (receipt?.claim('session', session)) return create(d, args, first);
   }
-  const result = await finishCreate(d, args, session, request.registration, receipt);
+  const result = await finishCreate(d, args, session, request.registration, receipt, first);
   return finish(result);
 }
 
-async function finishCreate(d, args, session, registration, receipt) {
+async function finishCreate(d, args, session, registration, receipt, first) {
   const { session_id: id } = session;
   const name = str(args.name);
   const prompt = str(args.kickoff?.prompt);
@@ -1611,26 +1645,31 @@ async function finishCreate(d, args, session, registration, receipt) {
   }
   let sent = null;
   if (prompt) {
-    let concurrent, reserved = false;
-    const reserve = () => {
+    const text = first ? prompt : labelled(prompt, args.as_user === true);
+    let concurrent, refused, reserved = false;
+    const claim = () => {
       concurrent = receipt.claim(receipt.kickoffStage, { ...result, ok: false, delivery_state: 'unknown', error: `Kickoff delivery is unknown. Run shepherd messages ${id} to look for it. Not finding it there does not make sending again safe; do not create another session` });
       reserved = !concurrent;
       return reserved;
     };
+    const reserve = first ? async () => {
+      refused = await first.beforeSend(id, text);
+      return refused ? false : claim();
+    } : claim;
     const sending = receipt ? { ...d, exchange(frames, options) {
       if (frames[0].type === 'send_message') {
         return guardedExchange(d, frames, options, reserve);
       }
       return d.exchange(frames, options);
     } } : d;
-    try { sent = await deliver(sending, id, labelled(prompt, args.as_user === true), 'immediate'); }
+    try { sent = await deliver(sending, id, text, 'immediate', first?.request_id); }
     catch (error) {
       if (error.code === 'create-receipt') throw error;
       sent = { ok: false, delivery_state: 'unknown', error: `kickoff failed (${error.code ?? error.message}); dispatch could not be confirmed` };
     }
     if (concurrent) return { ...(receipt.read('result') ?? concurrent), reused: true };
     if (receipt && !reserved && sent.delivery_state !== 'not_sent') {
-      sent = { ok: false, delivery_state: 'not_sent', error: sent.frame?.message ?? 'the app socket did not open' };
+      sent = { ok: false, delivery_state: 'not_sent', error: refused ?? sent.frame?.message ?? 'the app socket did not open' };
     }
   }
   let next = `Run shepherd messages ${id} to look for the kickoff; do not create another session`;
