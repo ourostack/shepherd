@@ -2219,14 +2219,14 @@ function hasObservedContinuation(d, id, entry, historyLines = null) {
   return false;
 }
 
-// Why the chosen worker's own history forbids continuing it, or null. A live worker with no history yet was never stopped.
 function stopUnverified(id, read) {
   const fix = read === 'compressed' ? `run shepherd restore-history ${id} first` : 'find out whether they did, and if not start the work again by hand';
   return `the history of ${id} is ${read}, so nobody can tell whether the person stopped it; ${fix}`;
 }
 
+// Why the chosen worker's own history forbids continuing it, or null. A live worker with no history yet was never stopped.
 function workerStopReason({ read, stopped }) {
-  if (stopped) return 'was stopped by the person';
+  if (stopped) return 'was stopped by the person, and only a message they send it themselves lifts that';
   if (read === 'compressed' || read === 'unreadable') return `has a history that is ${read}, so a stop in it cannot be ruled out`;
   return null;
 }
@@ -2728,6 +2728,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   let diagnostics = null;
   let effectiveSessionId = sessionId;
 
+  let receiptHold = null;
   if (!canResolveReceiptFromDesk) {
     if (!effectiveSessionId) {
       return held('unknown-writer', 'no predecessor session id was supplied for recovery');
@@ -2787,7 +2788,9 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     if (receipt.hostRelease !== 'released') {
       return held(receipt.reasonCode, receipt.reason, { receipt, receiptPath, ...(diagnostics ? { diagnostics } : {}) });
     }
-    if (receipt.loss !== 'verified') {
+    // A stop nobody can rule out sends nothing, but an earlier recovery is still reported first.
+    if (receipt.reasonCode === 'stop-unverified') receiptHold = { code: 'stop-unverified', loss: receipt.loss, why: receipt.reason };
+    else if (receipt.loss !== 'verified') {
       const code = receipt.loss === 'explicit-stop'
         ? 'explicit-stop'
         : receipt.loss === 'stopped'
@@ -3068,7 +3071,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       });
     }
 
-    if (stopSince) return heldFor(stopSince);
+    if (stopSince ?? receiptHold) return heldFor(stopSince ?? receiptHold);
 
     const exhaustedBudget = (currentBudget) => held(
       'budget-exhausted',
@@ -3320,7 +3323,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     try { liveRows = await rows(d); } catch { liveRows = null; }
   }
   const stopBefore = stopOnWork();
-  if (stopBefore) return heldFor(stopBefore);
+  if (stopBefore?.code === 'explicit-stop') return heldFor(stopBefore);
   let existingSuccessorId = null;
   let existingSuccessorRow = null;
   if (liveRows) {
@@ -3360,6 +3363,8 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       ...(diagnostics ? { diagnostics } : {}),
     };
   }
+
+  if (stopBefore ?? receiptHold) return heldFor(stopBefore ?? receiptHold);
 
   if (attempts >= maxAttempts) {
     return held(

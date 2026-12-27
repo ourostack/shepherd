@@ -125,24 +125,34 @@ function stopAfter(stopped, line) {
   if (!e) return stopped || tornStop(line);
   if (e.agentId !== undefined) return stopped;
   if (e.type === 'user.message') return stopped && !fromPerson(e.data);
-  return stopped || (e.type === 'abort' && e.data?.reason !== AUTOMATIC_ABORT);
+  return stopped || (e.type === 'abort' && (!e.data?.reason || PERSON_ABORTS.has(e.data.reason)));
 }
 
-// The one reason the app records for an abort nobody asked for. The others are a person's, at the keyboard or from afar.
-const AUTOMATIC_ABORT = 'autopilot_credit_limit';
+// The app's reasons for an abort somebody asked for, at the keyboard, from another device or through a tool. It uses others
+// for its own, such as autopilot's credit limit.
+const PERSON_ABORTS = new Set(['user_initiated', 'remote_command', 'user_abort']);
 
-// The app marks what autopilot, a skill or another agent sent. Shepherd's own sends carry a label or a wake's marker.
+// How Shepherd's own automatic messages start. Histories hold them unmarked, so they are known by their words.
+const AUTOMATIC_MESSAGE = new RegExp(`^(?:${[
+  '\\[Relayed (?:at|by) ', '\\[(?:From|Forwarded, unverified) [^\\n]*, not the owner\\.', '\\[quota-balance\\] ',
+  'The app was restarted at \\d', 'The app stopped while you were working ', 'Your loop stopped: ',
+  'The session "[^\\n]*" has (?:a|reached a) ', 'These sessions have histories over ', 'I archived "', 'Morning sign-ins: ', 'Fallback \\(',
+].join('|')})`);
+
+// The app marks what autopilot, a skill or another agent sent.
 function fromPerson(data) {
   if (data?.isAutopilotContinuation || data?.agentAuthored || (data?.source && data.source !== 'user')) return false;
   const text = typeof data?.content === 'string' ? data.content : '';
-  return !/^\[(?:Relayed (?:at|by) |(?:From|Forwarded, unverified) [^\n]*, not the owner\.)/.test(text) && !text.includes('<!-- shepherd-wake: ');
+  return !AUTOMATIC_MESSAGE.test(text) && !text.includes('<!-- shepherd-wake: ');
 }
 
 // A crash can cut a line short, and the next event can land on the same line. A stop anywhere on it is still a stop unless
-// it names the automatic reason in full.
+// it names another reason in full.
 function tornStop(line) {
-  const automatic = new RegExp(`^"abort"\\s*,\\s*"data"\\s*:\\s*\\{\\s*"reason"\\s*:\\s*"${AUTOMATIC_ABORT}"`);
-  return line.split(/"type"\s*:\s*(?="ab)/).slice(1).some((rest) => !automatic.test(rest));
+  return line.split(/"type"\s*:\s*(?="ab)/).slice(1).some((rest) => {
+    const reason = /^"abort"\s*,\s*"data"\s*:\s*\{\s*"reason"\s*:\s*"([a-z_]+)"/.exec(rest)?.[1];
+    return !reason || PERSON_ABORTS.has(reason);
+  });
 }
 
 // When the session's agent loop last did something (the time of its last loop event in these lines), or null.
