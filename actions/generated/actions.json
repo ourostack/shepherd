@@ -1,5 +1,5 @@
 {
-  "generator": "ouro-actions 1.17.5",
+  "generator": "ouro-actions 1.17.8",
   "set": "shepherd",
   "tool": "shepherd",
   "actions": [
@@ -310,6 +310,13 @@
           "description": "Archive without deleting the worktree.",
           "optional": true,
           "kind": "boolean"
+        },
+        "leaveSchedules": {
+          "label": "Leave Desk schedules",
+          "description": "Use the reviewed confirmation only with owner approval. Wakes may follow a successor or fallback, or fail.",
+          "wire": "leave_schedules",
+          "optional": true,
+          "kind": "string"
         }
       },
       "output": {

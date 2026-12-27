@@ -2272,6 +2272,99 @@ test('only the refusal of this create is definitive, and a keyed retry returns i
   });
 });
 
+test('repeats of one create name the session that still needs its first message, then send it once', async () => {
+  const workspaces = [];
+  let list;
+  await withCopilot({ projects: [{ id: 'p1' }], workspaces, reply(m) {
+    if (m.type === 'create_session') return [{ type: 'socket_error' }];
+    if (m.type === 'list_workspaces') return list?.(m);
+  } }, async ({ d, app }) => {
+    const args = { project_id: 'p1', name: 'Review', kickoff: { prompt: 'Go' }, idempotency_key: 'busy' };
+    const { workspace_id, delivery_state } = await create(d, args);
+    assert.equal(delivery_state, 'not_sent');
+    const target = lane(workspace_id, WORKSPACE_SESSION);
+    workspaces.push(target);
+    const exchange = d.exchange;
+    let waits = [];
+    d.exchange = (frames, opts) => {
+      if (frames[0].type !== 'list_workspaces') return exchange(frames, opts);
+      waits.push(opts.waitMs);
+      return exchange(frames, { ...opts, waitMs: 250 });
+    };
+    const answer = (rows, more) => (m) => [{ type: 'workspace_list', request_id: m.request_id, workspaces: rows, ...more }];
+    const named = [
+      [answer([target], { partial: true }), /list is incomplete/],
+      [answer([target, null]), /unreadable entry/],
+    ];
+    const rival = lane('other', IDLE, { sessionAliases: [WORKSPACE_SESSION] });
+    const unnamed = [
+      [answer([target, rival]), /another workspace reports the same session id/],
+      [answer([target, null, rival], { partial: true }), /another workspace reports the same session id/],
+      [answer([target, null, { ...target }], { partial: true }), /lists 2 entries for workspace/],
+      [answer([{ ...target, archived: true }], { partial: true }), /list is incomplete/],
+      [answer([{ ...target, hostId: 'far' }, null]), /unreadable entry/],
+      [() => [], /did not list its workspaces \(the app did not answer in time\)/],
+      [answer([]), /does not show workspace/],
+      [answer([{ ...target, activeSessionId: IDLE }]), /conflicting session ids/],
+    ];
+    for (const [reply, reason] of [...named, ...unnamed, ...named, ...unnamed]) {
+      list = reply;
+      const r = await create(d, args);
+      assert.deepEqual([r.ok, r.created, r.reused, r.workspace_id, r.delivery_state], [false, 'unknown', true, workspace_id, 'not_sent']);
+      assert.match(r.error, reason);
+      assert.match(r.error, /not sent\. Repeat shepherd create with the same inputs and the same --idempotency-key; do not create another session$/);
+      assert.equal(r.candidate_session_id, named.some(([x]) => x === reply) ? WORKSPACE_SESSION : undefined);
+      if (r.candidate_session_id) assert.match(r.error, new RegExp(`Session ${WORKSPACE_SESSION} .*still needs its first message`));
+    }
+    list = () => [];
+    d.sql = async (query) => (query.includes(workspace_id) && query.includes('FROM workspaces w') ? [{ project_session_id: workspace_id, session_id: WORKSPACE_SESSION, archived: 0 }] : []);
+    assert.equal((await create(d, args)).candidate_session_id, WORKSPACE_SESSION, "the app's records name it when the app cannot list");
+    assert.deepEqual([...new Set(waits)], [120_000], 'a busy app gets longer to list its workspaces');
+    assert.equal(app.received.some((m) => m.type === 'send_message'), false);
+    list = null;
+    for (let i = 0; i < 3; i++) assert.equal((await create(d, args)).delivery_state, 'accepted');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+    assert.equal(app.received.filter((m) => m.type.startsWith('create_')).length, 2);
+  });
+});
+
+test('a repeat that times out reports the kickoff an overlapping one sent meanwhile', async () => {
+  const workspaces = [];
+  await withCopilot({ projects: [{ id: 'p1' }], workspaces, reply(m) {
+    if (m.type === 'create_session') return [{ type: 'socket_error' }];
+  } }, async ({ d, app }) => {
+    const args = { project_id: 'p1', kickoff: { prompt: 'Go' }, idempotency_key: 'overlap' };
+    workspaces.push(lane((await create(d, args)).workspace_id, WORKSPACE_SESSION));
+    const slow = await create({ ...d, exchange: async (frames, opts) => {
+      if (frames[0].type !== 'list_workspaces') return d.exchange(frames, opts);
+      assert.equal((await create(d, args)).delivery_state, 'accepted');
+      return [];
+    } }, args);
+    assert.equal(slow.delivery_state, 'accepted');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('a slow repeat never reports an older not_sent after a later one may have sent the kickoff', async () => {
+  const workspaces = [];
+  let answer = (m) => (m.type === 'set_session_mode' ? [{ type: 'socket_error' }] : undefined);
+  await withCopilot({ projects: [{ id: 'p1' }], workspaces, reply: (m) => answer?.(m) }, async ({ d, app }) => {
+    const args = { project_id: 'p1', kickoff: { prompt: 'Go' }, idempotency_key: 'three' };
+    const { workspace_id } = await create(d, args);
+    workspaces.push(lane(workspace_id, WORKSPACE_SESSION));
+    const slow = await create({ ...d, exchange: async (frames, opts) => {
+      if (frames[0].type !== 'list_workspaces') return d.exchange(frames, opts);
+      answer = (m) => (m.type === 'list_workspaces' ? [{ type: 'workspace_list', request_id: m.request_id, workspaces: [] }] : undefined);
+      assert.equal((await create(d, args)).delivery_state, 'not_sent');
+      answer = (m) => (m.type === 'send_message' ? [{ type: 'socket_error' }] : undefined);
+      assert.equal((await create(d, args)).delivery_state, 'unknown');
+      return [];
+    } }, args);
+    assert.equal(slow.delivery_state, 'unknown', slow.error);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
 test('a matched workspace reply cannot redirect an ordinary create to another repository, host or archived session', async () => {
   let evidence;
   await withCopilot({ projects: [{ id: 'p1' }], reply(m) {
@@ -3583,6 +3676,109 @@ test('archive takes the named session without a creation record and logs the sup
     const entry = JSON.parse(fs.readFileSync(path.join(state, 'retire-log.jsonl'), 'utf8').trim());
     assert.equal(entry.id, OLD);
     assert.equal(entry.why, 'the work is finished');
+  });
+});
+
+test('archive protects a Desk destination known only to the database and holds if lookup fails', async (t) => {
+  await withCopilot({ workspaces: [lane('w-old', OLD)] }, async ({ d, home, app }) => {
+    process.env.DESK_DRAINS_DIR = home;
+    t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+    const job = { name: 'Builds', session: 'db-alias', everyMinutes: 30, prompt: 'Check' };
+    fs.writeFileSync(path.join(home, 'schedules.json'), JSON.stringify({ schedules: [job] }));
+    d.sql = async q => q.includes('workspace_session_aliases')
+      ? [{ alias_id: 'db-alias-1', project_session_id: 'w-old', session_id: OLD, archived: 0 }] : [];
+    const args = { session_id: OLD, keep_worktree: true };
+    const held = await archiveSession(d, args);
+    assert.equal(held.code, 'desk-schedules');
+    assert.equal(held.desk_schedules[0].name, 'Builds');
+    assert.ok(held.leave_schedules);
+    d.sql = async () => { throw new Error('Private path'); };
+    const unknown = await archiveSession(d, { ...args, leave_schedules: held.leave_schedules });
+    assert.equal(unknown.ok, false);
+    assert.match(unknown.error, /could not verify.*destination/i);
+    assert.doesNotMatch(unknown.error, /Private path/);
+    assert.match(unknown.unchecked.join(' '), /"Builds" in "schedules.json"/);
+    assert.notEqual(unknown.leave_schedules, held.leave_schedules, 'the owner agreed to something else');
+    for (const [name, text] of [['schedules.json', JSON.stringify({ schedules: [job, { ...job, name: 'Reports' }] })], ['schedules.d/other.json', '{broken']]) {
+      fs.mkdirSync(path.join(home, 'schedules.d'), { recursive: true });
+      const file = path.join(home, name);
+      const before = fs.existsSync(file) ? fs.readFileSync(file) : null;
+      fs.writeFileSync(file, text);
+      const more = await archiveSession(d, { ...args, leave_schedules: unknown.leave_schedules });
+      assert.equal(more.ok, false, `a confirmation does not cover a later problem in ${name}`);
+      assert.match(more.error, name === 'schedules.json' ? /"Reports"/ : /other\.json.*"Builds"/);
+      if (before) fs.writeFileSync(file, before); else fs.rmSync(file);
+    }
+    assert.equal(app.received.some(m => m.type.startsWith('archive_')), false);
+    const anyway = await archiveSession(d, { ...args, leave_schedules: unknown.leave_schedules });
+    assert.equal(anyway.ok, true, anyway.error);
+    assert.match(anyway.note, /could not all be checked/);
+  });
+});
+
+test('archive resolves archived sidebar aliases and rechecks prefix ambiguity when the socket opens', async t => {
+  const workspaces = [lane('w-old', OLD, { archivedAt: '2026-01-01', sessionAliases: ['prior-alias'] }), lane('w-new', NEWER)];
+  await withCopilot({ workspaces }, async ({ d, home, app }) => {
+    process.env.DESK_DRAINS_DIR = home;
+    t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+    d.sleep = async () => {};
+    d.sql = async () => [];
+    writeHistory(home, NEWER, [{ type: 'user.message', data: { content: `Succeeds: ${OLD}` } }, { type: 'assistant.turn_end' }]);
+    const save = session => fs.writeFileSync(path.join(home, 'schedules.json'), JSON.stringify({ schedules: [
+      { session, name: 'Builds', everyMinutes: 30, prompt: 'Check' },
+    ] }));
+    const args = { session_id: NEWER, keep_worktree: true };
+    save('prior-alias');
+    assert.equal((await archiveSession(d, args)).desk_schedules?.[0].effective_session, NEWER);
+    save('w-new');
+    const warning = await archiveSession(d, args);
+    const { exchange } = d;
+    d.exchange = async (frames, options) => {
+      if (frames[0].type === 'archive_workspace') workspaces.push(lane('w-other', IDLE, { sessionAliases: ['w-new'] }));
+      return exchange(frames, options);
+    };
+    d.exchange.supportsBeforeSend = true;
+    const held = await archiveSession(d, { ...args, leave_schedules: warning.leave_schedules });
+    assert.equal(held.ok, false);
+    assert.match(held.error, /ambiguous/i);
+    assert.equal(app.received.some(m => m.type.startsWith('archive_')), false);
+  });
+});
+
+test('archive never suggests a Desk transfer on a claim alone, a rival, a stop or an ambiguous prefix', async (t) => {
+  await withCopilot({ workspaces: [lane('w-old', OLD), lane('w-new', NEWER), lane('w-idle', IDLE)] }, async ({ d, home, app }) => {
+    process.env.DESK_DRAINS_DIR = home;
+    t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+    const save = session => fs.writeFileSync(path.join(home, 'schedules.json'), JSON.stringify({
+      schedules: [{ name: 'Daily report', session, prompt: 'Check', everyMinutes: 30 }],
+    }));
+    const claim = { type: 'user.message', data: { content: `Succeeds: ${OLD}` } };
+    const turn = { type: 'assistant.turn_end' };
+    const stop = { type: 'abort', data: { reason: 'user_initiated' } };
+    const check = async () => {
+      const result = await archiveSession(d, { session_id: OLD, keep_worktree: true });
+      assert.equal(result.code, 'desk-schedules');
+      assert.match(result.error, /Daily report/);
+      return result.successor_id;
+    };
+    save(OLD);
+    writeHistory(home, NEWER, [claim]);
+    assert.equal(await check(), undefined);
+    writeHistory(home, NEWER, [claim, turn, stop]);
+    assert.equal(await check(), undefined);
+    writeHistory(home, NEWER, [claim, turn]);
+    assert.equal(await check(), NEWER);
+    writeHistory(home, IDLE, [claim, turn]);
+    assert.equal(await check(), undefined);
+    writeHistory(home, IDLE, [turn]);
+    save(OLD.slice(0, 8));
+    assert.equal(await check(), undefined);
+    save(OLD);
+    for (const reason of ['user_initiated', 'remote_command', 'user_abort']) {
+      writeHistory(home, OLD, [{ type: 'abort', data: { reason } }]);
+      assert.equal(await check(), undefined, reason);
+    }
+    assert.equal(app.received.some(m => m.type.startsWith('archive_')), false);
   });
 });
 

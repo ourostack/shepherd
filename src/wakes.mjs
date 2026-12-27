@@ -33,6 +33,8 @@
 // A remote wake's occurrence guards against a second send. Only its current, exact offer can report a matching
 // log entry or a confirmed refusal before dispatch (remote-wakes.mjs).
 //
+// A runner with `pickups` set delivers Desk's shared pickups instead, each to a new session of its own (pickups.mjs).
+//
 // Nothing runs unless ~/.config/shepherd/wakes.json (or SHEPHERD_WAKES_CONFIG) says "enabled": true. Each runner's command
 // runs at most every everySeconds (300 by default), and the watch's 60-second pass checks which ones are due. Its state is
 // <state>/wake-runners.json. A Desk issue poll gets extra time under measured host overload.
@@ -51,6 +53,7 @@ import { allSuccessions, successorOf, verifySuccessionChain } from './handoff.mj
 import { loopState, promptHash, readTail } from './history.mjs';
 import { sendOnce, sendTo } from './socket.mjs';
 import { isIssuePoll, issueWakeCheck, reserveIssueBatch } from './issue-wake.mjs';
+import { deliverPickups, pickupLines, pickupSource, savePickups } from './pickups.mjs';
 import { hostOverload } from './place.mjs';
 import { followSession, resolveListed, resolveRoleSession } from './operate.mjs';
 import { listedForDrain, lookupSessionIds, rowMatchesId, rowsForWakes, rowsWithArchivedMeta } from './rows.mjs';
@@ -78,6 +81,8 @@ const MINUTE = 60000;
 const SESSION_ID_LIKE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$/i;
 export const UNANSWERED = 'the app did not answer in time';
 export const UNANSWERED_KEEP_MS = 60 * MINUTE;
+
+const UNPOLLED = 'cannot deliver shared pickups, so it did not poll';
 
 const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const squash = (text) => text.replace(/\s+/g, ' ').trim();
@@ -199,6 +204,10 @@ function runnersOf(list, file) {
     if (r.fallbackRole !== undefined && (typeof r.fallbackRole !== 'string' || !r.fallbackRole.trim())) throw bad(`runners[${i}].fallbackRole must be a non-empty role name`);
     const cutovers = validateCutovers(r.cutovers, `runners[${i}]`, bad);
     if (r.delivery !== undefined && r.delivery !== 'immediate' && r.delivery !== 'enqueue') throw bad(`runners[${i}].delivery must be "immediate" or "enqueue"`);
+    if (r.pickups !== undefined && r.pickups !== true && r.pickups !== false
+      && !(isRecord(r.pickups) && Object.keys(r.pickups).every((key) => key === 'model') && typeof r.pickups.model === 'string' && r.pickups.model.trim())) {
+      throw bad(`runners[${i}].pickups must be true or { "model": "<model id>" }`);
+    }
     const name = r.name.trim();
     if (names.has(name)) throw bad(`runners[${i}].name ${name} is listed twice`);
     names.add(name);
@@ -212,6 +221,7 @@ function runnersOf(list, file) {
       ...(fallback !== undefined ? { fallback } : {}),
       ...(r.fallbackRole !== undefined ? { fallbackRole: r.fallbackRole.trim() } : {}),
       ...(cutovers?.length ? { cutovers } : {}),
+      ...(r.pickups ? { pickups: r.pickups === true ? {} : { model: r.pickups.model.trim() } } : {}),
     };
   });
 }
@@ -236,7 +246,7 @@ function sharedPickupProblem(record) {
 }
 
 // The command's output as wakes, status lines, and optional runner decisions, or the reason it is not one.
-export function parseWakeOutput(stdout, { preview = false } = {}) {
+export function parseWakeOutput(stdout, { preview = false, pickups = false } = {}) {
   let parsed;
   try {
     parsed = JSON.parse(stdout);
@@ -320,8 +330,10 @@ export function parseWakeOutput(stdout, { preview = false } = {}) {
   const status = Array.isArray(record.status)
     ? record.status.filter((line) => typeof line === 'string').map(cleanLine).filter(Boolean).slice(0, MAX_STATUS_LINES)
     : [];
-  const pickupProblem = sharedPickupProblem(record);
-  return { wakes, status, decisions, ...(pickupProblem && { pickupProblem }), ...(deliveryError && { deliveryError }) };
+  // A runner set up for pickups delivers them. A recovered `resumed` offer never comes from its own poll.
+  const deliverable = pickups && record.resumed === undefined && (record.pickups === undefined || Array.isArray(record.pickups));
+  const pickupProblem = deliverable ? null : sharedPickupProblem(record);
+  return { wakes, status, decisions, ...(deliverable && { pickups: record.pickups ?? [], pickupState: isRecord(record.pickupState) ? record.pickupState : {}, pickupsComplete: Array.isArray(record.errors) && !record.errors.length }), ...(pickupProblem && { pickupProblem }), ...(deliveryError && { deliveryError }) };
 }
 
 // Runs an argv with no shell, returning what it printed. A non-zero exit, a timeout or a missing program is a failure with its reason.
@@ -464,7 +476,7 @@ function normalizeFallbackSpec(fallback, fallbackRole) {
   return spec.role || spec.session || spec.stringTarget ? spec : null;
 }
 
-function matchingRunnerCutovers(wake, runner) {
+export function matchingRunnerCutovers(wake, runner) {
   if (!Array.isArray(runner?.cutovers) || runner.cutovers.length === 0) return [];
   return runner.cutovers.filter((entry) => (entry.schedule !== undefined ? entry.schedule === wake.name : true));
 }
@@ -521,6 +533,19 @@ function matchesRoleTitle(rowName, role) {
   if (!name.startsWith(wanted)) return false;
   const rest = name.slice(wanted.length);
   return /^(?:\s*\(\d+\)|\s+#?\d+|\s+v\d+|\s*[-—–:]\s+.+)$/.test(rest);
+}
+
+// Only unscoped hops connected to this address or its explicit cutover can affect it.
+export function connectedCutovers(startId, explicit, unscoped) {
+  const connected = new Set([startId, ...explicit.flatMap(e => [e.from, e.to])]);
+  let size;
+  do {
+    size = connected.size;
+    for (const { from, to } of unscoped) {
+      if (connected.has(from) || connected.has(to)) connected.add(from).add(to);
+    }
+  } while (connected.size !== size);
+  return [...explicit, ...unscoped.filter(e => connected.has(e.from))];
 }
 
 function resolveCutoverTarget(d, all, live, spec, { write = false, now = d?.now?.() ?? Date.now() } = {}) {
@@ -618,41 +643,8 @@ function resolveCutoverTarget(d, all, live, spec, { write = false, now = d?.now?
   }
 
   const explicitEntries = [...canonicalScoped, ...(canonicalWake ? [canonicalWake.value] : [])];
-  let activeEntries;
-  if (explicitEntries.length > 0) {
-    const seeds = new Set([startId, ...explicitEntries.flatMap((e) => [e.from, e.to])]);
-    const connected = new Set(seeds);
-    let grew = true;
-    while (grew) {
-      grew = false;
-      for (const e of canonicalUnscoped) {
-        if ((connected.has(e.from) || connected.has(e.to)) && (!connected.has(e.from) || !connected.has(e.to))) {
-          connected.add(e.from);
-          connected.add(e.to);
-          grew = true;
-        }
-      }
-    }
-    activeEntries = [
-      ...explicitEntries,
-      ...canonicalUnscoped.filter((e) => connected.has(e.from) || connected.has(e.to)),
-    ];
-  } else {
-    // Unscoped runner cutovers apply only to wakes whose addressed session participates in their connected component.
-    const connected = new Set([startId]);
-    let grew = true;
-    while (grew) {
-      grew = false;
-      for (const e of canonicalUnscoped) {
-        if (connected.has(e.from) || connected.has(e.to)) {
-          if (!connected.has(e.from)) { connected.add(e.from); grew = true; }
-          if (!connected.has(e.to)) { connected.add(e.to); grew = true; }
-        }
-      }
-    }
-    activeEntries = canonicalUnscoped.filter((e) => connected.has(e.from) || connected.has(e.to));
-    if (activeEntries.length === 0) return null;
-  }
+  const activeEntries = connectedCutovers(startId, explicitEntries, canonicalUnscoped);
+  if (!activeEntries.length) return null;
 
   const outgoing = new Map();
   const incoming = new Map();
@@ -850,7 +842,7 @@ function resolveListedWake(d, listed, spec, { write = false, now = d?.now?.() ??
   if (spec.session) {
     const archivedRows = all.filter((r) => r.archived);
     try {
-      const found = followSession(d, live, spec.session, { archived: archivedRows });
+      const found = followSession(d, live, spec.session, { archived: archivedRows, write });
       return checkLiveRow(found.row, spec.session, 'session', found.from ? { from: found.from, note: found.note } : {});
     } catch (error) {
       const archived = archivedRows.find((r) => rowMatchesId(r, spec.session));
@@ -1176,8 +1168,8 @@ export async function runWakeRunner(runner, deps, previous = {}) {
   const hostState = deps.state ?? deps.issueApp?.state;
   const busyAtStart = issuePoll && hostOverload(hostState, deps.now).overloaded;
   const timeoutMs = busyAtStart ? BUSY_ISSUE_POLL_MS : WAKE_TIMEOUT_MS;
-  const failed = async (reason, timedOut = false) => {
-    if (issuePoll) {
+  const failed = async (reason, timedOut = false, polled = true) => {
+    if (issuePoll && polled) {
       const finished = deps.clock?.() ?? deps.now;
       state.lastErrorAt = new Date(finished).toISOString();
       state.lastErrorCode = timedOut ? 'poll-timeout' : 'poll-failed';
@@ -1194,17 +1186,22 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     if (decisions.length && typeof deps.onDecisions === 'function') deps.onDecisions(decisions);
     return fail(state, reason);
   };
+  const pickupStore = runner.pickups && (deps.state ?? deps.issueApp?.state);
+  const source = runner.pickups && (pickupStore && deps.issueApp ? pickupSource(runner) : { problem: 'Shepherd has no app or state folder to deliver them with' });
+  // Set up wrongly, it would win work it cannot deliver. Desk keeps every pickup it is not asked for.
+  if (source?.problem) return failed(`${UNPOLLED}: ${source.problem}`, false, false);
   const ran = await deps.run(runner.command, timeoutMs);
   if (!ran.ok) return failed(issuePoll ? issuePollFailure(ran) : ran.error ?? 'the command failed', ran.timedOut === true);
   let output;
   try {
-    output = parseWakeOutput(ran.stdout);
+    output = parseWakeOutput(ran.stdout, { pickups: Boolean(source) });
   } catch (error) {
     return failed(error.message);
   }
   state.status = output.status;
   state.lastWakes = output.wakes.length;
   state.lastDelivered = 0;
+  if (output.pickups) problems.push(...savePickups(runner, source, output, pickupStore, nowIso));
   if (output.pickupProblem) {
     // Keep the observation across quiet polls, even if an unrelated wake stalls. This is not a delivery receipt.
     recordWakeDecisions(deps.state, [{ at: nowIso, runner: runner.name, decision: 'undeliverable', seenAt: nowIso, reason: output.pickupProblem.reason }]);
@@ -1516,6 +1513,12 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     finally { batch?.close?.(); }
   }
 
+  if (output.pickups) {
+    const work = await deliverPickups(runner, source, output, deps, pickupStore);
+    state.lastPickupsDelivered = work.delivered;
+    problems.push(...work.problems);
+    decisions.push(...work.decisions.map((entry) => makeDecision({ runner: runner.name, ...entry })));
+  }
   await remote.settle();
   if (decisions.length && typeof deps.onDecisions === 'function') deps.onDecisions(decisions);
   if (output.pickupProblem || problems.length) state.lastError = [output.pickupProblem?.error, problems[0]].filter(Boolean).join('; ');
@@ -2109,19 +2112,25 @@ export function previewClaimLines({ repo, claims = [], invalidClaims }) {
 export async function planWakes(runners, run = runCommand) {
   const plans = [];
   for (const runner of runners) {
+    const setup = runner.pickups && pickupSource(runner).problem;
+    if (setup) {
+      plans.push({ name: runner.name, error: `${UNPOLLED}: ${setup}`, wakes: [], status: [] });
+      continue;
+    }
     const ran = await run(runner.command, WAKE_TIMEOUT_MS);
     if (!ran.ok) {
       plans.push({ name: runner.name, error: ran.error ?? 'the command failed', wakes: [], status: [] });
       continue;
     }
     try {
-      const out = parseWakeOutput(ran.stdout, { preview: true });
+      const out = parseWakeOutput(ran.stdout, { preview: true, pickups: Boolean(runner.pickups) });
       plans.push({
         name: runner.name,
         error: [out.deliveryError, out.pickupProblem?.error].filter(Boolean).join('. ') || null,
         ...(out.deliveryError && { deliveryBlocked: true }),
         status: out.status,
         ...(out.decisions.length ? { decisions: out.decisions } : {}),
+        ...(out.pickups?.length ? { pickups: out.pickups.map((offer) => ({ repo: previewRepo(offer?.repo) ?? null, number: Number.isSafeInteger(offer?.number) ? offer.number : null })) } : {}),
         wakes: out.wakes.map((wake) => {
           const role = wake.role ?? (wake.session ? undefined : runner.role);
           const session = wake.session ?? (wake.role ? null : runner.session ?? null);
@@ -2152,8 +2161,8 @@ export async function planWakes(runners, run = runCommand) {
 }
 
 // One `shepherd wakes` line per runner (last run, wakes delivered, open wakes, last error), then the lines its command reported,
-// and optionally the recent wake decisions.
-export function wakeStatusLines(runners, states, now, decisions = []) {
+// the open shared pickups, and optionally the recent wake decisions.
+export function wakeStatusLines(runners, states, now, decisions = [], pickups = []) {
   const runnerLines = runners.flatMap((runner) => {
     const state = states[runner.name];
     if (!state?.lastRunAt) return [`wake runner ${runner.name}: not run yet`];
@@ -2164,7 +2173,7 @@ export function wakeStatusLines(runners, states, now, decisions = []) {
     return [`wake runner ${runner.name}: ran ${ago(state.lastRunAt, now)}${delivered}${openLabel}${state.lastError ? `, last error: ${state.lastError}${age}` : ''}`, ...(state.status ?? [])];
   });
   const decisionLines = Array.isArray(decisions) ? decisions.map(formatWakeDecision) : [];
-  return [...runnerLines, ...decisionLines];
+  return [...runnerLines, ...pickupLines(pickups), ...decisionLines];
 }
 
 export const readWakeStates = (stateDir) => readJson(wakeStateFile(stateDir), {});

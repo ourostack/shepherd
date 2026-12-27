@@ -11,14 +11,14 @@ import { BASE_EXIT_CODES, defineExitCodes } from '../lib/ouro-ui/registry/ouro/a
 import { runCli } from '../lib/ouro-ui/registry/ouro/ax/cli.ts';
 import { AxError } from '../lib/ouro-ui/registry/ouro/ax/problem.ts';
 import { outcome } from '../lib/ouro-ui/registry/ouro/ax/outcome.ts';
-import { ShepherdError, deliverWake, readRemoteWakes, remoteWakeLines, abruptRecoveryConfig, abruptRecoveryFile, applyAbruptRecovery, deps, inboxConfig, inboxFile, inboxStatus, inspectHostRelease, pollInboxes, renderAbruptRecovery, renderInbox, planAbruptRecovery, planWakes, quotaConfig, quotaRead, quotaStatus, quotaTick, readWakeDecisions, readWakeStates, rows, restoreHistory, runWakeRunners, runnerDeps, sidebarConfig, sidebarFile, sidebarTidy, renderSidebar, snapshot, stateDir, stuckPlan, stuckResumeConfig, stuckResumeFile, trustAll, trustConfig, trustFile, untrusted, verifyHostReleaseReceipt, wakeStatusLines, wakesConfig, wakesFile } from './index.mjs';
+import { ShepherdError, deliverWake, readRemoteWakes, remoteWakeLines, abruptRecoveryConfig, abruptRecoveryFile, applyAbruptRecovery, deps, inboxConfig, inboxFile, inboxStatus, inspectHostRelease, pollInboxes, renderAbruptRecovery, renderInbox, planAbruptRecovery, planWakes, quotaConfig, quotaRead, quotaStatus, quotaTick, readPickups, readWakeDecisions, readWakeStates, rows, restoreHistory, runWakeRunners, runnerDeps, sidebarConfig, sidebarFile, sidebarTidy, renderSidebar, snapshot, stateDir, stuckPlan, stuckResumeConfig, stuckResumeFile, trustAll, trustConfig, trustFile, untrusted, verifyHostReleaseReceipt, wakeStatusLines, wakesConfig, wakesFile } from './index.mjs';
 import { render as renderResponsiveness, status as responsivenessStatus } from './responsiveness.mjs';
 import { clearAutomationSupersession, renderRetire, retireDeps, supersedeCurrentAutomation, watchRetire } from './retire.mjs';
 import { coordinatorPreview, renderCoordinatorPreview, validCoordinatorId } from './retire-preview.mjs';
 import { healthDeps, pass, renderWatch, watchStatus } from './health-watch.mjs';
 import * as signin from './signin.mjs';
 import { install, installCli, renderCliInstall } from './install.mjs';
-import { blockCloud, clearCloud, cloudBlocks, cloudState, place, renderPlace, renderReport, report } from './place.mjs';
+import { blockCloud, clearCloud, cloudBlocks, cloudState, place, placementStatus, renderPlace, renderPlacementStatus, renderReport, report } from './place.mjs';
 import { renderQuota, renderReadings } from './quota.mjs';
 import { remoteStatus } from './remote-wakes.mjs';
 import { previewClaimLines } from './wakes.mjs';
@@ -227,9 +227,9 @@ export const COMMANDS = [
     },
   }),
   command({
-    name: 'wakes', summary: 'status shows each runner’s last run, deliveries, open wakes, decisions and status lines; poll runs each command now and sends only when wakes.json says "enabled": true. When off, it previews quiet claims and can consume a one-time offer', effect: 'private',
+    name: 'wakes', summary: 'status shows local placement health, each runner’s last run, deliveries, open wakes, decisions and status lines; poll runs each command now and sends only when wakes.json says "enabled": true. When off, it previews quiet claims and can consume a one-time offer', effect: 'private',
     args: [sub('wakes', ['status', 'poll'], 'status')],
-    output: '{ enabled, file, runners: [{ name, state }], decisions, remote: [held remote wakes], retirements?: [legacy schedules without delivery credit] }; failed Desk issue polls include lastErrorCode (poll-timeout or poll-failed), lastErrorAt and lastErrorAgeSeconds in state. Status --json includes full offer manifests, which may contain private data. Poll while off: { enabled, file, plans }. With deliveryBlocked: true, the runner’s error prevents delivery of all previewed wakes. Each wake can include claims [{ number, seenAt, quietSeconds, hasHandoff, url }] and an invalidClaims count. Quiet time measures the age of the status comment at observation. It never authorizes release.',
+    output: '{ enabled, file, runners: [{ name, state }], decisions, remote: [held remote wakes], retirements?: [legacy schedules without delivery credit] }; status adds placement: { mini: { open, why }, laptop?: { alive, eligible, why, ageMin? } }. Failed Desk issue polls include lastErrorCode (poll-timeout or poll-failed), lastErrorAt and lastErrorAgeSeconds in state. Status --json includes full offer manifests, which may contain private data. Poll while off: { enabled, file, plans }. With deliveryBlocked: true, the runner’s error prevents delivery of all previewed wakes. Each wake can include claims [{ number, seenAt, quietSeconds, hasHandoff, url }] and an invalidClaims count. Quiet time measures the age of the status comment at observation. It never authorizes release.',
     exit: () => 'ok',
     text: (r) => textOf(r),
     async run(input, ctx) {
@@ -250,11 +250,13 @@ export const COMMANDS = [
           p.error ? `wake runner ${p.name}: ${p.deliveryBlocked ? 'delivery blocked: ' : ''}${p.error}` : null,
           p.error ? p.status : [],
           !p.deliveryBlocked && (!p.error || p.wakes.length) ? `wake runner ${p.name}: would send ${p.wakes.length} wake(s)` : null,
+          p.pickups?.map((x) => `wake runner ${p.name}: would start a worker for ${x.repo ?? 'an unnamed repository'}#${x.number ?? '?'}`),
           p.wakes.map((w) => lines(`  ${targetOf(w)}: ${w.message.slice(0, 80)}`, previewClaimLines(w))),
         );
         const note = plans.some((p) => p.wakes.some((w) => w.claims)) ? 'A quiet status comment does not mean the worker stopped or that you can release the claim.' : null;
         return withText({ enabled: false, file, plans }, lines(`wakes are off (${file} does not say "enabled": true): nothing was sent`, plans.map(preview), note));
       }
+      const placement = id === 'status' ? await placementStatus(d) : undefined;
       const states = id === 'poll' ? await runWakeRunners(d.state, cfg.runners, runnerDeps(d, now)) : readWakeStates(d.state);
       const asOf = d.now();
       const runners = cfg.runners.map(({ name }) => {
@@ -264,13 +266,19 @@ export const COMMANDS = [
         return { name, state: { ...state, lastErrorAgeSeconds: Math.max(0, Math.floor((asOf - failedAt) / 1000)) } };
       });
       const decisions = readWakeDecisions(d.state, { limit: 20 });
+      const pickups = readPickups(d.state);
       const retirements = [];
       const records = readRemoteWakes(d.state, now, retirements);
       const remote = remoteStatus(records, id === 'status' && ctx.json);
       const retired = retirements.map(({ name, occurrence, phase, retry }) => phase === 'unreadable'
         ? `schedule occurrence ${occurrence}: unreadable retirement record; do not resend or acknowledge it`
         : `schedule ${name} occurrence ${occurrence}: landing recorded without verified receipt or delivery credit; ${phase === 'retired' ? 'retired' : `finish with ${retry}`}`);
-      return withText({ enabled: cfg.enabled, file, runners, decisions, remote, ...(retirements.length ? { retirements } : {}) }, lines(!cfg.enabled ? `wakes are off: ${file} does not say "enabled": true` : null, !cfg.runners.length ? `no wake runners in ${file}` : null, wakeStatusLines(cfg.runners, states, asOf, decisions), remoteWakeLines(records, now), retired));
+      return withText({ enabled: cfg.enabled, file, runners, decisions, remote, placement, ...(pickups.length ? { pickups } : {}), ...(retirements.length ? { retirements } : {}) }, lines(
+        !cfg.enabled ? `wakes are off: ${file} does not say "enabled": true` : null,
+        !cfg.runners.length ? `no wake runners in ${file}` : null,
+        placement && renderPlacementStatus(placement),
+        wakeStatusLines(cfg.runners, states, asOf, decisions, pickups), remoteWakeLines(records, now), retired,
+      ));
     },
   }),
   command({
@@ -487,7 +495,7 @@ export const COMMANDS = [
     },
   }),
   command({
-    name: 'place', summary: 'where to run a lane: cloud first, otherwise the mini, then the laptop. Each local host needs a fresh health check and 20 GiB free. Wait (exit 3) if none qualify. A cloud start that was refused or found the included compute spent closes cloud by itself. Report counts where lanes ran; cloud-blocked and cloud-open close and open cloud by hand', effect: 'private',
+    name: 'place', summary: 'where to run a lane: cloud first, otherwise the mini, then the laptop. Run from the checkout. Local hosts need a fresh health check and 20 GiB free on the working volume and, for the mini, the state volume. Wait (exit 3) if none qualify. A cloud start that was refused or found the included compute spent closes cloud by itself. Report counts where lanes ran; cloud-blocked and cloud-open close and open cloud by hand', effect: 'private',
     args: [sub('place', ['ask', 'report', 'cloud-blocked', 'cloud-open'], 'ask')],
     flags: {
       repo: { type: 'string', placeholder: '<owner/name>', description: 'the lane\'s repository: a block for one repository or its owner holds only its lanes' },

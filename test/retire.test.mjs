@@ -206,6 +206,51 @@ function inventory(t, { reply = () => null, git = {} } = {}) {
   return { home, db, d, frames, app, add };
 }
 
+test('retirement keeps a scheduled predecessor until the Desk owner moves the schedules', async (t) => {
+  const { home, d, app, add } = inventory(t);
+  process.env.DESK_DRAINS_DIR = home;
+  t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+  add(S, null, `Succeeds: ${P}`);
+  const file = path.join(home, 'schedules.json');
+  const jobs = ['Builds', 'Reports'].map(name => ({ name, session: 'alias', everyMinutes: 30, prompt: 'Check work' }));
+  fs.writeFileSync(file, JSON.stringify({ schedules: jobs }));
+  const plan = await watchRetire(d, { retire: true });
+  assert.deepEqual(plan.errors, []);
+  assert.equal(plan.report.workspaces[0].reason, 'desk-schedules');
+  assert.equal(plan.report.counts.all.eligible, 0);
+  assert.match(renderRetire(plan), /Builds.*Reports/);
+  assert.equal(plan.retire[0].successorId, S);
+  const held = await watchRetire(d, { retire: true, apply: true });
+  assert.equal(held.retire[0].reason, 'desk-schedules');
+  assert.deepEqual(held.retire[0].desk_schedules, plan.retire[0].desk_schedules);
+  assert.deepEqual(app.archived, []);
+  assert.equal(fs.readFileSync(file, 'utf8'), JSON.stringify({ schedules: jobs }));
+  const moved = JSON.stringify({ schedules: jobs.map(job => ({ ...job, session: S })) });
+  fs.writeFileSync(file, moved);
+  const result = await watchRetire(d, { retire: true, apply: true });
+  assert.equal(result.retire[0].done, true);
+  assert.deepEqual(app.archived, ['workspace']);
+  assert.equal(fs.readFileSync(file, 'utf8'), moved);
+});
+
+test('an automation supersession does not transfer a Desk schedule, nor does moving the schedule clear the timer', async (t) => {
+  const home = tmp('retire-schedules-');
+  process.env.DESK_DRAINS_DIR = home;
+  t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+  handedOff(home);
+  const d = testDeps(home);
+  const listed = [row(P, { ...quiet, automation: true }), row(S, working)];
+  const file = path.join(home, 'schedules.json');
+  const schedule = { name: 'Builds', session: P, everyMinutes: 30, prompt: 'Check work' };
+  writeJson(file, { schedules: [schedule] });
+  const superseded = [{ predecessor: P, successor: S, why: 'App timer replaced' }];
+  const [hold] = await retireSessions(listed, d, { superseded });
+  assert.equal(hold.reason, 'desk-schedules');
+  assert.match(hold.why, /Builds/);
+  writeJson(file, { schedules: [{ ...schedule, session: S }] });
+  assert.equal((await retireSessions(listed, d))[0].reason, 'automation');
+});
+
 test('retirement checks a worktree, keeps it on archive and never lists even with drain targets or a failed note', async (t) => {
   const { d, app, frames, add } = inventory(t, {
     reply: (m) => m.type === 'send_message' ? [{ type: 'error', request_id: m.request_id, message: 'session not found' }] : null,
@@ -2561,6 +2606,29 @@ test('plan and apply both leave a newly orphaned child with its live successor c
   }
   assert.deepEqual(app.archived, ['workspace']);
   assert.deepEqual((await watchRetire(d, { apply: true, retire: true })).retire.filter((e) => e.what === 'archive'), []);
+});
+
+test('retirement rechecks a timer after the async Desk alias lookup', async t => {
+  const { d, db, add, app, home } = inventory(t);
+  process.env.DESK_DRAINS_DIR = home;
+  t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+  add(S, null, `Succeeds: ${P}`);
+  db.prepare("INSERT INTO session_automations (id, session_id) VALUES ('timer', ?)").run(P);
+  await supersedeCurrentAutomation(d, { predecessor: P, successor: S, why: 'moved' });
+  writeJson(path.join(home, 'schedules.json'), { schedules: [{ name: 'Builds', session: 'unlisted', everyMinutes: 30, prompt: 'Check' }] });
+  const { sql } = d;
+  let changed = false;
+  d.sql = async query => {
+    if (query.includes('AS alias_id') && query.includes('unlisted')) {
+      changed = true;
+      db.exec("UPDATE session_automations SET prompt='Replacement duty'");
+    }
+    return sql(query);
+  };
+  const result = await watchRetire(d, { retire: true, apply: true });
+  assert.ok(changed);
+  assert.equal(result.retire[0].what, 'hold');
+  assert.deepEqual(app.archived, []);
 });
 
 test('automation supersession must still cover this timer at dispatch', async (t) => {

@@ -153,10 +153,14 @@ export async function isDrainProtected(d, id, { reason = null, listed = null } =
 }
 
 // Archive through the app, keeping the worktree and compressing the history. Logged when the app confirms. Resolves to ok.
-export async function archiveRow(d, row, reason, note, listed = null, beforeSend = null) {
+export async function archiveRow(d, row, reason, note, listed = null, beforeSend = null, onScheduleHold = null) {
   // The one door every duty archives through: an active issue drain's session stays unless oversize with a verified live successor.
   if (await isDrainProtected(d, row.id, { reason, listed })) return false;
-  const r = await archive(d, row, { keepWorktree: true, beforeSend });
+  const r = await archive(d, row, { keepWorktree: true, beforeSend, listed: listed ?? undefined });
+  if (r.code === 'desk-schedules') {
+    onScheduleHold?.(r);
+    return false;
+  }
   if (r.ok) appendLog(statePath(d, 'retireLog'), { at: new Date(d.now()).toISOString(), id: row.id, name: row.name, reason, note });
   // The app refuses to archive a cloud session whose GitHub task is already archived and keeps it listed: drop the entry instead.
   if (!r.ok && row.remote && ALREADY_ARCHIVED.test(r.error ?? '')) {

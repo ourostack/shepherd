@@ -11,7 +11,7 @@ import { readOversize } from '../src/size-watch.mjs';
 import { archiveRow, drainTargets, statePath, writeJson } from '../src/store.mjs';
 import { fakeApp, NOW, row, sessionHistory, sparseHistory, testDeps, working } from './fake-sidebar.mjs';
 import { startFakeApp } from './fake-app.mjs';
-import { copilotReplies, WORKSPACE_SESSION } from './fake-copilot.mjs';
+import { CHAT_SESSION, copilotReplies, WORKSPACE_SESSION } from './fake-copilot.mjs';
 import { activityReply, retirementDb } from './fake-retire.mjs';
 
 const MB = 1024 ** 2;
@@ -295,6 +295,138 @@ test('coldHandoff is idempotent when a live successor already exists, and does n
   assert.equal(fail.error, 'socket closed');
   assert.equal(archived, false);
   fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('cold hand-off rechecks schedules on socket open before creation and before kickoff', async t => {
+  t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+  for (const boundary of ['create_session', 'send_message']) {
+    const home = tmp('cold-late-');
+    process.env.DESK_DRAINS_DIR = home;
+    const reply = copilotReplies({ chats: [{ id: OLD, permissionMode: 'manual' }] });
+    const sent = [];
+    const d = testDeps(home);
+    d.sql = async q => q.includes('FROM sessions s') ? [{ id: OLD, session_type: 'general_chat', permission_mode: 'manual', auto_approve: 1 }] : [];
+    d.exchange = async (frames, options) => {
+      const [frame] = frames;
+      if (frame.type === boundary) writeJson(path.join(home, 'schedules.json'), {
+        schedules: [{ name: 'Just added', session: OLD, everyMinutes: 30, prompt: 'Check' }],
+      });
+      if (options.beforeSend && !await options.beforeSend()) return [];
+      sent.push(...frames);
+      return frames.flatMap(m => reply(m) ?? []);
+    };
+    d.exchange.supportsBeforeSend = true;
+    const result = await coldHandoff(d, OLD, { listed: [row(OLD, { kind: 'chat' })] });
+    assert.equal(sent.some(m => m.type === boundary), false, boundary);
+    assert.equal(result.ok, false);
+    assert.match(result.error, /Just added/);
+    if (boundary === 'send_message') {
+      assert.equal(sent.find(m => m.type === 'create_session').permission_mode, 'manual');
+      assert.match(result.error, new RegExp(CHAT_SESSION));
+    }
+    assert.deepEqual(readLineage(d), {});
+    assert.equal(sent.some(m => m.type.startsWith('archive_')), false);
+  }
+});
+
+test('a schedule added as the archive socket opens is reported even after a successful kickoff', async t => {
+  const home = tmp('cold-late-archive-');
+  process.env.DESK_DRAINS_DIR = home;
+  t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+  const app = fakeApp({ workspaces: [sidebarLane(OLD, 'Builds')] });
+  const d = testDeps(home);
+  d.sql = async q => q.includes('FROM sessions s') ? [{ id: OLD, permission_mode: 'manual', project_id: 'project' }] : [];
+  d.exchange = async (frames, options) => {
+    if (frames[0].type === 'archive_workspace') writeJson(path.join(home, 'schedules.json'), {
+      schedules: [{ name: 'At archive', session: OLD, everyMinutes: 30, prompt: 'Check' }],
+    });
+    return await options.beforeSend() ? app.exchange(frames) : [];
+  };
+  d.exchange.supportsBeforeSend = true;
+  const result = await coldHandoff(d, OLD, { listed: [row(OLD)], createSession: async () => ({ ok: true, session_id: NEXT }) });
+  assert.equal(result.successor_id, NEXT);
+  assert.equal(result.archived, false);
+  assert.match(result.note, /At archive/);
+  assert.deepEqual(app.archived, []);
+});
+
+test('a remote stop with unverified activity sends only one successful schedule notice', async t => {
+  const home = tmp('cold-owner-stop-');
+  process.env.DESK_DRAINS_DIR = home;
+  t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+  const db = retirementDb(t);
+  db.prepare('INSERT INTO sessions (id, updated_at) VALUES (?, ?)').run(OLD, new Date(NOW).toISOString());
+  const tail = ['user.message', 'assistant.turn_start', 'abort'].map(type => JSON.stringify({
+    type, data: type === 'abort' ? { reason: 'remote_command' } : {}, timestamp: new Date(NOW - 1000).toISOString(),
+  }));
+  sparseHistory(home, OLD, MAX_HISTORY_BYTES + 1, `\n${tail.join('\n')}\n`);
+  writeJson(path.join(home, 'schedules.json'), { schedules: [{ name: 'Builds', session: OLD, everyMinutes: 30, prompt: 'Check' }] });
+  const notices = [];
+  const app = fakeApp();
+  const d = {
+    ...testDeps(home, { app }), sql: async q => db.prepare(q).all(),
+    tell: async text => { notices.push(text); return { ok: notices.length > 1 }; },
+    handoff: t.mock.fn(),
+  };
+  for (let pass = 0; pass < 3; pass++) {
+    const result = await watchRetire(d, { apply: true, autoHandoff: true });
+    assert.deepEqual(result.errors, []);
+    assert.ok(result.size.some(a => a.reason === 'desk-schedules'));
+  }
+  assert.equal(notices.length, 2, 'retry the failed notice but not the successful one');
+  assert.match(notices[1], /check its activity.*\nBefore handing off: .*Builds/);
+  assert.equal(d.handoff.mock.callCount(), 0);
+  assert.deepEqual([app.sent, app.archived], [[], []]);
+});
+
+test('a scheduled stopped giant tells the owner once and retries failed notices', async t => {
+  const home = tmp('cold-owner-');
+  process.env.DESK_DRAINS_DIR = home;
+  t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+  sparseHistory(home, OLD, MAX_HISTORY_BYTES + 1);
+  writeJson(path.join(home, 'schedules.json'), { schedules: [{ name: 'Builds', session: OLD, everyMinutes: 30, prompt: 'Check' }] });
+  const notices = [];
+  const d = { ...testDeps(home), tell: async text => { notices.push(text); return { ok: notices.length > 1 }; } };
+  const handoff = t.mock.fn();
+  const watch = () => noticeOversizedSessions([row(OLD)], d, { autoHandoff: true, handoff });
+  await noticeOversizedSessions([row(OLD, working)], d);
+  await watch();
+  await watch();
+  await watch();
+  assert.equal(notices.length, 2);
+  assert.match(notices[1], /Builds.*--dry-run/);
+  assert.equal(handoff.mock.callCount(), 0);
+  writeJson(path.join(home, 'schedules.json'), { schedules: [] });
+  await watch();
+  assert.equal(handoff.mock.callCount(), 1, 'owner notification does not permanently block a hand-off after repair');
+});
+
+test('Desk schedules are named before cold creation, size-watch hand-off or an over-cap resume callback', async (t) => {
+  const home = tmp('cold-schedules-');
+  process.env.DESK_DRAINS_DIR = home;
+  t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+  const scheduled = { name: 'Builds', session: OLD, prompt: 'Private text', everyMinutes: 30 };
+  writeJson(path.join(home, 'schedules.d', 'builds.json'), { schedules: [scheduled] });
+  sparseHistory(home, OLD, MAX_HISTORY_BYTES + 1);
+  const app = fakeApp({ workspaces: [sidebarLane(OLD, 'Builds')] });
+  const d = testDeps(home, { app });
+  const listed = [row(OLD)];
+  const create = t.mock.fn();
+  const result = await coldHandoff(d, OLD, { listed, archive: false, createSession: create });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /Builds.*schedules\.d\/builds\.json/);
+  assert.equal(result.successor_id, undefined);
+  const watch = await noticeOversizedSessions(listed, d, { autoHandoff: true, handoff: create });
+  assert.match(watch.actions.find(a => a.reason === 'desk-schedules').why, /Builds/);
+  const [resumed] = await resume(d, { targets: [{ id: OLD, known: true, oversize: MAX_HISTORY_BYTES + 1 }], startedAt: NOW, restartedAt: NOW, handoff: create });
+  assert.match(resumed.outcome, /NOT RESUMED.*Builds/);
+  assert.equal(create.mock.callCount(), 0);
+  assert.deepEqual([app.archived, app.sent], [[], []]);
+  assert.deepEqual(readLineage(d), {});
+  const ask = await noticeOversizedSessions([row(OLD, working)], d);
+  assert.equal(ask.nudged, 1, 'a running session still gets its checkpoint reminder');
+  assert.match(app.sent[0].text, /checkpoint.*\nBefore handing off: .*Builds/);
+  assert.doesNotMatch(app.sent[0].text, /Private text|--leave-schedules/);
 });
 
 test('size-watch proactively nudges running sessions past 300 MB once, and autoHandoff hands off stopped giants without idle-archiving when archive=false', async () => {
