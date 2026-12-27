@@ -191,7 +191,7 @@ export function bindScheduleOccurrence(stateDir, wake) {
 // The far side of a remote wake: `shepherd deliver-wake`. input: { session_id, message, delivery_mode, occurrence, wake_id,
 // payload_digest }. check: read only. Returns { contract, state, session_id, occurrence, wake_id, payload_digest, dispatched?, error? }
 // with state present | absent (check, no evidence here) | uncertain | mismatch | refused (this call sent nothing).
-export async function deliverWake(d, input, { check = false, landWaitMs = LAND_WAIT_MS } = {}) {
+export async function deliverWake(d, input, { check = false, landWaitMs = LAND_WAIT_MS, holdReason } = {}) {
   const v = isRecord(input) ? input : {};
   const echo = {
     contract: REMOTE_CONTRACT,
@@ -209,13 +209,18 @@ export async function deliverWake(d, input, { check = false, landWaitMs = LAND_W
   if (echo.payload_digest !== payloadDigest(v.message)) return refuse('payload_digest is not the sha256 of the message');
   if (echo.wake_id !== wakeId(echo.occurrence, echo.session_id, echo.payload_digest)) return refuse('wake_id does not belong to this occurrence, session and payload');
   const id = echo.wake_id;
+  const journal = path.join(deliveriesDir(d.state), `${id}.json`);
+  if (holdReason) {
+    // Only a fresh delivery can be released. A check cannot disprove an earlier dispatch.
+    if (fs.existsSync(journal)) return answer('uncertain', { journal: null, error: `${holdReason}. Prior dispatch recorded; arrival not checked.` });
+    return check ? answer('uncertain', { error: `${holdReason}. Arrival not checked.` }) : refuse(`${holdReason}. No wake sent.`);
+  }
   const look = () => findWake(d.historyPath(echo.session_id), id, echo.payload_digest);
   const MISMATCH = 'the session\'s log has this wake id with a different payload';
   let seen;
   try { seen = look(); } catch (e) { return answer('uncertain', { error: `could not read the session's log (${e.code ?? e.message})` }); }
   if (seen === 'present') return answer('present');
   if (seen === 'mismatch') return answer('mismatch', { error: MISMATCH });
-  const journal = path.join(deliveriesDir(d.state), `${id}.json`);
   const earlier = () => answer('uncertain', { journal: readJson(journal, null), error: `it was dispatched before but is not in the session's log; held, never sent twice. Check shepherd messages ${echo.session_id} on this Mac` });
   if (fs.existsSync(journal)) return earlier();
   if (check) return answer('absent');

@@ -447,7 +447,7 @@ export const liveProbes = (d, freeBytes = (dir) => {
 }) => ({ mini: () => miniState(d, freeBytes), laptop: () => laptopBeat(d), starts: () => readCloudStarts(d) });
 
 // Cloud starts are read only for a lane that may go to the cloud, and under a hold on this Mac (hold.json) only when the
-// whole record says "reading": "allowed": a plain, incomplete or damaged hold keeps them unread. Blocks already recorded,
+// whole record says "reading": "allowed" or this invocation explicitly chose to read. Blocks already recorded,
 // cloud-blocked and cloud-open work either way.
 const HELD = 'a hold is on for this Mac, so its session histories were not read for refused cloud starts; record one with shepherd place cloud-blocked, or, if reading them is fine, whoever set the hold can add "reading": "allowed" to hold.json';
 const DAMAGED = 'a hold is on for this Mac and its hold.json is incomplete or unreadable, so its session histories were not read for refused cloud starts; record one with shepherd place cloud-blocked';
@@ -468,10 +468,10 @@ export function placementStatus(d) {
   return readHosts(d, liveProbes(d), !laptopConfig(d)?.gist);
 }
 
-export async function place(d, { repo = null, local = false, miniOnly = false } = {}, probes = liveProbes(d)) {
+export async function place(d, { repo = null, local = false, miniOnly = false, readHistory = false } = {}, probes = liveProbes(d)) {
   // The cloud starts are recorded first, so a refusal since the last answer closes cloud in this one.
   const cloudCapable = !local && !miniOnly;
-  const hold = cloudCapable && probes.starts ? macHold() : null;
+  const hold = cloudCapable && probes.starts && readHistory !== true ? macHold() : null;
   const held = !holdAllowsReading(hold);
   const { note } = cloudCapable && probes.starts && !held ? noteCloudStarts(d, await probes.starts(), d.now()) : { note: null };
   let cloud = cloudState(d, repo);

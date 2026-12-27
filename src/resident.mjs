@@ -4,6 +4,7 @@
 // that throws is logged while the next one still runs.
 import { deps } from './sessions.mjs';
 import { healthDeps, pass } from './health-watch.mjs';
+import { historyHold, holdText } from './history-hold.mjs';
 import { config as quotaConfig, listen as listenQuota, tick as quotaTick } from './quota.mjs';
 import { sidebarConfig, tidy as sidebarTidy, unsupportedLine } from './sidebar.mjs';
 import { actionLine, retireDeps, watchRetire } from './retire.mjs';
@@ -60,9 +61,10 @@ export function rateLimited(log, { everyMs = TROUBLE_LOG_MS, now = () => Date.no
 // oversized sessions to hand off and hands off the ones nobody can ask; a pass it skips (the app not serving) and a step that
 // fails each log a line, at most once every TROUBLE_LOG_MS per kind. The wake runners and the stuck
 // resume are off until wakes.json and stuck-resume.json say so; a runner's own cadence is checked on each pass.
-export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = () => {}, makeDeps = deps, listen = listenQuota, now = () => Date.now() } = {}) {
+export function watchDuties({ copilotHome, quiet = false, readHistory = false, historyChoices, say = () => {}, log = () => {}, makeDeps = deps, listen = listenQuota, now = () => Date.now() } = {}) {
   const health = healthDeps({ copilotHome });
   const sizeTrouble = rateLimited(log, { now });
+  const warn = rateLimited(log, { now });
   let quota = null;
   let listener = null;
   let prompts = null;
@@ -90,12 +92,13 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
         if (result.released && !quiet) say(`automation catch-up: released ${result.released} due schedule(s)`);
       },
     },
-    { name: 'health watch', run: () => pass({}, health, (line) => { if (!quiet) say(line); }) },
+    { name: 'health watch', history: true, run: () => pass({}, health, (line) => { if (!quiet) say(line); }) },
     // Holds one observer connection open, so the questions and plans the app announces are heard for answer and plan.
     { name: 'responsiveness', run: () => sampleResponsiveness(deps({ copilotHome })) },
     { name: 'prompt tracker', run: () => { prompts ??= listenPrompts(deps({ copilotHome })); } },
     {
       name: 'plan backstop',
+      history: true,
       run: async () => {
         const approved = await approveStalePlans(deps({ copilotHome }));
         if (!quiet && approved.length) say(`plan backstop: ${approved.length} plan(s) nobody answered approved for autopilot`);
@@ -103,6 +106,7 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
     },
     {
       name: 'quota balancer',
+      history: true,
       run: async () => {
         const cfg = quotaConfig();
         if (!cfg.enabled) return;
@@ -131,6 +135,7 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
     },
     {
       name: 'size watch',
+      history: true,
       run: async () => {
         const d = retireDeps({ copilotHome });
         if (!await appReady(d)) {
@@ -155,6 +160,7 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
     },
     {
       name: 'wake runners',
+      history: true,
       maxMs: 12 * 60000,
       run: async () => {
         const cfg = wakesConfig();
@@ -173,6 +179,7 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
     },
     {
       name: 'stuck resume',
+      history: true,
       run: async () => {
         if (!stuckResumeConfig().enabled) return;
         const d = deps({ copilotHome });
@@ -205,6 +212,7 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
     },
     {
       name: 'morning sign-ins',
+      history: true,
       run: async () => {
         const d = deps({ copilotHome });
         const cfg = signinConfig();
@@ -221,5 +229,10 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
         if (!quiet && r.sent) say(`morning sign-ins: ${r.count} item(s) sent${r.personal === 'sent' ? ', personal ones to the personal agent' : ' as one message'}`);
       },
     },
-  ];
+  ].map((duty) => !duty.history || readHistory ? duty : { ...duty, run() {
+    const hold = historyHold();
+    if (!hold) return duty.run();
+    const choice = historyChoices?.read_anyway ?? 'restart shepherd watch --every with --read-history';
+    warn(holdText(hold), `${holdText(hold)}. Skipping duties that read history. List app metadata: ${historyChoices?.alternative ?? 'shepherd sessions --json'}. If authorized: ${choice}`);
+  } });
 }

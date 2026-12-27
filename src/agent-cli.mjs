@@ -10,7 +10,8 @@ import { deps } from './sessions.mjs';
 import { LOCAL_SENDER_NOTE, SEND_GUIDANCE, SESSION_STATES, resolveListed, runOperation } from './operate.mjs';
 import { rowsWithArchivedMeta } from './rows.mjs';
 import { deskSchedules, scheduleWarning } from './desk-schedules.mjs';
-import { readViaWatch } from './serve.mjs';
+import { historyHold } from './history-hold.mjs';
+import { readViaWatch, SERVED_VERBS } from './serve.mjs';
 import { parseDuration } from '../lib/ouro-ui/registry/ouro/ax/wait.ts';
 import { farCommand } from './far.mjs';
 
@@ -251,10 +252,28 @@ export function agentCommands({ guard, copilotHome }) {
         }
         try {
           const home = copilotHome(input);
-          // An older resident would ignore the lookup and return unrelated conversation text.
-          if (verb === 'messages' && (args.sent !== undefined || args.request_id !== undefined)) return await guard(verb, () => runOperation(verb, args, deps({ copilotHome: home })));
-          // A resident watch answers the reads over its one held app connection; without one, the read opens its own.
-          const result = await guard(verb, async () => (await readViaWatch(home, verb, args)) ?? runOperation(verb, args, { ...deps({ copilotHome: home }), notice: (text) => process.stderr.write(`shepherd: ${text}\n`) }));
+          // A history choice belongs to this invocation. An older resident also ignores receipt lookups.
+          const direct = input['read-history'] || input['without-history'] || (verb === 'messages' && (args.sent !== undefined || args.request_id !== undefined));
+          const result = await guard(verb, async () => {
+            if (!direct && SERVED_VERBS.includes(verb)) {
+              try {
+                const served = await readViaWatch(home, verb, args);
+                if (served != null) return served;
+              } catch (error) {
+                if (error.code !== 'history-hold') throw error;
+                const hold = error.hold ?? historyHold();
+                if (!hold) throw error;
+                return { history_hold: hold };
+              }
+              // A direct retry is a new read, even if the resident never connected.
+              const hold = historyHold();
+              if (hold) return { history_hold: hold };
+            }
+            return runOperation(verb, args, {
+              ...deps({ copilotHome: home }), readHistory: input['read-history'], withoutHistory: input['without-history'],
+              notice: (text) => process.stderr.write(`shepherd: ${text}\n`),
+            });
+          });
           if (verb === 'archive' && result.code === 'desk-schedules' && ctx?.json) process.stderr.write(`shepherd: ${result.code}: ${result.error}\n`);
           // A JSON filter can drop sender_note. Text callers need to see the warning only once.
           if (verb === 'send' && args.via === undefined && result.sender_note === LOCAL_SENDER_NOTE) {

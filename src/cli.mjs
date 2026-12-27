@@ -25,6 +25,7 @@ import { previewClaimLines } from './wakes.mjs';
 import { renderSpend, spend } from './spend.mjs';
 import { runResident, watchDuties } from './resident.mjs';
 import { agentCommands } from './agent-cli.mjs';
+import { withHistoryChoice } from './history-cli.mjs';
 import { session as readSession } from './operate.mjs';
 import { WAIT_FLAGS, isWait, parseDuration, formatDuration, waitFor, waitText } from '../lib/ouro-ui/registry/ouro/ax/wait.ts';
 
@@ -120,7 +121,7 @@ export const COMMANDS = [
     output: 'with a session: a wait (wait/1); --status: { watch, last_pass, counts, signin?, models?, appMemory?, sidebar? }; a pass: { action, counts }',
     exit: () => 'ok',
     text: (r, input) => (r === null ? '' : isWait(r) ? waitText(r) : r.watch !== undefined ? renderWatch(r) : !input.quiet && r.action === 'none' ? 'health watch: nothing to follow yet' : ''),
-    async run(input) {
+    async run(input, ctx) {
       const home = copilotHome(input);
       if (input.id !== undefined) {
         if (input.every !== undefined || input.status) throw usage('watch', 'a session to wait on cannot be combined with --every or --status', 'shepherd watch <id> --timeout 90s');
@@ -134,7 +135,8 @@ export const COMMANDS = [
         if (!Number.isInteger(input.every)) throw usage('watch', '--every takes whole seconds, 1 or more', 'shepherd watch --every 60');
         const log = (line) => process.stderr.write(`${line}\n`);
         const say = (line) => process.stdout.write(`${line}\n`);
-        await runResident({ everyMs: input.every * 1000, duties: watchDuties({ copilotHome: home, quiet: input.quiet === true, say, log }), sleep: (ms) => new Promise((r) => setTimeout(r, ms)), log });
+        const duties = watchDuties({ copilotHome: home, quiet: input.quiet === true, readHistory: input['read-history'], historyChoices: ctx.historyChoices, say, log });
+        await runResident({ everyMs: input.every * 1000, duties, sleep: (ms) => new Promise((r) => setTimeout(r, ms)), log });
         return null;
       }
       const r = await pass({}, healthDeps({ copilotHome: home }), (line) => { if (!input.quiet) process.stdout.write(`${line}\n`); });
@@ -530,7 +532,7 @@ export const COMMANDS = [
         const own = before > kept.length ? `cleared ${repo}'s own block, but` : `${repo} has no block of its own;`;
         return withText({ blocks: kept }, still.blocked ? `${own} ${still.why}; shepherd place cloud-open opens every repository` : `cloud is open ${repo ? `for ${repo}` : 'for every repository'}; blocks left: ${kept.length}`);
       }
-      const r = await place(d, { repo, local: input.local === true, miniOnly: input['mini-only'] === true });
+      const r = await place(d, { repo, local: input.local === true, miniOnly: input['mini-only'] === true, readHistory: input['read-history'] });
       return withText(r, renderPlace(r));
     },
   }),
@@ -669,11 +671,11 @@ export const COMMANDS = [
     exit: (r) => (r.state === 'present' || r.state === 'absent' ? 'ok' : 'error'),
     text: (r) => `${r.state}: wake ${String(r.wake_id ?? '').slice(0, 8)} for ${String(r.session_id ?? '').slice(0, 8)}${r.error ? ` (${r.error})` : ''}`,
     plan: () => outcome({ action: 'deliver-wake', state: 'planned', effect: 'others', audience: { only: false, who: 'the session it names' }, summary: 'Would deliver the wake unless the session\'s log or the delivery journal already has it. Nothing was sent. The session it names will see it.' }),
-    async run(input) {
+    async run(input, ctx) {
       if (input.input === undefined) throw usage('deliver-wake', 'needs --input with the wake as one JSON object', 'shepherd deliver-wake --input - --why "<why>" with the JSON on stdin');
       let parsed;
       try { parsed = JSON.parse(input.input); } catch { throw usage('deliver-wake', '--input needs one JSON object', 'shepherd deliver-wake --input - --why "<why>" with the JSON on stdin'); }
-      return deliverWake(deps({ copilotHome: copilotHome(input) }), parsed, { check: input.check === true });
+      return deliverWake(deps({ copilotHome: copilotHome(input) }), parsed, { check: input.check === true, holdReason: ctx.holdReason });
     },
   }),
   command({
@@ -684,7 +686,7 @@ export const COMMANDS = [
     run: () => ({ version: JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version }),
   }),
   ...agentCommands({ guard, copilotHome }),
-];
+].map((cmd) => withHistoryChoice(cmd, () => cli));
 
 export const cli = defineCli({
   name: 'shepherd',

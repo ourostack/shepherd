@@ -433,10 +433,12 @@ export function chatMeta(chat) {
   };
 }
 
-function fullRow(d, now, id, row, isRunning) {
+function fullRow(d, now, row) {
+  const { id } = row;
+  const isRunning = row.isRunning === true;
   const { facts, writtenAtMs } = factsOf(d, id);
   const { state, detail } = classify(isRunning, facts, now, writtenAtMs);
-  return { id, ...row, state, detail, lastActivity: facts.lastActivity ?? row.updatedAt, ...(facts.awaiting ? { awaiting: facts.awaiting } : {}), ...(facts.prompt ? { prompt: facts.prompt } : {}) };
+  return { ...row, isRunning, state, detail, lastActivity: facts.lastActivity ?? row.updatedAt, ...(facts.awaiting ? { awaiting: facts.awaiting } : {}), ...(facts.prompt ? { prompt: facts.prompt } : {}) };
 }
 
 export function permissionRow(listed, address) {
@@ -466,67 +468,76 @@ export function permissionLimits(...sources) {
   return manual ? { permissionMode: 'manual' } : {};
 }
 
-function workspaceRow(d, now, workspace, meta) {
+function workspaceRow(workspace, meta) {
   const session = meta.session;
   const binding = arr(workspace.checkoutBindings)[0];
   const openPr = arr(workspace.repoContexts).map((c) => (isRecord(c.createdPullRequest) ? c.createdPullRequest : null)).find((pr) => pr && !/^(merged|closed)$/i.test(str(pr.state) ?? ''));
-  return fullRow(d, now, meta.id, {
+  return {
+    id: meta.id,
     name: meta.name, kind: 'workspace', workspaceId: meta.workspaceId, ...(meta.projectSessionId ? { projectSessionId: meta.projectSessionId } : {}), ...(meta.aliases ? { aliases: meta.aliases } : {}),
     workspaceType: str(workspace.workspaceType), project: str(workspace.projectName), projectId: str(workspace.projectId), projectRepo: str(binding?.repoFullName), branch: str(workspace.branch), path: str(workspace.displayPath),
     createdAt: str(workspace.createdAt), creatorSessionId: str(workspace.creatorSessionId), parentSessionId: null,
     coordinatingCreatorSessionId: str(workspace.coordinatingCreatorSessionId), wasInterrupted: session.wasInterrupted === true,
-    isRunning: session.isRunning === true, remote: (str(workspace.hostId) ?? 'local') !== 'local' || (str(session.executionLocation) ?? 'local') !== 'local',
+    isRunning: typeof session.isRunning === 'boolean' ? session.isRunning : null, remote: (str(workspace.hostId) ?? 'local') !== 'local' || (str(session.executionLocation) ?? 'local') !== 'local',
     updatedAt: str(session.updatedAt) ?? str(workspace.updatedAt),
     ...permissionLimits(workspace, session),
     ...(openPr ? { openPullRequest: str(openPr.htmlUrl) ?? `#${String(openPr.number)}` } : {}),
     ...(meta.archived ? { archived: true } : {}),
     ...(session.sessionAutomation || workspace.agentMergeEnabled === true ? { automation: true } : {}),
-  }, session.isRunning === true);
+  };
 }
 
-function chatRow(d, now, chat, meta) {
-  return fullRow(d, now, meta.id, {
+function chatRow(chat, meta) {
+  return {
+    id: meta.id,
     name: meta.name, kind: 'chat', workspaceId: null, ...(meta.projectSessionId ? { projectSessionId: meta.projectSessionId } : {}), ...(meta.aliases ? { aliases: meta.aliases } : {}),
     workspaceType: null, project: null, projectId: null, projectRepo: null, branch: null, path: null,
     createdAt: str(chat.createdAt), creatorSessionId: null, coordinatingCreatorSessionId: str(chat.coordinatingCreatorSessionId), parentSessionId: str(chat.parentSessionId),
     wasInterrupted: chat.wasInterrupted === true,
-    isRunning: chat.isRunning === true, remote: (str(chat.executionLocation) ?? 'local') !== 'local', updatedAt: str(chat.updatedAt),
+    isRunning: typeof chat.isRunning === 'boolean' ? chat.isRunning : null, remote: (str(chat.executionLocation) ?? 'local') !== 'local', updatedAt: str(chat.updatedAt),
     ...permissionLimits(chat, chat.session),
     ...(meta.archived ? { archived: true } : {}),
     ...(chat.sessionAutomation || chat.session?.sessionAutomation ? { automation: true } : {}),
-  }, chat.isRunning === true);
+  };
 }
 
-// Live sidebar rows (with history state) plus lightweight archived metadata from one sidebar exchange, never reading archived histories.
-export async function rowsWithArchivedMeta(d, now = d.now()) {
+// Keep the sidebar usable without consulting even one session's history.
+export async function metadataRows(d, { archived = false } = {}) {
   const { workspaces, chats, facts } = await sidebarItems(d);
   const live = [];
-  const archived = [];
+  const past = [];
   const liveIds = new Set();
   const archivedSeen = new Set();
   const stripSession = ({ session: _s, ...meta }) => meta;
   for (const workspace of workspaces) {
     const meta = workspaceMeta(workspace);
     if (!meta) continue;
-    if (meta.archived) {
-      if (!archivedSeen.has(meta.id)) { archivedSeen.add(meta.id); archived.push(stripSession(meta)); }
+    if (meta.archived && !archived) {
+      if (!archivedSeen.has(meta.id)) { archivedSeen.add(meta.id); past.push(stripSession(meta)); }
       continue;
     }
     if (liveIds.has(meta.id)) continue;
     liveIds.add(meta.id);
-    live.push(workspaceRow(d, now, workspace, meta));
+    live.push(workspaceRow(workspace, meta));
   }
   for (const chat of chats) {
     const meta = chatMeta(chat);
     if (!meta) continue;
-    if (meta.archived) {
-      if (!archivedSeen.has(meta.id)) { archivedSeen.add(meta.id); archived.push(meta); }
+    if (meta.archived && !archived) {
+      if (!archivedSeen.has(meta.id)) { archivedSeen.add(meta.id); past.push(meta); }
       continue;
     }
     if (liveIds.has(meta.id)) continue;
     liveIds.add(meta.id);
-    live.push(chatRow(d, now, chat, meta));
+    live.push(chatRow(chat, meta));
   }
+  return { live, archived: past, facts };
+}
+
+// Live sidebar rows with history state, plus archived metadata from the same exchange.
+export async function rowsWithArchivedMeta(d, now = d.now(), options) {
+  const { live: metadata, archived, facts } = await metadataRows(d, options);
+  const live = metadata.map((row) => fullRow(d, now, row));
   if (facts) LISTED.set(live, facts);
   return { live, archived };
 }
@@ -542,25 +553,7 @@ export async function rowsForWakes(d, now) {
 // Every session in the app's sidebar (not archived, unless `archived` asks for those too, each marked archived: true), with its state, what the state rests on, and what its history says it
 // waits on. Throws ShepherdError when the app is not serving.
 export async function rows(d, now = d.now(), { archived = false } = {}) {
-  const { workspaces, chats, facts } = await sidebarItems(d);
-  const out = [];
-  const seen = new Set();
-  for (const workspace of workspaces) {
-    if (workspace.archivedAt && !archived) continue;
-    const meta = workspaceMeta(workspace);
-    if (!meta || seen.has(meta.id)) continue;
-    seen.add(meta.id);
-    out.push(workspaceRow(d, now, workspace, meta));
-  }
-  for (const chat of chats) {
-    if (chat.archivedAt && !archived) continue;
-    const meta = chatMeta(chat);
-    if (!meta || seen.has(meta.id)) continue;
-    seen.add(meta.id);
-    out.push(chatRow(d, now, chat, meta));
-  }
-  if (facts) LISTED.set(out, facts);
-  return out;
+  return (await rowsWithArchivedMeta(d, now, { archived })).live;
 }
 
 // The ids of the sessions the app has archived, which hold no runtime.

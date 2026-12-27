@@ -27,7 +27,7 @@ export function saveCheck(d, check) {
   }
 }
 
-export async function checkDelivery(d, id, ref) {
+export async function checkDelivery(d, id, ref, { queueOnly = false } = {}) {
   const missing = { ok: false, receipt_state: 'unavailable', error: 'No matching enqueue receipt. Use the full session and request IDs from the send on the destination machine. Do not resend on missing evidence.' };
   if (typeof id !== 'string' || !ID.test(id) || typeof ref !== 'string' || !ID.test(ref)) return missing;
   let check;
@@ -44,7 +44,7 @@ export async function checkDelivery(d, id, ref) {
   if (check?.session_id !== id || check.request_id !== ref || !Number.isFinite(Date.parse(check.sent_at))
     || !/^[a-f0-9]{64}$/.test(check.hash)) return missing;
   const { sent_at, message_id, delivery_state, status, effective_delivery_mode } = check;
-  const observation = await observeDelivery(d, check);
+  const observation = await observeDelivery(d, check, PROBE_MS, { queueOnly });
   return { ok: !['unavailable', 'ambiguous'].includes(observation.receipt_state), session_id: id, request_id: ref, message_id,
     sent_at, status, delivery_state, effective_delivery_mode, ...observation };
 }
@@ -179,16 +179,17 @@ export function historyMatches(d, check) {
   return { activity, hits, ambiguous };
 }
 
-export async function observeDelivery(d, check, remaining = PROBE_MS) {
-  const { activity, hits, ambiguous } = historyMatches(d, check);
+export async function observeDelivery(d, check, remaining = PROBE_MS, { queueOnly = false } = {}) {
+  const { activity, hits, ambiguous } = queueOnly ? {} : historyMatches(d, check);
   const { items } = !hits && remaining > 0 ? await sessionActivity(d, check.session_id, Math.min(PROBE_MS, remaining)) : {};
   const matches = items?.map((item) => item.kind === 'message' ? match(check, item, item.text ?? item.display_text) : 'different');
   const queued = matches?.flatMap((found, index) => found === 'matched' ? [index] : []);
-  const checked = { checked_at: new Date(d.now()).toISOString(), history_activity: activity ?? 'unknown' };
+  const checked = { checked_at: new Date(d.now()).toISOString(), ...(!queueOnly && { history_activity: activity ?? 'unknown' }) };
   if (hits > 1 || queued?.length > 1) return { ...checked, receipt_state: 'ambiguous', receipt_note: 'More than one match. Do not resend.' };
   if (hits === 1) return { ...checked, receipt_state: 'received' };
   if (queued?.length === 1) return { ...checked, receipt_state: 'queued', ahead: queued[0] };
   if (ambiguous || matches?.includes('ambiguous')) return { ...checked, receipt_state: 'ambiguous', receipt_note: 'Matching text has no app ID tying it to this request. Do not resend.' };
+  if (queueOnly) return { ...checked, receipt_state: 'unavailable', receipt_note: 'The queue did not confirm this request. Arrival was not checked. Do not resend.' };
   if (hits === undefined || !items) return { ...checked, receipt_state: 'unavailable', receipt_note: 'Shepherd could not check both the history and the queue for this request. Do not resend.' };
   return { ...checked, receipt_state: 'not_observed', receipt_note: 'Neither the history nor the queue showed an exact match for this request. Do not resend.' };
 }

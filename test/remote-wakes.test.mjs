@@ -1666,6 +1666,26 @@ test('legacy pins remain check-only across a missing journal, a changed mapping 
   });
 });
 
+test('a far history hold reports a new wake as unsent but leaves an earlier uncertain send pinned', async () => {
+  await withMacs(async (w) => {
+    const earlier = wake('before-hold');
+    w.setHost('down');
+    await w.go([earlier]);
+    w.setHost('up');
+    const folder = path.join(w.farHome, '.config', 'shepherd');
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, 'hold.json'), JSON.stringify({ what: 'Session histories', why: 'Keep records', who: 'Owner' }));
+    const fresh = wake('during-hold');
+    const state = await w.go([fresh]);
+    assert.equal(w.sends().length, 0);
+    assert.equal(w.reports.length, 1);
+    assert.deepEqual(w.reports[0].slice(0, -1), [...fresh.done, '--error']);
+    assert.match(w.reports[0].at(-1), /nothing was sent: .*history hold/i);
+    assert.doesNotMatch(state.lastError, /deploy this Shepherd/);
+    assert.deepEqual(w.records().map((r) => [r.occurrence, r.phase]), [[earlier.occurrence, 'pending']]);
+  });
+});
+
 test('a refusal before sending reports the reason once per occurrence per poll and releases the record', async () => {
   await withMacs(async (w) => {
     const decisions = [];

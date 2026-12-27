@@ -39,10 +39,14 @@ function judge(deps, r, now) {
   return { id: r.id, title: r.title, mode: r.mode || null, state: busy ? 'busy' : 'idle', why: v.working ? v.why : r.running ? 'the app marks it running' : v.why, running: Boolean(r.running), interrupted: Boolean(r.interrupted) };
 }
 
+export async function localRows(deps, skip = []) {
+  return (await deps.sql(ROWS)).filter((r) => (r.loc === 'local' || !r.loc) && !skip.some((p) => r.id.startsWith(p)));
+}
+
 // Every local, unarchived session (except those whose id starts with an entry of skip): its mode, whether its agent loop
 // is working (busy) or not (idle), and its workspace id when it has one.
 export async function snapshot(deps, now = deps.now(), skip = []) {
-  const rows = (await deps.sql(ROWS)).filter((r) => (r.loc === 'local' || !r.loc) && !skip.some((p) => r.id.startsWith(p)));
+  const rows = await localRows(deps, skip);
   return rows.map((r) => ({ ...judge(deps, r, now), workspaceId: r.workspace_id ?? null }));
 }
 

@@ -17,7 +17,7 @@ import { SEND_WAIT_MS, addProbe, drainTargets, isDrainProtected, isOversizeSessi
 import { archive } from './socket.mjs';
 import { formatForApp } from './format.mjs';
 import { SLOW_SEND_MS, agentLabel, callingRuntime, callingSession, forwardedSession, recordedSend, replayConflict, sendVia, slowSendNotice } from './sender.mjs';
-import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsForWakes, rowsWithArchivedMeta, STATUS_TAIL_BYTES, tailFacts } from './rows.mjs';
+import { lookupSessionIds, metadataRows, parseLines, rowIds, rowMatchesId, rows, rowsForWakes, rowsWithArchivedMeta, STATUS_TAIL_BYTES, tailFacts } from './rows.mjs';
 
 const REQUEST_WAIT_MS = 30000;
 const CREATE_WAIT_MS = 300000;
@@ -419,11 +419,11 @@ function coordination(row, listed, d, successors) {
   return { coordinator_session_id: found.id, coordinator_name: found.name, ...(found.via === 'app' ? {} : { coordinator_found_by: found.via }) };
 }
 
-function item(row, listed, d, successors) {
+export function metadataItem(row) {
   return compact({
     type: row.kind === 'chat' ? 'chat' : 'session', id: row.id, workspace_id: row.workspaceId, project_session_id: row.projectSessionId, app_url: appUrl(row.id), name: row.name, project_id: row.projectId, project_name: row.project, project_repo: row.projectRepo,
     branch: row.branch, path: row.path, created_at: row.createdAt, updated_at: row.updatedAt, creator_session_id: row.creatorSessionId,
-    coordinating_creator_session_id: row.coordinatingCreatorSessionId, ...coordination(row, listed, d, successors), parent_session_id: row.parentSessionId, is_running: row.isRunning, ...(row.remote ? { remote: true } : {}),
+    coordinating_creator_session_id: row.coordinatingCreatorSessionId, parent_session_id: row.parentSessionId, is_running: row.isRunning, ...(row.remote ? { remote: true } : {}),
   });
 }
 
@@ -444,7 +444,7 @@ function awaitingInput(row, pending) {
 function status(row, listed, pending, d, successors) {
   const input = awaitingInput(row, pending);
   return compact({
-    ...item(row, listed, d, successors), was_interrupted: row.wasInterrupted || null,
+    ...metadataItem(row), ...coordination(row, listed, d, successors), was_interrupted: row.wasInterrupted || null,
     activity: compact({ status: row.state === 'working' ? 'busy' : row.state, why: row.detail, last_activity: row.lastActivity }),
     awaiting_user_input: row.awaiting === 'input', awaiting_plan_approval: row.awaiting === 'plan', awaiting_permission: row.awaiting === 'permission',
     awaiting_input: input,
@@ -591,7 +591,7 @@ export async function messages(d, id, count = 6) {
 // Puts a message into a session, as its message box does, and waits for the app to accept it (a session that is not loaded loads
 // first). A message the app began to deliver and did not confirm in time is not called lost: the caller reads the session first.
 export async function deliver(d, id, message, mode, request_id) {
-  await restoreHistory(d, id).catch(() => undefined);
+  if (!d.withoutHistory) await restoreHistory(d, id).catch(() => undefined);
   const error = await prepareSend(d, id);
   if (error) return { ok: false, frame: null, delivery_state: 'not_sent', error };
   let interim = false;
@@ -808,10 +808,26 @@ function sendReceipt(d, args, mode) {
   return { read, reserve, save, cancel: () => fs.unlinkSync(file) };
 }
 
+// A direct send cannot recover an archived target or discover a new handoff.
+// Require the exact live address and never silently send to a different session.
+export async function directTarget(d, id) {
+  const { live, facts } = await metadataRows(d);
+  const row = live.find((r) => r.id === id);
+  const listing = facts?.drain;
+  if (!row?.isRunning || !listing?.local?.has(id) || listing.shared.has(id.toLowerCase()) || facts.permissionConflicts.has(id)
+    || isOversizeSession(d, id) || claimants(id, allSuccessions(d)).length) return null;
+  return { row };
+}
+
 export async function send(d, args) {
   const message = typeof args.message === 'string' ? args.message : '';
   if (!message.trim()) throw new ShepherdError({ code: 'no-message', problem: 'the message is empty', fix: 'pass --message <text>' });
   const wait = args.wait === true;
+  const direct = d.withoutHistory === true;
+  if (direct && (wait || args.via !== undefined || args.forwarded !== undefined)) {
+    throw new ShepherdError({ code: 'direct-send', problem: 'not sent: --without-history sends locally without waiting for a reply',
+      fix: 'omit --wait, --timeout and --via, or use --read-history instead' });
+  }
   // An explicit --timeout covers everything. Without one, the app gets as long as any send to take the message, and the
   // session then gets REPLY_WAIT_MS to answer, so waiting for an answer never cuts a slow wake short.
   const timed = args.timeout_ms !== undefined;
@@ -828,6 +844,8 @@ export async function send(d, args) {
     // Keep the old fingerprint for pre-attribution receipts. Check the caller
     // before replaying any result, including a concurrent reservation.
     if (result.reused && result.sender) {
+      if (direct) return { ok: false, status: 'failed', session_id: args.session_id, delivery_state: 'unknown',
+        error: 'Nothing was resent. Checking the original sender needs history. Repeat the original send with --read-history and the same key.' };
       const current = caller === undefined ? await callingRuntime(d) : caller;
       const conflict = replayConflict(result, current, args);
       if (conflict) return conflict;
@@ -845,6 +863,8 @@ export async function send(d, args) {
       const answerIn = answerReader(prompt, result, mode === 'enqueue' && check?.marked !== true);
       out = await waitForReply(d, { id: result.session_id }, result, cursor, since, cursor.timeoutMs, answerIn, () => receipt?.save(result, cursor, check));
     }
+    if (direct) return { ...out, receipt_state: 'unavailable', receipt_note: 'Arrival was not checked. No history was read. Do not resend on missing evidence.',
+      ...(check && !result.receipt_error ? { next: `${read} --request-id ${result.request_id}` } : {}) };
     if (!check) return out;
     const remaining = result.reused ? undefined : !result.ok ? 0 : wait ? since + timeoutMs - d.now() : undefined;
     const observed = await observeDelivery(d, check, remaining);
@@ -854,12 +874,14 @@ export async function send(d, args) {
   const previous = receipt?.read();
   if (previous) return finish(previous);
   let found;
-  try { found = await resolved(d, args.session_id); }
+  try { found = direct ? await directTarget(d, args.session_id) : await resolved(d, args.session_id); }
   catch (error) {
     if (!(error instanceof ShepherdError) || error.code !== 'sidebar-unlisted') throw error;
     const reason = error instanceof SidebarTimeout ? `${error.problem}. It is safe to retry this send.` : error.message;
     return { ok: false, status: 'failed', delivery_state: 'not_sent', session_id: args.session_id, error: `not sent: ${error.code}: ${reason}` };
   }
+  if (!found) return { ok: false, status: 'failed', delivery_state: 'not_sent', session_id: args.session_id,
+    error: 'Not sent. Use the full ID of a running local session with no known handoff or size warning from shepherd sessions --json, or replace --without-history with --read-history if authorized.' };
   let row = found.row;
   let via = followed(found);
   // The agent's own message goes to whoever holds the job now, so the busy check and the reply wait follow the hand-off too.
@@ -868,7 +890,7 @@ export async function send(d, args) {
     via = followed({ ...heir, from: found.from ?? row.id });
     row = heir.row;
   }
-  const runtime = args.as_user === true || forwarded !== undefined ? null : await callingRuntime(d, found.listed);
+  const runtime = direct || args.as_user === true || forwarded !== undefined ? null : await callingRuntime(d, found.listed);
   const sender = forwarded ?? callingSession(d, runtime, args);
   const enqueue = mode === 'enqueue';
   const ref = enqueue ? randomUUID() : undefined;
@@ -877,7 +899,7 @@ export async function send(d, args) {
   const origin = args.as_user === true ? RELAYED_LABEL : agentLabel(sender);
   const label = enqueue && !sender ? `${origin} <!-- shepherd-request: ${ref} -->` : origin;
   const prompt = labelled(message, args.as_user === true, label);
-  const busy = busyAtSend(d, row, d.now());
+  const busy = direct ? {} : busyAtSend(d, row, d.now());
   let cursor;
   if (wait) {
     try {
@@ -899,7 +921,7 @@ export async function send(d, args) {
       let remaining = since + timeoutMs - d.now();
       if (wait && remaining <= 0) throw new ShepherdError({ code: 'reply-timeout', problem: 'the reply deadline passed before dispatch', fix: `shepherd messages ${row.id}` });
       const frame = frames.find((f) => f.type === 'send_message');
-      const before = frame && enqueue ? checkpoint(d, row.id) : null;
+      const before = !direct && frame && enqueue ? checkpoint(d, row.id) : null;
       const idle = before?.identity && await canSendNow(d, row, remaining, before.offset);
       const dispatch = () => {
         if (enqueue) {
@@ -939,7 +961,7 @@ export async function send(d, args) {
   }
   const result = { ...deliveryResult(row, sent), ...context, ...(requestId ? { request_id: requestId } : {}) };
   const timedOut = requestId && (sent.frame === null || sent.frame?.type === 'session_dispatch_state');
-  if (timedOut && await permissionAfterTimeout(d, row.id, cursor)) {
+  if (!direct && timedOut && await permissionAfterTimeout(d, row.id, cursor)) {
     result.awaiting_permission = true;
     result.error += '. After the timeout, Shepherd saw the session waiting for permission. Review the request in the Copilot app. If the message is missing, do not resend: it may still arrive.';
   }
@@ -953,6 +975,7 @@ export async function send(d, args) {
   // Keep advice for this caller out of saved receipts. A --via handoff can have a null source.
   const forCaller = (out) => {
     if (out.delivery_state !== 'accepted' || sender || args.as_user === true || forwarded !== undefined) return out;
+    if (direct) return { ...out, sender_note: 'The recipient sees an unknown agent because sender attribution needs history.' };
     if (process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY) {
       return { ...out, sender_note: "The recipient will see you as an unknown agent. For your next message, run this on the source machine: shepherd send <id> --via <ssh-host> --message '<new message>' --why '<reason>' --json" };
     }

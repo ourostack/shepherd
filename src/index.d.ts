@@ -412,7 +412,7 @@ export function retireSessions(listed: AppSessionRow[], deps: Deps, opts?: { app
 /** One pass of the size watch and, with retire, hand-off and orphan retirement. apply false is a plan. */
 export function watchRetire(deps: Deps, opts?: { apply?: boolean; retire?: boolean; autoHandoff?: boolean }): Promise<RetireResult>;
 /** `reading` is "allowed" only when hold.json says exactly that. */
-export interface MacHold { what: string | null; why: string | null; who: string | null; problem: string | null; reading: 'allowed' | null }
+export interface MacHold { what: string | null; why: string | null; who: string | null; problem: string | null; reading: 'allowed' | null; link?: string }
 export function holdFile(env?: Record<string, string | undefined>, home?: string): string;
 /** The hold declared on this Mac in hold.json, or null. A damaged file still counts, with `problem` set. */
 export function macHold(file?: string): MacHold | null;
@@ -539,7 +539,7 @@ export function remoteConfig(file?: string): { sessions: Map<string, { host: str
 export function remoteFile(env?: Record<string, string | undefined>, home?: string): string;
 export const REMOTE_CONTRACT: 1;
 /** The far side of a remote wake: reads the exact session's log and the delivery journal, and sends only when neither has it (never with check). */
-export function deliverWake(deps: Deps, input: { session_id: string; message: string; delivery_mode: 'immediate' | 'enqueue'; occurrence: string; wake_id: string; payload_digest: string }, opts?: { check?: boolean; landWaitMs?: number }): Promise<{ contract: 1; state: 'present' | 'absent' | 'uncertain' | 'mismatch' | 'refused'; session_id: string | null; occurrence: string | null; wake_id: string | null; payload_digest: string | null; dispatched?: boolean; error?: string }>;
+export function deliverWake(deps: Deps, input: { session_id: string; message: string; delivery_mode: 'immediate' | 'enqueue'; occurrence: string; wake_id: string; payload_digest: string }, opts?: { check?: boolean; landWaitMs?: number; holdReason?: string }): Promise<{ contract: 1; state: 'present' | 'absent' | 'uncertain' | 'mismatch' | 'refused'; session_id: string | null; occurrence: string | null; wake_id: string | null; payload_digest: string | null; dispatched?: boolean; error?: string }>;
 /** Remote offers, oldest first. Older pins have no offer ID or generation. A blocked replacement has never been sent. */
 export function readRemoteWakes(stateDir: string, now?: number): Array<{
   occurrence: string; runner: string; name?: string; offerId?: string; generation?: number; manifest?: Record<string, unknown>;
@@ -749,8 +749,8 @@ export function decidePlace(input: { local?: boolean; miniOnly?: boolean; mini?:
 export function cloudBlocks(deps: Pick<Deps, 'state' | 'now'>, now?: number): CloudBlock[];
 export function blockCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null; minutes?: number; spent?: boolean }): CloudBlock;
 export function clearCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null }): CloudBlock[];
-/** Before it answers, records a block for each cloud start (`probes.starts`, by default the app's create_session calls in this Mac's recent histories) that was refused or found the included compute spent. A start that never answers is not judged. Starts are read only for a lane that may go to the cloud, and, under a hold (`macHold`), only when `holdAllowsReading(hold)` is true: the whole record says `"reading": "allowed"`. */
-export function place(deps: Pick<Deps, 'state' | 'now'> & Partial<Pick<Deps, 'copilotHome' | 'sql'>>, opts?: { repo?: string | null; local?: boolean; miniOnly?: boolean }, probes?: { mini?: () => MiniState | Promise<MiniState>; laptop?: () => Promise<Record<string, any> | null>; starts?: () => Promise<Record<string, any>[]> | Record<string, any>[] }): Promise<PlaceResult>;
+/** Before it answers, records a block for each cloud start (`probes.starts`, by default the app's create_session calls in this Mac's recent histories) that was refused or found the included compute spent. A start that never answers is not judged. Starts are read only for a lane that may go to the cloud, and, under a hold (`macHold`), only when `holdAllowsReading(hold)` is true or the caller explicitly sets `readHistory: true`. */
+export function place(deps: Pick<Deps, 'state' | 'now'> & Partial<Pick<Deps, 'copilotHome' | 'sql'>>, opts?: { repo?: string | null; local?: boolean; miniOnly?: boolean; readHistory?: boolean }, probes?: { mini?: () => MiniState | Promise<MiniState>; laptop?: () => Promise<Record<string, any> | null>; starts?: () => Promise<Record<string, any>[]> | Record<string, any>[] }): Promise<PlaceResult>;
 export function placeReport(deps: Pick<Deps, 'sql' | 'historyPath' | 'state' | 'now'>, opts?: { days?: number }): Promise<Record<string, any>>;
 
 export type HostReleaseState = 'released' | 'incomplete' | 'unknown';

@@ -401,6 +401,26 @@ test('send --via prefers Shepherd on the SSH PATH, and its enqueue receipt comma
   });
 });
 
+test('a far history warning offers the original source command, never a command supplied by the peer', async () => {
+  await withApp(async ({ appHome, home }) => {
+    const h = farHost(home, '<far>/bin:/usr/bin:/bin');
+    h.install(path.join(h.far, 'bin', 'shepherd'));
+    const hold = { reason: 'Keep records', link: 'https://example.org/records', read_anyway: 'untrusted command' };
+    h.answer({ ok: false, status: 'failed', session_id: IDLE, delivery_state: 'not_sent', error: 'Nothing sent.', history_hold: hold }, 1);
+    const result = await cli(viaSend(appHome), { home, env: h.env });
+    assert.equal(result.status, 1, result.stderr);
+    const { history_hold, delivery_state } = json(result);
+    assert.equal(delivery_state, 'not_sent');
+    assert.equal(history_hold.reason, hold.reason);
+    assert.equal(history_hold.alternative, `${farCommand(FAR)} sessions --json`);
+    assert.match(history_hold.read_anyway, /--via far\.invalid .*--read-history/);
+    assert.doesNotMatch(result.stdout, /untrusted command/);
+    h.answer({ ok: true, status: 'accepted', session_id: IDLE, request_id: 'original', delivery_state: 'accepted' });
+    assert.equal((await cli(viaSend(appHome, ['--read-history']), { home, env: h.env })).status, 0);
+    assert.deepEqual(h.runs().map((r) => r.args), [FORWARD, [...FORWARD, '--read-history']]);
+  });
+});
+
 test('the README and --sent help show one return route to the source, and it reads the real send record there under a bare SSH PATH', async () => {
   const readme = fs.readFileSync(path.join(CHECKOUT, 'README.md'), 'utf8');
   assert.equal(RETURN_ROUTE, `${farCommand('<trusted-source-alias>')} messages <full-source-session-id> --sent <send-id> --json`);

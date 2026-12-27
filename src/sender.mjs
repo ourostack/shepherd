@@ -5,6 +5,7 @@ import path from 'node:path';
 import { ShepherdError } from './error.mjs';
 import { formatForApp } from './format.mjs';
 import { promptHash, readTail } from './history.mjs';
+import { remoteHold } from './history-hold.mjs';
 import { READY, SSH_OPTIONS, farCommand, refusal, remoteShepherd } from './far.mjs';
 import { listedForAttribution, parseLines, rows } from './rows.mjs';
 
@@ -222,7 +223,7 @@ const FORWARD = 'send --json --input - --why "Forward a Shepherd send from the c
 // SSH runs only a fixed command. Message text and keys never enter a shell or
 // appear in its argument list. There is no retry after a broken connection.
 // The payload goes only after the far side says a Shepherd is starting.
-function ssh(host, input, timeout) {
+function ssh(host, input, timeout, readHistory) {
   return new Promise((resolve, reject) => {
     let head = '';
     let gate = null;
@@ -231,7 +232,7 @@ function ssh(host, input, timeout) {
       child.stdin.end(line === READY ? input : undefined);
     };
     const child = execFile('ssh', [...SSH_OPTIONS, '--', host,
-      `${remoteShepherd({ gate: true })} ${FORWARD}`],
+      `${remoteShepherd({ gate: true })} ${FORWARD}${readHistory ? ' --read-history' : ''}`],
     { timeout, maxBuffer: 64 << 20 }, (error, output) => {
       const missing = refusal(gate, error?.code, output);
       if (missing) return resolve({ missing });
@@ -284,7 +285,7 @@ export async function sendVia(d, args, timeoutMs) {
   };
   let ran;
   const slow = d.notice && setTimeout(() => d.notice(slowSendNotice(via)), SLOW_SEND_MS);
-  try { ran = await (d.ssh ?? ssh)(via, input, Math.min(2147483647, timeoutMs + 30000)); }
+  try { ran = await (d.ssh ?? ssh)(via, input, Math.min(2147483647, timeoutMs + 30000), d.readHistory); }
   catch (error) { return lost(unconfirmed(error)); }
   finally { clearTimeout(slow); }
   if (ran.missing === 'node') {
@@ -347,6 +348,16 @@ export async function sendVia(d, args, timeoutMs) {
     }
     const conflict = replayConflict(result, runtime, args);
     if (conflict) return { ...conflict, via };
+    // The destination cannot supply a command to run on the source.
+    delete result.remote_history_hold;
+    if (Object.hasOwn(result, 'history_hold')) {
+      const remote = remoteHold(result.history_hold);
+      delete result.history_hold;
+      if (result.delivery_state === 'not_sent' && result.session_id === args.session_id) {
+        return { ok: false, status: 'failed', via, session_id: args.session_id, delivery_state: 'not_sent',
+          remote_history_hold: remote ?? { reason: 'Check the history hold declaration on the destination.' } };
+      }
+    }
     const check = args.delivery_mode === 'enqueue' && result.receipt_state && !result.receipt_error && ID.test(result.request_id ?? '');
     const next = read(result.session_id ?? args.session_id, check ? ` --request-id ${result.request_id}` : '');
     // The far side's own commands run there, the same way, and its reads show their JSON fields.
@@ -382,7 +393,7 @@ function literalSend(command) {
     const flag = eq < 0 ? flags[i] : flags[i].slice(0, eq);
     const inline = eq < 0 ? undefined : flags[i].slice(eq + 1);
     if (options.has(flag)) return null;
-    if (['--json', '--help', '--wait', '--as-user', '--dry-run'].includes(flag)) {
+    if (['--json', '--help', '--wait', '--as-user', '--dry-run', '--read-history'].includes(flag)) {
       if (inline !== undefined && inline !== 'true' && inline !== 'false') return null;
       options.set(flag, inline !== 'false');
     } else if (['--message', '--why', '--via', '--delivery', '--timeout', '--idempotency-key'].includes(flag)) {

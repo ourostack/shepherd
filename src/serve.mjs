@@ -8,6 +8,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { APP_DOWN, ShepherdError } from './error.mjs';
+import { historyHold, holdText } from './history-hold.mjs';
 import { ListingSocket, socketUrl } from './socket.mjs';
 import { hasMessageFallback, runOperation } from './operate.mjs';
 import { deps } from './sessions.mjs';
@@ -109,6 +110,9 @@ export function heldExchange(copilotHome) {
 
 const wire = (e) => (e instanceof ShepherdError ? { code: e.code, problem: e.problem, fix: e.fix } : { code: 'error', problem: e instanceof Error ? e.message : String(e), fix: 'run the same shepherd command again' });
 
+const heldRead = (hold) => Object.assign(new ShepherdError({ code: 'history-hold', problem: `${holdText(hold)}. No session history read`,
+  fix: 'use shepherd sessions --json for app metadata, or repeat the command with --read-history if authorized' }), { hold });
+
 // Serves the read verbs on servePath(copilotHome) until close(). `d` is the usual deps; its exchange is replaced by the held one.
 // A request is one JSON line { verb, args }; the answer is one JSON line { ok: true, result } or { ok: false, error }.
 export async function startReadServer(d, { path: sockPath = servePath(d.copilotHome), catchUp = false, canResume = () => false } = {}) {
@@ -133,6 +137,9 @@ export async function startReadServer(d, { path: sockPath = servePath(d.copilotH
       try {
         const { verb, args } = JSON.parse(line);
         if (!SERVED_VERBS.includes(verb)) throw new ShepherdError({ code: 'unknown-verb', problem: `${String(verb)} is not a read this server answers`, fix: `use one of ${SERVED_VERBS.join(', ')}` });
+        // A caller may predate the CLI warning, or the mark may have appeared while the watch was running.
+        const hold = verb !== 'catch-up-ready' && historyHold();
+        if (hold) throw heldRead(hold);
         const result = verb === 'catch-up-ready'
           ? { ready: catchUp && Boolean(d.admissionDir), resume: catchUp && canResume() }
           : await runOperation(verb, args ?? {}, served);
@@ -162,6 +169,8 @@ export function readViaWatch(copilotHome, verb, args, { path: sockPath = servePa
     // The resident may already have found a successor or ruled out this ID. Only its listing can authorize a fallback.
     const unavailable = () => {
       if (settled) return;
+      const hold = verb !== 'catch-up-ready' && historyHold();
+      if (hold) return settle(reject, heldRead(hold));
       if (sent && verb === 'messages' && args?.sent === undefined && args?.request_id === undefined
         && hasMessageFallback(deps({ copilotHome }), args?.session_id)) {
         settle(reject, new ShepherdError({ code: 'read-unavailable', problem: 'the resident did not return the message history', fix: 'retry the same messages command' }));
