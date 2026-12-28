@@ -26,12 +26,13 @@ export function servePath(copilotHome) {
 // These requests can get answers without an ID even when we supplied one.
 const untagged = (m) => !m.request_id || [
   'list_workspaces', 'list_general_chat_sessions', 'list_models', 'set_session_model',
-  'list_repositories', 'list_projects', 'rename_session', 'set_session_mode', 'archive_session',
+  'list_repositories', 'list_projects', 'rename_session', 'archive_session',
 ].includes(m.type);
 
 // Closing cancels a send. Creates can fail without an ID, and a guarded write can
-// need a fresh sidebar listing in beforeSend. Keep each such write alone until it settles.
-const needsOwnSocket = (m, beforeSend) => m.type === 'send_message' || m.type.startsWith('create_')
+// need a fresh sidebar listing in beforeSend. A mode change can wait minutes for an
+// idle session to start. Keep each such write alone until it settles.
+const needsOwnSocket = (m, beforeSend) => m.type === 'send_message' || m.type === 'set_session_mode' || m.type.startsWith('create_')
   || (beforeSend && untagged(m) && !m.type.startsWith('list_'));
 
 // Only exchanges that may receive untagged answers queue behind one another on the read socket.
@@ -100,8 +101,9 @@ export function heldExchange(copilotHome) {
     return open(url, true);
   }
   function releaseWriter(connection, job, last) {
-    const confirmed = job.single && last?.request_id && job.ids.has(last.request_id)
-      && (job.sending ? /^session_message_(sent|queued)$/.test(last.type) : /^(session|workspace|repository)_created$/.test(last.type));
+    // A mode result names its session, so it settles the request even without an ID.
+    const confirmed = job.single && (last?.type === 'session_mode_result' || last?.request_id && job.ids.has(last.request_id)
+      && (job.sending ? /^session_message_(sent|queued)$/.test(last.type) : /^(session|workspace|repository)_created$/.test(last.type)));
     // A burst of parallel resumes should leave at most one warm socket per resume slot.
     if ((!confirmed && !job.denied) || stopped || !connections.has(connection) || idleWrites.size >= RESUME_T.concurrency) {
       drop(connection);

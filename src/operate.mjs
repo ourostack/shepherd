@@ -25,6 +25,8 @@ const REQUEST_WAIT_MS = 30000;
 const CREATE_WAIT_MS = 300000;
 // A repeated create has one question to answer before it can finish. On a busy Mac the app can take longer than a read allows.
 const RECOVER_WAIT_MS = 120000;
+// Setting the mode of a session that has gone idle makes the app start it again before it answers.
+const MODE_WAIT_MS = CREATE_WAIT_MS;
 const ARCHIVE_WAIT_MS = 60000;
 const ANSWER_WAIT_MS = 15000;
 // With --wait and no --timeout, how long the session has to answer once the app has taken the message.
@@ -1683,7 +1685,7 @@ async function finishCreate(d, args, session, registration, receipt, first) {
       if (reply.type !== confirmation || reply.session_id !== id || (reply.request_id && reply.request_id !== requestId)) return 'ignore';
       if (reply.error || reply.ok === false || reply.success === false) return 'fail';
       return reply[field] === value || (step === 'mode' && reply.mode === undefined) ? 'ok' : 'fail';
-    }, REQUEST_WAIT_MS);
+    }, step === 'mode' ? MODE_WAIT_MS : REQUEST_WAIT_MS);
     if (!receipt) continue;
     if (!answer.ok) {
       const reason = answer.error === confirmation ? `unexpected ${step} reply` : answer.error;

@@ -2806,6 +2806,17 @@ test('keyed create stops at refused or unconfirmed setup and retries only unfini
   });
 });
 
+test('a create still sends its first message when the app must start an idle session again before setting its mode', async () => {
+  const COLD_START_MS = 214000;
+  await withCopilot({ projects: [{ id: 'p1' }] }, async ({ d, app }) => {
+    const { exchange } = d;
+    d.exchange = async (frames, opts) => (frames[0].type === 'set_session_mode' && opts.waitMs < COLD_START_MS ? [] : exchange(frames, opts));
+    const result = await create(d, { project_id: 'p1', idempotency_key: 'cold', kickoff: { prompt: 'Go' } });
+    assert.equal(result.delivery_state, 'accepted', result.error);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
 test('a keyed create without a prompt does not cache a failed rename as completion', async () => {
   let refuse = true;
   await withCopilot({ reply(m) {
