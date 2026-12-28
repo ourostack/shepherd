@@ -25,7 +25,8 @@ const change = call('apply_patch', {}, 'Done', 24);
 const link = 'https://github.com/example/widgets/issues/17';
 const comment = `${link}#issuecomment-300`;
 const snapshot = (url, comments) => shell('gh issue view 17 -R example/widgets --json url,comments', JSON.stringify({ url, comments }), 18);
-const reply = { url: comment, body: 'sensitive reply', createdAt: iso(20) };
+const reply = { url: comment, body: 'sensitive reply', createdAt: iso(20), viewerDidAuthor: false };
+const observedReply = [message(`Waiting for an answer on ${link}.`, 23), ...snapshot(link, [reply])];
 const waiting = `Waiting for an answer on [the reply](${comment}).\nLook again by: 2030-05-04T10:00Z`;
 
 function fixture(rows = []) {
@@ -49,7 +50,7 @@ test('a running app job still waiting on a reply it cited gets one review, never
   const f = fixture([{ id: 'app-job', running: 1 }]);
   const app = await startFakeApp(f.home);
   t.after(() => app.close());
-  const history = [...change, ...snapshot(link, [reply]), message(waiting, 16),
+  const history = [...change, ...observedReply, message(waiting, 16),
     ...shell('gh issue edit 17 --add-label waiting', 'updated', 11), message(waiting, 10)];
   f.history('app-job', history, true);
   await f.duty().run();
@@ -107,9 +108,9 @@ test('a real wait, a hold, an unrelated reply, a failed read and silence do not 
     open: [...snapshot(link, [reply]), real],
     unrelated: [...snapshot(`${link}0`, [reply]), message(waiting, 12)],
     unknown: [message(waiting, 12), ...shell('gh issue view 17 --json url,comments', 'error', 10, 1)],
-    held: [...snapshot(link, [reply]), message(`${waiting}\nHold: h7:build`, 12)],
-    input: [...snapshot(link, [reply]), message(waiting, 12), ['permission.requested', { requestId: 'p' }, at(10)]],
-    stopped: [...snapshot(link, [reply]), message(waiting, 12), ['abort', { reason: 'user_initiated' }, at(10)]],
+    held: [...observedReply, message(`${waiting}\nHold: h7:build`, 12)],
+    input: [...observedReply, message(waiting, 12), ['permission.requested', { requestId: 'p' }, at(10)]],
+    stopped: [...observedReply, message(waiting, 12), ['abort', { reason: 'user_initiated' }, at(10)]],
     late: [message('Waiting for a decision.\nLook again by: 2020-01-01T00:00Z', 10)],
     chatter: [message('Claimed this. Still running.', 8), ...call('edit', {}, 'refused', 7, false)],
   })) f.history(id, events, true);
@@ -197,7 +198,7 @@ test('uncertain inventory or history, an existing notice, and handed-off jobs ca
   const ids = ['archived', 'interrupted', 'missing', 'torn', 'prior', 'newer', 'busy', 'held'];
   const f = fixture(ids.map((id) => ({ id, excluded: id === 'archived', interrupted: id === 'interrupted' })));
   for (const id of ids.filter((v) => !['missing', 'newer'].includes(v))) {
-    const file = f.history(id, [...snapshot(link, [reply]), message(waiting, 12)], true);
+    const file = f.history(id, [...observedReply, message(waiting, 12)], true);
     if (id === 'torn') fs.appendFileSync(file, '{"type":"abort"');
   }
   fs.writeFileSync(path.join(f.home, 'successions.json'), JSON.stringify({ sessions: { newer: { predecessor: 'prior', turned: true } } }));
@@ -225,7 +226,10 @@ test('a confirmed status edit can still cite an earlier reply, but a draft and a
   const edit = (thread, code) => shell('gh api repos/example/widgets/issues/comments/250 -X PATCH -F body=@status',
     JSON.stringify({ html_url: `${thread}#issuecomment-250`, body: `I read [the reply](${comment}).\nWaiting for the owners' agreement.\nLook again by: 2030-05-04T10:00Z\n<!-- ouro-drain-status -->` }), 10, code);
   for (const id of ['owner', 'archived', 'alias', 'remote', 'different', 'draft']) {
-    f.history(id, [...snapshot(link, [reply]), ...edit(id === 'different' ? `${link}0` : link, id === 'draft' ? 1 : 0)], true);
+    const thread = id === 'different' ? `${link}0` : link;
+    const ask = shell('gh api repos/example/widgets/issues/comments/250 -X PATCH -F body=@status',
+      JSON.stringify({ html_url: `${thread}#issuecomment-250`, body: "Waiting for the owners' agreement.\n<!-- ouro-drain-status -->" }), 23, id === 'draft' ? 1 : 0);
+    f.history(id, [...ask, ...snapshot(link, [reply]), ...edit(thread, id === 'draft' ? 1 : 0)], true);
   }
   await f.duty().run();
   const { sessions } = f.status().jobs;
@@ -257,10 +261,11 @@ test('a background agent result does not settle another wait or override an inco
 
 test('a refreshed wait cannot drop a hold or make a stale result current; a repeated successful look is quiet', async () => {
   const f = fixture();
-  const view = snapshot(link, [reply]);
+  const view = observedReply;
   f.history('hold', [...view, message(`${waiting}\nHold: h7:build`, 12), message(waiting, 11)], true);
   f.history('recheck-failed', [...view, message(waiting, 13), ...shell('gh issue view 17 --json url,comments', 'offline', 9, 1)], true);
-  f.history('not-yet', [...view, message(waiting, 1)], true);
+  f.history('not-yet', [message(`Waiting for a reply on ${link}.`, 23),
+    ...shell('gh issue view 17 --json url,comments', JSON.stringify({ url: link, comments: [reply] }), 1)], true);
   f.history('stable', [...view, message(waiting, 12)], true);
   const history = f.d.history;
   let reads = 0;
@@ -278,8 +283,9 @@ test('one drain can still owe two answers, with independent notices and status e
   const f = fixture();
   const status = (number, minutes, body) => {
     const url = `https://github.com/example/widgets/issues/${number}`;
-    const cited = { ...reply, url: `${url}#issuecomment-${number + 100}` };
+    const cited = { ...reply, url: `${url}#issuecomment-${number + 100}`, createdAt: iso(minutes + 1.5) };
     return [
+      ...(!body ? [message(`Waiting for an answer on ${url}.`, minutes + 2)] : []),
       ...shell(`gh issue view ${number} --json url,comments`, JSON.stringify({ url, comments: [cited] }), minutes + 1),
       ...shell(`gh api repos/example/widgets/issues/comments/${number} -X PATCH -F body=@status`,
         JSON.stringify({ html_url: `${url}#issuecomment-${number}`, body: `${body ?? `Waiting for an answer on [the reply](${cited.url})`}\n<!-- ouro-drain-status -->` }), minutes),
@@ -334,7 +340,7 @@ test('another issue’s read failure and an unrelated edit cannot retire a saved
   const f = fixture();
   const saved = shell('gh api repos/example/widgets/issues/comments/250 -X PATCH -F body=@status',
     JSON.stringify({ html_url: `${link}#issuecomment-250`, body: `${waiting}\n<!-- ouro-drain-status -->` }), 16);
-  const a = [...snapshot(link, [reply]), ...saved];
+  const a = [...observedReply, ...saved];
   f.history('other-read', [...a, ...shell('gh issue view 18 -R example/widgets --json url,comments', 'offline', 14, 1)], true);
   f.history('other-edit', [...a, ...call('edit', {}, 'ok', 9)], true);
   f.history('same-read', [...a, ...shell('gh issue view 17 -R example/widgets --json url,comments', 'offline', 14, 1)], true);
@@ -348,7 +354,7 @@ test('another issue’s read failure and an unrelated edit cannot retire a saved
 test('a marked or recorded automatic message cannot clear a wait or lift a person’s stop', async () => {
   const f = fixture();
   noteAutomatic(f.home, 'recorded notice');
-  const wait = [...snapshot(link, [reply]), message(waiting, 14)];
+  const wait = [...observedReply, message(waiting, 14)];
   const wake = ['user.message', { content: 'wake\n<!-- shepherd-wake: abc -->' }, at(13)];
   const notice = ['user.message', { content: 'recorded notice' }, at(12)];
   f.history('kept', [...wait, wake, notice], true);
@@ -399,7 +405,7 @@ test('a terminal event resolves a previously observed native wait without requir
 test('a missing sender can recover after backoff; a personal timeout never claims receipt or retries', async () => {
   for (const timeout of [true, false]) {
     const f = fixture();
-    f.history('waiting', [...snapshot(link, [reply]), message(waiting, 14)], true);
+    f.history('waiting', [...observedReply, message(waiting, 14)], true);
     const personal = timeout ? { card: 'fake', ouro: path.join(f.home, 'fake') } : null;
     const send = tellAgent({ home: f.home, state: f.home, env: { PATH: f.home }, personal,
       runPersonal: (_file, _args, _opts, cb) => cb(Object.assign(new Error('timeout'), { killed: true }), '', '') });
@@ -429,7 +435,7 @@ test('a first timeout does not prove recurrence', async () => {
 test('large histories catch up in bounded reads while older unanswered permissions still stand', async () => {
   const f = fixture();
   const filler = Array.from({ length: 10 }, () => message('x'.repeat(512 * 1024), 25));
-  const recent = [...filler, ...snapshot(link, [reply]), message(waiting, 14)];
+  const recent = [...filler, ...observedReply, message(waiting, 14)];
   f.history('large', recent, true);
   f.history('permission', [['permission.requested', { requestId: 'p' }, at(29)], ...recent], true);
   f.history('earlier-hold', [message(`${waiting}\nHold: h7:build`, 27), ...recent], true);
@@ -454,4 +460,101 @@ test('a new reply can earn another review, while rereading the same comments can
   await f.duty().run();
   await f.duty().run();
   assert.equal(f.notices.length, 2);
+});
+
+test('a local question or test result cannot answer an unrelated saved claim', async () => {
+  const f = fixture();
+  const saved = (n, what, minutes) => shell(`gh api repos/example/widgets/issues/comments/${n} -X PATCH -F body=@status`,
+    JSON.stringify({ html_url: `https://github.com/example/widgets/issues/${n}#issuecomment-${n}`, body: `Waiting for ${what}.\n<!-- ouro-drain-status -->` }), minutes);
+  f.history('many', [...shell('node --test', 'not ok 1 - save', 27, 1), ...change,
+    ...saved(12, 'an answer', 22), ...saved(13, 'an answer', 21), ...saved(14, 'verification', 20),
+    ...call('ask_user', {}, 'a local answer', 19), ...shell('node --test', 'not ok 1 - save', 16, 1)], true);
+  await f.duty().run();
+  const waits = f.status().jobs.sessions[0].waits;
+  assert.equal(waits.length, 3);
+  assert.ok(waits.every((w) => w.answer === 'unknown' && !w.notice));
+  assert.deepEqual(f.notices, []);
+});
+
+test('an answer-shaped link to the question is not a reply, even if someone else posted it', async () => {
+  const f = fixture();
+  const ask = `Waiting for a reply to [my request for an answer](${comment}).`;
+  for (const owner of [true, false, undefined]) {
+    f.history(`owner-${owner}`, [...snapshot(link, [{ ...reply, viewerDidAuthor: owner }]), message(ask, 12)], true);
+  }
+  await f.duty().run();
+  assert.ok(f.status().jobs.sessions.every((s) => s.waits[0].answer === 'unknown'));
+  assert.deepEqual(f.notices, []);
+});
+
+test('a torn pass cannot consume a native wait or manufacture completion of a reused handle', async () => {
+  const f = fixture();
+  const started = (minutes) => call('bash', { mode: 'async', shellId: 7 }, '<shellId: 7>', minutes);
+  for (const id of ['same', 'reused']) f.history(id, started(24), true);
+  await f.duty().run();
+  for (const id of ['same', 'reused']) fs.appendFileSync(f.d.historyPath(id), '{"type":');
+  await f.duty().run();
+  assert.deepEqual(f.notices, []);
+  for (const id of ['same', 'reused']) {
+    f.history(id, [...started(id === 'same' ? 24 : 22), ['system.notification', { kind: { type: 'shell_completed', shellId: 7 } }, at(13)]], true);
+  }
+  await f.duty().run();
+  assert.equal(f.notices.length, 1);
+  assert.match(f.notices[0], /cli same:/);
+  assert.doesNotMatch(f.notices[0], /cli reused:/);
+});
+
+test('a personal command failure after possible submission is not proof of non-dispatch', async () => {
+  const f = fixture();
+  const pr = 'https://github.com/example/widgets/pull/4';
+  f.history('waiting', [message(`Waiting for ${pr} to merge.`, 19),
+    ...shell('gh pr view 4 --json url,state', JSON.stringify({ url: pr, state: 'MERGED' }), 18)], true);
+  let attempts = 0;
+  f.d.tell = tellAgent({ home: f.home, state: f.home, personal: { card: 'fake', ouro: path.join(f.home, 'fake') },
+    runPersonal: (_file, _args, _opts, cb) => { attempts++; cb(Object.assign(new Error('lost reply'), { code: 1 }), '', 'disconnected'); } });
+  await f.duty().run();
+  f.d.now = () => now + 31 * 60000;
+  await f.duty().run();
+  assert.equal(attempts, 1);
+  assert.equal(watchStatus(f.home, { now: f.d.now() }).jobs.sessions[0].waits[0].notice, 'unconfirmed');
+});
+
+test('a changing large history and a failed read stay local to that job and recover on a stable pass', async () => {
+  const f = fixture();
+  const pr = 'https://github.com/example/widgets/pull/4';
+  const ordinary = [message(`Waiting for ${pr} to merge.`, 19),
+    ...shell('gh pr view 4 --json url,state', JSON.stringify({ url: pr, state: 'MERGED' }), 18)];
+  const filler = Array.from({ length: 10 }, () => message('x'.repeat(512 * 1024), 25));
+  f.history('healthy', ordinary, true);
+  f.history('unreadable', [...filler, ...ordinary], true);
+  f.history('appending', [...filler, ...ordinary, message('later than the sampled clock', -1)], true);
+  const file = f.d.historyPath;
+  let lookups = 0;
+  f.d.historyPath = (id) => id === 'unreadable' && ++lookups === 3 ? path.join(f.home, 'absent') : file(id);
+  const watch = f.duty();
+  await watch.run();
+  assert.equal(f.notices.length, 1);
+  assert.match(f.notices[0], /cli healthy:/);
+  assert.ok(f.status().jobs.sessions.find((s) => s.id === 'unreadable').problem);
+  await watch.run();
+  assert.doesNotMatch(f.notices.join('\n'), /cli appending:/);
+  f.d.now = () => now + 2 * 60000;
+  for (let i = 0; i < 3; i++) await watch.run();
+  assert.match(f.notices.join('\n'), /cli appending:/);
+  assert.match(f.notices.join('\n'), /cli unreadable:/);
+});
+
+test('an ordinary restart can show fresh evidence but never lifts an explicit stop', async () => {
+  const f = fixture();
+  for (const id of ['resumed', 'aborted']) {
+    const stop = id === 'aborted' ? [['abort', { reason: 'user_initiated' }, at(29)]] : [];
+    f.history(id, [...stop, ['session.shutdown', {}, at(28)], ['session.resume', { sessionId: id }, at(27)],
+      ['user.message', { content: 'The app was restarted at 00:01' }, at(26)], ...change,
+      message(`Waiting for ${link} to close.`, 21),
+      ...shell('gh issue view 17 --json url,state', JSON.stringify({ url: link, state: 'CLOSED' }), 15)], true);
+  }
+  await f.duty().run();
+  assert.equal(f.notices.length, 1);
+  assert.match(f.notices[0], /cli resumed:/);
+  assert.doesNotMatch(f.notices[0], /cli aborted:/);
 });

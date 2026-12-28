@@ -260,7 +260,7 @@ export function tellAgent({ state, home = os.homedir(), agent = process.env.SHEP
       if (personal) {
         const sendA2a = ouroSender(personal, runPersonal, () => personal.ouro ?? findOuro(home, env), why);
         const s = await sendA2a(personal.card, text);
-        r = s.ok ? { code: 0, unconfirmed: s.unconfirmed } : { code: 1, stderr: s.error, notSent: true };
+        r = { code: s.ok ? 0 : 1, unconfirmed: s.unconfirmed, stderr: s.error, notSent: !s.ok && !s.unconfirmed };
       } else {
         const ouro = findOuro(home, env);
         if (ouro) r = await run(ouro, ['msg', '--to', agent, '--why', why, text], env);

@@ -25,11 +25,11 @@ function declaredWait(text, saved = null) {
   const line = /^(?:I'm |I am )?(?:waiting (?:for|on)|blocked:)[ \t]+(.+)$/im.exec(visible)?.[1];
   if (!line) return null;
   const date = /^Look again by: (\S+)\s*$/m.exec(visible)?.[1];
-  const ref = THREAD.exec(line) ?? (saved && THREAD.exec(visible));
+  const ref = THREAD.exec(line);
   const short = /\b([\w.-]+\/[\w.-]+)#([1-9]\d*)\b/.exec(line);
   const shell = /^shell ["']?([\w-]+)["']?\.?$/i.exec(line);
   const agent = /^background agent ([\w-]+)\.?$/i.exec(line);
-  const target = ref ? targetOf(ref) : short?.[0] ?? shell?.[1] ?? agent?.[1] ?? null;
+  let target = ref ? targetOf(ref) : short?.[0] ?? shell?.[1] ?? agent?.[1] ?? null;
   const subject = (ref || short ? line.replace((ref ?? short)[0], 'item') : line).replace(/\.$/, '');
   let kind = 'other dependency';
   if (shell) kind = 'shell';
@@ -43,9 +43,8 @@ function declaredWait(text, saved = null) {
   else if (/\b(?:answer|reply|response|agreement)\b/i.test(subject)) kind = 'answer';
   const held = /^Hold:|^Blocked:|\b(?:hold|permission|approval)\b/im.test(visible) || /\b(?:and|until|unless)\b/i.test(line)
     || (visible.match(/^waiting (?:for|on) /gim)?.length ?? 0) > 1;
-  const cited = !saved || (targetOf(saved) === target && saved[4] !== ref?.[4]) ? ref?.[4] : undefined;
-  const citesReply = cited && /\[[^\]\n]*\b(?:reply|response|answer)\b[^\]\n]*\]\($/i.test(visible.slice(0, visible.indexOf(ref[0])));
-  return { kind, target, cited, citesReply, held,
+  if (kind === 'answer' && saved) target ??= targetOf(saved);
+  return { kind, target, questionId: ref?.[4], held,
     ...(utc(date) ? { lookAgainBy: date } : {}) };
 }
 
@@ -106,8 +105,9 @@ function answerTo(wait, observation) {
     for (const c of value.comments) {
       const revision = c.updatedAt ?? c.createdAt;
       if (!utc(c.createdAt) || !utc(revision) || Date.parse(c.createdAt) > Date.parse(revision) || Date.parse(revision) > Date.parse(at)) continue;
-      const linked = c.url === `${url}#issuecomment-${wait.cited}`;
-      if (linked ? !wait.citesReply : c.viewerDidAuthor !== false || Date.parse(revision) <= Date.parse(wait.since)) continue;
+      // A citation can link the question itself. Only a separate comment
+      // after the original ask is new evidence, never proof of permission.
+      if (c.url === `${url}#issuecomment-${wait.questionId}` || c.viewerDidAuthor !== false || Date.parse(c.createdAt) <= Date.parse(wait.since)) continue;
       if (!latest || Date.parse(revision) > Date.parse(latest.revision[1])) {
         latest = { answer: 'reply to review', at: c.seen, revision: [c.url, revision] };
       }
@@ -138,12 +138,18 @@ function evidence(lines, id, now, isAutomatic, scan = scanState()) {
   const events = parseLines(lines);
   if (!events.length || lines.at(-1) !== '' || events.length !== lines.filter(Boolean).length) return null;
   const { calls, threads, checks, shells, agents, declared, permissions } = scan;
-  let { lastProgress, edit, fault, stopped, question, last } = scan;
+  let { lastProgress, edit, fault, stopped, shutdown, question, last } = scan;
   const progress = (what, at) => { lastProgress = { what, at }; declared.delete('current'); };
   const declare = (next, at, job = 'current') => {
+    const current = declared.get('current');
+    if (job !== 'current' && current?.target === job && current.kind === next.kind) {
+      if (!declared.has(job)) declared.set(job, current);
+      declared.delete('current');
+    }
     const wait = declared.get(job);
-    const same = wait?.kind === next.kind && wait.target === next.target && wait.cited === next.cited;
-    declared.set(job, { ...next, since: same ? wait.since : at, held: next.held || !!wait?.held });
+    const same = wait?.kind === next.kind && wait.target === next.target;
+    declared.set(job, { ...next, questionId: same ? wait.questionId : next.questionId,
+      since: same ? wait.since : at, held: next.held || !!wait?.held });
   };
   for (const { type, timestamp: at, data, agentId } of events) {
     if (typeof type !== 'string') return null;
@@ -160,6 +166,7 @@ function evidence(lines, id, now, isAutomatic, scan = scanState()) {
     }
     if (type === 'session.start' || type === 'session.resume') {
       if (data?.sessionId && data.sessionId !== id) return null;
+      shutdown = false;
       calls.clear();
       permissions.clear();
       shells.clear();
@@ -167,7 +174,8 @@ function evidence(lines, id, now, isAutomatic, scan = scanState()) {
     }
     if (type === 'permission.requested' && data?.requestId && !data.resolvedByHook) permissions.add(data.requestId);
     if (type === 'permission.completed') permissions.delete(data?.requestId);
-    if (type === 'session.task_complete' || type === 'session.shutdown' || (type === 'abort' && isPersonAbort(data?.reason))) stopped = true;
+    if (type === 'session.shutdown') shutdown = true;
+    if (type === 'session.task_complete' || (type === 'abort' && isPersonAbort(data?.reason))) stopped = true;
     if (type === 'user.message' && typeof data?.content === 'string' && data.content.trim() && fromPerson(data, isAutomatic)) {
       declared.clear();
       question = null;
@@ -176,7 +184,7 @@ function evidence(lines, id, now, isAutomatic, scan = scanState()) {
       threads.clear();
       checks.clear();
       lastProgress = edit = fault = null;
-      stopped = false;
+      stopped = shutdown = false;
     }
     if (type === 'assistant.message') {
       const next = declaredWait(data?.content);
@@ -260,29 +268,29 @@ function evidence(lines, id, now, isAutomatic, scan = scanState()) {
       }
     }
   }
-  Object.assign(scan, { lastProgress, edit, fault, stopped, question, last });
-  if (stopped) return { stopped };
+  Object.assign(scan, { lastProgress, edit, fault, stopped, shutdown, question, last });
+  if (stopped || shutdown) return { stopped: true };
   const { awaiting } = tailFacts([...calls.values()].map((data) => ({ type: 'tool.execution_start', data })));
   const waits = [];
   for (const [job, wait] of declared) {
-    const { held, cited, citesReply, ...info } = wait;
+    const { held, questionId, ...info } = wait;
     let reply = answerTo(wait, threads.get(wait.target));
     if (wait.kind === 'shell') reply = shells.get(wait.target);
     if (wait.kind === 'agent') reply = agents.get(wait.target);
-    if (wait.kind === 'answer' && !wait.target && Date.parse(question?.since) >= Date.parse(wait.since)) reply = question;
+    if (job === 'current' && wait.kind === 'answer' && !wait.target && Date.parse(question?.since) >= Date.parse(wait.since)) reply = question;
     const result = { ...info, answer: reply?.answer ?? 'unknown', ...(reply?.at ? { observedAt: reply.at } : {}), ...(held ? { held } : {}) };
     // A write somewhere in a drain's checkout cannot be attributed to a specific issue.
     if (job !== 'current') Object.assign(result, { job, lastProgress: null });
     if (reply?.at && reply.answer !== 'pending') {
       result.signal = { reason: reply.answer, at: reply.firstSeen ?? reply.at, key: [wait.target, reply.answer, reply.revision ?? reply.since] };
     }
-    if (wait.kind === 'verification' && fault?.state === 'failed again') result.signal = { reason: fault.state, at: fault.since, key: [fault.key, fault.since] };
+    if (job === 'current' && wait.kind === 'verification' && fault?.state === 'failed again') result.signal = { reason: fault.state, at: fault.since, key: [fault.key, fault.since] };
     waits.push(result);
   }
   for (const [kind, pending] of [['shell', shells], ['agent', agents]]) {
     for (const [target, job] of pending) {
       if (waits.some((w) => w.kind === kind && w.target === target)) continue;
-      if (!job.at) waits.push({ kind, target, ...job });
+      if (!job.at) waits.push({ kind, target, ...job, native: true });
       else if (!(Date.parse(lastProgress?.at) >= Date.parse(job.at))) {
         waits.push({ kind, target, since: job.since, answer: job.answer, observedAt: job.at, native: true,
           signal: { reason: job.answer, at: job.at, key: [kind, target, job.since] } });
@@ -330,7 +338,7 @@ const INVENTORY = `SELECT s.id, s.was_interrupted AS interrupted,
 
 // A quiet session's evidence can change on another watch duty's next sample.
 function withListing(facts, readings, now) {
-  const wait = facts?.waits?.find((w) => w.kind === 'session listing');
+  const wait = facts?.waits?.find((w) => !w.job && w.kind === 'session listing');
   if (!wait) return facts;
   const samples = readings.filter((r) => r.list && Number.isSafeInteger(r.at) && r.at <= now);
   const latest = samples.at(-1);
@@ -372,10 +380,10 @@ function historyFacts(d, id, stat, now, isAutomatic, cache) {
   if (cursor.invalid) return null;
   if (cursor.offset === stat.size) return cursor.facts;
   const batch = readFrom(d.historyPath(id), cursor.offset, TAIL_BYTES, undefined, () => { cursor.invalid = true; }, true);
-  if (!batch.lines.length || cursor.invalid) return null;
+  if (!batch.lines.length || batch.offset > stat.size || cursor.invalid) return null;
   cursor.offset = batch.offset;
   cursor.facts = evidence([...batch.lines, ''], id, now, isAutomatic, cursor.scan);
-  if (!cursor.facts) cursor.invalid = true;
+  if (!cursor.facts) cache.delete(id);
   return cursor.offset === stat.size ? cursor.facts : null;
 }
 
@@ -397,7 +405,12 @@ async function jobs(d, now, busy, previous) {
     for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
       const id = entry.name;
       if (!entry.isDirectory() || !/^[\w-]{1,128}$/.test(id) || app.get(id)?.excluded) continue;
-      const stat = fs.lstatSync(d.historyPath(id), { throwIfNoEntry: false });
+      let stat;
+      try { stat = fs.lstatSync(d.historyPath(id), { throwIfNoEntry: false }); }
+      catch (error) {
+        if (!error.code) throw error;
+        // The job remains unknown. Another session's history can still be read.
+      }
       if (stat && stat.mtimeMs < now - STALE_MS) { histories.set(id, null); continue; }
       if (!app.has(id) && !warm(d, id)) continue;
       live.add(id);
@@ -406,7 +419,7 @@ async function jobs(d, now, busy, previous) {
   }
   const successions = allSuccessions(d);
   const readings = readReadings(d, now);
-  const prior = new Map(previous?.sessions.map((s) => [s.id, s.waits]));
+  const observed = Object.fromEntries(Object.entries(previous?.observed ?? {}).filter(([, at]) => now - at <= STALE_MS));
   const isAutomatic = automaticMessages(d.state);
   const cache = scans.get(d) ?? new Map();
   scans.set(d, cache);
@@ -418,7 +431,18 @@ async function jobs(d, now, busy, previous) {
     if (liveSuccessorOf(id, live, successions)) continue;
     const row = app.get(id);
     const source = row ? 'app' : incomplete ? 'unknown' : 'cli';
-    const facts = withListing(historyFacts(d, id, stat, now, isAutomatic, cache), readings, now);
+    let facts;
+    try {
+      facts = withListing(historyFacts(d, id, stat, now, isAutomatic, cache), readings, now);
+      if (facts) {
+        const after = fs.lstatSync(d.historyPath(id));
+        if (stat.ino !== after.ino || stat.size !== after.size || stat.ctimeMs !== after.ctimeMs) facts = null;
+      }
+    } catch (error) {
+      if (!error.code) throw error;
+      cache.delete(id);
+      facts = null;
+    }
     if (facts?.stopped) continue;
     const { waits = [], lastProgress = null, fault = null, held } = facts ?? {};
     const moved = Date.parse(lastProgress?.at ?? '') || 0;
@@ -426,8 +450,11 @@ async function jobs(d, now, busy, previous) {
     if (!facts) item.problem = 'history incomplete';
     for (const { signal, native, ...wait } of waits) {
       // A normal command starting and finishing between looks isn't a wait.
-      if (native && (waits.some((w) => w.held) || !prior.get(id)?.some((w) =>
-        w.kind === wait.kind && w.target === wait.target && w.since === wait.since))) continue;
+      if (native) {
+        const key = promptHash(JSON.stringify([id, wait.kind, wait.target, wait.since]));
+        if (wait.answer === 'pending') observed[key] = now;
+        else if (waits.some((w) => w.held) || !Object.hasOwn(observed, key)) continue;
+      }
       if (item.state !== 'needs review') item.state = 'waiting';
       if (signal && !wait.held && !held && !incomplete && !row?.interrupted && !busy.has(id) && (wait.job || moved < Date.parse(signal.at))
         && now - Math.max(Date.parse(signal.at), Date.parse(wait.since)) >= REVIEW_MS && now - Date.parse(signal.at) <= STALE_MS) {
@@ -439,7 +466,7 @@ async function jobs(d, now, busy, previous) {
     }
     sessions.push(item);
   }
-  return { checked: new Date(now).toISOString(), sessions, ...(incomplete ? { problem: 'app inventory unavailable' } : {}) };
+  return { checked: new Date(now).toISOString(), sessions, observed, ...(incomplete ? { problem: 'app inventory unavailable' } : {}) };
 }
 
 function waitLine(w) {
