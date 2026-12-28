@@ -573,15 +573,19 @@ test('a repeated assistant wait shares the saved hold, its original time and its
     f.history(id, [...unrelated, ...steps, ...snapshot(link, [reply])], true);
     f.history(`cleared-${id}`, [...unrelated, ...steps, ...snapshot(link, [reply]), ...saved(11, 'No longer waiting.')], true);
   }
+  f.history('changed', [...saved(27, 'Waiting for verification.'), ...unrelated, message(held, 24),
+    ...saved(22, wait), ...snapshot(link, [reply])], true);
   await f.duty().run();
   for (const job of f.status().jobs.sessions) {
-    assert.equal(job.waits[0].target, 'example/widgets#170');
+    assert.ok(job.waits.some((w) => w.target === 'example/widgets#170'));
     if (job.id.startsWith('cleared-')) assert.equal(job.waits.length, 1);
     else {
+      const answer = job.waits.find((w) => w.target === 'example/widgets#17');
       assert.equal(job.waits.length, 2);
-      assert.equal(job.waits[1].held, true);
-      assert.equal(job.waits[1].since, iso(24));
-      assert.equal(job.waits[1].lookAgainBy, '2030-05-04T10:00Z');
+      assert.equal(answer.answer, 'reply to review');
+      assert.equal(answer.held, true);
+      assert.equal(answer.since, iso(24));
+      assert.equal(answer.lookAgainBy, '2030-05-04T10:00Z');
     }
   }
   assert.deepEqual(f.notices, []);

@@ -151,7 +151,7 @@ function declare(waits, next, at, job = 'current') {
     if (saved) return;
   }
   if (next.target && job !== 'current' && matches(waits.get('current'))) {
-    if (!waits.has(job)) waits.set(job, waits.get('current'));
+    if (!matches(waits.get(job))) waits.set(job, waits.get('current'));
     waits.delete('current');
   }
   waits.set(job, merge(waits.get(job)));
