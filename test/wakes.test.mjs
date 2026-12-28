@@ -862,7 +862,7 @@ test('a changed batch, route or callback cannot settle an earlier issue delivery
   assert.equal(sends.length, 1);
 });
 
-for (const kind of ['newer activity', 'partial overlap', 'changed destination']) test(`an unconfirmed issue send stays unconfirmed without holding a later batch: ${kind}`, async (t) => {
+for (const kind of ['newer activity', 'partial overlap', 'newer activity for another session']) test(`an unconfirmed issue send stays unconfirmed without holding a later batch: ${kind}`, async (t) => {
   const poll = capturedIssue(t, (m, n) => {
     if (n === 1) throw new Error('socket closed');
     return poll.app.exchange([m]);
@@ -879,7 +879,7 @@ for (const kind of ['newer activity', 'partial overlap', 'changed destination'])
   wake.events = kind === 'partial overlap' ? [event, { ...later, number: 43 }] : [later];
   wake.id = createHash('sha1').update(JSON.stringify([wake.repo, wake.events])).digest('hex').slice(0, 16);
   wake.done[6] = wake.id;
-  if (kind === 'changed destination') {
+  if (kind === 'newer activity for another session') {
     wake.session = DRAIN_2;
     wake.done[7] = `--session=${DRAIN_2}`;
     fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: DRAIN_2 }] }));
@@ -895,9 +895,8 @@ for (const kind of ['newer activity', 'partial overlap', 'changed destination'])
   land({ content: sends[0].prompt, requestId: sends[0].request_id }, { session: DRAIN_1, at: NOW + 120_000 });
   workspaces[0].session.isRunning = true;
   const confirmed = [...reports];
-  poll.poll.wakes = [];
   await go(NOW + 180_000);
-  assert.deepEqual(reports, confirmed, 'a late receipt alone runs no callback');
+  assert.deepEqual(reports, confirmed, 'the first request\'s receipt gives the later batch no second callback');
 
   poll.poll.wakes = [original];
   fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: DRAIN_1 }] }));
@@ -906,6 +905,30 @@ for (const kind of ['newer activity', 'partial overlap', 'changed destination'])
   assert.deepEqual(reports.filter((argv) => !argv.includes('--error')), [wake.done, original.done]);
   assert.equal(readWakeDecisions(d.state).filter((entry) => entry.decision === 'acknowledged').length, 1);
   assert.equal(sends.length, 2);
+});
+
+test('moving the same unconfirmed issue batch to another session neither resends nor clears it', async (t) => {
+  const { go, file, sends, reports, wake, workspaces, land, config, poll } = capturedIssue(t);
+  workspaces.push(lane(DRAIN_2, 'Next worker'));
+  await go();
+  const claim = fs.readFileSync(file, 'utf8');
+  const original = structuredClone(wake);
+  const serve = (session) => fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session }] }));
+  serve(DRAIN_2);
+  wake.session = DRAIN_2;
+  wake.done[7] = `--session=${DRAIN_2}`;
+  assert.match((await go(NOW + 60_000)).lastError, /held: issue-delivery-unknown:/);
+  land({}, { at: NOW + 120_000 });
+  workspaces[0].session.isRunning = true;
+  assert.match((await go(NOW + 180_000)).lastError, /held: issue-delivery-unknown:/);
+  assert.equal(fs.readFileSync(file, 'utf8'), claim);
+  assert.ok(reports.every((argv) => argv.includes('--error')));
+
+  poll.wakes = [original];
+  serve(DRAIN_1);
+  await go(NOW + 240_000);
+  assert.deepEqual(reports.filter((argv) => !argv.includes('--error')), [original.done]);
+  assert.equal(sends.length, 1);
 });
 
 test('a correlated issue refusal permits one retry across concurrent polls and restarts', async (t) => {
