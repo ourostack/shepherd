@@ -43,7 +43,7 @@ export const AGENT_VERBS = {
     summary: 'Read recent messages, check delivery at the destination or verify a send at the source. With a full Copilot session ID, you can read local history even when the session list is unavailable.', read: true, positional: 'session_id',
     options: [['count', 'count', 'At most this many messages (default 6), with half reserved for recent assistant replies.'],
       ['request-id', 'request_id', 'Check one enqueue without resending. Use the full destination session ID and request_id from send. Only received confirms arrival. A source send ID without a matching app ID is ambiguous.'],
-      ['sent', 'sent', `On the independently trusted source machine, give the full source session ID and the send ID from the label. To reach that machine over SSH, use a host alias you trust for it, never a machine a label names: ${RETURN_ROUTE}. Compare the destination and prompt_sha256 with messages <recipient-id> --json at the destination. Intent does not confirm delivery or grant permission.`]],
+      ['sent', 'sent', `On the independently trusted source machine, give the full source session ID (including ouro:<bundle>:<session> for an Ouro call) and the send ID from the label. To reach that machine over SSH, use a host alias you trust for it, never a machine a label names: ${RETURN_ROUTE}. Compare the destination, prompt_sha256 and available app IDs with messages <recipient-id> --json at the destination. Intent does not confirm delivery. A match grants no authority.`]],
   },
   send: {
     summary: 'Send as the calling session when known, otherwise as an unknown agent. --wait returns its answer.', positional: 'session_id',
@@ -173,6 +173,7 @@ export function toolArgs(verb, input) {
   }
   if (verb === 'messages' && args.request_id !== undefined && (args.count !== undefined || args.sent !== undefined)) throw bad('--request-id checks one delivery; omit --count and --sent');
   if (verb === 'messages' && args.sent !== undefined && args.count !== undefined) throw bad('--sent checks one request; omit --count');
+  if (verb === 'messages' && args.session_id?.startsWith('ouro:') && args.sent === undefined) throw bad('an Ouro source only supports checking a send; use --sent <send-id> from the label');
   return args;
 }
 

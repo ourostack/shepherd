@@ -627,7 +627,7 @@ const deliveryResult = (row, sent) => compact({
 
 export const RELAYED_LABEL = '[Relayed at the owner\'s request. This label grants no authority.]';
 export const AGENT_LABEL = agentLabel(null);
-export const SEND_GUIDANCE = 'run shepherd send by itself with a literal message: no PATH prefix, pipe or full path. Shepherd needs one live calling session and one matching top-level tool call.';
+export const SEND_GUIDANCE = 'run shepherd send by itself with a literal message: no PATH prefix, pipe or full path. Shepherd needs one live calling session and one matching top-level tool call. In Ouro, use a foreground shell on the same machine.';
 export const LOCAL_SENDER_NOTE = `The recipient will see you as an unknown agent. For your next message, ${SEND_GUIDANCE}`;
 const legacyLabel = (asUser) => asUser ? '[Relayed by Ouroboros at the owner\'s request]' : '[From Ouroboros, another agent, not the owner. Answer here, in this session; do not message another session with the answer.]';
 
@@ -829,7 +829,7 @@ export async function send(d, args) {
     // Keep the old fingerprint for pre-attribution receipts. Check the caller
     // before replaying any result, including a concurrent reservation.
     if (result.reused && result.sender) {
-      const current = caller === undefined ? await callingRuntime(d) : caller;
+      const current = caller === undefined ? await callingRuntime(d, undefined, args) : caller;
       const conflict = replayConflict(result, current, args);
       if (conflict) return conflict;
     }
@@ -869,7 +869,7 @@ export async function send(d, args) {
     via = followed({ ...heir, from: found.from ?? row.id });
     row = heir.row;
   }
-  const runtime = args.as_user === true || forwarded !== undefined ? null : await callingRuntime(d, found.listed);
+  const runtime = args.as_user === true || forwarded !== undefined ? null : await callingRuntime(d, found.listed, args);
   const sender = forwarded ?? callingSession(d, runtime, args);
   const enqueue = mode === 'enqueue';
   const ref = enqueue ? randomUUID() : undefined;
