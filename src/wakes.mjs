@@ -1233,15 +1233,24 @@ export async function runWakeRunner(runner, deps, previous = {}) {
   })));
 
   remote.prepare(output.wakes);
-  // A mixed poll must neither give other wakes a drain's exception nor take it away from the drain.
+  // Keep listing between reservation and dispatch, with separate snapshots for mixed polls.
+  const targets = output.wakes.map((wake) => {
+    const spec = targetSpecOf(wake, runner);
+    const issue = spec && !hasCutoverSpec(spec) ? issueWakeCheck(runner, wake, deps.remote) : null;
+    return { wake, spec, issue };
+  });
   const listings = new Map();
-  const resolveTarget = async (spec, issue = null, drain = Boolean(issue?.check)) => {
+  if (typeof deps.listSessions === 'function') {
+    for (const { issue } of targets) {
+      const drain = Boolean(issue?.check);
+      if (listings.has(drain)) continue;
+      try { listings.set(drain, { listed: await deps.listSessions({ drain }) }); }
+      catch (error) { listings.set(drain, { error }); }
+    }
+  }
+  const resolveTarget = (spec, issue = null, drain = Boolean(issue?.check)) => {
     const cutoverRequired = hasCutoverSpec(spec);
     if (typeof deps.listSessions === 'function') {
-      if (!listings.has(drain)) {
-        try { listings.set(drain, { listed: await deps.listSessions({ drain }) }); }
-        catch (error) { listings.set(drain, { error }); }
-      }
       const snapshot = listings.get(drain);
       if ('error' in snapshot) {
         const { error } = snapshot;
@@ -1527,10 +1536,8 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     }
   };
 
-  for (const wake of output.wakes) {
+  for (const { wake, spec, issue } of targets) {
     if (await remote.deliver(wake, resolveTarget)) continue;
-    const spec = targetSpecOf(wake, runner);
-    const issue = spec && !hasCutoverSpec(spec) ? issueWakeCheck(runner, wake, deps.remote) : null;
     const batch = (issue || wake.events) && reserveIssueBatch(deps.state ?? deps.remote?.state, runner, wake, issue, deps.issueApp, deps.now);
     try { await deliverLocal(wake, spec, issue, batch); }
     finally { batch?.close?.(); }
