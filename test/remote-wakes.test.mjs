@@ -421,7 +421,7 @@ test('a fresh landing and exact schedule receipt settle only the original across
   assert.deepEqual(remoteWakeLines(w.records(), Date.now()), []);
   assert.equal(w.decisions.filter((d) => d.decision === 'delivered').length, 1);
   assert.equal(w.reports.length, 1);
-  assert.equal(w.calls.filter((c) => !c.check).length, 1);
+  assert.deepEqual(w.calls.map((c) => c.check), [false, false, false, true, true], 'asked again while it was pending, never after it landed');
   assert.ok(w.calls.every((c) => c.record.wakeId === w.records()[0].wakeId));
 });
 
@@ -664,7 +664,7 @@ test('another runner revokes outstanding schedule authority without taking owner
     assert.ok(slot.conflict);
     assert.equal(slot.scheduleSettlement, undefined);
     assert.equal(w.reports.length, stage === 'answer' ? 0 : 1);
-    assert.equal(w.calls.filter((c) => !c.check).length, 1);
+    assert.equal(w.calls.filter((c) => !c.check).length, 2, 'the conflicting offer is never sent');
   }
 });
 
@@ -1139,7 +1139,7 @@ test('only the same current schedule can overlap a receipt without withdrawing i
     await w.go([schedule('b')]);
     assert.equal(w.records()[0].phase, identical ? 'acked' : 'landed');
     assert.deepEqual(w.reports, [schedule('a').done]);
-    assert.equal(w.calls.filter((c) => !c.check).length, 1);
+    assert.equal(w.calls.filter((c) => !c.check).length, 2, 'nothing is asked again once it landed');
   }
 });
 
