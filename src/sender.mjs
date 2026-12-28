@@ -208,7 +208,7 @@ async function runtimeIdentity(d, proc, expected = 'copilot-runtime') {
 
 const matchesSend = (call, args) => call && call.id === args.session_id
   && call.message === args.message && call.via === args.via && call.key === args.idempotency_key
-  && call.wait === (args.wait === true) && call.delivery === (args.delivery_mode ?? 'immediate');
+  && call.wait === (args.wait === true) && call.named === (args.named === true) && call.delivery === (args.delivery_mode ?? 'immediate');
 
 export function callingSession(d, runtime, args) {
   if (!runtime) return null;
@@ -407,7 +407,7 @@ function literalSend(command, { ouro = false } = {}) {
     const flag = eq < 0 ? flags[i] : flags[i].slice(0, eq);
     const inline = eq < 0 ? undefined : flags[i].slice(eq + 1);
     if (options.has(flag)) return null;
-    if (['--json', '--help', '--wait', '--as-user', '--dry-run'].includes(flag)) {
+    if (['--json', '--help', '--wait', '--as-user', '--named', '--dry-run'].includes(flag)) {
       if (inline !== undefined && inline !== 'true' && inline !== 'false') return null;
       options.set(flag, inline !== 'false');
     } else if (['--message', '--why', '--via', '--delivery', '--timeout', '--idempotency-key'].includes(flag)) {
@@ -432,7 +432,7 @@ function literalSend(command, { ouro = false } = {}) {
     }
   }
   if (via !== undefined && !HOST.test(via)) return null;
-  return { id, via, message: options.get('--message'), wait: options.get('--wait') ?? false, key: options.get('--idempotency-key'), delivery, timeout };
+  return { id, via, message: options.get('--message'), wait: options.get('--wait') ?? false, named: options.get('--named') ?? false, key: options.get('--idempotency-key'), delivery, timeout };
 }
 
 const resultText = (data) => {

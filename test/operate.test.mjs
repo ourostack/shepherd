@@ -2064,6 +2064,10 @@ test('explicit AX booleans preserve the actual wait mode and never attribute own
         assert.equal((await runOperation('messages', { session_id: WORKING, sent: 'literal' }, d)).evidence, 'unverifiable');
       }
     }
+    const command = `shepherd send ${IDLE} --message Brief --named --why handoff`;
+    fs.writeFileSync(file, entry('tool.execution_start', { toolCallId: 'literal', toolName: 'bash', arguments: { command } }));
+    assert.equal((await send(d, { session_id: IDLE, message: 'Brief', named: true })).sender?.session_id, WORKING);
+    assert.equal((await send(d, { session_id: IDLE, message: 'Brief' })).sender, undefined);
   });
 });
 
@@ -2172,8 +2176,50 @@ test('a message to a handed-off session goes to its newest live successor', asyn
     fs.writeFileSync(path.join(state, 'lineage.json'), JSON.stringify({ sessions: { [NEWER]: { predecessor: OLD, marker: 'structured', at: new Date().toISOString() } } }));
     const r = await send(d, { session_id: OLD, message: 'hello' });
     assert.deepEqual([r.ok, r.session_id, r.followed_from, r.next], [true, NEWER, OLD, `shepherd messages ${NEWER}`]);
-    assert.match(r.note, /successor/);
+    assert.match(r.note, /successor.*--named.*do not resend/i);
     assert.equal(app.received.find((m) => m.type === 'send_message').session_id, NEWER);
+  });
+});
+
+test('a named message reaches a listed predecessor still working on retained work', async () => {
+  const working = lane('w-old', OLD, { session: { sessionId: OLD, isRunning: true, updatedAt: new Date().toISOString(), executionLocation: 'local' } });
+  await withCopilot({ workspaces: [working, lane('w-new', NEWER)] }, async ({ d, app, state }) => {
+    fs.mkdirSync(state, { recursive: true });
+    fs.writeFileSync(path.join(state, 'lineage.json'), JSON.stringify({ sessions: { [NEWER]: { predecessor: OLD, marker: 'structured', at: new Date().toISOString() } } }));
+    const r = await send(d, { session_id: OLD, message: 'Answer to the work you kept', named: true });
+    assert.deepEqual([r.ok, r.session_id, r.followed_from, r.next], [true, OLD, undefined, `shepherd messages ${OLD}`]);
+    const sent = app.received.find((m) => m.type === 'send_message');
+    assert.equal(sent.session_id, OLD);
+    assert.match(sent.prompt, /Answer to the work you kept/);
+    assert.match(sent.prompt, /unknown agent.*not the owner/);
+  });
+});
+
+test('a named send is forwarded to the remote Shepherd', async () => {
+  await withCopilot({}, async ({ d }) => {
+    await withCopilot({ workspaces: [lane('w-old', OLD), lane('w-new', NEWER)] }, async ({ d: remote, app, state }) => {
+      fs.mkdirSync(state, { recursive: true });
+      fs.writeFileSync(path.join(state, 'lineage.json'), JSON.stringify({ sessions: { [NEWER]: { predecessor: OLD, marker: 'structured', at: new Date().toISOString() } } }));
+      d.ssh = async (_host, input) => {
+        assert.equal(JSON.parse(input).handoff.request.named, true);
+        const result = await send(remote, toolArgs('send', { input }));
+        return { exit: 0, output: JSON.stringify(result) };
+      };
+      const result = await send(d, { session_id: OLD, message: 'Answer', named: true, via: 'target.invalid' });
+      assert.equal(result.session_id, OLD);
+      assert.equal(app.received.find((m) => m.type === 'send_message').session_id, OLD);
+    });
+  });
+});
+
+test('an older remote Shepherd refusing named input is never mistaken for delivery', async () => {
+  await withCopilot({}, async ({ d }) => {
+    d.ssh = async () => ({ exit: 2, output: JSON.stringify({ error: { exit: 2, code: 'bad-input', thing: 'send', problem: 'unknown input key "named" for send' } }) });
+    const result = await send(d, { session_id: OLD, message: 'Answer', named: true, via: 'target.invalid' });
+    assert.equal(result.ok, false);
+    assert.equal(result.delivery_state, 'unknown');
+    assert.match(result.error, /unknown input key "named"/);
+    assert.match(result.error, /Do not resend/);
   });
 });
 
@@ -2346,7 +2392,7 @@ test('overlapping retries and lost acknowledgements never dispatch twice or clai
       assert.equal(r.request_id, sent[0].request_id);
       assert.match(r.error, /shepherd messages/);
     }
-    for (const change of [{ message: 'Different' }, { session_id: WORKING }, { as_user: true }, { delivery_mode: 'enqueue' }]) {
+    for (const change of [{ message: 'Different' }, { session_id: WORKING }, { as_user: true }, { named: true }, { delivery_mode: 'enqueue' }]) {
       const conflict = await send(d, { ...input, ...change });
       assert.equal(conflict.delivery_state, 'not_sent');
       assert.match(conflict.error, /new key/);

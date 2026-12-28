@@ -104,6 +104,22 @@ test('an unarchived oversize drain target with a verified live successor routes 
   fs.rmSync(drainsDir, { recursive: true, force: true });
 });
 
+test('named sends still follow unlisted, oversize and drain predecessors', async () => {
+  for (const kind of ['unlisted', 'oversize', 'drain']) {
+    const ctx = setup(kind === 'unlisted' ? [[B, 'Successor']] : [[A, 'Predecessor'], [B, 'Successor']]);
+    sessionHistory(ctx.home, A, 'Original.');
+    sessionHistory(ctx.home, B, `Succeeds: ${A}`);
+    if (kind === 'oversize') sparseHistory(ctx.home, A, 520 * 1024 * 1024);
+    if (kind === 'drain') ctx.d.drainTargets = () => new Set([A]);
+    const out = await send(ctx.d, { session_id: A, message: 'Answer', named: true });
+    assert.equal(out.session_id, B, kind);
+    assert.equal(out.followed_from, A, kind);
+    assert.doesNotMatch(out.note, /--named/, kind);
+    assert.equal(ctx.app.sent.at(-1).id, B, kind);
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
+
 test('a multi-hop drain chain (A -> B -> C) follows cleanly to C whether predecessors are still live or archived', async () => {
   const ctx = setup([[A, 'Drain (1)'], [B, 'Drain (2)'], [C, 'Drain (3)']]);
   const drainsDir = tmp();
