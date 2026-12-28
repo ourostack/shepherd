@@ -412,3 +412,40 @@ test('while one send hangs, a later pass resumes a session that stopped since an
   fs.writeFileSync(path.join(d.state, 'stuck-resume.json'), JSON.stringify({ resumed }));
   assert.equal(await resumeStuck([stuck(TRACKER)], d, NOW + 12 * MIN, { send }), 1);
 });
+
+test('overlapping passes share four places, and a queued session is judged again from the newer listing', { timeout: 20_000 }, async (t) => {
+  const home = tmp();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const ids = [1, 2, 3, 4, 5, 6].map((n) => `${n}`.repeat(8) + TRACKER.slice(8));
+  const d = testDeps(home, { app: fakeApp() });
+  const sent = [], out = new Map();
+  const send = (id) => { sent.push(id); return new Promise((resolve) => out.set(id, () => resolve({ ok: true }))); };
+  const listing = ids.map((id) => stuck(id));
+  const first = resumeStuck(listing, d, NOW, { send });
+  await resumeStuck(listing, d, NOW + MIN, { send });
+  assert.deepEqual(sent, ids.slice(0, 4), 'no place is free');
+  out.get(ids[0])();
+  out.get(ids[1])();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(sent, ids.slice(0, 4), 'the older pass starts nothing from its old listing');
+  // The fifth is running by now, so only the sixth is sent.
+  const next = resumeStuck(listing.map((r) => (r.id === ids[4] ? { ...r, isRunning: true } : r)), d, NOW + 2 * MIN, { send });
+  assert.deepEqual(sent.slice(4), [ids[5]]);
+  for (const id of [ids[2], ids[3], ids[5]]) out.get(id)();
+  await Promise.all([first, next]);
+});
+
+test('a load that starts no turn neither repeats the notice nor drops a session from the list, even a day later', async (t) => {
+  const refused = FAILURES['was refused'];
+  const w = afterCrash(t, Array(9).fill(refused));
+  const load = (minutes) => {
+    writeHistory(w.home, TRACKER, [...CUT, { type: 'session.resume', at: NOW + minutes * MIN }]);
+    return [crashed(TRACKER, { wasInterrupted: false, lastActivity: iso(NOW + minutes * MIN) })];
+  };
+  for (const at of [0, 5, 10, 11]) await w.pass(at);
+  await w.pass(20, load(19));
+  assert.equal(w.told.length, 1);
+  assert.equal(w.status().stuck.sessions.length, 1);
+  const late = load(26 * 60);
+  assert.equal(stuckPlan(late, w.d, NOW + 26 * 60 * MIN).length, 1);
+});

@@ -35,8 +35,12 @@ function tryForThisStop(row, resumed, d) {
   const before = resumed[row.id];
   if (!before) return null;
   if (before.lastActivity === row.lastActivity) return before;
-  const { lines } = d.history(row.id), since = startOf(before);
-  return reachesBackTo(lines, since) && !tookTurnSince(lines, since) ? before : null;
+  return workedSince(row.id, startOf(before), d) ? null : before;
+}
+// A history that no longer reaches back that far has had plenty happen in it.
+function workedSince(id, since, d) {
+  const { lines } = d.history(id);
+  return !reachesBackTo(lines, since) || tookTurnSince(lines, since);
 }
 function reachesBackTo(lines, since) {
   for (const line of lines) {
@@ -53,10 +57,11 @@ const taken = (entry) => (entry.delivery ? entry.delivery === 'accepted' : entry
 
 // A session that needs this duty: its loop stopped, or work still waits in one the app shows on the interrupted banner. A
 // failed try can load the session, which may clear the banner, so one already tried for this stop or reported counts without it.
-const reported = (row, left) => left.find((s) => s.id === row.id && s.since === row.lastActivity);
+const sameStop = (row, since, d) => row.lastActivity === since || !workedSince(row.id, Date.parse(since), d);
+const reported = (row, left, d) => left.find((s) => s.id === row.id && sameStop(row, s.since, d));
 const waits = (lines) => loopState(lines).working || unanswered(lines);
 const needs = (row, { resumed, left }, d) => row.state === 'stuck'
-  || (row.state === 'idle' && (row.wasInterrupted === true || reported(row, left) || tryForThisStop(row, resumed, d) !== null) && waits(d.history(row.id).lines));
+  || (row.state === 'idle' && (row.wasInterrupted === true || reported(row, left, d) || tryForThisStop(row, resumed, d) !== null) && waits(d.history(row.id).lines));
 
 // The live session that took over a row's job, or null.
 function successors(rows, d) {
@@ -123,7 +128,7 @@ function holdReason(row, { resumed, left }, now, d, successor) {
   if (sending(resumed[row.id], now)) return alone('its resume message is on its way');
   const before = tryForThisStop(row, resumed, d);
   if (now - last > RESUME_MAX_IDLE_MS) {
-    const known = reported(row, left);
+    const known = reported(row, left, d);
     if (known) return alone(known.why, true);
     if (!before) return alone('it has been idle over a day');
   }
@@ -143,7 +148,7 @@ function holdReason(row, { resumed, left }, now, d, successor) {
 
 function readRecord(d, now) {
   const saved = readJson(statePath(d), {}) ?? {};
-  return { resumed: pruned(saved, now), left: Array.isArray(saved.left) ? saved.left : [], told: saved.told ?? {}, checked: saved.checked };
+  return { resumed: pruned(saved, now), left: Array.isArray(saved.left) ? saved.left.filter(Boolean) : [], told: saved.told ?? {}, checked: saved.checked };
 }
 
 // Passes can overlap, so each change is made to the record as it is on disk now.
@@ -169,13 +174,13 @@ export function stuckPlan(rows, d, now = d.now()) {
 export function stuckLeft(state, now = Date.now()) {
   const saved = readJson(path.join(state, 'stuck-resume.json'), {});
   if (!Array.isArray(saved?.left) || !saved.left.length || !(now - Date.parse(saved.checked) < 3600000)) return null;
-  return { checked: saved.checked, sessions: saved.left.map(({ id, name, why, since }) => ({ id, name, why, since, fix: fixFor(id, why) })) };
+  return { checked: saved.checked, sessions: saved.left.filter(Boolean).map(({ id, name, why, since }) => ({ id, name, why, since, fix: fixFor(id, why) })) };
 }
 
 // One message about the sessions the agent has not heard about for this stop. The size watch already asks for the hand-off of
 // one over the size limit. A notice that was not delivered is tried again after TELL_WAIT_MS.
 async function tellLeft({ left, told }, d, now) {
-  const heard = (s) => told[s.id]?.since === s.since && (told[s.id].ok || now - Date.parse(told[s.id].at) < TELL_WAIT_MS);
+  const heard = (s) => told[s.id] && sameStop({ id: s.id, lastActivity: s.since }, told[s.id].since, d) && (told[s.id].ok || now - Date.parse(told[s.id].at) < TELL_WAIT_MS);
   const fresh = left.filter((s) => s.why !== TOO_BIG && !heard(s));
   if (!fresh.length || !d.tell) return;
   // Recorded before it is sent, so a pass that overlaps this one does not send it too.
@@ -189,11 +194,13 @@ async function tellLeft({ left, told }, d, now) {
 }
 
 // Resumes every session with work waiting, and keeps the ones it could not get going in `left`. Returns how many resumes the
-// app took, once every send has settled. Another pass may start before that: it leaves alone what this one is sending.
+// app took, once every send has settled. Another pass may start before that: it leaves alone what this one is sending, and
+// takes over what this one has not started, with a fresh listing.
 export async function resumeStuck(rows, d, now = d.now(), { send = (id, text) => sendTo(d, id, text, RESUME_SEND_MS, 'immediate', { deliveryEvidence: true }) } = {}) {
   const record = readRecord(d, now);
   const successor = successors(rows, d);
   const clock = () => Math.max(now, d.now());
+  const checked = new Date(now).toISOString();
   const due = [], left = [];
   for (const row of rows) {
     if (!needs(row, record, d)) continue;
@@ -204,14 +211,13 @@ export async function resumeStuck(rows, d, now = d.now(), { send = (id, text) =>
   const listed = new Set(rows.map((row) => row.id));
   update(d, now, (r) => {
     r.left = left;
-    r.checked = new Date(now).toISOString();
+    r.checked = checked;
     for (const id of Object.keys(r.told)) if (!listed.has(id)) delete r.told[id];
   });
   let count = 0;
   const resume = async (row) => {
-    // It may have waited minutes for its turn: skip it if it has carried on, or another pass took it.
-    const { resumed } = readRecord(d, now);
-    if (resumed[row.id]?.started_at !== record.resumed[row.id]?.started_at || tookTurnSince(d.history(row.id).lines, now)) return;
+    const { resumed, checked: latest } = readRecord(d, now);
+    if (latest !== checked || tookTurnSince(d.history(row.id).lines, now)) return;
     const tries = (tryForThisStop(row, resumed, d)?.tries ?? 0) + 1;
     const at = new Date(clock()).toISOString();
     const entry = { name: row.name, lastActivity: row.lastActivity, started_at: at, at, ok: false, delivery: 'sending', tries, times: [...(resumed[row.id]?.times ?? []), at] };
@@ -226,8 +232,8 @@ export async function resumeStuck(rows, d, now = d.now(), { send = (id, text) =>
     if (asked.ok) count += 1;
     keep();
   };
-  // Several at once, as after a restart. Sends still out from earlier passes use up places, but never the last one.
+  // Several at once, as after a restart, counting the sends still out from earlier passes.
   const out = Object.values(record.resumed).filter((entry) => sending(entry, now)).length;
-  await Promise.all([tellLeft({ left, told: record.told }, d, now), pooled(due, Math.max(1, RESUME_T.concurrency - out), resume)]);
+  await Promise.all([tellLeft({ left, told: record.told }, d, now), pooled(due, Math.max(0, RESUME_T.concurrency - out), resume)]);
   return count;
 }
