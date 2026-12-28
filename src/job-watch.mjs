@@ -550,7 +550,8 @@ export async function watchJobs(d, tell, busy) {
     if (!fresh.length) return;
     const response = await tell(`Check these results with the current owner. If the wait has ended or the fault persists, ask the owner to continue authorized work or arrange a handoff. Keep all holds. A reply is not permission to take over or start another writer.\n${fresh.map(jobLine).join('\n')}`,
       'Shepherd saw new evidence about a waiting job');
-    if (!response?.unconfirmed && (response?.ok === true || response?.notSent === true)) {
+    // A reply that timed out still means the agent has the notice, so it counts as sent.
+    if (response?.ok === true || response?.notSent === true) {
       for (const s of fresh) for (const w of s.waits) told[w.noticeKey].delivery = response.ok ? 'sent' : 'not sent';
       save();
     }

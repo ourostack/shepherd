@@ -402,7 +402,7 @@ test('a terminal event resolves a previously observed native wait without requir
   assert.doesNotMatch(f.notices[0], /cli fast:/);
 });
 
-test('a missing sender can recover after backoff; a personal timeout never claims receipt and goes again too', async () => {
+test('a missing sender can recover after backoff; a personal timeout counts as sent and never repeats', async () => {
   for (const timeout of [true, false]) {
     const f = fixture();
     f.history('waiting', [...observedReply, message(waiting, 14)], true);
@@ -415,10 +415,10 @@ test('a missing sender can recover after backoff; a personal timeout never claim
     await f.duty().run();
     assert.equal(attempts, 1);
     const delivery = () => watchStatus(f.home, { now: f.d.now() }).jobs.sessions[0].waits[0].notice;
-    assert.equal(delivery(), timeout ? 'unconfirmed' : 'not sent');
+    assert.equal(delivery(), timeout ? 'sent' : 'not sent');
     f.d.now = () => now + 31 * 60000;
     await f.duty().run();
-    assert.equal(attempts, 2);
+    assert.equal(attempts, timeout ? 1 : 2);
     assert.equal(delivery(), 'sent');
   }
 });

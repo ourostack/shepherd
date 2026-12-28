@@ -1986,7 +1986,7 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
         if (verdict.dispatched || legacyDispatch(pin.lastError)) pin.dispatched = true;
         if (!refused && verdict.state !== 'present') {
           pin.lastError = verdict.state === 'absent'
-            ? 'the far Mac has no record of the earlier dispatch; checking only'
+            ? 'the far Mac has no record of the earlier dispatch'
             : verdict.reason ?? verdict.state;
           rejection = rejection && rejection !== NO_OFFER ? `${rejection}; ${pin.lastError}` : pin.lastError;
           return slot;
