@@ -186,10 +186,9 @@ async function tellLeft({ left, told }, d, now) {
   // Recorded before it is sent, so a pass that overlaps this one does not send it too.
   const mark = (ok) => update(d, now, (record) => { for (const s of fresh) record.told[s.id] = { since: s.since, at: new Date(now).toISOString(), ok }; });
   mark(false);
-  const them = fresh.length === 1 ? 'it' : 'them';
   const names = fresh.map((s) => `- "${s.name}" (${short(s.id)}): ${s.why}. To wake it: ${fixFor(s.id, s.why)}`).join('\n');
-  const res = await Promise.resolve().then(() => d.tell(`${fresh.length} session${fresh.length === 1 ? '' : 's'} stopped with work waiting, and Shepherd could not get ${them} going again:\n${names}`,
-    'Shepherd\'s stuck resume reports a session it could not get going again')).catch(() => null);
+  const res = await Promise.resolve().then(() => d.tell(`${fresh.length} session${fresh.length === 1 ? '' : 's'} still stopped with work waiting after Shepherd's resume messages:\n${names}`,
+    'Shepherd\'s stuck resume reports a session still stopped after its resume messages')).catch(() => null);
   if (res?.ok) mark(true);
 }
 

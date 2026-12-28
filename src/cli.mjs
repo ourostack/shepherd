@@ -114,7 +114,7 @@ export const COMMANDS = [
     flags: {
       ...WAIT_FLAGS,
       quiet: { type: 'boolean', description: 'print nothing unless something needs saying' },
-      status: { type: 'boolean', description: 'what the health watch is following: healthy, waiting, asked again, broken; stopped sessions the stuck resume could not get going; latest Copilot RSS including WebKit on macOS' },
+      status: { type: 'boolean', description: 'what the health watch is following: healthy, waiting, asked again, broken; sessions still stopped after their resume messages, or too big to resume, each with why and the fix; latest Copilot RSS including WebKit on macOS' },
       every: { type: 'number', min: 1, placeholder: '<seconds>', description: 'stay resident: follow health, move sessions off retired models (model_fallback in create.json), and run configured duties' },
     },
     output: 'with a session: a wait (wait/1); --status: { watch, last_pass, counts, signin?, models?, appMemory?, sidebar?, stuck? }; a pass: { action, counts }',
