@@ -2585,6 +2585,16 @@ test('retirement saves the archive notice before the first size flag or a later 
   assert.ok(told[0].includes(`shepherd restore-history ${P}`));
 });
 
+test('a failed owner notice write does not erase a confirmed archive', async (t) => {
+  const { d, add } = inventory(t);
+  add(S, null, `Succeeds: ${P}`);
+  writeJson(statePath(d, 'oversize'), { sessions: { [P]: { successorId: S, handedOffAt: quiet.updatedAt } } });
+  fs.writeFileSync(path.join(d.state, 'archive-notices'), 'not a directory');
+  const result = await watchRetire(d, { retire: true, apply: true });
+  assert.ok(result.retire.some((a) => a.what === 'archive' && a.id === P && a.done));
+  assert.ok(result.retire.some((a) => a.what === 'owner' && a.id === P && !a.done && a.error));
+});
+
 test('the size watch rechecks the original work, successor and liveness before an automatic archive', async (t) => {
   let answer = false;
   const { home, db, d, app, frames, add } = inventory(t, {

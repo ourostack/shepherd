@@ -356,7 +356,7 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
     // The watch may still be handing off another session. Check size before compression, even without a saved flag.
     const notify = apply && (oversize || (watched && (watched[row.id]?.handedOffAt || d.historySize(row.id) > OVERSIZE_BYTES)));
     if (!await archiveIfSafe(row, reason, why, heir, matchedSupersession, chain?.chain)) continue;
-    if (notify) queueArchiveNotice(d, row, successor);
+    if (notify) queueArchiveNotice(d, row, successor, entries);
     if (apply && matchedSupersession && d?.state && stillAuthorized(d, matchedSupersession)) {
       try { clearAutomationSupersession(d, row.id); } catch { /* best effort cleanup */ }
     }

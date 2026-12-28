@@ -103,14 +103,26 @@ async function reportSchedules(d, leftBehind, next, actions) {
 // A resident pass and retire apply can overlap. Each archive owns its notice until delivery, independently of size flags.
 const archiveNotices = (d) => path.join(d.state, 'archive-notices');
 
-export function queueArchiveNotice(d, row, successorId) {
+function restoreCommand(id, home) {
+  const option = home === path.join(os.homedir(), '.copilot') ? '' : ` --copilot-home '${home.replaceAll("'", "'\\''")}'`;
+  return `shepherd restore-history ${id}${option}`;
+}
+
+export function queueArchiveNotice(d, row, successorId, actions) {
   const file = path.join(archiveNotices(d), `${randomUUID()}.json`);
-  writeJson(file, { id: row.id, name: row.name, successorId, home: path.resolve(d.copilotHome) }, { strict: true });
+  const home = path.resolve(d.copilotHome);
+  try {
+    writeJson(file, { id: row.id, name: row.name, successorId, home }, { strict: true });
+  } catch (e) {
+    const error = plain(e.message, 300);
+    actions.push({ what: 'owner', id: row.id, name: row.name, done: false, error,
+      why: `archived, but could not save the owner notice (${error}); tell the owner how to restore the history with ${restoreCommand(row.id, home)}` });
+  }
 }
 
 async function reportArchives(d, listed, actions) {
   const dir = archiveNotices(d);
-  if (!fs.existsSync(dir)) return;
+  if (!fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
   const lock = path.join(dir, 'sending.lock');
   let marker;
   try { marker = ownedLock(lock, 'archive'); } catch (e) {
@@ -123,8 +135,7 @@ async function reportArchives(d, listed, actions) {
       if (!/^[\da-f-]{36}\.json$/.test(file)) continue;
       const { id, name, successorId, home } = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'));
       if (listed.some((row) => row.id === id && row.identityHold)) continue;
-      const option = home === path.join(os.homedir(), '.copilot') ? '' : ` --copilot-home '${home.replaceAll("'", "'\\''")}'`;
-      const text = `Shepherd archived "${plain(name, 60)}" after the hand-off to ${successorId}. Look under the Copilot home for \`session-state/${id}/events.jsonl\`. If it was compressed to \`events.jsonl.gz\`, run \`shepherd restore-history ${id}${option}\`. This does not unarchive the session.`;
+      const text = `Shepherd archived "${plain(name, 60)}" after the hand-off to ${successorId}. Look under the Copilot home for \`session-state/${id}/events.jsonl\`. If it was compressed to \`events.jsonl.gz\`, run \`${restoreCommand(id, home)}\`. This does not unarchive the session.`;
       reports.push({ file, id, name, text });
     }
     if (!reports.length) return;
@@ -319,7 +330,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
         if (res.desk_schedules) leftBehind.set(row.id, { desk_schedules: res.desk_schedules, unchecked: res.unchecked, why: res.note });
         if (res.archived === true) {
           entry.archivedAt = at;
-          queueArchiveNotice(d, row, res.successor_id);
+          queueArchiveNotice(d, row, res.successor_id, actions);
         }
         const outcome = res.alreadyHandedOff ? 'found existing successor' : 'handed off to';
         const archive = res.archived === true ? 'predecessor archived' : res.note || 'may archive after its first turn and retirement checks';
