@@ -98,6 +98,7 @@ function listingFacts(workspaces, chats, { drain = false, retry = false, priorCh
   const shared = new Set(priorChats?.shared);
   const permissionConflicts = new Set();
   const confirmed = new Set();
+  const uninterrupted = new Set();
   let unfinished = false;
   let callerComplete = true;
   for (const [kind, list, meta] of [['workspace', workspaces.workspaces, workspaceMeta], ['chat', chats.sessions, chatMeta]]) {
@@ -161,6 +162,9 @@ function listingFacts(workspaces, chats, { drain = false, retry = false, priorCh
             const prior = kind === 'chat' && priorChats;
             const previous = prior && prior.folders.get(m.id);
             if (!prior || (prior.confirmed.has(m.id) && previous.length === ids.length && ids.every((id) => previous.includes(id)))) confirmed.add(m.id);
+            // A successor cannot use the interruption exception for a configured drain.
+            if ((!prior || prior.uninterrupted.has(m.id)) && levels.some((x) => x.wasInterrupted === false)
+              && levels.every((x) => x.wasInterrupted === undefined || x.wasInterrupted === false)) uninterrupted.add(m.id);
           }
           continue;
         }
@@ -176,7 +180,7 @@ function listingFacts(workspaces, chats, { drain = false, retry = false, priorCh
   const plain = drain && (unfinished || retry || workspaces.hydration_complete === false || chats.hydration_complete === false);
   return {
     attribution: callerComplete ? { folders, remote, elsewhere: [...elsewhere] } : null,
-    drain: { folders, remote, local, archivedRemote, shared, ...(drain ? { plain, confirmed, unfinished, seen } : {}) },
+    drain: { folders, remote, local, archivedRemote, shared, ...(drain ? { plain, confirmed, uninterrupted, unfinished, seen } : {}) },
     permissionConflicts,
   };
 }

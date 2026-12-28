@@ -793,6 +793,12 @@ const UNVERIFIED_DRAIN = 'issue-list-incomplete: the plain list did not confirm 
 const CLAIM_CHANGED = 'issue-claim-changed: the saved issue claim changed or became unavailable before dispatch';
 const CONFIRMATION_MISSING = 'issue-confirmation-missing: the app did not confirm the drain identity, local host and unarchived state';
 const drainListing = (listed) => listedForDrain(listed) ?? { reason: 'issue-list-incomplete: the app did not provide a complete, consistent session list' };
+function successorProblem(facts, session, successor) {
+  if (!successor) return null;
+  if (!facts.uninterrupted?.has(session)) return 'issue-stopped: the app did not confirm an uninterrupted successor';
+  const prior = [successor.from, successor.predecessor, successor.unconfirmed].filter(Boolean).map((id) => id.toLowerCase());
+  return facts.folders.get(session).some((id) => prior.includes(id.toLowerCase())) ? SHARED_DRAIN_ID : null;
+}
 function drainIdentityProblem(facts, session, requireProof = facts.plain) {
   const ids = facts.folders.get(session);
   if (!ids) return 'issue-identity-missing: the listed drain has no matching session entry';
@@ -819,18 +825,20 @@ function resolveListedWake(d, listed, spec, { write = false, now = d?.now?.() ??
   const checkLiveRow = (row, target, targetKind, extra = {}) => {
     const conflict = facts && drainIdentityProblem(facts, row.id);
     if (conflict) return hold(conflict);
-    const strict = facts && (facts.plain || issue.hasSavedMessage?.());
+    const strict = facts && (facts.plain || issue.requiresProof?.());
     if (strict) {
       if (extra.from || !rowMatchesId(row, spec.session, { exactOnly: true })) return hold(UNVERIFIED_DRAIN);
       const changed = issue.current(row);
-      if (changed) return hold(changed);
+      if (changed) return { ...hold(changed), session: row.id };
       if (!facts.confirmed?.has(row.id)) return hold(CONFIRMATION_MISSING);
+      const unsafe = successorProblem(facts, row.id, issue.successor);
+      if (unsafe) return hold(unsafe);
     }
     const check = targetKind === 'session' && !extra.from ? issue?.check : null;
     const blocked = issue?.check && extra.from
       ? 'issue-handoff: the drain was handed off to a successor'
       : issue?.reason ?? check?.(row);
-    const directDrain = check && blocked === null;
+    const directDrain = check && !issue.successor && blocked === null;
     const why = stoppedReason(d, directDrain ? { ...row, wasInterrupted: false } : row);
     if (why) {
       const prefix = targetKind === 'role' ? `role "${target}" -> ` : '';
@@ -860,7 +868,7 @@ function resolveListedWake(d, listed, spec, { write = false, now = d?.now?.() ??
       const found = followSession(d, live, spec.session, { archived: archivedRows, write });
       return checkLiveRow(found.row, spec.session, 'session', found.from ? { from: found.from, note: found.note } : {});
     } catch (error) {
-      if (facts && (facts.plain || issue.hasSavedMessage?.())) return hold(UNVERIFIED_DRAIN);
+      if (facts && (facts.plain || issue.requiresProof?.())) return hold(UNVERIFIED_DRAIN);
       const archived = archivedRows.find((r) => rowMatchesId(r, spec.session));
       const trimmed = spec.session.trim().toLowerCase();
       const isCopilotMatch = Boolean(archived) && (archived.id.toLowerCase() === trimmed || (trimmed.length >= 8 && archived.id.toLowerCase().startsWith(trimmed)));
@@ -1287,13 +1295,13 @@ export async function runWakeRunner(runner, deps, previous = {}) {
   };
 
   const deliverLocal = async (wake, primarySpec, issue, batch) => {
-    const fallbackSpec = fallbackSpecOf(wake, runner);
+    const fallbackSpec = issue?.successor ? null : fallbackSpecOf(wake, runner);
     const primary = primarySpec && await resolveTarget(primarySpec, issue);
     const drain = Boolean(issue?.check);
     const listed = listings.get(drain)?.listed;
     const resolveFallback = () => resolveTarget(fallbackSpec, null, drain);
     // Once a lookup needed explicit proof, keep requiring it through dispatch and acknowledgement.
-    let requireProof = listedForDrain(listed)?.plain || issue?.hasSavedMessage?.();
+    let requireProof = listedForDrain(listed)?.plain || issue?.requiresProof?.();
     const holdIssue = async (report = false, problem = null) => {
       const age = deps.now - batch?.since;
       const elapsed = age >= WAKE_HOLD_MS ? ` ${ageLabel(age)} ago` : '';
@@ -1308,7 +1316,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     // A malformed issue offer must not fall through to an ordinary send, prefix match or owner callback.
     if (primary?.ok || fallbackSpec) {
       if (issue?.reason) return holdIssue(false, issue.reason);
-      if (issue?.unknownMessage()) return holdIssue(true, 'issue-message: the saved offer does not confirm this message');
+      if (issue && !issue.original && !issue.hasSavedMessage()) return holdIssue(true, 'issue-message: the saved offer does not confirm this message');
     }
     if (!primarySpec) {
       const reason = 'the wake names no session and the runner has none';
@@ -1319,7 +1327,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
 
     const matches = (listing, target, route) => {
       const facts = drainListing(listing);
-      requireProof ||= facts.plain || issue.hasSavedMessage();
+      requireProof ||= facts.plain || issue.requiresProof();
       return !facts.reason && !route.hold && !facts.remote.has(route.session) && !facts.remote.has(target.session)
         && !drainIdentityProblem(facts, target.session, requireProof) && !batch.mismatch(target, batch.fallback && route);
     };
@@ -1387,8 +1395,10 @@ export async function runWakeRunner(runner, deps, previous = {}) {
       if (!requestId) return holdIssue();
       const dispatchProblem = (row, facts) => {
         if (!batch.current()) return CLAIM_CHANGED;
-        requireProof ||= facts.plain || issue.hasSavedMessage();
+        requireProof ||= facts.plain || issue.requiresProof();
         if (requireProof && !facts.confirmed?.has(row.id)) return CONFIRMATION_MISSING;
+        const unsafe = successorProblem(facts, row.id, issue.successor);
+        if (unsafe) return unsafe;
         // Idle drains have their own stillCurrent check. A running drain must also recheck the offer before writing.
         if (batch.retry || fallback || requireProof || (issue.original && !target.from && !options?.issue)) {
           return batch.mismatch({ ...target, row }, from);
