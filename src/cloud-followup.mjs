@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { readJson } from './store.mjs';
+import { readJson, SEND_WAIT_MS } from './store.mjs';
 import { sendOnce } from './socket.mjs';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
 
@@ -67,7 +67,7 @@ export async function warnCoordinators(d, reserve) {
   for (const [id, sessions] of groups) {
     const prompt = `Shepherd: cloud is closed for compute costs. ${FOLLOW_UP}\n${sessions.join('\n')}`;
     try {
-      const sent = await sendOnce(d, id, prompt, d.sendWaitMs ?? 20000, 'immediate', { deliveryEvidence: true });
+      const sent = await sendOnce(d, id, prompt, d.sendWaitMs ?? SEND_WAIT_MS, 'immediate', { deliveryEvidence: true });
       if (!sent.ok) failed++;
     } catch { failed++; }
   }

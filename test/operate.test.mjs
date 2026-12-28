@@ -147,6 +147,9 @@ test('a spent refusal warns without a manual block and an unconfirmed notice is 
 test('spent notices follow coordinator handoffs and workspace IDs, skipping detached workers and cloud coordinators', async (t) => {
   await withCopilot({}, async ({ d, app, state }) => {
     const db = cloudWorkers(t, d);
+    const exchange = d.exchange;
+    delete d.sendWaitMs;
+    d.exchange = (frames, opts) => opts.waitMs < 30000 ? [] : exchange(frames, opts);
     db.exec(`
       INSERT INTO workspaces (id, session_id, host_id) VALUES ('coord-ws', 'coord', 'local'), ('hidden-cloud', 'other-coord', 'cloud');
       UPDATE workspaces SET coordinating_creator_session_id='coord-ws' WHERE id='idle';
@@ -160,6 +163,22 @@ test('spent notices follow coordinator handoffs and workspace IDs, skipping deta
     assert.deepEqual(notices.map((m) => m.session_id), ['coord']);
     assert.ok(notices[0].prompt.includes('Finished') && notices[0].prompt.includes('Active'));
     assert.doesNotMatch(notices[0].prompt, /Archived|Other/);
+  });
+});
+
+test('when the database is unavailable, remote evidence on either sidebar level prevents an unverified wake', async () => {
+  const workspaces = [lane('a', IDLE, { executionLocation: 'remote' }),
+    lane('b', PLANNING, { session: { sessionId: PLANNING, hostId: 'far' } }), lane('c', WAITING)];
+  await withCopilot({ workspaces }, async ({ d, app }) => {
+    blockCloud(d, { spent: true });
+    d.sql = async () => { throw new Error('private details'); };
+    for (const id of [IDLE, PLANNING]) {
+      const result = await send(d, { session_id: id, message: 'Follow up' });
+      assert.equal(result.delivery_state, 'not_sent');
+      assert.doesNotMatch(result.error, /private details/);
+    }
+    assert.equal((await send(d, { session_id: WAITING, message: 'Follow up' })).ok, true);
+    assert.deepEqual(app.received.filter((m) => m.type === 'send_message').map((m) => m.session_id), [WAITING]);
   });
 });
 

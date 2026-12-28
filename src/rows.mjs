@@ -475,7 +475,9 @@ function workspaceRow(d, now, workspace, meta) {
     workspaceType: str(workspace.workspaceType), project: str(workspace.projectName), projectId: str(workspace.projectId), projectRepo: str(binding?.repoFullName), branch: str(workspace.branch), path: str(workspace.displayPath),
     createdAt: str(workspace.createdAt), creatorSessionId: str(workspace.creatorSessionId), parentSessionId: null,
     coordinatingCreatorSessionId: str(workspace.coordinatingCreatorSessionId), wasInterrupted: session.wasInterrupted === true,
-    isRunning: session.isRunning === true, remote: (str(workspace.hostId) ?? 'local') !== 'local' || (str(session.executionLocation) ?? 'local') !== 'local',
+    isRunning: session.isRunning === true, remote: [workspace, session].some((entry) =>
+      (str(entry.hostId) ?? 'local') !== 'local' || (str(entry.executionLocation) ?? 'local') !== 'local' ||
+      entry.executionLocation?.kind === 'remote' || Boolean(entry.executionLocation?.remote)),
     updatedAt: str(session.updatedAt) ?? str(workspace.updatedAt),
     ...permissionLimits(workspace, session),
     ...(openPr ? { openPullRequest: str(openPr.htmlUrl) ?? `#${String(openPr.number)}` } : {}),
