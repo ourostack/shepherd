@@ -20,8 +20,9 @@ async function withCli(fn, { startedAfterHook = 5000 } = {}) {
   const home = path.join(base, 'home');
   const app = await startFakeApp(home, { reply: copilotReplies({ workspaces: [], chats: [], projects: [] }) });
   const installed = Date.now() - 60_000;
-  const processes = [{ pid: PID, ppid: 1, startMs: installed + startedAfterHook, command: 'node' }];
-  const d = { ...deps({ copilotHome: home, state: path.join(base, 'state') }), sendWaitMs: 1500, listProcesses: async () => processes };
+  const processes = [{ pid: PID, startMs: installed + startedAfterHook }];
+  const d = { ...deps({ copilotHome: home, state: path.join(base, 'state') }), sendWaitMs: 1500, isRunning: (pid) => processes.some((p) => p.pid === pid),
+    readProcessField: async (pid) => new Date(processes.find((p) => p.pid === pid).startMs).toISOString() };
   const folder = path.join(home, 'session-state', ID);
   const history = path.join(folder, 'events.jsonl');
   fs.mkdirSync(folder, { recursive: true });
@@ -53,6 +54,9 @@ test('send leaves a message a running command-line session reads after its tool 
   assert.deepEqual(hook('postToolUse'), {}, 'it arrives once');
 
   assert.equal(await state(sent.request_id), 'queued', 'handed over is not read');
+  log('tool.execution_complete', { result: { content: additionalContext.slice(0, -10) } });
+  log('assistant.message', { content: 'Only part of it' });
+  assert.equal(await state(sent.request_id), 'queued', 'a cut-off message is not read');
   log('tool.execution_complete', { result: { content: additionalContext } });
   log('assistant.message', { content: 'subagent' }, { agentId: 'sub' });
   assert.equal(await state(sent.request_id), 'queued');
@@ -71,8 +75,10 @@ test('an ended session is called ended, and a message it never read is not calle
   const sent = await send(d, { session_id: ID, message: 'Too late' });
   processes.length = 0;
   assert.equal(await state(sent.request_id), 'not_observed');
-  await tendCliMail(d);
-  assert.deepEqual(hook('postToolUse'), {}, 'its message stops waiting');
+  processes.push({ pid: PID, startMs: Date.now() - 30_000 });
+  assert.deepEqual(hook('postToolUse'), {}, 'a resumed session does not get it');
+  assert.equal(await state(sent.request_id), 'not_observed');
+  processes.length = 0;
   const after = await send(d, { session_id: ID, message: 'Anyone there?' });
   assert.deepEqual([after.ok, after.status, after.delivery_state, after.session_id], [false, 'failed', 'not_sent', ID]);
   assert.match(after.error, /has ended/);
@@ -92,6 +98,22 @@ test('a session that started before the hook is told apart, and --wait is refuse
     assert.match(out.error, /without --wait/);
   });
 });
+
+test('a running command-line session is reached while the app does not answer', () => withCli(async ({ d, app, hook }) => {
+  await app.close();
+  const known = await send({ ...d, sql: async () => [{ sessionId: ID, id: ID, session_id: ID }] }, { session_id: ID, message: 'Hello' });
+  assert.equal(known.delivery_state, 'not_sent', 'a session the app knows waits for the app');
+  const sent = await send({ ...d, sql: async () => [] }, { session_id: ID, message: 'Hello' });
+  assert.equal(sent.receipt_state, 'queued');
+  assert.match(hook('postToolUse').additionalContext, /Hello/);
+}));
+
+test('a message Copilot would cut off is refused whole', () => withCli(async ({ d, hook }) => {
+  const out = await send(d, { session_id: ID, message: 'é'.repeat(5200) });
+  assert.equal(out.delivery_state, 'not_sent');
+  assert.match(out.error, /too long[\s\S]*file/);
+  assert.deepEqual(hook('postToolUse'), {});
+}));
 
 test('a repeated key leaves one message, and a claim a killed hook left goes back', () => withCli(async ({ d, hook }) => {
   const args = { session_id: ID, message: 'Once', idempotency_key: 'k1' };

@@ -19,11 +19,11 @@ const hookFile = (d) => path.join(d.copilotHome, 'hooks', 'shepherd.json');
 const quote = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
 const names = (dir) => { try { return fs.readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { return []; } };
 
-// Most tool calls have no message waiting, so the shell answers those without starting Node.
+// It runs after every tool call of every session, so the shell starts Node only for a session with a message of its own.
 function hookText(d, node) {
   const dir = root(d);
   const command = (event) => ({ type: 'command', timeoutSec: 60,
-    bash: `for f in ${quote(path.join(dir, 'waiting'))}/*.json; do [ -e "$f" ] && exec ${quote(node)} ${quote(path.join(dir, 'hook.mjs'))} ${quote(dir)} ${event}; break; done; echo '{}'` });
+    bash: `for f in ${quote(path.join(dir, 'waiting'))}/*.json; do [ -e "$f" ] || break; [ -n "$call" ] || call=$(cat); id=\${f##*/}; id=\${id%%.*}; case "$call" in *"$id"*) printf %s "$call" | ${quote(node)} ${quote(path.join(dir, 'hook.mjs'))} ${quote(dir)} ${event}; exit;; esac; done; echo '{}'` });
   return `${JSON.stringify({ version: 1, hooks: { postToolUse: [command('postToolUse')], agentStop: [command('agentStop')] } }, null, 2)}\n`;
 }
 
@@ -47,18 +47,21 @@ export function installCliHook(d, { node = stableNode(process.execPath), now = d
   if (!had || !Number.isFinite(readJson(since, {}).at)) writeJson(since, { at: now }, { strict: true });
 }
 
-// The live process that holds a session, or null when it has ended. A process that started after the lock was written only
-// reuses the number.
-async function holder(d, id, table) {
-  const { listHostProcesses, readInuseLockPids } = await import('./abrupt-recovery.mjs');
-  const pids = readInuseLockPids(d.copilotHome, id, { strict: true });
-  if (!pids.length) return null;
-  const processes = await (table?.() ?? (d.listProcesses ?? listHostProcesses)({ commands: false }));
-  return processes.find((p) => {
-    if (!pids.includes(p.pid) || p.zombie) return false;
-    const lock = fs.statSync(path.join(sessionsRoot(d), id, `inuse.${p.pid}.lock`), { throwIfNoEntry: false });
-    return lock && !(p.startMs > lock.mtimeMs + 2000);
-  }) ?? null;
+// When the live process that holds a session started, or null when the session has ended. A process that started after the lock
+// was written only reuses the number. It asks about that one process: listing them all can take over 15 seconds on a busy Mac.
+async function heldSince(d, id) {
+  const { parseProcessStart, readInuseLockPids, readProcessField } = await import('./abrupt-recovery.mjs');
+  const running = d.isRunning ?? ((pid) => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; } });
+  for (const pid of readInuseLockPids(d.copilotHome, id, { strict: true })) {
+    if (!running(pid)) continue;
+    const lock = fs.statSync(path.join(sessionsRoot(d), id, `inuse.${pid}.lock`), { throwIfNoEntry: false });
+    let started;
+    try { started = parseProcessStart(await (d.readProcessField ?? readProcessField)(pid, 'lstart')).ms; }
+    catch (error) { if (!running(pid)) continue; throw error; }
+    if (!Number.isFinite(started)) throw new Error('ps gave no start time');
+    if (lock && started <= lock.mtimeMs + 2000) return started;
+  }
+  return null;
 }
 
 // The session folder a whole id, or a unique start of one, names on this machine; null when there is none.
@@ -76,17 +79,23 @@ export function cliSessionId(d, value) {
 // Why a message cannot reach this session now, or null when it can.
 export async function cliProblem(d, id) {
   let live;
-  try { live = await holder(d, id); }
+  try { live = await heldSince(d, id); }
   catch (error) { return `could not check whether session ${id} is still running (${error.code ?? error.message}). It is safe to send again`; }
-  if (!live) return `session ${id} has ended. It ran on the command line, and no process holds it now, so nothing can read a message there`;
+  if (live === null) return `session ${id} has ended: no process on its machine holds it, so nothing would read the message. To carry on its work, resume it there with copilot --resume=${id}, or start a new session`;
   const { at } = readJson(path.join(root(d), 'since.json'), {});
-  if (!Number.isFinite(at) || !fs.existsSync(hookFile(d))) return `session ${id} is running on the command line, and Shepherd's hook, which such a session reads messages through, is not installed on this machine. shepherd watch installs it for sessions that start afterwards`;
+  if (!Number.isFinite(at) || !fs.existsSync(hookFile(d))) return `session ${id} is running on the command line, but its machine has no Shepherd hook for it to read messages through. Shepherd's resident watch installs the hook there, for sessions that start afterwards`;
   // ps gives whole seconds.
-  if (live.startMs < at) return `session ${id} is running on the command line, and it started before Shepherd's hook was installed, so it cannot read messages. Sessions started since can`;
+  if (live < at) return `session ${id} is running on the command line, and it started before Shepherd's hook was installed, so it cannot read messages. Wait for it to finish, or stop it and resume it with copilot --resume=${id}, which loads the hook`;
   return null;
 }
 
-export const cliLabel = (label, ref) => `${label} <!-- shepherd-request: ${ref} -->`;
+// Copilot cuts a hook's text here. The marker goes last, so finding it in the history shows the whole message arrived.
+const TEXT_MAX = 10240;
+export function mailText(text, ref) {
+  const whole = `${text}\n\n<!-- shepherd-request: ${ref} -->`;
+  const over = Buffer.byteLength(whole) - TEXT_MAX;
+  return over > 0 ? { over } : { text: whole };
+}
 
 export function leaveMail(d, { id, ref, text }) {
   const name = `${id}.${String(d.now()).padStart(15, '0')}.${ref}.json`;
@@ -96,7 +105,7 @@ export function leaveMail(d, { id, ref, text }) {
 // Read: the message is in the session's history, and the agent has taken a step since.
 function evidence(d, { session_id: id, request_id: ref, cursor }) {
   const file = d.historyPath(id);
-  const size = fs.statSync(file).size;
+  const size = fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0;
   let offset = cursor?.offset ?? 0, shown = false;
   while (offset < size) {
     const batch = readFrom(file, offset, Math.min(TAIL_BYTES, size - offset), undefined, () => {}, true);
@@ -113,31 +122,34 @@ function evidence(d, { session_id: id, request_id: ref, cursor }) {
 
 export async function observeCliMail(d, check) {
   const checked = { checked_at: new Date(d.now()).toISOString() };
+  const dir = root(d);
+  const find = (box) => names(path.join(dir, box)).find((f) => f.endsWith(`.${check.request_id}.json`));
   try {
-    // Before the history: a session that ends in between has written all it will.
-    const live = await holder(d, check.session_id);
-    const seen = evidence(d, check);
+    let seen = evidence(d, check);
+    const live = seen === 'read' || await heldSince(d, check.session_id) !== null;
+    // It may have read the message and ended since the first look.
+    if (!live) seen = evidence(d, check);
     if (seen === 'read') return { ...checked, receipt_state: 'received', receipt_note: 'The agent took its next step with this message in front of it.' };
-    if (!live) return { ...checked, receipt_state: 'not_observed', receipt_note: 'The session ended before its agent read this message.' };
-    const waiting = names(path.join(root(d), 'waiting')).some((f) => f.endsWith(`.${check.request_id}.json`));
-    return { ...checked, receipt_state: 'queued', receipt_note: waiting && !seen
-      ? 'Waiting for the current tool call to end. The agent has not read it yet.'
+    // Take it back, so a session resumed later cannot read what its sender was told it never read.
+    if (!live) { const left = find('waiting'); if (left) move(path.join(dir, 'waiting', left), path.join(dir, 'unread', left)); }
+    if (!live || find('unread')) return { ...checked, receipt_state: 'not_observed', receipt_note: 'The session ended before its agent read this message, and it will not be delivered now.' };
+    return { ...checked, receipt_state: 'queued', receipt_note: !seen && find('waiting')
+      ? 'The agent has not read it yet. It arrives when a tool call succeeds or the agent is about to finish; an idle session gets it in its next turn.'
       : 'Handed to the session. The agent has not taken its next step yet.' };
   } catch (error) {
     return { ...checked, receipt_state: 'unavailable', receipt_note: `Shepherd could not check the session (${error.code ?? error.message}). Do not resend.` };
   }
 }
 
+const move = (from, to) => { try { fs.renameSync(from, to); } catch (error) { if (error.code !== 'ENOENT') throw error; } };
+
 // One pass of upkeep: the hook is in place, a message a killed hook took goes back, one for an ended session stops waiting
-// (while any waits, every session's hook starts Node), and old copies go.
+// so it cannot arrive in a later resume, and old copies go.
 export async function tendCliMail(d) {
   installCliHook(d);
   const at = (box, name = '') => path.join(root(d), box, name);
   const age = (file) => d.now() - (fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? d.now());
-  const move = (from, to) => { try { fs.renameSync(from, to); } catch (error) { if (error.code !== 'ENOENT') throw error; } };
   for (const name of names(at('claimed'))) if (age(at('claimed', name)) > CLAIM_MS) move(at('claimed', name), at('waiting', name));
-  let table;
-  const once = async () => (table ??= await (d.listProcesses ?? (await import('./abrupt-recovery.mjs')).listHostProcesses)({ commands: false }));
-  for (const name of names(at('waiting'))) if (!await holder(d, name.split('.')[0], once)) move(at('waiting', name), at('unread', name));
+  for (const name of names(at('waiting'))) if (await heldSince(d, name.split('.')[0]) === null) move(at('waiting', name), at('unread', name));
   for (const box of ['given', 'unread']) for (const name of names(at(box))) if (age(at(box, name)) > KEEP_MS) fs.rmSync(at(box, name), { force: true });
 }
