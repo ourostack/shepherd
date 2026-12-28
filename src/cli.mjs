@@ -505,7 +505,7 @@ export const COMMANDS = [
       spent: { type: 'boolean', description: 'cloud-blocked: the included compute is spent, so the block lasts until it resets (00:00 UTC on the 1st), or until cloud-open after the budget changes' },
       days: { type: 'number', min: 1, placeholder: '<days>', description: 'report: how many days back (7 by default)' },
     },
-    output: 'ask: { place: "cloud"|"mini"|"laptop"|"wait", reason?: "no-eligible-host" (wait, exit 3), why, fallback?: "laptop", repo, local, miniOnly, mini?: { open, why }, laptop: { alive, eligible, why, ageMin? }, cloud: { blocked, until?, minutesLeft?, reason?: "manual"|"refused"|"spent", why?, at?, owner?, note?, unread? }, start?: { route, hub, command } (laptop or fallback) }; report: { days, lanes, cloud, mini, remote, neededLocal, couldCloud, noHistory, byCoordinator, placements }; cloud-blocked: { until, repo, reason, at }; cloud-open: { blocks }',
+    output: 'ask: { place: "cloud"|"mini"|"laptop"|"wait", reason?: "no-eligible-host" (wait, exit 3), why, fallback?: "laptop", repo, local, miniOnly, mini?: { open, why }, laptop: { alive, eligible, why, ageMin? }, cloud: { blocked, until?, minutesLeft?, reason?: "manual"|"refused"|"spent", why?, at?, owner?, note? }, start?: { route, hub, command } (laptop or fallback) }; report: { days, lanes, cloud, mini, remote, neededLocal, couldCloud, noHistory, byCoordinator, placements }; cloud-blocked: { until, repo, reason, at }; cloud-open: { blocks }',
     exit: (r) => (r.place === 'wait' ? 'waited' : 'ok'),
     text: (r) => textOf(r),
     async run(input) {

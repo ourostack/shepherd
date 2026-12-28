@@ -2543,6 +2543,80 @@ test('an oversized session whose runtime started before the history tail is repo
   assert.deepEqual(app.sent, []);
 });
 
+test('the owner still learns where the history went when retirement archives a size hand-off first', async (t) => {
+  const { d, add } = inventory(t);
+  add(S, null, `Succeeds: ${P}`);
+  writeJson(statePath(d, 'oversize'), { sessions: { [P]: { successorId: GONE, handedOffAt: quiet.updatedAt, to: 'handoff' } } });
+  d.archive = async () => {
+    // A resident pass no longer sees the compressed history while retirement is still running.
+    const overlap = await watchRetire(d, { apply: true, autoHandoff: true });
+    assert.deepEqual(overlap.errors, []);
+    return true;
+  };
+  const told = [];
+  d.tell = async (text) => { told.push(text); return { ok: true }; };
+  const run = (apply) => watchRetire(d, { retire: true, apply });
+  await run(false);
+  assert.deepEqual(told, []);
+  const result = await run(true);
+  assert.ok(result.retire.some((a) => a.what === 'archive' && a.id === P && a.done));
+  assert.equal(told.length, 1);
+  assert.ok(told[0].includes(S), 'report the successor retirement verified, not the one in the old size record');
+  assert.ok(told[0].includes(`shepherd restore-history ${P}`));
+});
+
+test('retirement saves the archive notice before the first size flag or a later size check can fail', async (t) => {
+  const { d, add } = inventory(t);
+  add(S, null, `Succeeds: ${P}`);
+  let archived = false;
+  d.historySize = (id) => {
+    if (archived) throw new Error('size check failed');
+    return id === P ? 501 * 1024 * 1024 : 1;
+  };
+  d.archive = async () => { archived = true; return true; };
+  const told = [];
+  d.tell = async (text) => { told.push(text); return { ok: true }; };
+  const result = await watchRetire(d, { retire: true, apply: true });
+  assert.ok(result.retire.some((a) => a.what === 'archive' && a.id === P && a.done));
+  assert.match(result.errors[0], /size check failed/);
+  d.historySize = () => 0;
+  await watchRetire(d, { apply: true, autoHandoff: true });
+  assert.equal(told.length, 1);
+  assert.ok(told[0].includes(`shepherd restore-history ${P}`));
+});
+
+test('a failed owner notice write does not erase a confirmed archive', async (t) => {
+  const { d, add } = inventory(t);
+  add(S, null, `Succeeds: ${P}`);
+  writeJson(statePath(d, 'oversize'), { sessions: { [P]: { successorId: S, handedOffAt: quiet.updatedAt } } });
+  fs.writeFileSync(path.join(d.state, 'archive-notices'), 'not a directory');
+  const result = await watchRetire(d, { retire: true, apply: true });
+  assert.ok(result.retire.some((a) => a.what === 'archive' && a.id === P && a.done));
+  assert.ok(result.retire.some((a) => a.what === 'owner' && a.id === P && !a.done && a.error));
+});
+
+test('an unavailable notice lock leaves size-watch archives visible for the next delivery attempt', async (t) => {
+  const { d, add } = inventory(t);
+  add(S, null, `Succeeds: ${P}`);
+  d.historySize = (id) => id === P ? 501 * 1024 * 1024 : 1;
+  writeJson(statePath(d, 'oversize'), { sessions: { [P]: { successorId: S, handedOffAt: quiet.updatedAt } } });
+  const mkdir = fs.mkdirSync;
+  const mock = t.mock.method(fs, 'mkdirSync', (dir, ...args) => {
+    if (dir === path.join(d.state, 'archive-notices', 'sending.lock')) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    return mkdir(dir, ...args);
+  });
+  const told = [];
+  d.tell = async (text) => { told.push(text); return { ok: true }; };
+  const run = () => watchRetire(d, { apply: true, autoHandoff: true });
+  const result = await run();
+  assert.match(result.errors[0], /permission denied/);
+  assert.ok(result.size.some((a) => a.what === 'archive' && a.id === P && a.done));
+  mock.mock.restore();
+  d.historySize = () => 0;
+  await run();
+  assert.equal(told.length, 1);
+});
+
 test('the size watch rechecks the original work, successor and liveness before an automatic archive', async (t) => {
   let answer = false;
   const { home, db, d, app, frames, add } = inventory(t, {

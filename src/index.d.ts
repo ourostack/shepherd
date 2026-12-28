@@ -269,7 +269,7 @@ export function nextSessionName(name: string): string;
 export function coldHandoff(
   deps: Deps,
   id: string,
-  opts?: { row?: AppSessionRow | null; why?: string | null; name?: string | null; bytes?: number | null; archive?: boolean; listed?: AppSessionRow[] | null; hold?: MacHold | null },
+  opts?: { row?: AppSessionRow | null; why?: string | null; name?: string | null; bytes?: number | null; archive?: boolean; listed?: AppSessionRow[] | null },
 ): Promise<ScheduleReview & { ok: boolean; code?: string; alreadyHandedOff?: boolean; predecessor_id?: string; name?: string | null; archived?: boolean; error?: string }>;
 
 /** The sidebar tidy's settings, from sidebar.json (off unless "enabled": true). */
@@ -411,16 +411,7 @@ export function retireDeps(opts?: { copilotHome?: string; base?: Deps }): Deps &
 export function retireSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean; superseded?: AutomationSupersession[] | Record<string, AutomationSupersession> | null }): Promise<RetireAction[]>;
 /** One pass of the size watch and, with retire, hand-off and orphan retirement. apply false is a plan. */
 export function watchRetire(deps: Deps, opts?: { apply?: boolean; retire?: boolean; autoHandoff?: boolean }): Promise<RetireResult>;
-/** `reading` is "allowed" only when hold.json says exactly that. */
-export interface MacHold { what: string | null; why: string | null; who: string | null; problem: string | null; reading: 'allowed' | null }
-export function holdFile(env?: Record<string, string | undefined>, home?: string): string;
-/** The hold declared on this Mac in hold.json, or null. A damaged file still counts, with `problem` set. */
-export function macHold(file?: string): MacHold | null;
-/** Whether session histories may be read: no hold, or a whole record (no `problem`) with `reading: "allowed"`. */
-export function holdAllowsReading(hold: MacHold | null): boolean;
-/** What a hand-off request leads with while a hold is on. */
-export function holdNotice(hold: MacHold, opts?: { automatic?: boolean }): string;
-/** Flags over-limit histories, asks for hand-offs, hands off (autoHandoff) a stopped giant nobody can ask, and archives it once its successor has taken a turn. */
+/** Flags over-limit histories and asks for hand-offs. With autoHandoff, hands off a stopped giant nobody can ask and tells the owner where to find its history after a confirmed archive. */
 export function noticeOversizedSessions(listed: AppSessionRow[], deps: Deps, opts?: { apply?: boolean; autoHandoff?: boolean }): Promise<{ nudged: number; archived: number; handedOff: number; actions: RetireAction[] }>;
 export function whereItLeftOff(row: { id: string; branch?: string | null; projectRepo?: string | null }, deps: Deps): string;
 
@@ -739,8 +730,8 @@ export interface LaptopState { alive: boolean; eligible: boolean; why: string; a
 export type CloudBlockReason = 'manual' | 'refused' | 'spent';
 /** A cloud block: repo null and no owner holds every repository; owner holds that owner's repositories (and lanes that name none). */
 export interface CloudBlock { until: number; repo: string | null; owner?: string; reason?: CloudBlockReason; at?: number; start?: string }
-/** `why` is built from the reason, scope and times, never a failure's words. `note`: the last cloud start failed in the last hour but was not refused, so cloud stays open. `unread`: a hold on this Mac kept its histories from being read. */
-export interface CloudState { blocked: boolean; until?: number; minutesLeft?: number; reason?: CloudBlockReason; why?: string; at?: number; owner?: string; note?: string; unread?: string }
+/** `why` is built from the reason, scope and times, never a failure's words. `note`: the last cloud start failed in the last hour but was not refused, so cloud stays open. */
+export interface CloudState { blocked: boolean; until?: number; minutesLeft?: number; reason?: CloudBlockReason; why?: string; at?: number; owner?: string; note?: string }
 export type PlaceDecision =
   | { place: 'cloud' | 'laptop'; why: string; reason?: never; fallback?: never }
   | { place: 'mini'; why: string; reason?: never; fallback?: 'laptop' }
@@ -751,7 +742,7 @@ export function decidePlace(input: { local?: boolean; miniOnly?: boolean; mini?:
 export function cloudBlocks(deps: Pick<Deps, 'state' | 'now'>, now?: number): CloudBlock[];
 export function blockCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null; minutes?: number; spent?: boolean }): CloudBlock;
 export function clearCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null }): CloudBlock[];
-/** Before it answers, records a block for each cloud start (`probes.starts`, by default the app's create_session calls in this Mac's recent histories) that was refused or found the included compute spent. A start that never answers is not judged. Starts are read only for a lane that may go to the cloud, and, under a hold (`macHold`), only when `holdAllowsReading(hold)` is true: the whole record says `"reading": "allowed"`. */
+/** Before it answers, records a block for each cloud start (`probes.starts`, by default the app's create_session calls in this Mac's recent histories) that was refused or found the included compute spent. A start that never answers is not judged. Starts are read only for a lane that may go to the cloud. */
 export function place(deps: Pick<Deps, 'state' | 'now'> & Partial<Pick<Deps, 'copilotHome' | 'sql'>>, opts?: { repo?: string | null; local?: boolean; miniOnly?: boolean }, probes?: { mini?: () => MiniState | Promise<MiniState>; laptop?: () => Promise<Record<string, any> | null>; starts?: () => Promise<Record<string, any>[]> | Record<string, any>[] }): Promise<PlaceResult>;
 export function placeReport(deps: Pick<Deps, 'sql' | 'historyPath' | 'state' | 'now'>, opts?: { days?: number }): Promise<Record<string, any>>;
 
