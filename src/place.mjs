@@ -22,6 +22,8 @@ export const LIMITS = {
 export const CLOUD_START = { lookbackMinutes: 180, files: 60, tailBytes: 1024 * 1024, keepHours: 24 };
 export const PLACES = ['cloud', 'mini', 'laptop', 'wait'];
 const STARTS = 'cloud-starts.json';
+const BILLING_CACHE = 'cloud-usage.json';
+const BILLING_CACHE_MS = 5 * 60000;
 const REASONS = ['manual', 'refused', 'spent'];
 const BLOCKING = ['refused', 'spent'];
 const LOG = 'place-log.jsonl';
@@ -40,6 +42,15 @@ const writeJson = (d, name, value) => {
   fs.writeFileSync(tmp, `${JSON.stringify(value)}\n`);
   fs.renameSync(tmp, at(d, name));
 };
+function clearUsageCache(d, owner) {
+  try {
+    const cache = readJson(at(d, BILLING_CACHE), {});
+    if (!isRecord(cache)) return;
+    if (owner) delete cache[owner];
+    else for (const key of Object.keys(cache)) delete cache[key];
+    writeJson(d, BILLING_CACHE, cache);
+  } catch { /* an explicit reopening still takes effect if cache cleanup fails */ }
+}
 const at = (d, name) => path.join(d.state, name);
 function placeConfig(d) {
   for (const file of [placeConfigFile(), at(d, CONFIG)]) {
@@ -149,6 +160,7 @@ export function clearCloud(d, { repo = null, owner } = {}) {
       if (scope.owner) record.openedOwners[scope.owner] = now;
       else record.openedAt = now;
       writeJson(d, STARTS, record);
+      clearUsageCache(d, scope.owner);
     }
     return kept;
   });
@@ -499,9 +511,9 @@ export function renderPlacementStatus({ mini, laptop }) {
   return `placement: ${hosts.join('; ')}`;
 }
 
-export function decide({ local = false, miniOnly = false, mini, laptop, cloud }) {
-  if (!miniOnly && !local && !cloud.blocked) return { place: 'cloud', why: 'it needs nothing local, and cloud is the default' };
-  const need = miniOnly ? 'it needs state only the mini has' : local ? 'it needs local tools' : cloud.why ?? `cloud is blocked for ${cloud.minutesLeft} more min (403)`;
+export function decide({ local = false, miniOnly = false, mini, laptop, cloud, cloudUnavailable }) {
+  if (!miniOnly && !local && !cloud.blocked && !cloudUnavailable) return { place: 'cloud', why: 'it needs nothing local, and cloud is the default' };
+  const need = miniOnly ? 'it needs state only the mini has' : local ? 'it needs local tools' : cloud.why ?? cloudUnavailable ?? `cloud is blocked for ${cloud.minutesLeft} more min (403)`;
   const canUseLaptop = !miniOnly && laptop?.alive === true && laptop.eligible === true;
   const reasons = [need, hostLabel('mini', mini?.open === true, mini?.why)];
   const reported = laptop?.alive === true || laptop?.ageMin !== undefined;
@@ -537,12 +549,14 @@ export const liveProbes = (d, freeBytes = (dir) => {
 async function checkUsage(d, repo, read) {
   const billing = placeConfig(d)?.billing;
   if (billing === undefined) return {};
+  if (!isRecord(billing)) return { note: 'could not read billing settings; check billing in place.json', unavailable: true };
   const usage = [], notes = [];
-  if (!isRecord(billing)) return { note: 'could not read billing settings; check billing in place.json' };
+  let unavailable = false;
   for (const [key, cfg] of Object.entries(billing)) {
     const owner = key.toLowerCase();
     if (!validOwner(owner)) {
       notes.push('could not read billing settings; check the organization name in place.json');
+      unavailable = true;
       continue;
     }
     if (repo && ownerOf(repo) !== owner) continue;
@@ -551,26 +565,43 @@ async function checkUsage(d, repo, read) {
         || (gh !== undefined && (typeof gh !== 'string' || !gh))) {
       usage.push({ owner, status: 'unavailable' });
       notes.push(`could not read usage for ${owner}; check includedCents, reserveCents and gh in place.json`);
+      unavailable = true;
       continue;
     }
     const askedAt = d.now();
     let bill;
-    try { bill = await read(owner, askedAt, gh); } catch { bill = null; }
+    const month = new Date(askedAt).toISOString().slice(0, 7);
+    const cache = readJson(at(d, BILLING_CACHE), {});
+    const saved = isRecord(cache) ? cache[owner] : null;
+    const cached = saved?.month === month && Number.isSafeInteger(saved.checkedAt) && saved.checkedAt <= askedAt
+      && askedAt - saved.checkedAt <= BILLING_CACHE_MS && Number.isSafeInteger(saved.usedCents) && saved.usedCents >= 0;
+    if (cached) bill = { usedCents: saved.usedCents, complete: true };
+    else {
+      try { bill = await read(owner, askedAt, gh); } catch { bill = null; }
+    }
     const now = d.now(), until = nextReset(askedAt);
     const usedCents = bill?.usedCents;
     const stopCents = includedCents - reserveCents;
     const current = Number.isSafeInteger(usedCents) && usedCents >= 0 && now < until;
+    if (!cached && current && bill.complete === true) {
+      try {
+        const next = isRecord(cache) ? cache : {};
+        next[owner] = { month, checkedAt: askedAt, usedCents };
+        writeJson(d, BILLING_CACHE, next);
+      } catch { /* the billing reading still applies if caching is unavailable */ }
+    }
     // Known charges alone can cross the line, even when we cannot account for every Actions repository.
     const reached = current && usedCents >= stopCents;
     if (reached) addBlock(d, { repo: null, owner, reason: 'spent', usage: true, askedAt, at: now, until }, now);
     if (!current || bill.complete !== true) {
       usage.push({ owner, status: 'unavailable' });
       notes.push(`could not read monthly usage for ${owner}; check gh access to billing and private repositories`);
+      unavailable = true;
       continue;
     }
     usage.push({ owner, status: reached ? 'reached' : 'below', usedCents, stopCents });
   }
-  return { ...(usage.length ? { usage } : {}), ...(notes.length ? { note: notes.join('; ') } : {}) };
+  return { ...(usage.length ? { usage } : {}), ...(notes.length ? { note: notes.join('; ') } : {}), ...(unavailable ? { unavailable: true } : {}) };
 }
 
 async function readHosts(d, probes, miniOnly) {
@@ -606,7 +637,7 @@ export async function place(d, { repo = null, local = false, miniOnly = false } 
   const notes = [!cloud.blocked && note, usage.note, spent && FOLLOW_UP, notice].filter(Boolean);
   if (notes.length) cloud.note = notes.join('; ');
   const { mini, laptop = { alive: false, eligible: false, why: 'not checked' } } = hosts;
-  const answer = decide({ local, miniOnly, mini, laptop, cloud });
+  const answer = decide({ local, miniOnly, mini, laptop, cloud, cloudUnavailable: usage.unavailable ? usage.note : null });
   const start = answer.place === 'laptop' || answer.fallback ? { start: laptopStart(d) } : {};
   const result = { ...answer, repo, local, miniOnly, mini, laptop, cloud, ...start };
   try {
