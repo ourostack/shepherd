@@ -1,6 +1,6 @@
 import { execFileGroup } from './group-exec.mjs';
 
-// gh returns one value per page. Never count a partial stdout or assume an unlisted repository is public.
+// gh returns one value per page. Never count partial stdout or assume an unlisted repository is accounted for.
 function pages(gh, endpoint) {
   return new Promise((resolve) => {
     execFileGroup(gh, ['api', '--paginate', '--slurp', endpoint], { timeout: 15000, maxBuffer: 32 << 20 }, (err, out) => {
@@ -41,9 +41,9 @@ export async function monthlyUsage(owner, now, gh = 'gh') {
   if (actions.size) {
     const repos = await pages(gh, `orgs/${owner}/repos?type=all&per_page=100`);
     for (const repo of Array.isArray(repos) ? repos.flat() : []) {
-      if (typeof repo?.name !== 'string' || typeof repo.private !== 'boolean') { complete = false; continue; }
+      if (typeof repo?.name !== 'string') { complete = false; continue; }
       const name = repo.name.toLowerCase();
-      if (repo.private) total += actions.get(name) ?? 0;
+      total += actions.get(name) ?? 0;
       actions.delete(name);
     }
     if (actions.size) complete = false;
