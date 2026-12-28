@@ -1076,10 +1076,18 @@ test('an old hand-off record does not hold the drain Desk now configures', async
 });
 
 for (const [name, change] of [
-  ['interrupted', ({ worker }) => { worker.session.wasInterrupted = true; }],
-  ['workspace interrupted', ({ worker }) => { worker.wasInterrupted = true; }],
-  ['unknown interruption', ({ worker }) => { delete worker.session.wasInterrupted; }],
-  ['invalid interruption', ({ worker }) => { worker.session.wasInterrupted = 'false'; }],
+  ['interrupted by a restart', ({ worker }) => { worker.session.wasInterrupted = true; }],
+  ['on a quota hold', ({ record }) => { record.hold = 'waiting'; }],
+]) test(`a serving successor nobody stopped still gets its issue wake: ${name}`, async (t) => {
+  const poll = servingDrain(issuePoll(t));
+  change(poll);
+  poll.save();
+  const result = await poll.go();
+  assert.equal(result.lastDelivered, 1, result.lastError);
+  assert.deepEqual(poll.app.sent, [{ id: DRAIN_2, text: poll.wake.message }]);
+});
+
+for (const [name, change] of [
   ['waiting for input', ({ home }) => { writeHistory(home, DRAIN_2, [{ type: 'tool.execution_start', data: { toolCallId: 'ask', toolName: 'ask_user' } }]); }],
   ['person stopped', ({ home }) => { writeHistory(home, DRAIN_2, [{ type: 'abort', data: { reason: 'user_abort' } }]); }],
   ['unconfirmed archive', ({ worker }) => { delete worker.archivedAt; }],
@@ -1105,7 +1113,6 @@ for (const [name, change] of [
   }],
   ['different destination', ({ successor }) => { successor.to = OTHER; }],
   ['candidate', ({ record }) => { record.targetGone = { candidate: { session: DRAIN_2 } }; }],
-  ['held', ({ record }) => { record.hold = 'private'; }],
   ['stale predecessor', ({ successor }) => { successor.predecessor = DRAIN_2; }],
   ['malformed unconfirmed ID', ({ successor }) => { successor.unconfirmed = 'short'; }],
   ['pending recovery', ({ record }) => { record.recoverAt = new Date(NOW).toISOString(); }],
@@ -1120,8 +1127,6 @@ for (const [name, change] of [
 });
 
 for (const [name, change] of [
-  ['interruption', ({ worker }) => { worker.session.wasInterrupted = true; }],
-  ['workspace interruption', ({ worker }) => { worker.wasInterrupted = true; }],
   ['hidden predecessor alias', ({ worker, workspaces }) => {
     workspaces.shift();
     worker.session.sessionIds = [DRAIN_1];

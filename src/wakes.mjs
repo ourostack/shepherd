@@ -795,7 +795,6 @@ const CONFIRMATION_MISSING = 'issue-confirmation-missing: the app did not confir
 const drainListing = (listed) => listedForDrain(listed) ?? { reason: 'issue-list-incomplete: the app did not provide a complete, consistent session list' };
 function successorProblem(facts, session, successor) {
   if (!successor) return null;
-  if (!facts.uninterrupted?.has(session)) return 'issue-stopped: the app did not confirm an uninterrupted successor';
   const prior = [successor.from, successor.predecessor, successor.unconfirmed].filter(Boolean).map((id) => id.toLowerCase());
   return facts.folders.get(session).some((id) => prior.includes(id.toLowerCase())) ? SHARED_DRAIN_ID : null;
 }
@@ -838,7 +837,7 @@ function resolveListedWake(d, listed, spec, { write = false, now = d?.now?.() ??
     const blocked = issue?.check && extra.from
       ? 'issue-handoff: the drain was handed off to a successor'
       : issue?.reason ?? check?.(row);
-    const directDrain = check && !issue.successor && blocked === null;
+    const directDrain = check && blocked === null;
     const why = stoppedReason(d, directDrain ? { ...row, wasInterrupted: false } : row);
     if (why) {
       const prefix = targetKind === 'role' ? `role "${target}" -> ` : '';

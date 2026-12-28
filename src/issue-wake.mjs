@@ -110,7 +110,6 @@ export function issueWakeCheck(runner, wake, remote) {
     if (!states) return 'issue-state-unavailable: the drain state is unreadable';
     const state = states[repo];
     if (!state) return 'issue-state-missing: the repository has no drain state';
-    if (successor && row.wasInterrupted) return 'issue-stopped: the serving successor is interrupted';
     if (row.remote !== false) return 'issue-row-remote: the drain session is not local';
     if (!redirected && !rowMatchesId(row, session, { exactOnly: true })) return 'issue-alias-changed: the configured ID no longer names the drain session';
     const routing = remote?.refresh?.() ?? remote;
@@ -133,7 +132,7 @@ export function issueWakeCheck(runner, wake, remote) {
         || !fullId(successor.from) || !fullId(successor.predecessor) || (successor.unconfirmed !== undefined && !fullId(successor.unconfirmed))) {
         return 'issue-drain-changed: the wake does not name the configured drain or its serving successor';
       }
-      if (state.targetGone || state.recoverAt || state.hold || matches[0].pickupJournal) return 'issue-drain-held: Desk has not confirmed the serving successor';
+      if (state.targetGone || state.recoverAt || matches[0].pickupJournal) return 'issue-drain-held: Desk has not confirmed the serving successor';
       if (redirected || row.id !== session || requested !== session) return 'issue-session-changed: the successor must be the exact destination';
       for (const prior of [successor.from, successor.predecessor, successor.unconfirmed]) {
         if (!prior) continue;
