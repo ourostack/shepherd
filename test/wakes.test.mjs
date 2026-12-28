@@ -5,6 +5,7 @@ import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1380,6 +1381,116 @@ test('a prompt mismatch during a plain dispatch is not reported as a changed cla
   poll.wake.message += ' private';
   checkIssueReason(poll, await poll.go(), 'held', 'message');
   assert.deepEqual(poll.writes, []);
+});
+
+for (const missing of ['archivedAt', 'isRunning', 'host']) {
+  test(`a complete list after a plain one still needs the drain's ${missing}`, async (t) => {
+    const poll = issuePoll(t);
+    const { d, app, workspaces } = poll;
+    const [drain] = workspaces;
+    drain.archivedAt = null;
+    let lists = 0;
+    d.exchange = async (messages, opts) => {
+      const frames = await app.exchange(messages, opts);
+      if (messages[0].type === 'list_workspaces') {
+        frames[0].hydration_complete = ++lists > 1;
+        if (lists > 1) {
+          if (missing === 'archivedAt') delete drain.archivedAt;
+          if (missing === 'isRunning') delete drain.session.isRunning;
+          if (missing === 'host') delete drain.session.executionLocation;
+        }
+      }
+      return frames;
+    };
+    checkIssueReason(poll, await poll.go(), 'held', 'confirmation-missing');
+  });
+}
+
+function savedOffer(poll) {
+  const { wake, state } = poll;
+  const watch = { id: wake.id, session: wake.session, offeredSession: wake.session, numbers: wake.events.map((e) => e.number),
+    messageSha256: createHash('sha256').update(wake.message).digest('hex') };
+  const record = { pending: wake.events, wakeWatch: watch };
+  const save = () => fs.writeFileSync(state, JSON.stringify({ [wake.repo]: record }));
+  save();
+  return { record, watch, save };
+}
+
+test('a verified Desk message reaches the same interrupted drain once, including its review instructions', async (t) => {
+  const poll = plainDispatch(t);
+  const { go, wake, drain, reports, app } = poll;
+  Object.assign(drain.session, { isRunning: false, wasInterrupted: true });
+  wake.message += ' Review the ended hold before resuming: café.';
+  savedOffer(poll);
+  const result = await go();
+  assert.equal(result.lastDelivered, 1, result.lastError);
+  assert.deepEqual(reports, [wake.done]);
+  assert.match((await go()).lastError, /already claimed/);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+});
+
+for (const [change, alter] of [
+  ['bad digest', (watch) => { watch.messageSha256 = null; }],
+  ['different prompt', (watch) => { watch.messageSha256 = 'a'.repeat(64); }],
+  ['wrong batch', (watch) => { watch.id = 'private'; }],
+  ['wrong destination', (watch) => { watch.offeredSession = OTHER; }],
+  ['wrong session', (watch) => { watch.session = OTHER; }],
+  ['wrong issues', (watch) => { watch.numbers = [43]; }],
+]) test(`invalid Desk evidence cannot fall through to a legacy running drain: ${change}`, async (t) => {
+  const poll = issuePoll(t);
+  Object.assign(poll.workspaces[0].session, { isRunning: true, wasInterrupted: false });
+  const { watch, save } = savedOffer(poll);
+  alter(watch);
+  save();
+  poll.runner.fallback = OWNER;
+  checkIssueReason(poll, await poll.go(), 'held', 'message');
+});
+
+for (const change of ['removed', 'replaced', 'pending']) test(`a saved Desk offer is checked again before withdrawing a queue item: ${change}`, async (t) => {
+  const poll = plainDispatch(t);
+  const { record, watch, save } = savedOffer(poll);
+  poll.onQueue = () => {
+    if (change === 'removed') delete watch.messageSha256;
+    if (change === 'replaced') watch.messageSha256 = 'a'.repeat(64);
+    if (change === 'pending') record.pending = [];
+    save();
+  };
+  checkIssueReason(poll, await poll.go(), 'held', change === 'pending' ? 'pending-changed' : 'message');
+  assert.deepEqual(poll.writes, []);
+});
+
+for (const [index, [reason, change]] of [
+  ['confirmation-missing', ({ drain }) => { delete drain.archivedAt; }],
+  ['confirmation-missing', ({ drain }) => { delete drain.session.executionLocation; }],
+  ['message', ({ wake }) => { wake.message = 'Unrelated private text'; }],
+  ['claim-owner', ({ config, wake }) => { fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: wake.session, account: 'example', claimAs: 'other' }] })); }],
+  ['successor-to', ({ record }) => { record.successor = { from: OTHER, to: DRAIN_1, unconfirmed: OTHER }; }],
+  ['pending-changed', ({ record }) => { record.pending = []; }],
+  ['drain-changed', ({ config, wake }) => { fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: OTHER }] })); }],
+].entries()) test(`a matching Desk digest alone cannot authorize a send: ${reason} (case ${index + 1})`, async (t) => {
+  const poll = issuePoll(t);
+  const [drain] = poll.workspaces;
+  drain.archivedAt = null;
+  Object.assign(drain.session, { isRunning: true, wasInterrupted: false });
+  poll.wake.message += ' Check the review reminder.';
+  const { record, save, watch } = savedOffer(poll);
+  change({ ...poll, drain, record });
+  watch.messageSha256 = createHash('sha256').update(poll.wake.message).digest('hex');
+  save();
+  checkIssueReason(poll, await poll.go(), 'held', reason);
+});
+
+test('a later offer with the same events cannot use an earlier message digest', async (t) => {
+  const poll = plainDispatch(t);
+  const { wake, go, app, reports } = poll;
+  wake.message += ' Check this review.';
+  savedOffer(poll);
+  wake.message += ' The earlier session may already have seen it.';
+  checkIssueReason(poll, await go(), 'held', 'message');
+  savedOffer(poll);
+  assert.equal((await go()).lastDelivered, 1);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+  assert.deepEqual(reports.at(-1), wake.done);
 });
 
 for (const [problem, change] of [

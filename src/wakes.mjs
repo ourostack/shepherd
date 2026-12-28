@@ -819,10 +819,12 @@ function resolveListedWake(d, listed, spec, { write = false, now = d?.now?.() ??
   const checkLiveRow = (row, target, targetKind, extra = {}) => {
     const conflict = facts && drainIdentityProblem(facts, row.id);
     if (conflict) return hold(conflict);
-    if (facts?.plain) {
+    const strict = facts && (facts.plain || issue.hasSavedMessage?.());
+    if (strict) {
       if (extra.from || !rowMatchesId(row, spec.session, { exactOnly: true })) return hold(UNVERIFIED_DRAIN);
       const changed = issue.current(row);
       if (changed) return hold(changed);
+      if (!facts.confirmed?.has(row.id)) return hold(CONFIRMATION_MISSING);
     }
     const check = targetKind === 'session' && !extra.from ? issue?.check : null;
     const blocked = issue?.check && extra.from
@@ -833,7 +835,7 @@ function resolveListedWake(d, listed, spec, { write = false, now = d?.now?.() ??
     if (why) {
       const prefix = targetKind === 'role' ? `role "${target}" -> ` : '';
       const reason = blocked && why === INTERRUPTED ? `${blocked}; the session is interrupted` : `${prefix}session "${row.name}" (${shortId(row.id)}) ${why}`;
-      if (facts?.plain) return hold('issue-stopped: the drain cannot receive this wake');
+      if (strict) return hold('issue-stopped: the drain cannot receive this wake');
       return { ok: false, code: 'stopped', row, session: row.id, name: row.name, target, targetKind, reason };
     }
     const stillCurrent = (current) => {
@@ -858,7 +860,7 @@ function resolveListedWake(d, listed, spec, { write = false, now = d?.now?.() ??
       const found = followSession(d, live, spec.session, { archived: archivedRows, write });
       return checkLiveRow(found.row, spec.session, 'session', found.from ? { from: found.from, note: found.note } : {});
     } catch (error) {
-      if (facts?.plain) return hold(UNVERIFIED_DRAIN);
+      if (facts && (facts.plain || issue.hasSavedMessage?.())) return hold(UNVERIFIED_DRAIN);
       const archived = archivedRows.find((r) => rowMatchesId(r, spec.session));
       const trimmed = spec.session.trim().toLowerCase();
       const isCopilotMatch = Boolean(archived) && (archived.id.toLowerCase() === trimmed || (trimmed.length >= 8 && archived.id.toLowerCase().startsWith(trimmed)));
@@ -1291,7 +1293,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     const listed = listings.get(drain)?.listed;
     const resolveFallback = () => resolveTarget(fallbackSpec, null, drain);
     // Once a lookup needed explicit proof, keep requiring it through dispatch and acknowledgement.
-    let requireProof = listedForDrain(listed)?.plain;
+    let requireProof = listedForDrain(listed)?.plain || issue?.hasSavedMessage?.();
     const holdIssue = async (report = false, problem = null) => {
       const age = deps.now - batch.since;
       const elapsed = age >= WAKE_HOLD_MS ? ` ${ageLabel(age)} ago` : '';
@@ -1312,7 +1314,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
 
     const matches = (listing, target, route) => {
       const facts = drainListing(listing);
-      requireProof ||= facts.plain;
+      requireProof ||= facts.plain || issue.hasSavedMessage();
       return !facts.reason && !route.hold && !facts.remote.has(route.session) && !facts.remote.has(target.session)
         && !drainIdentityProblem(facts, target.session, requireProof) && !batch.mismatch(target, batch.fallback && route);
     };
@@ -1379,7 +1381,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
       if (!requestId) return holdIssue();
       const dispatchProblem = (row, facts) => {
         if (!batch.current()) return CLAIM_CHANGED;
-        requireProof ||= facts.plain;
+        requireProof ||= facts.plain || issue.hasSavedMessage();
         if (requireProof && !facts.confirmed?.has(row.id)) return CONFIRMATION_MISSING;
         if (batch.retry || fallback || requireProof) return batch.mismatch({ ...target, row }, from);
         return null;

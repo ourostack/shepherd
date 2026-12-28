@@ -110,8 +110,23 @@ export function issueWakeCheck(runner, wake, remote) {
   if (args[9] !== files.state) return { reason: 'issue-ack-state: the callback uses a different drain state file' };
 
   const original = message === issueMessage(replaces, events);
+  // Only the configured poll's state can attest to richer wording. Once seen, that evidence must
+  // survive every check, even for a message that would also match the legacy renderer.
+  let witnessed = false;
+  const hasSavedMessage = (state) => witnessed ||= Object.hasOwn(state?.wakeWatch ?? {}, 'messageSha256');
   function current(row, redirected = false, requested = session) {
-    if (!original) return 'issue-message: the prompt differs from the original issue batch';
+    const states = readJson(files.state, null);
+    if (!states) return 'issue-state-unavailable: the drain state is unreadable';
+    const state = states[repo];
+    if (!state) return 'issue-state-missing: the repository has no drain state';
+    if (hasSavedMessage(state)) {
+      const watch = state.wakeWatch;
+      if (!message.startsWith(`${replaces} `) || watch?.messageSha256 !== promptHash(message) || watch.id !== id
+        || watch.offeredSession !== session || watch.session !== session
+        || JSON.stringify(watch.numbers) !== JSON.stringify(events.map((event) => event.number))) {
+        return 'issue-message: the saved offer does not confirm this message and destination';
+      }
+    } else if (!original) return 'issue-message: the prompt differs from the original issue batch';
     if (row.remote !== false) return 'issue-row-remote: the drain session is not local';
     if (!redirected && !rowMatchesId(row, session, { exactOnly: true })) return 'issue-alias-changed: the configured ID no longer names the drain session';
     const routing = remote?.refresh?.() ?? remote;
@@ -129,10 +144,13 @@ export function issueWakeCheck(runner, wake, remote) {
     if (typeof matches[0].session !== 'string') return 'issue-drain-invalid: the configured drain has no session ID';
     const configured = matches[0].session.trim();
     if (session !== configured) return 'issue-drain-changed: the wake does not name the configured drain';
-    const states = readJson(files.state, null);
-    if (!states) return 'issue-state-unavailable: the drain state is unreadable';
-    const state = states[repo];
-    if (!state) return 'issue-state-missing: the repository has no drain state';
+    if (witnessed && (matches[0].claimAs !== undefined || state.claimOwner !== undefined || events.some((event) => event.carryOn))) {
+      const { account, claimAs } = matches[0];
+      if (typeof account !== 'string' || !account.trim() || typeof claimAs !== 'string' || !/^[\w-][\w.-]*$/.test(claimAs)
+        || state.claimOwner !== JSON.stringify([account.toLowerCase(), claimAs, session])) {
+        return 'issue-claim-owner: the saved claim owner does not match the configured drain';
+      }
+    }
     if (state.successor?.from === configured) return 'issue-successor-from: the configured drain has a successor';
     if (state.successor?.to === session) return 'issue-successor-to: the wake names a successor';
     if (state.targetGone?.candidate) return 'issue-target-gone: Desk is checking a missing drain target';
@@ -146,7 +164,7 @@ export function issueWakeCheck(runner, wake, remote) {
     if (row.state !== 'idle') return 'issue-not-idle: the drain session is no longer idle';
     return current(row);
   }
-  return { check, current };
+  return { check, current, hasSavedMessage: () => witnessed || hasSavedMessage(readJson(files.state, null)?.[repo]) };
 }
 
 const digest = (value) => promptHash(JSON.stringify(value));
