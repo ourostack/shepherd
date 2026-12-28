@@ -18,7 +18,8 @@ import { coordinatorPreview, renderCoordinatorPreview, validCoordinatorId } from
 import { healthDeps, pass, renderWatch, watchStatus } from './health-watch.mjs';
 import * as signin from './signin.mjs';
 import { install, installCli, renderCliInstall } from './install.mjs';
-import { blockCloud, clearCloud, cloudBlocks, cloudStatus, describeBlock, place, placementStatus, renderPlace, renderPlacementStatus, renderReport, report, validOwner } from './place.mjs';
+import { blockCloud, clearCloud, cloudBlocks, cloudStatus, describeBlock, notifySpent, place, placementStatus, renderPlace, renderPlacementStatus, renderReport, report, validOwner } from './place.mjs';
+import { FOLLOW_UP } from './cloud-followup.mjs';
 import { renderQuota, renderReadings } from './quota.mjs';
 import { remoteStatus } from './remote-wakes.mjs';
 import { previewClaimLines } from './wakes.mjs';
@@ -503,7 +504,7 @@ export const COMMANDS = [
       local: { type: 'boolean', description: 'the lane needs local tools or state, so cloud is not an answer' },
       'mini-only': { type: 'boolean', description: 'the lane needs state only the mini has: recommend the mini or wait' },
       minutes: { type: 'number', min: 1, placeholder: '<minutes>', description: 'cloud-blocked: how long the block lasts (60 by default)' },
-      spent: { type: 'boolean', description: 'cloud-blocked: the included compute is spent, so the block lasts until it resets (00:00 UTC on the 1st), or until cloud-open after the budget changes' },
+      spent: { type: 'boolean', description: 'cloud-blocked: close cloud until the allowance resets (00:00 UTC on the 1st) or cloud-open. A spent block warns local coordinators with cloud workers once. Messaging a finished cloud worker can restart a paid box' },
       days: { type: 'number', min: 1, placeholder: '<days>', description: 'report: how many days back (7 by default)' },
     },
     output: 'ask: { place: "cloud"|"mini"|"laptop"|"wait", reason?: "no-eligible-host" (wait, exit 3), why, fallback?: "laptop", repo, local, miniOnly, mini?: { open, why }, laptop: { alive, eligible, why, ageMin? }, cloud: { blocked, until?, minutesLeft?, reason?: "manual"|"refused"|"spent", why?, at?, owner?, note? }, start?: { route, hub, command } (laptop or fallback) }; report: { days, lanes, cloud, mini, remote, neededLocal, couldCloud, noHistory, byCoordinator, placements }; cloud-blocked: { until, repo, owner?, reason, at?, kept?, effective? (longer covering block) }; cloud-status, cloud-open: { blocks }',
@@ -526,7 +527,8 @@ export const COMMANDS = [
         if (input.spent === true && input.minutes !== undefined) throw usage('place', 'a spent block lasts until the compute resets, so it takes --spent or --minutes, not both', 'shepherd place cloud-blocked --spent');
         const b = blockCloud(d, { repo, owner, minutes: input.minutes, spent: input.spent === true });
         const own = `${b.kept ? 'kept the existing block: ' : ''}${describeBlock(b)}`;
-        return withText(b, b.effective ? `${own}\n  longer block in force: ${describeBlock(b.effective)}` : own);
+        if (b.reason === 'spent' || b.effective?.reason === 'spent') b.note = [FOLLOW_UP, await notifySpent(d)].filter(Boolean).join(' ');
+        return withText(b, lines(own, b.effective && `  longer block in force: ${describeBlock(b.effective)}`, b.note));
       }
       if (id === 'cloud-open') {
         const before = cloudBlocks(d).length;

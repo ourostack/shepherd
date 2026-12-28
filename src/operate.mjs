@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ShepherdError, SidebarTimeout } from './error.mjs';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
+import { cloudSendProblem } from './cloud-followup.mjs';
 import { canSendNow, checkDelivery, checkpoint, dispatchIds, observeDelivery, saveCheck, stillIdle } from './delivery.mjs';
 import { allSuccessions, claimants, liveRivalClaimants, liveSuccessorOf, mergeSuccessions, refreshSuccessions, succeedsAny } from './handoff.mjs';
 import { messagesIn, promptHash, readFrom, readTail, readTailFrom, TAIL_BYTES } from './history.mjs';
@@ -868,6 +869,11 @@ export async function send(d, args) {
   if (heir) {
     via = followed({ ...heir, from: found.from ?? row.id });
     row = heir.row;
+  }
+  const original = via.followed_from && found.listed?.find((r) => r.id === via.followed_from);
+  for (const target of original ? [original, row] : [row]) {
+    const problem = await cloudSendProblem(d, target);
+    if (problem) return { ok: false, status: 'failed', delivery_state: 'not_sent', session_id: target.id, ...(wait ? { reply_state: 'unavailable' } : {}), error: `not sent: ${problem}` };
   }
   const runtime = args.as_user === true || forwarded !== undefined ? null : await callingRuntime(d, found.listed, args);
   const sender = forwarded ?? callingSession(d, runtime, args);
