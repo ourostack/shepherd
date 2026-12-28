@@ -219,8 +219,10 @@ test('while the app is away no session is asked again or called broken; when it 
     assert.equal(away.roster.sessions[A].resent, undefined);
     assert.deepEqual(w.told, []);
     app = await startFakeApp(w.home);
-    await pass({ t: { deliver: 3000 } }, d);
+    const back = await pass({ t: { deliver: 3000 } }, d);
     assert.deepEqual(app.received.map((m) => m.session_id), [A]);
+    assert.equal(back.roster.sessions[B].status, 'asked-again');
+    assert.deepEqual(w.told, []);
   } finally {
     await app?.close();
     w.cleanup();
