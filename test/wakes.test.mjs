@@ -1570,17 +1570,41 @@ for (const [problem, change] of [
   assert.equal(reports[0].at(-2), '--error');
 });
 
-test('a malformed offer cannot reach a running drain or call an unverified callback', async (t) => {
+for (const fault of ['ack-batch', 'prefix']) test(`a malformed offer cannot reach a running drain or call an unverified callback: ${fault}`, async (t) => {
   const poll = issuePoll(t);
   const { wake, workspaces, runner, app, go, reports } = poll;
   workspaces[0].archivedAt = null;
   Object.assign(workspaces[0].session, { isRunning: true, wasInterrupted: false });
   savedOffer(poll);
   runner.fallback = OWNER;
-  wake.done[6] = 'private';
-  assert.match((await go()).lastError, /held: issue-ack-batch:/);
+  if (fault === 'ack-batch') wake.done[6] = 'private';
+  else wake.replaces = wake.message = 'private';
+  assert.match((await go()).lastError, new RegExp(`held: issue-${fault}:`));
   assert.deepEqual(app.sent, []);
   assert.deepEqual(reports, []);
+});
+
+test('an unread sibling becoming deliverable stops a running legacy drain before queue withdrawal', async (t) => {
+  const poll = issuePoll(t);
+  const { workspaces, wake, state, d, app } = poll;
+  Object.assign(workspaces[0].session, { isRunning: true, wasInterrupted: false });
+  const sibling = { ...wake.events[0], number: 43, waitForRead: true };
+  const save = () => fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: [...wake.events, sibling] } }));
+  save();
+  const writes = [];
+  d.exchange = async (messages, opts) => {
+    const [m] = messages;
+    if (m.type === 'get_session_queue') {
+      delete sibling.waitForRead;
+      save();
+      return [{ request_id: m.request_id, data: { items: [{ id: 'old', kind: 'message', source: 'user', display_text: wake.message }] } }];
+    }
+    if (m.type !== 'list_workspaces') writes.push(m.type);
+    return app.exchange(messages, opts);
+  };
+  const result = await poll.go();
+  assert.deepEqual(writes, []);
+  checkIssueReason(poll, result, 'held', 'pending-changed');
 });
 
 for (const refused of [true, false]) test(`a missing saved digest cannot authorize recovery (refused: ${refused})`, async (t) => {

@@ -72,7 +72,9 @@ function issueMessage(prefix, events) {
 // a check (and a reservation), even if Desk appends a hand-off warning to its original prompt.
 export function issueWakeCheck(runner, wake, remote) {
   const { id, repo, session, events, done, replaces, message } = wake;
-  if (!replaces?.startsWith('New or changed issues in ') && !message.startsWith('New or changed issues in ')) return null;
+  // Named offers also identify themselves by their events or batch ID. Owner alerts have an alert- ID and no events.
+  const named = isIssuePoll(runner.command) && (events || [id, done?.[6]].some((v) => typeof v === 'string' && /^[a-f0-9]{16}$/.test(v)));
+  if (!named && !replaces?.startsWith('New or changed issues in ') && !message.startsWith('New or changed issues in ')) return null;
   if (wake.role) return { reason: 'issue-role: the wake names a role instead of a direct drain' };
   if (wake.name) return { reason: 'issue-schedule: the wake names a schedule' };
   if (wake.manifest) return { reason: 'issue-manifest: the wake carries a schedule manifest' };
@@ -173,7 +175,7 @@ export function issueWakeCheck(runner, wake, remote) {
     if (row.state !== 'idle') return 'issue-not-idle: the drain session is no longer idle';
     return current(row);
   }
-  return { check, current, unknownMessage, hasSavedMessage: () => witnessed || hasSavedMessage(readState()) };
+  return { check, current, original, unknownMessage, hasSavedMessage: () => witnessed || hasSavedMessage(readState()) };
 }
 
 const digest = (value) => promptHash(JSON.stringify(value));

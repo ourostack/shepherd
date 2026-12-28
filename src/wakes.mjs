@@ -1389,7 +1389,10 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         if (!batch.current()) return CLAIM_CHANGED;
         requireProof ||= facts.plain || issue.hasSavedMessage();
         if (requireProof && !facts.confirmed?.has(row.id)) return CONFIRMATION_MISSING;
-        if (batch.retry || fallback || requireProof) return batch.mismatch({ ...target, row }, from);
+        // Idle drains have their own stillCurrent check. A running drain must also recheck the offer before writing.
+        if (batch.retry || fallback || requireProof || (issue.original && !target.from && !options?.issue)) {
+          return batch.mismatch({ ...target, row }, from);
+        }
         return null;
       };
       // Read history again after the queue and route lookups: either can outlive the first send.
