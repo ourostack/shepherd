@@ -169,6 +169,13 @@ test('anything but the exact saved offer holds the worker, and it stays recovera
   });
 });
 
+test('a refused recheck shows the code Desk gave for it', async () => {
+  await world(async (w) => {
+    w.resume = () => ok({ errors: [{ error: 'No pickup was verified', code: 'quota-hold' }], pickupState: {} });
+    assert.match((await w.go()).lastError, /Desk could not check it again \(No pickup was verified; quota-hold\)/);
+  });
+});
+
 test('an issue that changes while the session starts leaves that session without a message, then uses it', async () => {
   await world(async (w) => {
     const { resume } = w;

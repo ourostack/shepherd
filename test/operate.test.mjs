@@ -2431,6 +2431,30 @@ test('late recovery refuses conflicting or shared session IDs but accepts explic
   });
 });
 
+test('late recovery accepts a current session the app also lists as an alias, unless it is a project ID or another current ID differs', async () => {
+  const workspaces = [];
+  await withCopilot({ projects: [{ id: 'p1' }], workspaces, reply(m) {
+    if (m.type === 'create_session') return [{ type: 'socket_error' }];
+  } }, async ({ d, app }) => {
+    const args = { project_id: 'p1', name: 'Review', kickoff: { prompt: 'Go' }, idempotency_key: 'aliased' };
+    const target = lane((await create(d, args)).workspace_id, WORKSPACE_SESSION, { sessionAliases: [WORKSPACE_SESSION] });
+    for (const row of [
+      { ...target, projectSessionId: WORKSPACE_SESSION },
+      { ...target, activeSessionId: IDLE, sessionAliases: [WORKSPACE_SESSION, IDLE] },
+    ]) {
+      workspaces.splice(0, workspaces.length, row);
+      const held = await create(d, args);
+      assert.equal(held.created, 'unknown');
+      assert.match(held.error, /conflicting session ids/);
+    }
+    workspaces.splice(0, workspaces.length, target);
+    const recovered = await create(d, args);
+    assert.equal(recovered.delivery_state, 'accepted', recovered.error);
+    assert.equal(recovered.session_id, WORKSPACE_SESSION);
+    assert.equal(app.received.filter((m) => m.type === 'create_session').length, 1);
+  });
+});
+
 test('a legacy short generated branch cannot by itself authorize recovery or a replacement create', async () => {
   const workspaces = [];
   await withCopilot({ projects: [{ id: 'p1' }], workspaces, reply(m) {

@@ -1428,7 +1428,10 @@ function sessionEvidence(w) {
     ...[w.sessionAliases, s?.sessionAliases, s?.aliases].filter(Array.isArray).flat()].filter(str);
   const nested = s?.copilotSessionId ?? s?.sessionId;
   if (nested && s?.id && s.id !== nested) related.push(s.id);
-  const id = s?.copilotSessionId ?? current.find((v) => !related.includes(v));
+  // The app also lists a workspace's current session among its aliases. It is still the session when no other current ID is named.
+  const project = [w.id, w.projectSessionId, s?.projectSessionId];
+  const only = new Set(current).size === 1 && !project.includes(current[0]) ? current[0] : undefined;
+  const id = s?.copilotSessionId ?? current.find((v) => !related.includes(v)) ?? only;
   const disagrees = (value) => value !== id && !related.includes(value);
   const conflict = current.length > 0 && ((s !== undefined && !isRecord(s)) || !str(id) || !SESSION_ID.test(id)
     || current.some(disagrees) || (s?.id != null && disagrees(s.id)));
