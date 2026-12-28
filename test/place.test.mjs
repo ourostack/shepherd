@@ -391,7 +391,7 @@ test('the laptop config is read from ~/.config/shepherd (or SHEPHERD_PLACE_CONFI
   const gh = path.join(dir, 'gh');
   fs.writeFileSync(gh, '#!/bin/sh\necho \'{"interval_sec":600}\'\n', { mode: 0o755 });
   assert.equal(placeConfigFile({}, '/h'), path.join('/h', '.config', 'shepherd', 'place.json'));
-  const cfg = path.join(dir, 'place.json');
+  const cfg = path.join(dir, 'override.json');
   assert.equal(placeConfigFile({ SHEPHERD_PLACE_CONFIG: cfg }, '/h'), cfg);
   const d = { state: dir };
   const saved = process.env.SHEPHERD_PLACE_CONFIG;
@@ -402,6 +402,8 @@ test('the laptop config is read from ~/.config/shepherd (or SHEPHERD_PLACE_CONFI
     assert.deepEqual(await laptopBeat(d), { interval_sec: 600 }, 'the state folder copy still works');
     fs.writeFileSync(cfg, JSON.stringify({ laptop: { gist: 'g', gh: '/nonexistent' } }));
     assert.equal(await laptopBeat(d), null, 'the config file wins over the state folder copy');
+    fs.writeFileSync(cfg, '{');
+    assert.deepEqual(await laptopBeat(d), { interval_sec: 600 }, 'a damaged primary file still falls back to the state folder');
   } finally {
     if (saved === undefined) delete process.env.SHEPHERD_PLACE_CONFIG; else process.env.SHEPHERD_PLACE_CONFIG = saved;
   }
@@ -793,14 +795,27 @@ test('unreadable usage and missing repository visibility are reported without ex
   assert.match(renderPlace(await ask(d)), /could not read.*place.json/);
 });
 
-test('a late bill cannot undo an explicit reopening or impose last month’s block in the new month', async () => {
+test('known charges can close cloud even when private Actions usage is incomplete', async () => {
+  const d = withHome();
+  billingFixture(d, { amount: 8.5, repos: [[]] });
+  const r = await ask(d);
+  assert.equal(r.cloud.blocked, true);
+  assert.equal(r.cloud.usage[0].status, 'unavailable');
+  assert.match(renderPlace(r), /could not read.*usage/);
+  const broken = await place(d, { repo: 'example/project' }, { usage: async () => { throw new Error('private details'); } });
+  assert.equal(broken.cloud.blocked, true);
+  assert.equal(broken.cloud.usage[0].status, 'unavailable');
+  assert.deepEqual(leaks(d, broken, 'private details'), []);
+});
+
+test('a late bill cannot undo an explicit reopening or impose the previous month’s block in the new month', async () => {
   for (const crossing of [false, true]) {
     const d = withHome();
     billingFixture(d);
     const r = await place(d, { repo: 'example/project' }, { usage: async () => {
       d.now = () => crossing ? Date.parse('2001-10-01T00:00:00Z') : NOW + MIN;
       if (!crossing) clearCloud(d, { owner: 'example' });
-      return 900;
+      return { usedCents: 900, complete: true };
     } });
     assert.equal(r.place, 'cloud');
     assert.equal(cloudBlocks(d).length, 0);

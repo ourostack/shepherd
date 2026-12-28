@@ -48,7 +48,7 @@ function placeConfig(d) {
   }
   return {};
 }
-const laptopConfig = (d) => placeConfig(d)?.laptop;
+const laptopConfig = (d) => (readJson(placeConfigFile(), null) ?? readJson(at(d, CONFIG), {}))?.laptop;
 const mins = (ms) => Math.round(ms / 60000);
 const nonNegMins = (ms) => Math.max(0, mins(ms));
 const nonnegative = (v) => Number.isFinite(v) && v >= 0;
@@ -543,17 +543,21 @@ async function checkUsage(d, repo, read) {
       continue;
     }
     const askedAt = d.now();
-    const usedCents = await read(owner, askedAt, gh);
+    let bill;
+    try { bill = await read(owner, askedAt, gh); } catch { bill = null; }
     const now = d.now(), until = nextReset(askedAt);
-    if (!Number.isSafeInteger(usedCents) || usedCents < 0 || now >= until) {
+    const usedCents = bill?.usedCents;
+    const stopCents = includedCents - reserveCents;
+    const current = Number.isSafeInteger(usedCents) && usedCents >= 0 && now < until;
+    // Known charges alone can cross the line, even when we cannot account for every Actions repository.
+    const reached = current && usedCents >= stopCents;
+    if (reached) addBlock(d, { repo: null, owner, reason: 'spent', usage: true, askedAt, at: now, until }, now);
+    if (!current || bill.complete !== true) {
       usage.push({ owner, status: 'unavailable' });
       notes.push(`could not read monthly usage for ${owner}; check gh access to billing and private repositories`);
       continue;
     }
-    const stopCents = includedCents - reserveCents;
-    const reached = usedCents >= stopCents;
     usage.push({ owner, status: reached ? 'reached' : 'below', usedCents, stopCents });
-    if (reached) addBlock(d, { repo: null, owner, reason: 'spent', usage: true, askedAt, at: now, until }, now);
   }
   return { ...(usage.length ? { usage } : {}), ...(notes.length ? { note: notes.join('; ') } : {}) };
 }
