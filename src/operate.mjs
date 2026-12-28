@@ -1637,10 +1637,13 @@ export async function create(d, args, first = null) {
     if (reply.frame?.request_id === requestId && /^(error|session_creation_failed|workspace_creation_failed)$/.test(reply.frame.type)) {
       const refused = { ok: false, created: false, ...request.registration, error: reply.error };
       if (!receipt) return refused;
-      const latest = createReceipt(d, args, args.idempotency_key);
-      const existing = latest.previous ?? latest.claim(latest.kickoffStage, refused);
-      if (existing) return { ...(receipt.current() ?? existing), reused: true };
-      return reused ? { ...refused, reused: true } : refused;
+      // Refusal and kickoff compete for the same durable decision, even across processes.
+      while (true) {
+        const latest = createReceipt(d, args, args.idempotency_key);
+        const existing = latest.previous ?? latest.claim(latest.kickoffStage, refused);
+        if (!existing) return reused ? { ...refused, reused: true } : refused;
+        if (existing.delivery_state !== 'not_sent') return { ...(receipt.current() ?? existing), reused: true };
+      }
     }
     return unknown(reply.error ?? 'the app did not confirm the requested session');
   };
