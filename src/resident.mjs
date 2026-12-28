@@ -19,6 +19,7 @@ import { approveStalePlans } from './plan-backstop.mjs';
 import { sample as sampleResponsiveness } from './responsiveness.mjs';
 import { heldExchange, startReadServer } from './serve.mjs';
 import { recoverModels } from './model-fallback.mjs';
+import { tendCliMail } from './cli-mail.mjs';
 import { hasCatchUp, releaseDue } from './catch-up.mjs';
 import { appReady } from './socket.mjs';
 
@@ -161,6 +162,8 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
         }
       },
     },
+    // Command-line sessions read messages through a hook, which each one loads as it starts.
+    { name: 'command-line messages', run: () => tendCliMail(d) },
     { name: 'model fallback', run: () => recoverModels(d, log, quiet) },
     {
       name: 'wake runners',

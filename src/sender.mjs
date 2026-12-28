@@ -372,7 +372,7 @@ export async function sendVia(d, args, timeoutMs) {
     }
     const conflict = replayConflict(result, runtime, args);
     if (conflict) return { ...conflict, via };
-    const check = args.delivery_mode === 'enqueue' && result.receipt_state && !result.receipt_error && ID.test(result.request_id ?? '');
+    const check = result.receipt_state && !result.receipt_error && ID.test(result.request_id ?? '');
     const next = read(result.session_id ?? args.session_id, check ? ` --request-id ${result.request_id}` : '');
     // The far side's own commands run there, the same way, and its reads show their JSON fields.
     if (typeof result.error === 'string') result.error = farText(result.error);

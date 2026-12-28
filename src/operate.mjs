@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ShepherdError, SidebarTimeout } from './error.mjs';
+import { cliProblem, cliSessionId, leaveMail, mailText } from './cli-mail.mjs';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
 import { cloudSendProblem } from './cloud-followup.mjs';
 import { canSendNow, checkDelivery, checkpoint, dispatchIds, observeDelivery, saveCheck, stillIdle } from './delivery.mjs';
@@ -196,7 +197,7 @@ export function followSession(d, listed, value, { archived = [], write = true } 
       successions = allSuccessions(d, liveIds, { write });
     } catch {
       if (archivedHit.status === 'hit') {
-        throw knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) });
+        throw Object.assign(knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) }), { inApp: true });
       }
       throw error;
     }
@@ -215,7 +216,7 @@ export function followSession(d, listed, value, { archived = [], write = true } 
       }
     }
     if (archivedHit.status === 'hit') {
-      throw knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) });
+      throw Object.assign(knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) }), { inApp: true });
     }
     throw error;
   }
@@ -401,11 +402,11 @@ export async function resolveListed(d, value, { live: listed, archived }, follow
           throw new ShepherdError({ code: 'ambiguous-session', problem: `'${raw}' matches ${followedHits.length} sessions`, fix: 'give more of the id, from shepherd sessions' });
         }
       }
-      if (dbMatches.length === 1) throw knownSessionError(raw, dbMatches[0]);
+      if (dbMatches.length === 1) throw Object.assign(knownSessionError(raw, dbMatches[0]), { inApp: true });
       throw new ShepherdError({ code: 'ambiguous-session', problem: `'${raw}' matches ${dbMatches.length} sessions`, fix: 'give more of the id, from shepherd sessions' });
     }
     if (archivedHit.status === 'hit') {
-      throw knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) });
+      throw Object.assign(knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) }), { inApp: true });
     }
     throw error;
   }
@@ -812,6 +813,48 @@ function sendReceipt(d, args, mode) {
   return { read, reserve, save, cancel: () => fs.unlinkSync(file) };
 }
 
+// Keep advice for this caller out of saved receipts. A --via handoff can have a null source.
+function withSenderNote(out, sender, args, forwarded) {
+  if (out.delivery_state !== 'accepted' || sender || args.as_user === true || forwarded !== undefined) return out;
+  if (process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY) {
+    return { ...out, sender_note: "The recipient will see you as an unknown agent. For your next message, run this on the source machine: shepherd send <id> --via <ssh-host> --message '<new message>' --why '<reason>' --json" };
+  }
+  return { ...out, sender_note: LOCAL_SENDER_NOTE };
+}
+
+// A command-line session, which the app does not list: its own hook hands the message over (cli-mail.mjs).
+async function sendToCli(d, args, { id, message, wait, forwarded, receipt, finish }) {
+  const refused = (error) => ({ ok: false, status: 'failed', delivery_state: 'not_sent', session_id: id, error: `not sent: ${error}` });
+  const problem = await cliProblem(d, id);
+  if (problem) return refused(problem);
+  if (wait) return refused(`session ${id} is running on the command line, and --wait works only for the app's sessions. Send without --wait, then run the next command it returns to see whether the message was read`);
+  const runtime = args.as_user === true || forwarded !== undefined ? null : await callingRuntime(d, undefined, args);
+  const sender = forwarded ?? callingSession(d, runtime, args);
+  const ref = randomUUID();
+  const { text, over } = mailText(labelled(message, args.as_user === true, args.as_user === true ? RELAYED_LABEL : agentLabel(sender)), ref);
+  if (over) return refused(`the message is ${over} bytes too long. A command-line session takes 10,240 bytes with Shepherd's label, and Copilot cuts off the rest. Put it in a file that session can open and send the path`);
+  const sent_at = new Date(d.now()).toISOString();
+  const hash = promptHash(text);
+  const result = { ok: true, status: 'queued', delivery_state: 'accepted', session_id: id, request_id: ref, sent_at, ...(sender ? { sender, prompt_sha256: hash } : {}) };
+  const check = { session_id: id, request_id: ref, status: 'queued', delivery_state: 'accepted', sent_at, hash, cli: true, cursor: checkpoint(d, id) };
+  try { receipt?.reserve({ ...result, ok: false, status: 'failed', delivery_state: 'unknown', error: `delivery is unknown: Shepherd stopped while leaving the message. Run shepherd messages ${id} --request-id ${ref}` }); }
+  catch (error) {
+    const concurrent = error.code === 'EEXIST' ? receipt.read() : null;
+    if (concurrent) return finish(concurrent, forwarded ?? runtime);
+    return refused(`could not save the receipt (${error.code ?? error.message})`);
+  }
+  try {
+    saveCheck(d, check);
+    leaveMail(d, { id, ref, text });
+  } catch (error) {
+    receipt?.cancel();
+    return refused(`could not leave the message in Shepherd's state folder (${error.code ?? error.message})`);
+  }
+  try { receipt?.save(result, undefined, check); }
+  catch (error) { result.receipt_error = `Could not save the receipt (${error.code ?? error.message}). Do not resend.`; }
+  return withSenderNote(await finish({ result, check }), sender, args, forwarded);
+}
+
 export async function send(d, args) {
   const message = typeof args.message === 'string' ? args.message : '';
   if (!message.trim()) throw new ShepherdError({ code: 'no-message', problem: 'the message is empty', fix: 'pass --message <text>' });
@@ -860,6 +903,16 @@ export async function send(d, args) {
   let found;
   try { found = await resolved(d, args.session_id); }
   catch (error) {
+    let cli = error?.code === 'no-session' && !error.inApp ? cliSessionId(d, args.session_id) : null;
+    // With no list from the app, a session is a command-line one when the app's database answers and does not know it. With no
+    // database, only one that can read a message now is, so the app's own reason is not replaced by a guess.
+    if (error?.code === 'sidebar-unlisted') {
+      cli = cliSessionId(d, args.session_id);
+      const known = cli && await lookupSessionIds(d, cli, { exactOnly: true, strict: true })
+        .then((ids) => ids.length > 0, async (e) => e.code !== 'no-database' || await cliProblem(d, cli) !== null);
+      if (known) cli = null;
+    }
+    if (cli) return sendToCli(d, args, { id: cli, message, wait, forwarded, receipt, finish });
     if (!(error instanceof ShepherdError) || error.code !== 'sidebar-unlisted') throw error;
     const reason = error instanceof SidebarTimeout ? `${error.problem}. It is safe to retry this send.` : error.message;
     return { ok: false, status: 'failed', delivery_state: 'not_sent', session_id: args.session_id, error: `not sent: ${error.code}: ${reason}` };
@@ -959,14 +1012,7 @@ export async function send(d, args) {
     try { saveCheck(d, check); }
     catch (error) { result.receipt_error = `Could not save the delivery check (${error.code ?? 'storage unavailable'}). Do not resend.`; }
   }
-  // Keep advice for this caller out of saved receipts. A --via handoff can have a null source.
-  const forCaller = (out) => {
-    if (out.delivery_state !== 'accepted' || sender || args.as_user === true || forwarded !== undefined) return out;
-    if (process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY) {
-      return { ...out, sender_note: "The recipient will see you as an unknown agent. For your next message, run this on the source machine: shepherd send <id> --via <ssh-host> --message '<new message>' --why '<reason>' --json" };
-    }
-    return { ...out, sender_note: LOCAL_SENDER_NOTE };
-  };
+  const forCaller = (out) => withSenderNote(out, sender, args, forwarded);
   if (receipt && requestId) {
     try { receipt.save(result, cursor, check); }
     catch (error) { return forCaller({ ...result, ok: false, error: `delivery is ${result.delivery_state}; could not save the receipt (${error.message}). Run shepherd messages ${row.id} to look for it. Not finding it there does not make sending again safe` }); }
