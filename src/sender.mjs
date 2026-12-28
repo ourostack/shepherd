@@ -171,7 +171,10 @@ export async function callingRuntime(d, listed, direct) {
     if (daemon) {
       if (again.parents.size !== chain.length || chain.some((p) => !again.parents.has(p.pid)
         || again.live.get(p.pid).ppid !== p.ppid || !same(p, again.live.get(p.pid)))) return null;
-      const source = activeOuroCall(d, bundles, daemon, (command) => matchesSend(literalSend(command, { ouro: true }), direct));
+      const source = activeOuroCall(d, bundles, daemon, (command) => {
+        const call = literalSend(command, { ouro: true });
+        return call ? matchesSend(call, direct) && call.timeout === direct.timeout_ms : null;
+      });
       const sender = source && { ...source, machine: machine(d) };
       return valid(sender) ? sender : null;
     }
@@ -416,9 +419,20 @@ function literalSend(command, { ouro = false } = {}) {
   if (!options.get('--message') || (!ouro && !options.get('--why')) || options.get('--help') || options.get('--as-user') || options.get('--dry-run')) return null;
   const via = options.get('--via');
   const delivery = options.get('--delivery') ?? 'immediate';
-  if (ouro && (via !== undefined || !['immediate', 'enqueue'].includes(delivery) || (options.has('--timeout') && !options.get('--wait')))) return null;
+  let timeout;
+  if (ouro) {
+    if (via !== undefined || !['immediate', 'enqueue'].includes(delivery) || !options.get('--message').trim()
+      || (options.has('--idempotency-key') && !options.get('--idempotency-key').trim())) return null;
+    if (options.has('--timeout')) {
+      // Match AX's duration syntax without importing the TypeScript CLI into the JS library.
+      const duration = /^\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h)?\s*$/.exec(options.get('--timeout'));
+      if (!duration || !options.get('--wait')) return null;
+      timeout = Math.round(Number(duration[1]) * { ms: 1, s: 1000, m: 60000, h: 3600000 }[duration[2] ?? 's']);
+      if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2147483647) return null;
+    }
+  }
   if (via !== undefined && !HOST.test(via)) return null;
-  return { id, via, message: options.get('--message'), wait: options.get('--wait') ?? false, key: options.get('--idempotency-key'), delivery };
+  return { id, via, message: options.get('--message'), wait: options.get('--wait') ?? false, key: options.get('--idempotency-key'), delivery, timeout };
 }
 
 const resultText = (data) => {

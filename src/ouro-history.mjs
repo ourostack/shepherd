@@ -64,8 +64,7 @@ function shellCalls(history) {
         if (message.role !== 'assistant' || typeof block.id !== 'string' || calls.has(block.id)) throw new Error('ambiguous call');
         const foreground = !message.removed && !message.proactive_outbound
           && (block.input?.background === undefined || block.input.background === false) && block.input?.wake_on === undefined;
-        const command = block.name === 'shell' ? block.input?.command : null;
-        calls.set(block.id, { ref: block.id, command, foreground, last: message === history.at(-1) });
+        calls.set(block.id, { ref: block.id, shell: block.name === 'shell', command: block.input?.command, foreground, last: message === history.at(-1) });
       } else if (block.type === 'tool_result') {
         const call = calls.get(block.tool_use_id);
         if (!call) continue; // The beginning of the conversation may have been trimmed.
@@ -74,7 +73,7 @@ function shellCalls(history) {
       }
     }
   }
-  return [...calls.values()].filter((call) => call.command);
+  return [...calls.values()].filter((call) => call.shell);
 }
 
 export function activeOuroCall(d, root, proc, matches) {
@@ -102,10 +101,14 @@ export function activeOuroCall(d, root, proc, matches) {
       if (!history) continue;
       if (history.modified > d.now() + 1) return null;
       for (const call of shellCalls(history.data)) {
-        if (!matches(call.command)) continue;
+        if (call.done && call.foreground) continue;
+        // An opaque shell (even `exec shepherd ...`) can produce exactly this process chain.
+        // Only a different literal send rules an unfinished rival out.
+        const match = matches(call.command);
+        if (match === null && !call.done) return null;
+        if (!match) continue;
         // A job can still be running after its shell call returned a handle.
         if (!call.foreground) return null;
-        if (call.done) continue;
         if (found || !call.last) return null;
         const session_id = `ouro:${bundle}:${file.slice(0, -HISTORY.length)}`;
         if (!OURO_SOURCE.test(session_id)) return null;

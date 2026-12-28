@@ -422,6 +422,12 @@ test('a direct Ouro shell send names its source and the recipient can check the 
         [result(flags === '--wait' ? { ...sent, reply_state: 'replied' } : sent)]);
       assert.equal((await check()).evidence, 'unverifiable', flags);
     }
+    const reply = { role: 'assistant', text: 'private reply', at: new Date().toISOString() };
+    for (const timeout of ['nonsense', '0ms', '9999999h', '2m']) {
+      save([{ ...tool, input: { command: `${tool.input.command} --wait --timeout ${timeout}` } }], 'lane_one',
+        [result({ ...sent, reply_state: 'replied', reply })]);
+      assert.equal((await check()).evidence, timeout === '2m' ? 'recorded_send' : 'unverifiable', timeout);
+    }
     save([tool], 'lane_one', [{ ...result(sent), content: JSON.stringify(sent) }]);
     assert.equal((await check()).evidence, 'unverifiable');
     save([tool], 'lane_one', [result(sent), result(sent)]);
@@ -471,6 +477,10 @@ test('a typed name, script, background job or ambiguous evidence cannot name an 
     const file = save([literal]);
     const rival = save([{ ...literal, id: 'another-call' }], 'other');
     await unknown();
+    save([{ ...literal, id: 'wrapper', input: { command: `exec ${direct}` } }], 'other');
+    await unknown();
+    save([{ ...literal, id: 'distinct', input: { command: direct.replace('notes', 'other') } }], 'other');
+    assert.equal((await send(d, unkeyed)).sender?.send_id, tool.id);
     fs.writeFileSync(rival, '{');
     await unknown();
     fs.unlinkSync(rival);
