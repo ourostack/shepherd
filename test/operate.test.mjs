@@ -413,9 +413,14 @@ test('a direct Ouro shell send names its source and the recipient can check the 
       ['recorded_send', IDLE, received.request_id, received.message_id, received.prompt_sha256]);
     assert.doesNotMatch(JSON.stringify([intent, proof]), /private context|Review|one-brief|stdout/);
     for (const changed of [{ session_id: WORKING }, { prompt_sha256: 'wrong' }, { sender: { ...sent.sender, unverified: true } }, { reused: true },
-      { message_id: { text: 'private context' } }, { reply_state: 'unexpected' }, { request_id: '' }]) {
+      { message_id: { text: 'private context' } }, { reply_state: 'unexpected' }, { request_id: '' }, { effective_delivery_mode: 'enqueue' }]) {
       save([tool], 'lane_one', [result({ ...sent, ...changed })]);
       assert.equal((await check()).evidence, 'unverifiable');
+    }
+    for (const flags of ['--delivery invalid', '--delivery enqueue', '--wait']) {
+      save([{ ...tool, input: { command: `${tool.input.command} ${flags}` } }], 'lane_one',
+        [result(flags === '--wait' ? { ...sent, reply_state: 'replied' } : sent)]);
+      assert.equal((await check()).evidence, 'unverifiable', flags);
     }
     save([tool], 'lane_one', [{ ...result(sent), content: JSON.stringify(sent) }]);
     assert.equal((await check()).evidence, 'unverifiable');
@@ -459,6 +464,10 @@ test('a typed name, script, background job or ambiguous evidence cannot name an 
     }
     save([literal, { ...literal, id: 'second-call' }]);
     await unknown();
+    for (const extra of [{ background: true }, { wake_on: 'exit' }]) {
+      save([literal, { ...literal, id: 'job', input: { command: direct, ...extra } }]);
+      await unknown();
+    }
     const file = save([literal]);
     const rival = save([{ ...literal, id: 'another-call' }], 'other');
     await unknown();
@@ -514,6 +523,18 @@ test('a keyed Ouro retry checks the original sender without sending again', asyn
     save([tool], 'other');
     assert.equal((await send(d, args)).delivery_state, 'not_sent');
     assert.equal(app.received.filter((f) => f.type === 'send_message').length, 1);
+  });
+});
+
+test('an Ouro call without the optional reason still has a checkable source', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, root }) => {
+    const { args, command, tool, save } = ouroCaller(d, root);
+    save([{ ...tool, input: { command: command.replace(' --why handoff', '') } }]);
+    const sent = await send(d, args);
+    assert.equal(sent.sender?.name, 'Ouroboros');
+    const check = await runOperation('messages', { session_id: sent.sender.session_id, sent: tool.id }, d);
+    assert.equal(check.evidence, 'recorded_intent');
+    assert.equal(check.prompt_sha256, sent.prompt_sha256);
   });
 });
 

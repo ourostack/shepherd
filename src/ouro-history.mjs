@@ -62,9 +62,10 @@ function shellCalls(history) {
       if (typeof block?.type !== 'string') throw new Error('invalid block');
       if (block.type === 'tool_use') {
         if (message.role !== 'assistant' || typeof block.id !== 'string' || calls.has(block.id)) throw new Error('ambiguous call');
-        const foreground = block.name === 'shell' && !message.removed && !message.proactive_outbound
+        const foreground = !message.removed && !message.proactive_outbound
           && (block.input?.background === undefined || block.input.background === false) && block.input?.wake_on === undefined;
-        calls.set(block.id, { ref: block.id, command: foreground ? block.input?.command : null, last: message === history.at(-1) });
+        const command = block.name === 'shell' ? block.input?.command : null;
+        calls.set(block.id, { ref: block.id, command, foreground, last: message === history.at(-1) });
       } else if (block.type === 'tool_result') {
         const call = calls.get(block.tool_use_id);
         if (!call) continue; // The beginning of the conversation may have been trimmed.
@@ -101,7 +102,10 @@ export function activeOuroCall(d, root, proc, matches) {
       if (!history) continue;
       if (history.modified > d.now() + 1) return null;
       for (const call of shellCalls(history.data)) {
-        if (call.done || !matches(call.command)) continue;
+        if (!matches(call.command)) continue;
+        // A job can still be running after its shell call returned a handle.
+        if (!call.foreground) return null;
+        if (call.done) continue;
         if (found || !call.last) return null;
         const session_id = `ouro:${bundle}:${file.slice(0, -HISTORY.length)}`;
         if (!OURO_SOURCE.test(session_id)) return null;
@@ -123,7 +127,7 @@ export function savedOuroCall(d, source, ref) {
     const { name, state, started } = descriptor(directory(root, '.'), `${bundle}.ouro`);
     const history = read(path.join(directory(state, 'sessions'), session + HISTORY));
     const call = shellCalls(history.data).find((item) => item.ref === ref);
-    if (!call || history.modified > d.now() + 1 || (!call.done && (!call.last || history.modified < since(d, started)))) return null;
+    if (!call?.foreground || history.modified > d.now() + 1 || (!call.done && (!call.last || history.modified < since(d, started)))) return null;
     if (!call.done) return { name, command: call.command };
     const result = JSON.parse(call.done.content);
     if (result.timed_out !== false || result.cancelled !== false || result.output_truncated !== false

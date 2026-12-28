@@ -13,6 +13,8 @@ const HOST = /^[a-z0-9][a-z0-9._-]*$/i;
 const ID = /^[a-z0-9][a-z0-9-]*$/i;
 const CALL = /^[a-z0-9][a-z0-9_-]*$/i;
 const isRecord = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+const wholeReply = (reply) => isRecord(reply) && reply.role === 'assistant' && typeof reply.text === 'string' && reply.text.trim() !== ''
+  && typeof reply.at === 'string' && Number.isFinite(Date.parse(reply.at));
 const machine = (d) => (d.hostname ?? os.hostname)();
 const valid = (sender) => typeof sender?.session_id === 'string' && (ID.test(sender.session_id) || OURO_SOURCE.test(sender.session_id))
   && typeof sender.send_id === 'string' && CALL.test(sender.send_id)
@@ -169,7 +171,7 @@ export async function callingRuntime(d, listed, direct) {
     if (daemon) {
       if (again.parents.size !== chain.length || chain.some((p) => !again.parents.has(p.pid)
         || again.live.get(p.pid).ppid !== p.ppid || !same(p, again.live.get(p.pid)))) return null;
-      const source = activeOuroCall(d, bundles, daemon, (command) => matchesSend(literalSend(command), direct));
+      const source = activeOuroCall(d, bundles, daemon, (command) => matchesSend(literalSend(command, { ouro: true }), direct));
       const sender = source && { ...source, machine: machine(d) };
       return valid(sender) ? sender : null;
     }
@@ -347,8 +349,7 @@ export async function sendVia(d, args, timeoutMs) {
     const replied = result.reply_state === 'replied';
     const reply = result.reply;
     // As send builds one: the assistant's nonblank text and a time that parses. The text is passed on as it came.
-    const whole = isRecord(reply) && reply.role === 'assistant' && typeof reply.text === 'string' && reply.text.trim() !== ''
-      && typeof reply.at === 'string' && Number.isFinite(Date.parse(reply.at));
+    const whole = wholeReply(reply);
     // send's own results exit 0 or 1 with a string error; exit 2 and an error object are the CLI's usage refusal. A success
     // has no error. A not_sent comes before dispatch, so it has none of the fields only a dispatched message gets.
     if (typeof result.ok !== 'boolean' || result.ok !== (exit === 0) || exit === 2 || (result.error !== undefined && typeof result.error !== 'string') || (result.ok && !accepted)
@@ -380,7 +381,7 @@ export async function sendVia(d, args, timeoutMs) {
 
 // Only a simple, literal send can be checked without running a shell. Never
 // interpret a script, an expansion, stdin or text quoted in another command.
-function literalSend(command) {
+function literalSend(command, { ouro = false } = {}) {
   if (typeof command !== 'string') return null;
   const word = /(?:^|[ \t]+)(?:(--[a-z-]+)=)?(?:'([^']*)'|"([^"$`\\]*)"|([a-z0-9_./:@+=-]+))/iy;
   const words = [];
@@ -412,10 +413,12 @@ function literalSend(command) {
       options.set(flag, value);
     } else return null;
   }
-  if (!options.get('--message') || !options.get('--why') || options.get('--help') || options.get('--as-user') || options.get('--dry-run')) return null;
+  if (!options.get('--message') || (!ouro && !options.get('--why')) || options.get('--help') || options.get('--as-user') || options.get('--dry-run')) return null;
   const via = options.get('--via');
+  const delivery = options.get('--delivery') ?? 'immediate';
+  if (ouro && (via !== undefined || !['immediate', 'enqueue'].includes(delivery) || (options.has('--timeout') && !options.get('--wait')))) return null;
   if (via !== undefined && !HOST.test(via)) return null;
-  return { id, via, message: options.get('--message'), wait: options.get('--wait') ?? false, key: options.get('--idempotency-key'), delivery: options.get('--delivery') ?? 'immediate' };
+  return { id, via, message: options.get('--message'), wait: options.get('--wait') ?? false, key: options.get('--idempotency-key'), delivery };
 }
 
 const resultText = (data) => {
@@ -473,6 +476,18 @@ function sourceCalls(d, id) {
   return [...calls.values()];
 }
 
+function matchesOuroResult(result, call, sender, success) {
+  if (result.sender.unverified !== undefined || result.sender.name !== sender.name || success !== result.ok
+    || (result.message_id !== undefined && (typeof result.message_id !== 'string' || !CALL.test(result.message_id)))) return false;
+  // Only enqueue reports the effective mode. An idle recipient can take it immediately.
+  if (call.delivery === 'enqueue' ? !['immediate', 'enqueue'].includes(result.effective_delivery_mode)
+    : result.effective_delivery_mode !== undefined) return false;
+  if (success && result.error !== undefined) return false;
+  if (!call.wait) return result.reply_state === undefined && result.reply === undefined;
+  if (success) return result.reply_state === 'replied' && wholeReply(result.reply);
+  return result.reply === undefined && typeof result.error === 'string' && result.error.trim() !== '';
+}
+
 // The app records the tool call before dispatch. Looking up that call while
 // --wait is outstanding must not depend on the very reply the recipient owes.
 export async function recordedSend(d, id, ref) {
@@ -485,8 +500,8 @@ export async function recordedSend(d, id, ref) {
   let entry, name;
   if (ouro) {
     const saved = savedOuroCall(d, ouro, ref);
-    const call = literalSend(saved?.command);
-    if (!call || call.via) return unknown;
+    const call = literalSend(saved?.command, { ouro: true });
+    if (!call) return unknown;
     entry = { call, done: saved.done };
     name = saved.name;
   } else {
@@ -519,9 +534,7 @@ export async function recordedSend(d, id, ref) {
     && address !== call.id && typeof address === 'string' && ID.test(address);
   if ((!failedWait && (result?.ok !== true || done.success === false)) || (exit && exit[2] !== (failedWait ? '1' : '0'))
     || result.reused || result.sender?.send_id !== ref || result.sender.session_id !== id
-    || (ouro && (result.sender.unverified !== undefined || result.sender.name !== name || done.success !== !failedWait
-      || (result.message_id !== undefined && (typeof result.message_id !== 'string' || !CALL.test(result.message_id)))
-      || (call.wait ? !failedWait && result.reply_state !== 'replied' : result.reply_state !== undefined)))
+    || (ouro && !matchesOuroResult(result, call, sender, done.success))
     || result.sender.machine !== sender.machine || result.via !== call.via || result.prompt_sha256 !== prompt_sha256
     || result.delivery_state !== 'accepted' || !['accepted', 'queued'].includes(result.status)
     || !matches
