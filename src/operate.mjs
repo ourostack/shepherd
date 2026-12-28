@@ -870,8 +870,11 @@ export async function send(d, args) {
     via = followed({ ...heir, from: found.from ?? row.id });
     row = heir.row;
   }
-  const problem = await cloudSendProblem(d, row);
-  if (problem) return { ...via, ok: false, status: 'failed', delivery_state: 'not_sent', session_id: row.id, ...(wait ? { reply_state: 'unavailable' } : {}), error: `not sent: ${problem}` };
+  const original = via.followed_from && found.listed?.find((r) => r.id === via.followed_from);
+  for (const target of original ? [original, row] : [row]) {
+    const problem = await cloudSendProblem(d, target);
+    if (problem) return { ok: false, status: 'failed', delivery_state: 'not_sent', session_id: target.id, ...(wait ? { reply_state: 'unavailable' } : {}), error: `not sent: ${problem}` };
+  }
   const runtime = args.as_user === true || forwarded !== undefined ? null : await callingRuntime(d, found.listed, args);
   const sender = forwarded ?? callingSession(d, runtime, args);
   const enqueue = mode === 'enqueue';

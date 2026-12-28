@@ -311,7 +311,7 @@ function addBlock(d, block, now) {
     const { openedAt, openedOwners } = startsRecord(d);
     if (block.askedAt < openedAt || (block.owner && block.askedAt < openedOwners[block.owner])) return null;
     const blocks = cloudBlocks(d, now);
-    const same = blocks.find((b) => (block.usage ? b.usage : b.start) && sameScope(b, block));
+    const same = blocks.find((b) => (block.usage ? b.usage : b.start && b.reason === block.reason) && sameScope(b, block));
     if (same && same.until >= block.until) return null;
     const { askedAt, ...kept } = block;
     writeJson(d, BLOCKS, [...blocks.filter((b) => b !== same), kept]);

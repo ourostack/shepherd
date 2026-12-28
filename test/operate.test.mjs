@@ -76,8 +76,10 @@ function cloudWorkers(t, d, file) {
       ('idle', '${IDLE}', 'p', 'Finished', 'coord', 'test-branch'), ('busy', '${WORKING}', 'p', 'Active', 'coord', 'active-branch'),
       ('local', '${WAITING}', 'p', 'Local', 'local-only', 'local-branch'), ('remote', '${PLANNING}', 'p', 'SSH', 'local-only', 'remote-branch'),
       ('old', 'archived', 'p', 'Archived', 'local-only', 'old-branch'), ('else', 'elsewhere', 'other', 'Other', 'other-coord', 'else-branch');
+    UPDATE workspaces SET coordinating_creator_session_id=creator_session_id;
     UPDATE workspaces SET archived_at='2000-01-01' WHERE id='old';`);
   d.sql = async (query) => db.prepare(query).all();
+  return db;
 }
 
 test('the manual spent command warns before a coordinator asks for placement, and status sends nothing', { skip: !fs.existsSync('/usr/bin/sqlite3') }, async (t) => {
@@ -139,6 +141,55 @@ test('a spent refusal warns without a manual block and an unconfirmed notice is 
     assert.match(renderPlace(first), /could not confirm.*coordinator/);
     await place(d, { repo: 'example/project' }, { starts });
     assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('spent notices follow coordinator handoffs and workspace IDs, skipping detached workers and cloud coordinators', async (t) => {
+  await withCopilot({}, async ({ d, app, state }) => {
+    const db = cloudWorkers(t, d);
+    db.exec(`
+      INSERT INTO workspaces (id, session_id, host_id) VALUES ('coord-ws', 'coord', 'local'), ('hidden-cloud', 'other-coord', 'cloud');
+      UPDATE workspaces SET coordinating_creator_session_id='coord-ws' WHERE id='idle';
+      UPDATE workspaces SET coordinating_creator_session_id='prior' WHERE id='busy';
+      UPDATE workspaces SET coordinating_creator_session_id=NULL WHERE id='old';
+      UPDATE workspaces SET archived_at=NULL WHERE id='old'`);
+    blockCloud(d, { spent: true });
+    fs.writeFileSync(path.join(state, 'lineage.json'), JSON.stringify({ sessions: { coord: { predecessor: 'prior', marker: 'structured' } } }));
+    await place(d, {}, {});
+    const notices = app.received.filter((m) => m.type === 'send_message');
+    assert.deepEqual(notices.map((m) => m.session_id), ['coord']);
+    assert.ok(notices[0].prompt.includes('Finished') && notices[0].prompt.includes('Active'));
+    assert.doesNotMatch(notices[0].prompt, /Archived|Other/);
+  });
+});
+
+test('an idle cloud worker cannot send a follow-up through a handoff or receive one through an alias', async (t) => {
+  const workspaces = [lane('idle', IDLE, { executionLocation: 'remote' }), lane('local', WAITING)];
+  await withCopilot({ workspaces }, async ({ d, app, state }) => {
+    cloudWorkers(t, d);
+    blockCloud(d, { spent: true });
+    for (const [from, to] of [[IDLE, WAITING], [WAITING, IDLE]]) {
+      fs.writeFileSync(path.join(state, 'lineage.json'), JSON.stringify({ sessions: { [to]: { predecessor: from, marker: 'structured' } } }));
+      const r = await send(d, { session_id: from, message: 'Follow up' });
+      assert.equal(r.delivery_state, 'not_sent');
+      assert.doesNotMatch(JSON.stringify(r), /delivered to its successor/);
+    }
+    assert.equal(app.received.some((m) => m.type === 'send_message'), false);
+  });
+});
+
+test('a longer ordinary refusal cannot mask a spent refusal in the last hour of the month', async (t) => {
+  const workspaces = [lane('idle', IDLE, { hostId: 'cloud' })];
+  await withCopilot({ workspaces }, async ({ d, app }) => {
+    cloudWorkers(t, d);
+    d.now = () => Date.parse('2026-12-31T23:30:00Z');
+    const starts = () => ['403 Forbidden', 'usage budget reached'].map((text) => ({
+      call: text, at: d.now(), owner: 'example', done: { at: d.now(), failed: true, text },
+    }));
+    await place(d, {}, { starts });
+    const r = await send(d, { session_id: IDLE, message: 'Follow up' });
+    assert.equal(r.delivery_state, 'not_sent');
+    assert.deepEqual(app.received.filter((m) => m.type === 'send_message').map((m) => m.session_id), ['coord']);
   });
 });
 
