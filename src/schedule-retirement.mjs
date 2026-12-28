@@ -3,24 +3,33 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { payloadDigest, readRecord, remoteConfig, remoteWakesDir, updateRecord } from './remote-wakes.mjs';
-import { legacyLanding, retirementEvidence } from './schedule-receipt.mjs';
+import { legacyLanding, retirementEvidence, scheduleReceipt } from './schedule-receipt.mjs';
 import { stateDir } from './sessions.mjs';
 import { wakesConfig } from './wakes.mjs';
 
 const refuse = () => { throw new Error('cannot verify one outstanding legacy landing and its untouched replacements'); };
 
 // readRecords is a best-effort status view. Here a damaged index or another claim cannot count as absence.
-function exclusive(state, slot) {
+export function verifyExclusiveSchedule(state, slot) {
   const { occurrence, pin } = slot;
+  const confirm = scheduleReceipt(pin);
+  let bound = false;
   const index = path.join(state, 'schedule-occurrences');
   if (fs.lstatSync(index, { throwIfNoEntry: false })) {
     if (!fs.lstatSync(index).isDirectory()) refuse();
     for (const entry of fs.readdirSync(index, { withFileTypes: true })) {
+      // reserveFile publishes the .json link only once its temporary sibling is complete.
+      if (confirm && entry.isFile() && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.json\.\d+\.\d+\.[0-9a-f]+$/.test(entry.name)) continue;
       if (!entry.isFile() || !entry.name.endsWith('.json')) refuse();
       const other = JSON.parse(fs.readFileSync(path.join(index, entry.name), 'utf8'));
+      if (confirm && entry.name === `${pin.manifest.id}.json` && other?.id === pin.manifest.id && other.occurrence === occurrence) {
+        bound = true;
+        continue;
+      }
       if (!other?.occurrence || other.occurrence === occurrence || !other.id || entry.name !== `${other.id}.json` || other.id === pin.manifest.id) refuse();
     }
   }
+  if (confirm && !bound) throw new Error('the original schedule receipt binding is missing');
   const ids = new Set([pin, ...slot.held].map((copy) => copy.offerId));
   const dir = remoteWakesDir(state);
   if (!fs.lstatSync(dir).isDirectory()) refuse();
@@ -45,7 +54,7 @@ function verify(state, slot, offer) {
   if (runner?.delivery !== slot.pin.delivery || remoteConfig().sessions.get(slot.pin.session)?.host !== slot.pin.host) refuse();
   const now = new Date().toISOString();
   if (slot.pin.lastTriedAt > now || slot.held.some((copy) => copy.firstAt > now)) refuse();
-  exclusive(state, slot);
+  verifyExclusiveSchedule(state, slot);
 }
 
 export function retireLegacySchedule({ occurrence, offer, inspect, advance }) {

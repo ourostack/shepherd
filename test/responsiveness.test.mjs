@@ -161,7 +161,7 @@ test('a listing is taken every ten minutes in the watch and on every read, and a
   assert.deepEqual(v.misses, ['3 of 3 listings timed out after 30000 ms']);
   const text = render(v);
   assert.match(text, /^responsiveness: OVER TARGET \(4 readings, p95; listings: 0 completed, 3 timed out, 0 unavailable\)/);
-  assert.match(text, /app answers {2}6 ms {2}\(target under 2000 ms; a hello, not a listing\)/);
+  assert.match(text, /app answers {2}6 ms {2}\(target under 2000 ms; greeting or workflow list\)/);
   assert.match(text, /app lists {4}no completed listing {2}\(p95 of completed listings; target under 30000 ms, the wait a send allows; one every 10 min\)/);
   assert.match(text, /timed out {4}3 of 3 listings {2}\(each one is a miss\)/);
 });
@@ -201,7 +201,7 @@ test('a target left out is still enforced, and the line shows the threshold in f
   assert.deepEqual(omitted.misses, ['completed listings took 30000 ms at p95, not under 30000 ms']);
   const tight = judge([at(1, 'completed', 6000)], { listMs: 5000, appMs: 100 });
   assert.deepEqual(tight.misses, ['completed listings took 6000 ms at p95, not under 5000 ms']);
-  assert.match(render(tight), /target under 100 ms; a hello[^]*app lists {4}6000 ms {2}\(p95 of completed listings; target under 5000 ms; one every 10 min\)/);
+  assert.match(render(tight), /target under 100 ms; greeting or workflow list[^]*app lists {4}6000 ms {2}\(p95 of completed listings; target under 5000 ms; one every 10 min\)/);
 });
 
 test('the listing probe judges by the frames: completed at the limit, an open timeout, a drop after hello, a socket that never opened', async () => {

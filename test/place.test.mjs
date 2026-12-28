@@ -135,7 +135,7 @@ test('the mini needs current load, normal pressure, low swap activity and disk s
   assert.doesNotMatch(JSON.stringify(failed), /private details/);
 });
 
-test('a failed app hello rules out the mini despite a recent good listing, until the app answers again', async () => {
+test('a failed app readiness check rules out the mini despite a recent good listing, until the app answers again', async () => {
   const d = fresh();
   const earlier = listed({ at: NOW - 60000, appMs: 50 });
   const ask = (laptop) => place(d, { local: true }, probes(d, laptop));
