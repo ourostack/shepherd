@@ -189,7 +189,11 @@ async function stillOffered(deps, { pickup }) {
   const [node, script] = pickup.ack;
   const { value, error } = await runJson(deps, [node, script, 'poll', '--pickup-receipts', '--resume', label(pickup), ...pickup.ack.slice(-4)]);
   if (error) return `Desk could not check it again (${error})`;
-  if (!Array.isArray(value.errors) || value.errors.length) return `Desk could not check it again${text(value.errors?.[0]?.error) ? ` (${oneLine(value.errors[0].error)})` : ''}`;
+  if (!Array.isArray(value.errors) || value.errors.length) {
+    const refusal = value.errors?.[0];
+    const why = [refusal?.error, refusal?.code].filter(text).map(oneLine).join('; ');
+    return `Desk could not check it again${why ? ` (${why})` : ''}`;
+  }
   if (!isDeepStrictEqual(value.resumed, pickup)) return 'Desk no longer offers exactly this pickup here';
   const entry = stateEntry(value.pickupState, pickup);
   if (entry?.runnerSave !== 'saved' || entry.updatedAt !== pickup.updatedAt || entry.status !== 'unconfirmed') return 'Desk does not show this pickup as saved and unconfirmed';

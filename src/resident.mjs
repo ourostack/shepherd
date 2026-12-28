@@ -172,8 +172,11 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
       name: 'stuck resume',
       run: async () => {
         if (!stuckResumeConfig().enabled) return;
-        const resumed = await resumeStuck(await sessionRows(d), d);
-        if (!quiet && resumed) say(`stuck resume: ${resumed} session(s) resumed`);
+        const listed = await sessionRows(d);
+        // Not awaited: one session that will not wake holds its send for minutes, and the next pass has others to resume.
+        resumeStuck(listed, { ...d, tell: health.tell })
+          .then((resumed) => { if (!quiet && resumed) say(`stuck resume: ${resumed} session(s) resumed`); })
+          .catch((e) => log(`shepherd: stuck resume failed: ${e.message}`));
       },
     },
     {

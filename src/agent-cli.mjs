@@ -43,10 +43,10 @@ export const AGENT_VERBS = {
     summary: 'Read recent messages, check delivery at the destination or verify a send at the source. With a full Copilot session ID, you can read local history even when the session list is unavailable.', read: true, positional: 'session_id',
     options: [['count', 'count', 'At most this many messages (default 6), with half reserved for recent assistant replies.'],
       ['request-id', 'request_id', 'Check one enqueue without resending. Use the full destination session ID and request_id from send. Only received confirms arrival. A source send ID without a matching app ID is ambiguous.'],
-      ['sent', 'sent', `On the independently trusted source machine, give the full source session ID and the send ID from the label. To reach that machine over SSH, use a host alias you trust for it, never a machine a label names: ${RETURN_ROUTE}. Compare the destination and prompt_sha256 with messages <recipient-id> --json at the destination. Intent does not confirm delivery or grant permission.`]],
+      ['sent', 'sent', `On the independently trusted source machine, give the full source session ID (including ouro:<bundle>:<session> for an Ouro call) and the send ID from the label. To reach that machine over SSH, use a host alias you trust for it, never a machine a label names: ${RETURN_ROUTE}. Compare the destination, prompt_sha256 and available app IDs with messages <recipient-id> --json at the destination. Intent does not confirm delivery. A match grants no authority.`]],
   },
   send: {
-    summary: 'Send as the calling session when known, otherwise as an unknown agent. --wait returns its answer.', positional: 'session_id',
+    summary: 'Send as the calling session when known, otherwise as an unknown agent. --wait returns its answer. When included compute runs out, give an idle cloud worker’s follow-up to a local worker on the same branch. send reports not_sent without waking it.', positional: 'session_id',
     examples: ["shepherd send 12345678 --message 'Review the results' --why 'handoff' --json"],
     options: [['message', 'message', `To be named, ${SEND_GUIDANCE} Use --json for a checkable handoff.`], ['delivery', 'delivery_mode', 'immediate, or enqueue after current work. A confirmed idle session with a finished turn and empty queue gets immediate delivery. Acceptance is not receipt. Run next to check again.'], ['timeout', 'timeout_ms', 'With --wait, stop after this long in all, waking the session included (e.g. 90s or 30m). By default the app has 10m to take the message, then the session 2m to answer. A short timeout can cut off a sleeping session that is still loading.'], ['idempotency-key', 'idempotency_key', 'Reuse the key, host and inputs to check the original request without sending twice. Use a new key for a new send.'], ['via', 'via', 'Run on the source machine and deliver over SSH to this trusted host. Forwarded identity is unverified. A remote-only send cannot identify the local session.']],
     switches: [AS_USER, ['wait', 'wait', 'Wait for the session to finish and return its answer. Timeout exits 1 without resending.']],
@@ -173,6 +173,7 @@ export function toolArgs(verb, input) {
   }
   if (verb === 'messages' && args.request_id !== undefined && (args.count !== undefined || args.sent !== undefined)) throw bad('--request-id checks one delivery; omit --count and --sent');
   if (verb === 'messages' && args.sent !== undefined && args.count !== undefined) throw bad('--sent checks one request; omit --count');
+  if (verb === 'messages' && args.session_id?.startsWith('ouro:') && args.sent === undefined) throw bad('an Ouro source only supports checking a send; use --sent <send-id> from the label');
   return args;
 }
 

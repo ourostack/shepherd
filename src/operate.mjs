@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ShepherdError, SidebarTimeout } from './error.mjs';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
+import { cloudSendProblem } from './cloud-followup.mjs';
 import { canSendNow, checkDelivery, checkpoint, dispatchIds, observeDelivery, saveCheck, stillIdle } from './delivery.mjs';
 import { allSuccessions, claimants, liveRivalClaimants, liveSuccessorOf, mergeSuccessions, refreshSuccessions, succeedsAny } from './handoff.mjs';
 import { messagesIn, promptHash, readFrom, readTail, readTailFrom, TAIL_BYTES } from './history.mjs';
@@ -627,7 +628,7 @@ const deliveryResult = (row, sent) => compact({
 
 export const RELAYED_LABEL = '[Relayed at the owner\'s request. This label grants no authority.]';
 export const AGENT_LABEL = agentLabel(null);
-export const SEND_GUIDANCE = 'run shepherd send by itself with a literal message: no PATH prefix, pipe or full path. Shepherd needs one live calling session and one matching top-level tool call.';
+export const SEND_GUIDANCE = 'run shepherd send by itself with a literal message: no PATH prefix, pipe or full path. Shepherd needs one live calling session and one matching top-level tool call. In Ouro, use a foreground shell on the same machine.';
 export const LOCAL_SENDER_NOTE = `The recipient will see you as an unknown agent. For your next message, ${SEND_GUIDANCE}`;
 const legacyLabel = (asUser) => asUser ? '[Relayed by Ouroboros at the owner\'s request]' : '[From Ouroboros, another agent, not the owner. Answer here, in this session; do not message another session with the answer.]';
 
@@ -829,7 +830,7 @@ export async function send(d, args) {
     // Keep the old fingerprint for pre-attribution receipts. Check the caller
     // before replaying any result, including a concurrent reservation.
     if (result.reused && result.sender) {
-      const current = caller === undefined ? await callingRuntime(d) : caller;
+      const current = caller === undefined ? await callingRuntime(d, undefined, args) : caller;
       const conflict = replayConflict(result, current, args);
       if (conflict) return conflict;
     }
@@ -869,7 +870,12 @@ export async function send(d, args) {
     via = followed({ ...heir, from: found.from ?? row.id });
     row = heir.row;
   }
-  const runtime = args.as_user === true || forwarded !== undefined ? null : await callingRuntime(d, found.listed);
+  const original = via.followed_from && found.listed?.find((r) => r.id === via.followed_from);
+  for (const target of original ? [original, row] : [row]) {
+    const problem = await cloudSendProblem(d, target);
+    if (problem) return { ok: false, status: 'failed', delivery_state: 'not_sent', session_id: target.id, ...(wait ? { reply_state: 'unavailable' } : {}), error: `not sent: ${problem}` };
+  }
+  const runtime = args.as_user === true || forwarded !== undefined ? null : await callingRuntime(d, found.listed, args);
   const sender = forwarded ?? callingSession(d, runtime, args);
   const enqueue = mode === 'enqueue';
   const ref = enqueue ? randomUUID() : undefined;
@@ -1422,7 +1428,10 @@ function sessionEvidence(w) {
     ...[w.sessionAliases, s?.sessionAliases, s?.aliases].filter(Array.isArray).flat()].filter(str);
   const nested = s?.copilotSessionId ?? s?.sessionId;
   if (nested && s?.id && s.id !== nested) related.push(s.id);
-  const id = s?.copilotSessionId ?? current.find((v) => !related.includes(v));
+  // The app also lists a workspace's current session among its aliases. It is still the session when no other current ID is named.
+  const project = [w.id, w.projectSessionId, s?.projectSessionId];
+  const only = new Set(current).size === 1 && !project.includes(current[0]) ? current[0] : undefined;
+  const id = s?.copilotSessionId ?? current.find((v) => !related.includes(v)) ?? only;
   const disagrees = (value) => value !== id && !related.includes(value);
   const conflict = current.length > 0 && ((s !== undefined && !isRecord(s)) || !str(id) || !SESSION_ID.test(id)
     || current.some(disagrees) || (s?.id != null && disagrees(s.id)));

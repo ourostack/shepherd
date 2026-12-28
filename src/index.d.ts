@@ -568,10 +568,12 @@ export function wakeStatusLines(runners: WakeRunner[], states: Record<string, Wa
 export function stuckResumeFile(env?: Record<string, string | undefined>, home?: string): string;
 /** The stuck-resume config from stuck-resume.json (SHEPHERD_STUCK_RESUME_CONFIG overrides the path). No file: { enabled: false }. */
 export function stuckResumeConfig(file?: string): { enabled: boolean };
-/** Every stuck session with what a resume would do now. Changes nothing. */
-export function stuckPlan(listed: AppSessionRow[], deps: Deps, now?: number): { id: string; name: string; resume: boolean; why: string }[];
-/** Sends one resume message to each stuck session whose loop stopped since it was last resumed. Returns how many the app took. */
-export function resumeStuck(listed: AppSessionRow[], deps: Deps, now?: number, opts?: { send?: (id: string, text: string) => Promise<{ ok: boolean; error: string | null }> }): Promise<number>;
+/** Every stuck session with what a resume would do now; needs_somebody marks one the stuck resume could not get going. Changes nothing. */
+export function stuckPlan(listed: AppSessionRow[], deps: Deps, now?: number): { id: string; name: string; resume: boolean; why: string; needs_somebody?: true; fix?: string }[];
+/** The stopped sessions the last pass could not get going, or null when there are none or no pass has looked for an hour. `since` is each one's last activity. */
+export function stuckLeft(state: string, now?: number): { checked: string; sessions: { id: string; name: string; why: string; since: string; fix: string }[] } | null;
+/** Sends a resume message to each stuck session, up to three times per stop when one fails, and tells the agent once (deps.tell) about any still stopped. Returns how many the app took. */
+export function resumeStuck(listed: AppSessionRow[], deps: Deps, now?: number, opts?: { send?: (id: string, text: string) => Promise<{ ok: boolean; error?: string | null; reply?: string; notSent?: boolean; said?: string | null }> }): Promise<number>;
 
 export interface RetainedDeliveries {
   scope: 'retained-only';
@@ -737,9 +739,10 @@ export interface LaptopState { alive: boolean; eligible: boolean; why: string; a
 /** Why cloud is closed: by hand, a start it refused, or spent included compute (until the 1st, UTC). */
 export type CloudBlockReason = 'manual' | 'refused' | 'spent';
 /** A cloud block: repo null and no owner holds every repository; owner holds that owner's repositories (and lanes that name none). */
-export interface CloudBlock { until: number; repo: string | null; owner?: string; reason?: CloudBlockReason; at?: number; start?: string }
-/** `why` is built from the reason, scope and times, never a failure's words. `note`: the last cloud start failed in the last hour but was not refused, so cloud stays open. */
-export interface CloudState { blocked: boolean; until?: number; minutesLeft?: number; reason?: CloudBlockReason; why?: string; at?: number; owner?: string; note?: string }
+export interface CloudBlock { until: number; repo: string | null; owner?: string; reason?: CloudBlockReason; at?: number; start?: string; usage?: true; notified?: boolean }
+export type CloudUsage = { owner: string; status: 'below' | 'reached'; usedCents: number; stopCents: number } | { owner: string; status: 'unavailable' };
+/** `note` reports a recent failed start, unreadable usage, or the cost of waking a finished cloud worker. */
+export interface CloudState { blocked: boolean; until?: number; minutesLeft?: number; reason?: CloudBlockReason; why?: string; at?: number; owner?: string; note?: string; usage?: CloudUsage[] }
 export type PlaceDecision =
   | { place: 'cloud' | 'laptop'; why: string; reason?: never; fallback?: never }
   | { place: 'mini'; why: string; reason?: never; fallback?: 'laptop' }
@@ -748,10 +751,11 @@ export type PlaceResult = PlaceDecision & { repo: string | null; local: boolean;
 export function laptopState(beat: Record<string, any> | null | undefined, now: number): LaptopState;
 export function decidePlace(input: { local?: boolean; miniOnly?: boolean; mini?: MiniState; laptop?: LaptopState; cloud: CloudState }): PlaceDecision;
 export function cloudBlocks(deps: Pick<Deps, 'state' | 'now'>, now?: number): CloudBlock[];
-export function blockCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null; minutes?: number; spent?: boolean }): CloudBlock;
-export function clearCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: { repo?: string | null }): CloudBlock[];
+export type CloudScope = { repo?: string | null; owner?: never } | { repo?: null; owner: string };
+export function blockCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: CloudScope & { minutes?: number; spent?: boolean }): CloudBlock & { kept?: true; effective?: CloudBlock };
+export function clearCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: CloudScope): CloudBlock[];
 /** Before it answers, records a block for each cloud start (`probes.starts`, by default the app's create_session calls in this Mac's recent histories) that was refused or found the included compute spent. A start that never answers is not judged. Starts are read only for a lane that may go to the cloud. */
-export function place(deps: Pick<Deps, 'state' | 'now'> & Partial<Pick<Deps, 'copilotHome' | 'sql'>>, opts?: { repo?: string | null; local?: boolean; miniOnly?: boolean }, probes?: { mini?: () => MiniState | Promise<MiniState>; laptop?: () => Promise<Record<string, any> | null>; starts?: () => Promise<Record<string, any>[]> | Record<string, any>[] }): Promise<PlaceResult>;
+export function place(deps: Pick<Deps, 'state' | 'now'> & Partial<Pick<Deps, 'copilotHome' | 'sql' | 'exchange'>>, opts?: { repo?: string | null; local?: boolean; miniOnly?: boolean }, probes?: { mini?: () => MiniState | Promise<MiniState>; laptop?: () => Promise<Record<string, any> | null>; starts?: () => Promise<Record<string, any>[]> | Record<string, any>[]; usage?: (owner: string, now: number, gh?: string) => Promise<{ usedCents: number; complete: boolean } | null> }): Promise<PlaceResult>;
 export function placeReport(deps: Pick<Deps, 'sql' | 'historyPath' | 'state' | 'now'>, opts?: { days?: number }): Promise<Record<string, any>>;
 
 export type HostReleaseState = 'released' | 'incomplete' | 'unknown';

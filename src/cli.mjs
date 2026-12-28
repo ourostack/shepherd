@@ -18,7 +18,8 @@ import { coordinatorPreview, renderCoordinatorPreview, validCoordinatorId } from
 import { healthDeps, pass, renderWatch, watchStatus } from './health-watch.mjs';
 import * as signin from './signin.mjs';
 import { install, installCli, renderCliInstall } from './install.mjs';
-import { blockCloud, clearCloud, cloudBlocks, cloudState, place, placementStatus, renderPlace, renderPlacementStatus, renderReport, report } from './place.mjs';
+import { blockCloud, clearCloud, cloudBlocks, cloudStatus, describeBlock, notifySpent, place, placementStatus, renderPlace, renderPlacementStatus, renderReport, report, validOwner } from './place.mjs';
+import { FOLLOW_UP } from './cloud-followup.mjs';
 import { renderQuota, renderReadings } from './quota.mjs';
 import { remoteStatus } from './remote-wakes.mjs';
 import { previewClaimLines } from './wakes.mjs';
@@ -114,10 +115,10 @@ export const COMMANDS = [
     flags: {
       ...WAIT_FLAGS,
       quiet: { type: 'boolean', description: 'print nothing unless something needs saying' },
-      status: { type: 'boolean', description: 'what the health watch is following: healthy, waiting, asked again, broken; latest Copilot RSS including WebKit on macOS' },
+      status: { type: 'boolean', description: 'what the health watch is following: healthy, waiting, asked again, broken; sessions still stopped after their resume messages, or too big to resume, each with why and the fix; latest Copilot RSS including WebKit on macOS' },
       every: { type: 'number', min: 1, placeholder: '<seconds>', description: 'stay resident: follow health, move sessions off retired models (model_fallback in create.json), and run configured duties' },
     },
-    output: 'with a session: a wait (wait/1); --status: { watch, last_pass, counts, signin?, models?, appMemory?, sidebar? }; a pass: { action, counts }',
+    output: 'with a session: a wait (wait/1); --status: { watch, last_pass, counts, signin?, models?, appMemory?, sidebar?, stuck? }; a pass: { action, counts }',
     exit: () => 'ok',
     text: (r, input) => (r === null ? '' : isWait(r) ? waitText(r) : r.watch !== undefined ? renderWatch(r) : !input.quiet && r.action === 'none' ? 'health watch: nothing to follow yet' : ''),
     async run(input) {
@@ -293,7 +294,7 @@ export const COMMANDS = [
       const enabled = stuckResumeConfig(file).enabled;
       const d = deps({ copilotHome: copilotHome(input) });
       const sessions = stuckPlan(await rows(d), d);
-      return withText({ enabled, file, sessions }, lines(!enabled ? `stuck resume is off: ${file} does not say "enabled": true` : null, !sessions.length ? 'no stuck sessions' : null, sessions.map((s) => `${s.resume ? 'would resume' : 'would leave'}  ${s.id.slice(0, 8)}  ${s.name}  (${s.why})`)));
+      return withText({ enabled, file, sessions }, lines(!enabled ? `stuck resume is off: ${file} does not say "enabled": true` : null, !sessions.length ? 'no stuck sessions' : null, sessions.map((s) => `${s.resume ? 'would resume' : s.needs_somebody ? 'needs you' : 'would leave'}  ${s.id.slice(0, 8)}  ${s.name}  (${s.why})${s.fix ? `\n  fix: ${s.fix}` : ''}`)));
     },
   }),
   command({
@@ -495,40 +496,52 @@ export const COMMANDS = [
     },
   }),
   command({
-    name: 'place', summary: 'where to run a lane: cloud first, otherwise the mini, then the laptop. Run from the checkout. Local hosts need a fresh health check and 20 GiB free on the working volume and, for the mini, the state volume. Wait (exit 3) if none qualify. A cloud start that was refused or found the included compute spent closes cloud by itself. Report counts where lanes ran; cloud-blocked and cloud-open close and open cloud by hand', effect: 'private',
-    args: [sub('place', ['ask', 'report', 'cloud-blocked', 'cloud-open'], 'ask')],
+    name: 'place', summary: 'where to run a lane: cloud first, otherwise the mini, then the laptop. Run from the checkout. Local hosts need a fresh health check and 20 GiB free on the working volume and, for the mini, the state volume. Wait (exit 3) if none qualify. A refused cloud start closes cloud automatically. Use cloud-status to read recorded blocks without changing them. cloud-blocked adds or extends a block; cloud-open clears it (all blocks without a scope). report counts where lanes ran', effect: 'private',
+    args: [sub('place', ['ask', 'report', 'cloud-status', 'cloud-blocked', 'cloud-open'], 'ask')],
     flags: {
-      repo: { type: 'string', placeholder: '<owner/name>', description: 'the lane\'s repository: a block for one repository or its owner holds only its lanes' },
+      repo: { type: 'string', placeholder: '<owner/name>', description: 'the lane\'s repository. For cloud work, place checks the owner\'s usage if configured in place.json (billing: { owner: { includedCents, reserveCents } }). See cloud.usage and cloud.note in JSON' },
+      owner: { type: 'string', placeholder: '<owner>', description: 'cloud-blocked or cloud-open: change the block for all repositories billed to this owner' },
       local: { type: 'boolean', description: 'the lane needs local tools or state, so cloud is not an answer' },
       'mini-only': { type: 'boolean', description: 'the lane needs state only the mini has: recommend the mini or wait' },
       minutes: { type: 'number', min: 1, placeholder: '<minutes>', description: 'cloud-blocked: how long the block lasts (60 by default)' },
-      spent: { type: 'boolean', description: 'cloud-blocked: the included compute is spent, so the block lasts until it resets (00:00 UTC on the 1st), or until cloud-open after the budget changes' },
+      spent: { type: 'boolean', description: 'cloud-blocked: close cloud until the allowance resets (00:00 UTC on the 1st) or cloud-open. A spent block warns local coordinators with cloud workers once. Messaging a finished cloud worker can restart a paid box' },
       days: { type: 'number', min: 1, placeholder: '<days>', description: 'report: how many days back (7 by default)' },
     },
-    output: 'ask: { place: "cloud"|"mini"|"laptop"|"wait", reason?: "no-eligible-host" (wait, exit 3), why, fallback?: "laptop", repo, local, miniOnly, mini?: { open, why }, laptop: { alive, eligible, why, ageMin? }, cloud: { blocked, until?, minutesLeft?, reason?: "manual"|"refused"|"spent", why?, at?, owner?, note? }, start?: { route, hub, command } (laptop or fallback) }; report: { days, lanes, cloud, mini, remote, neededLocal, couldCloud, noHistory, byCoordinator, placements }; cloud-blocked: { until, repo, reason, at }; cloud-open: { blocks }',
+    output: 'ask: { place: "cloud"|"mini"|"laptop"|"wait", reason?: "no-eligible-host" (wait, exit 3), why, fallback?: "laptop", repo, local, miniOnly, mini?: { open, why }, laptop: { alive, eligible, why, ageMin? }, cloud: { blocked, until?, minutesLeft?, reason?: "manual"|"refused"|"spent", why?, at?, owner?, note? }, start?: { route, hub, command } (laptop or fallback) }; report: { days, lanes, cloud, mini, remote, neededLocal, couldCloud, noHistory, byCoordinator, placements }; cloud-blocked: { until, repo, owner?, reason, at?, kept?, effective? (longer covering block) }; cloud-status, cloud-open: { blocks }',
     exit: (r) => (r.place === 'wait' ? 'waited' : 'ok'),
     text: (r) => textOf(r),
     async run(input) {
-      takes('place', ['ask', 'report', 'cloud-blocked', 'cloud-open'], input.action, 'shepherd place --local');
+      takes('place', ['ask', 'report', 'cloud-status', 'cloud-blocked', 'cloud-open'], input.action, 'shepherd place --local');
       const d = deps({ copilotHome: copilotHome(input) });
       const id = input.action ?? 'ask';
       const repo = input.repo ?? null;
+      const owner = input.owner;
+      if (owner !== undefined && (!validOwner(owner) || repo !== null || !['cloud-blocked', 'cloud-open'].includes(id))) throw usage('place', 'use --owner with cloud-blocked or cloud-open, without --repo', 'shepherd place cloud-status');
       if (id === 'report') { const r = await report(d, { days: input.days }); return withText(r, renderReport(r)); }
       if (input.spent === true && id !== 'cloud-blocked') throw usage('place', '--spent goes with cloud-blocked', 'shepherd place cloud-blocked --spent');
+      if (id === 'cloud-status') {
+        const blocks = cloudStatus(d, repo);
+        return withText({ blocks }, blocks.map(describeBlock).join('\n') || `no cloud blocks recorded${repo ? ` for ${repo}` : ''}`);
+      }
       if (id === 'cloud-blocked') {
         if (input.spent === true && input.minutes !== undefined) throw usage('place', 'a spent block lasts until the compute resets, so it takes --spent or --minutes, not both', 'shepherd place cloud-blocked --spent');
-        const b = blockCloud(d, { repo, minutes: input.minutes, spent: input.spent === true });
-        const scope = repo ? `for ${repo}` : 'for every repository';
-        return withText(b, b.reason === 'spent'
-          ? `cloud is closed ${scope} until ${new Date(b.until).toISOString()}, when the included compute resets; after the budget changes, run shepherd place cloud-open`
-          : `cloud is blocked ${scope} until ${new Date(b.until).toISOString()}`);
+        const b = blockCloud(d, { repo, owner, minutes: input.minutes, spent: input.spent === true });
+        const own = `${b.kept ? 'kept the existing block: ' : ''}${describeBlock(b)}`;
+        if (b.reason === 'spent' || b.effective?.reason === 'spent') b.note = [FOLLOW_UP, await notifySpent(d)].filter(Boolean).join(' ');
+        return withText(b, lines(own, b.effective && `  longer block in force: ${describeBlock(b.effective)}`, b.note));
       }
       if (id === 'cloud-open') {
         const before = cloudBlocks(d).length;
-        const kept = clearCloud(d, { repo });
-        const still = repo ? cloudState(d, repo) : { blocked: false };
+        const kept = clearCloud(d, { repo, owner });
+        if (owner) {
+          const global = cloudStatus(d).find((b) => !b.owner && !b.repo);
+          const own = before > kept.length ? `cleared the block for ${owner}'s repositories` : `${owner} has no owner block`;
+          return withText({ blocks: kept }, `${own}; ${global ? describeBlock(global) : `blocks left: ${kept.length}`}`);
+        }
+        const still = repo ? cloudStatus(d, repo) : [];
         const own = before > kept.length ? `cleared ${repo}'s own block, but` : `${repo} has no block of its own;`;
-        return withText({ blocks: kept }, still.blocked ? `${own} ${still.why}; shepherd place cloud-open opens every repository` : `cloud is open ${repo ? `for ${repo}` : 'for every repository'}; blocks left: ${kept.length}`);
+        const remaining = still.map((b) => b.owner ? `${describeBlock(b)}; shepherd place cloud-open --owner ${b.owner} clears the owner block` : describeBlock(b));
+        return withText({ blocks: kept }, still.length ? `${own} ${remaining.join('\n  ')}` : `cloud is open ${repo ? `for ${repo}` : 'for every repository'}; blocks left: ${kept.length}`);
       }
       const r = await place(d, { repo, local: input.local === true, miniOnly: input['mini-only'] === true });
       return withText(r, renderPlace(r));
