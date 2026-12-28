@@ -591,6 +591,14 @@ test('an invalid duration cannot replace a valid block with an unusable deadline
   }
 });
 
+test('a bare cloud-blocked keeps the reset even in the final hour, unless a longer duration is explicit', () => {
+  const d = withHome(Date.parse('2026-12-31T23:30:00Z'));
+  const spent = blockCloud(d, { spent: true });
+  assert.deepEqual(blockCloud(d), { ...spent, kept: true });
+  assert.equal(cloudState(d, 'example/project', spent.until).blocked, false);
+  assert.equal(blockCloud(d, { minutes: 60 }).until, Date.parse('2027-01-01T00:30:00Z'));
+});
+
 test('a competing cloud writer retries after the active update and preserves its longer deadline', (t) => {
   const d = fresh();
   const lock = path.join(d.state, 'cloud-blocks.json.lock');

@@ -97,18 +97,18 @@ export function cloudStatus(d, repo) {
 }
 
 // Only cloud-open can shorten a manual block. Keep blocks recorded from starts independently.
-export function blockCloud(d, { repo = null, owner, minutes = LIMITS.blockMinutes, spent = false } = {}) {
+export function blockCloud(d, { repo = null, owner, minutes, spent = false } = {}) {
   const scope = scopeOf(repo, owner);
   return updateBlocks(d, () => {
     const now = d.now();
-    const block = { until: spent ? nextReset(now) : now + minutes * 60000, ...scope, reason: spent ? 'spent' : 'manual', at: now };
+    const block = { until: spent ? nextReset(now) : now + (minutes ?? LIMITS.blockMinutes) * 60000, ...scope, reason: spent ? 'spent' : 'manual', at: now };
     if (!Number.isFinite(new Date(block.until).getTime()) || block.until <= now) {
       throw new ShepherdError({ code: 'bad-duration', problem: 'the block has no valid end time', fix: 'use shepherd place cloud-blocked --minutes with a positive duration within the calendar range' });
     }
     const blocks = cloudBlocks(d, now).sort(longestFirst);
     const manual = (b) => !b.start && sameScope(b, scope);
     const previous = blocks.find(manual);
-    const kept = previous && longestFirst(previous, block) <= 0;
+    const kept = previous && (longestFirst(previous, block) <= 0 || (previous.reason === 'spent' && minutes === undefined));
     if (!kept) writeJson(d, BLOCKS, [...blocks.filter((b) => !manual(b)), block]);
     const result = kept ? { ...publicBlock(previous), kept: true } : block;
     const effective = blocks.find((b) => covers(b, scope));

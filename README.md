@@ -453,7 +453,7 @@ A block covers the repositories of the owner that pays for the box: the owner of
 
 `shepherd place cloud-status` lists active blocks, longest first, without recording a placement or reading histories. Add `--repo owner/name` to see only the blocks that apply to that repository.
 
-`shepherd place cloud-blocked [--minutes N]` closes cloud by hand (60 minutes by default). `--spent` closes it until the reset. A shorter request keeps the longer block and reports its deadline. A manual block leaves a refused start's block intact. Use `--owner owner` for all repositories that owner pays for, `--repo owner/name` for one repository, or neither for every repository.
+`shepherd place cloud-blocked [--minutes N]` closes cloud by hand (60 minutes by default). `--spent` closes it until the reset. A shorter request keeps the longer block and reports its deadline. Only an explicit duration can extend a spent block past the reset. A manual block leaves a refused start's block intact. Use `--owner owner` for all repositories that owner pays for, `--repo owner/name` for one repository, or neither for every repository.
 
 `shepherd place cloud-open` clears **all** blocks early, for example after the budget changes. Add `--owner owner` or `--repo owner/name` to clear only that scope. A global or owner opening also covers starts requested before it but reported later. Other scopes keep their own deadlines.
 
