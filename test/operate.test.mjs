@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { promisify } from 'node:util';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,6 +21,8 @@ import { writePending } from '../src/store.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { CHAT_SESSION, WORKSPACE_SESSION, copilotReplies } from './fake-copilot.mjs';
 import { writeHistory } from './fake-sidebar.mjs';
+import { retirementDb } from './fake-retire.mjs';
+import { blockCloud, clearCloud, place, renderPlace } from '../src/place.mjs';
 
 const WORKING = 'a1000000-0000-4000-8000-000000000001';
 const WAITING = 'a2000000-0000-4000-8000-000000000002';
@@ -57,6 +60,87 @@ const sidebar = () => [
   lane('w-wait', WAITING),
   lane('w-plan', PLANNING),
 ];
+
+function cloudWorkers(t, d, file) {
+  const db = retirementDb(t, file);
+  db.exec(`
+    CREATE TABLE projects (id TEXT, github_owner TEXT, github_repo TEXT);
+    INSERT INTO projects VALUES ('p', 'example', 'project'), ('other', 'other', 'project');
+    CREATE TABLE remote_environments (id TEXT, kind_json TEXT);
+    INSERT INTO remote_environments VALUES ('cloud', '{"envKind":"managed-sandbox"}'), ('remote', '{"envKind":"ssh"}');
+    INSERT INTO sessions (id, execution_location) VALUES ('coord', 'local'), ('local-only', 'local'), ('other-coord', 'local'),
+      ('${IDLE}', '{"kind":"remote","host_id":"cloud"}'), ('${WORKING}', '{"kind":"remote","host_id":"cloud"}'),
+      ('${WAITING}', 'local'), ('${PLANNING}', '{"kind":"remote","host_id":"remote"}'),
+      ('archived', '{"kind":"remote","host_id":"cloud"}'), ('elsewhere', '{"kind":"remote","host_id":"cloud"}');
+    INSERT INTO workspaces (id, session_id, project_id, name, creator_session_id, branch) VALUES
+      ('idle', '${IDLE}', 'p', 'Finished', 'coord', 'test-branch'), ('busy', '${WORKING}', 'p', 'Active', 'coord', 'active-branch'),
+      ('local', '${WAITING}', 'p', 'Local', 'local-only', 'local-branch'), ('remote', '${PLANNING}', 'p', 'SSH', 'local-only', 'remote-branch'),
+      ('old', 'archived', 'p', 'Archived', 'local-only', 'old-branch'), ('else', 'elsewhere', 'other', 'Other', 'other-coord', 'else-branch');
+    UPDATE workspaces SET archived_at='2000-01-01' WHERE id='old';`);
+  d.sql = async (query) => db.prepare(query).all();
+}
+
+test('the manual spent command warns before a coordinator asks for placement, and status sends nothing', { skip: !fs.existsSync('/usr/bin/sqlite3') }, async (t) => {
+  await withCopilot({}, async ({ d, app, root, home }) => {
+    cloudWorkers(t, d, path.join(home, 'data.db'));
+    const run = (...args) => promisify(execFile)(process.execPath, [path.resolve(import.meta.dirname, '../bin/shepherd.mjs'), 'place', ...args,
+      '--copilot-home', home, '--json'], { env: { ...process.env, HOME: root } });
+    const block = await run('cloud-blocked', '--owner', 'example', '--spent');
+    assert.match(JSON.parse(block.stdout).note, /finished cloud session/);
+    const sent = () => app.received.filter((m) => m.type === 'send_message').map((m) => m.session_id);
+    assert.deepEqual(sent(), ['coord']);
+    await run('cloud-status');
+    await run('cloud-blocked', '--owner', 'example');
+    assert.deepEqual(sent(), ['coord']);
+  });
+});
+
+test('a spent closing warns each affected coordinator once before follow-up and skips delivery only to idle cloud workers', async (t) => {
+  const workspaces = sidebar().map((w) => w.id === 'w-wait' ? w : { ...w, hostId: w.id === 'w-plan' ? 'remote' : 'cloud' });
+  await withCopilot({ workspaces }, async ({ d, app }) => {
+    cloudWorkers(t, d);
+    blockCloud(d, { owner: 'example', spent: true });
+    const ask = () => place(d, { repo: 'example/project' }, {});
+    const r = await ask();
+    assert.match(renderPlace(r), /finished cloud session.*costs money.*local worker.*same branch/);
+    await ask();
+    const sent = () => app.received.filter((frame) => frame.type === 'send_message');
+    assert.deepEqual(sent().map((m) => m.session_id), ['coord']);
+    const notice = sent()[0].prompt;
+    assert.ok(notice.includes(new Date(r.cloud.until).toISOString()));
+    assert.match(notice, /finished cloud session.*costs money.*local worker.*same branch/);
+    assert.match(notice, /finish and push/);
+    assert.ok(notice.includes('Finished') && notice.includes('Active'));
+    assert.doesNotMatch(notice, /Archived|Local|Other|SSH/);
+    const follow = (session_id) => send(d, { session_id, message: 'private follow-up' });
+    const idle = await follow(IDLE);
+    assert.deepEqual([idle.ok, idle.delivery_state], [false, 'not_sent']);
+    assert.match(idle.error, /local worker.*lane-branch/);
+    assert.equal(sent().length, 1, 'the follow-up was not delivered or forwarded');
+    for (const id of [WORKING, WAITING, PLANNING]) assert.equal((await follow(id)).ok, true);
+    assert.deepEqual(sent().map((m) => m.session_id), ['coord', WORKING, WAITING, PLANNING]);
+    blockCloud(d, { owner: 'example', minutes: 50000 });
+    assert.equal((await follow(IDLE)).delivery_state, 'not_sent', 'extending the deadline did not replenish compute');
+    clearCloud(d, { owner: 'example' });
+    assert.equal((await follow(IDLE)).ok, true);
+    blockCloud(d, { owner: 'example', minutes: 50000 });
+    blockCloud(d, { owner: 'example', spent: true });
+    await ask();
+    assert.equal(sent().filter((m) => m.session_id === 'coord').length, 2, 'the new closing gets its own notice');
+    assert.equal((await follow(IDLE)).delivery_state, 'not_sent');
+  });
+});
+
+test('a spent refusal warns without a manual block and an unconfirmed notice is not sent again', async (t) => {
+  await withCopilot({ refuse: ['coord'] }, async ({ d, app }) => {
+    cloudWorkers(t, d);
+    const starts = () => [{ call: 'one', at: d.now(), owner: 'example', done: { at: d.now(), failed: true, text: 'usage budget reached' } }];
+    const first = await place(d, { repo: 'example/project' }, { starts });
+    assert.match(renderPlace(first), /could not confirm.*coordinator/);
+    await place(d, { repo: 'example/project' }, { starts });
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
 
 test('opening a cold session is never held for memory: the window shows it', async () => {
   await withCopilot({ workspaces: sidebar() }, async ({ d, app }) => {

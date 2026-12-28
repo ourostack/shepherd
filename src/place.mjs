@@ -9,6 +9,8 @@ import { readTail } from './history.mjs';
 import { ownedLock } from './store.mjs';
 import { ShepherdError } from './error.mjs';
 import { monthlyUsage } from './cloud-usage.mjs';
+import { BLOCKS, FOLLOW_UP, cloudBlocks, holds, ownerOf, warnCoordinators } from './cloud-followup.mjs';
+export { cloudBlocks };
 
 export const LIMITS = {
   staleIntervals: 2, defaultIntervalSec: 600, blockMinutes: 60,
@@ -19,7 +21,6 @@ export const LIMITS = {
 // of each); a judged start is remembered for `keepHours`.
 export const CLOUD_START = { lookbackMinutes: 180, files: 60, tailBytes: 1024 * 1024, keepHours: 24 };
 export const PLACES = ['cloud', 'mini', 'laptop', 'wait'];
-const BLOCKS = 'cloud-blocks.json';
 const STARTS = 'cloud-starts.json';
 const REASONS = ['manual', 'refused', 'spent'];
 const BLOCKING = ['refused', 'spent'];
@@ -58,16 +59,6 @@ const utc = (ms) => `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')
 // The included compute resets at the start of the billing cycle, 00:00 UTC on the 1st of each month for metered products.
 export const nextReset = (ms) => { const t = new Date(ms); return Date.UTC(t.getUTCFullYear(), t.getUTCMonth() + 1, 1); };
 
-// The cloud blocks still open at `now`: { until, repo, owner?, reason?, at?, start? }. repo is null and owner absent
-// for a block on every repository; owner is set for the repositories that owner bills.
-export function cloudBlocks(d, now = d.now()) {
-  const raw = readJson(at(d, BLOCKS), []);
-  return (Array.isArray(raw) ? raw : []).filter((b) => b && Number.isFinite(b.until) && b.until > now);
-}
-
-const ownerOf = (repo) => (typeof repo === 'string' && repo.includes('/') ? repo.split('/')[0].toLowerCase() : null);
-// A lane with no --repo is held by every owner's block: it may be one of theirs.
-const holds = (b, repo) => (b.owner ? repo == null || ownerOf(repo) === b.owner : (b.repo ?? null) === null || b.repo === repo);
 const sameScope = (a, b) => (a.repo ?? null) === (b.repo ?? null) && (a.owner ?? null) === (b.owner ?? null);
 
 // Atomic rename alone lets a simultaneous shorter request overwrite a longer one it never saw.
@@ -99,6 +90,21 @@ function scopeOf(repo, owner) {
 
 const longestFirst = (a, b) => b.until - a.until || Number(b.reason === 'spent') - Number(a.reason === 'spent');
 const covers = (b, scope) => scope.repo ? holds(b, scope.repo) : !b.repo && (!b.owner || b.owner === scope.owner);
+
+// Reserve before sending. A concurrent placement or an uncertain reply must never repeat a notice.
+export function notifySpent(d) {
+  return warnCoordinators(d, () => updateBlocks(d, () => {
+    const blocks = cloudBlocks(d);
+    const spent = blocks.filter((b) => b.reason === 'spent');
+    const fresh = spent.filter((b) => !b.notified && !spent.some((prior) => prior.notified && covers(prior, b)));
+    if (spent.some((b) => !b.notified)) {
+      for (const b of spent) b.notified = true;
+      writeJson(d, BLOCKS, blocks);
+    }
+    return fresh.sort(longestFirst);
+  }));
+}
+
 const publicBlock = (b) => ({ repo: b.repo ?? null, ...(b.owner ? { owner: b.owner } : {}), until: b.until, reason: REASONS.includes(b.reason) ? b.reason : 'manual', ...(Number.isFinite(b.at) ? { at: b.at } : {}), ...(b.usage ? { usage: true } : {}) });
 
 export function cloudStatus(d, repo) {
@@ -116,10 +122,15 @@ export function blockCloud(d, { repo = null, owner, minutes, spent = false } = {
     }
     const blocks = cloudBlocks(d, now).sort(longestFirst);
     const manual = (b) => !b.start && !b.usage && sameScope(b, scope);
-    const previous = blocks.find(manual);
-    const kept = previous && (longestFirst(previous, block) <= 0 || (previous.reason === 'spent' && minutes === undefined));
-    if (!kept) writeJson(d, BLOCKS, [...blocks.filter((b) => !manual(b)), block]);
-    const result = kept ? { ...publicBlock(previous), kept: true } : block;
+    // Keep the spend signal until reset even if a timed block will outlast it.
+    const kept = blocks.find((b) => manual(b) && (spent
+      ? b.reason === 'spent' && b.until >= block.until
+      : longestFirst(b, block) <= 0 || (b.reason === 'spent' && minutes === undefined)));
+    if (!kept) {
+      const other = blocks.filter((b) => !manual(b) || b.until > block.until || (b.reason === 'spent' && !spent));
+      writeJson(d, BLOCKS, [...other, block]);
+    }
+    const result = kept ? { ...publicBlock(kept), kept: true } : block;
     const effective = blocks.find((b) => covers(b, scope));
     if (effective && longestFirst(effective, result) < 0) result.effective = publicBlock(effective);
     return result;
@@ -583,6 +594,7 @@ export async function place(d, { repo = null, local = false, miniOnly = false } 
   const cloudCapable = !local && !miniOnly;
   const { note } = cloudCapable && probes.starts ? noteCloudStarts(d, await probes.starts(), d.now()) : { note: null };
   const usage = cloudCapable && probes.usage ? await checkUsage(d, repo, probes.usage) : {};
+  const notice = cloudCapable && await notifySpent(d);
   let cloud = cloudState(d, repo);
   let hosts = {};
   if (miniOnly || local || cloud.blocked) {
@@ -590,7 +602,8 @@ export async function place(d, { repo = null, local = false, miniOnly = false } 
     if (!local && !miniOnly) cloud = cloudState(d, repo);
   }
   if (usage.usage) cloud.usage = usage.usage;
-  const notes = [!cloud.blocked && note, usage.note].filter(Boolean);
+  const spent = cloud.blocked && cloudBlocks(d).some((b) => b.reason === 'spent' && holds(b, repo));
+  const notes = [!cloud.blocked && note, usage.note, spent && FOLLOW_UP, notice].filter(Boolean);
   if (notes.length) cloud.note = notes.join('; ');
   const { mini, laptop = { alive: false, eligible: false, why: 'not checked' } } = hosts;
   const answer = decide({ local, miniOnly, mini, laptop, cloud });
