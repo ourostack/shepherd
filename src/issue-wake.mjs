@@ -144,8 +144,7 @@ export function issueWakeCheck(runner, wake, remote) {
     return null;
   }
   function check(row) {
-    if (row.isRunning) return 'issue-running: the drain session started running';
-    if (row.state !== 'idle') return 'issue-not-idle: the drain session is no longer idle';
+    if (!row.isRunning && row.state !== 'idle') return 'issue-not-idle: the drain session is no longer idle';
     return current(row);
   }
   return { check, current, successor };
