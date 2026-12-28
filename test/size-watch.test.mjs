@@ -5,13 +5,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { OVERSIZE_BYTES, handoffNudge, noticeOversizedSessions, readOversize, softRotateNudge, whereItLeftOff } from '../src/size-watch.mjs';
+import { OVERSIZE_BYTES, handoffNudge, noticeOversizedSessions, readOversize, whereItLeftOff } from '../src/size-watch.mjs';
 import { fakeApp, NOW, row, sessionHistory, sparseHistory, testDeps, working } from './fake-sidebar.mjs';
 import { CHAT_SESSION, copilotReplies } from './fake-copilot.mjs';
 import { namedPredecessor } from '../src/handoff.mjs';
 import { RELAYED_LABEL } from '../src/operate.mjs';
 import { statePath, writeJson } from '../src/store.mjs';
-import { holdFile, holdNotice, macHold } from '../src/hold.mjs';
 
 const MB = 1024 ** 2;
 const GB = 1024 ** 3;
@@ -232,72 +231,34 @@ test('the hand-off ask says the size in MB, and counts asks', () => {
   assert.match(handoffNudge('A', 2 * GB, 1), /This is ask 2\./);
 });
 
-// A hold declared on this Mac, in the file the watch reads by default, for as long as `run` takes.
-async function underHold(text, run) {
-  const file = holdFile();
+function oldConfig(t, contents) {
+  const file = path.join(os.homedir(), '.config', 'shepherd', 'hold.json');
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, typeof text === 'string' ? text : JSON.stringify(text));
-  try { return await run(file); } finally { fs.rmSync(file, { force: true }); }
+  fs.writeFileSync(file, contents);
+  t.after(() => fs.rmSync(file));
 }
-const HOLD = { what: 'archive, read or delete no session history', why: 'a sign-in incident is being looked into\n(example/repo#12)', who: 'the incident lead' };
-const OWNER_TODAY = 'These sessions have histories over 500 MB and cannot be nudged without reloading them. They need a hand-off to a fresh successor session (checkpoint, tail, archive); keep images out of chat:\n- "Lane" (614 MB)';
 
-test('a hold on this Mac leads the owner\'s message, which then asks for no archive; with none, or once lifted, it is as before', async () => {
-  const home = tmp('size-hold-owner-');
-  sparseHistory(home, COLD, 614 * MB);
-  const told = [];
-  const { d, archived } = watchDeps(home, { tell: async (text) => { told.push(text); return { ok: false, error: 'down' }; } });
-  const rows = [row(COLD, { name: 'Lane', state: 'idle', isRunning: false })];
-  await noticeOversizedSessions(rows, d);
-  await underHold(HOLD, () => noticeOversizedSessions(rows, d));
-  await noticeOversizedSessions(rows, d);
-  await underHold({ ...HOLD, reading: 'allowed' }, () => noticeOversizedSessions(rows, d));
-  assert.deepEqual([told[0], told[2]], [OWNER_TODAY, OWNER_TODAY]);
-  assert.equal(told[3], told[1], 'a hold that allows reading tells the owner the same');
-  assert.ok(told[1].startsWith('A hold is on for this Mac: archive, read or delete no session history. Why: a sign-in incident is being looked into (example/repo#12). Who lifts it: the incident lead. Until it is lifted, leave every session named below, and its history, as it is. A fresh'), told[1]);
-  assert.match(told[1], /A fresh session can still start[\s\S]*leave out the usual line that starts with `Succeeds:`[\s\S]*"Lane" \(614 MB\), session 77777777-/);
-  assert.doesNotMatch(told[1], /checkpoint, tail, archive/);
-  assert.deepEqual(archived, []);
-  fs.rmSync(home, { recursive: true, force: true });
-});
-
-test('a hold leads both asks a running session gets, and neither asks for its old log to be read; it stops no ask', async () => {
-  for (const [bytes, today] of [[614 * MB, handoffNudge('Lane', 614 * MB, 0, undefined, GIANT)], [400 * MB, softRotateNudge('Lane', 400 * MB, GIANT)]]) {
-    const ask = async () => {
-      const home = tmp('size-hold-ask-');
-      sparseHistory(home, GIANT, bytes);
-      const { d, sent } = watchDeps(home);
-      assert.equal((await noticeOversizedSessions([row(GIANT, { name: 'Lane', ...working })], d)).nudged, 1);
-      fs.rmSync(home, { recursive: true, force: true });
-      return sent[0].text;
-    };
-    assert.equal(await ask(), today);
-    const held = await underHold(HOLD, ask);
-    assert.match(held, /^A hold is on for this Mac: /);
-    assert.match(held, /not from the old log[\s\S]*leave out the usual line that starts with `Succeeds:`/);
-    assert.ok(held.includes(`Name the old session (${GIANT})`));
-    assert.doesNotMatch(held, /Succeeds: |tail of the old log|Shepherd retire this session/);
-  }
-});
-
-test('a damaged or half-filled hold still counts as one, and the message says what is wrong with it', async () => {
-  assert.equal(macHold(), null);
-  await underHold('{ "what": ', (file) => {
-    assert.match(holdNotice(macHold()), /^A hold is on for this Mac, but its record does not say what it covers\. /);
-    assert.ok(holdNotice(macHold()).includes(`(${file} is not valid JSON; find out from whoever set it.)`));
-  });
-  await underHold({ what: 'archive nothing', who: ' ' }, () => assert.match(holdNotice(macHold()), /archive nothing\. \([^)]*does not say "why", "who"; find out/));
-  await underHold('\uFEFF{"what":"a","why":"b","who":"c"}', () => assert.deepEqual(macHold(), { what: 'a', why: 'b', who: 'c', problem: null, reading: null }));
-  await underHold({ what: 'a', why: 'b', who: 'c', reading: 'allowed' }, () => assert.equal(macHold().reading, 'allowed'));
-  const dir = tmp('size-hold-dir-');
-  assert.match(macHold(dir).problem, /could not be read/);
-  assert.match(holdNotice(macHold(dir)), /do not archive, delete or open it/);
-  fs.rmSync(dir, { recursive: true, force: true });
-  await underHold('null', () => assert.match(macHold().problem, /"what", "why", "who"/));
+test('a leftover hold.json changes neither size nudges nor the hand-off request to the owner', async (t) => {
+  const run = async () => {
+    const home = tmp('size-nudges-');
+    const told = [];
+    const { d, sent } = watchDeps(home, { tell: async (text) => { told.push(text); return { ok: true }; } });
+    sparseHistory(home, GIANT, 614 * MB);
+    sparseHistory(home, COORDINATOR, 400 * MB);
+    sparseHistory(home, COLD, 614 * MB);
+    const result = await noticeOversizedSessions([row(GIANT, working), row(COORDINATOR, working), row(COLD)], d);
+    return { result, sent, told, state: readOversize(d) };
+  };
+  const clean = await run();
+  assert.equal(clean.sent.length, 2);
+  for (const { id, text } of clean.sent) assert.ok(text.includes(`Succeeds: ${id}`));
+  assert.match(clean.told[0], /checkpoint, tail, archive/);
+  oldConfig(t, '{"what":"session histories","why":"evidence","who":"its owner"}');
+  assert.deepEqual(await run(), clean);
 });
 
 function stoppedGiant(t, { existing = false, automation = false } = {}) {
-  const home = tmp('size-hold-cold-');
+  const home = tmp('size-archive-');
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const history = sparseHistory(home, COLD, 614 * MB, '\n{"type":"user.message","data":{"content":"Old log text"}}\n');
   const checkpoints = path.join(path.dirname(history), 'checkpoints');
@@ -319,150 +280,108 @@ function stoppedGiant(t, { existing = false, automation = false } = {}) {
   return { d, rows, frames, told, archived, listSuccessor, pass };
 }
 
-for (const existing of [false, true]) {
-  test(`a stopped 614 MB session with a ${existing ? 'pre-existing' : 'new'} successor: one hand-off notice and one archive receipt under a hold`, async (t) => {
-    for (const held of [true, false]) {
-      const { d, frames, told, archived, listSuccessor, pass } = stoppedGiant(t, { existing });
-      const run = async () => {
-        const first = await pass();
-        assert.equal(first.handedOff, 1);
-        assert.deepEqual(archived, []);
-        const sends = frames.filter((m) => m.type === 'send_message');
-        assert.equal(frames.filter((m) => m.type === 'create_session').length, existing ? 0 : 1);
-        assert.deepEqual(sends.map((m) => m.session_id), existing ? [] : [CHAT_SESSION]);
-        if (!existing) {
-          const { prompt } = sends[0];
-          assert.ok(prompt.startsWith(`${RELAYED_LABEL}\n`));
-          const kickoff = prompt.slice(RELAYED_LABEL.length + 1);
-          if (held) {
-            assert.match(kickoff, /^A hold is on for this Mac: archive, read or delete no session history\. Why: .*Who lifts it: the incident lead\./);
-            assert.match(prompt, /leave the old session[\s\S]*card, issue or pull request/);
-            assert.doesNotMatch(prompt, /latest\.md|Old log text|recent tail|is being archived/i);
-          } else {
-            assert.ok(kickoff.startsWith(`Succeeds: ${COLD}\n`));
-            assert.match(prompt, /latest\.md[\s\S]*Old log text/);
-          }
-          assert.deepEqual(namedPredecessor(prompt, CHAT_SESSION, () => null), { predecessor: COLD, marker: 'structured' });
-          listSuccessor(prompt);
-        }
-        assert.equal(told.length, held ? 1 : 0);
-        if (held) {
-          assert.match(told[0], /^A hold is on for this Mac: .*Who lifts it: the incident lead\./);
-          assert.ok(told[0].includes(COLD) && told[0].includes(CHAT_SESSION));
-          assert.match(told[0], /"Lane".*614 MB/);
-          assert.match(told[0], existing ? /existing successor.*no new message/i : /started .*successor/i);
-          assert.match(told[0], /can archive.*first turn.*checks/i);
-          assert.doesNotMatch(told[0], /is being archived|needs a fresh session|was archived|restore-history/i);
-        }
-        assert.equal(readOversize(d)[COLD].to, 'handoff');
-        assert.equal((await pass()).archived, 1);
-        assert.deepEqual(archived.map((a) => a.id), [COLD]);
-        if (held) {
-          assert.match(told[1], /^A hold is on[\s\S]*archived "Lane"/);
-          assert.ok(told[1].includes(`shepherd restore-history ${COLD}`));
-          assert.doesNotMatch(told[1], /started a new successor|can archive/);
-        }
-        await pass();
-        assert.equal(told.length, held ? 2 : 0);
-        assert.equal(frames.filter((m) => m.type === 'send_message').length, sends.length);
-      };
-      if (held) await underHold(HOLD, run);
-      else await run();
-    }
-  });
-}
-
-test('a damaged hold still warns the successor and owner without claiming an automation is being archived', async (t) => {
-  const { frames, told, pass } = stoppedGiant(t, { automation: true });
-  await underHold('{', async () => {
+test('with or without a leftover hold.json, the successor gets the checkpoint and tail and only a confirmed archive reaches the owner', async (t) => {
+  const run = async () => {
+    const { d, frames, told, archived, listSuccessor, pass } = stoppedGiant(t);
+    const first = await pass();
+    assert.equal(first.handedOff, 1);
+    assert.deepEqual(archived, []);
+    assert.deepEqual(told, []);
+    const { prompt } = frames.find((m) => m.type === 'send_message' && m.session_id === CHAT_SESSION);
+    assert.ok(prompt.startsWith(`${RELAYED_LABEL}\nSucceeds: ${COLD}\n`));
+    assert.match(prompt, /latest\.md[\s\S]*Old log text/);
+    assert.deepEqual(namedPredecessor(prompt, CHAT_SESSION, () => null), { predecessor: COLD, marker: 'structured' });
+    listSuccessor(prompt);
+    const second = await pass();
+    assert.equal(second.archived, 1);
     await pass();
-    const prompt = frames.find((m) => m.type === 'send_message').prompt.slice(RELAYED_LABEL.length + 1);
-    for (const text of [prompt, told[0]]) assert.match(text, /^A hold is on for this Mac, .*not valid JSON/);
-    assert.match(prompt, /Daily/);
-    assert.doesNotMatch(prompt, /is being archived|save_session_automation|latest\.md/);
-  });
+    assert.deepEqual(archived.map((a) => a.id), [COLD]);
+    assert.equal(told.length, 1);
+    assert.match(told[0], /archived "Lane"/);
+    assert.ok(told[0].includes(CHAT_SESSION));
+    assert.ok(told[0].includes(`session-state/${COLD}/events.jsonl`));
+    assert.ok(told[0].includes(`shepherd restore-history ${COLD}`));
+    assert.match(told[0], /does not unarchive/);
+    assert.ok(told[0].includes(`--copilot-home '${d.copilotHome}'`));
+    const relative = (text) => text.replaceAll(d.copilotHome, '<home>');
+    return { first, second, prompt: relative(prompt), told: told.map(relative), state: readOversize(d) };
+  };
+  const clean = await run();
+  oldConfig(t, '{');
+  assert.deepEqual(await run(), clean);
 });
 
-test('a new hold at archive or an undelivered notice reports the confirmed archive, without another hand-off', async (t) => {
-  for (const late of [true, false]) {
-    const { d, pass, told } = stoppedGiant(t, { existing: true });
-    const tell = d.tell;
-    d.tell = async () => ({ ok: false, error: 'down' });
-    const first = late ? await pass() : await underHold(HOLD, () => pass());
-    assert.equal(first.actions.find((a) => a.what === 'owner')?.error, late ? undefined : 'down');
-    d.tell = tell;
-    await underHold(HOLD, async () => {
-      const second = await pass();
-      assert.deepEqual([second.handedOff, second.archived], [0, 1]);
-      assert.match(told[0], /^A hold is on[\s\S]*archived "Lane"/);
-      assert.ok(told[0].includes(`shepherd restore-history ${COLD}`));
-      await pass();
-      assert.equal(told.length, 1);
-    });
-  }
-});
-
-test('a saved successor is reported once, not newly scheduled for archive or messaged', async (t) => {
+test('a saved successor alone schedules no archive or message', async (t) => {
   const { d, pass, frames, told, archived } = stoppedGiant(t, { existing: true });
   writeJson(statePath(d, 'lineage'), { sessions: { [CHAT_SESSION]: { predecessor: COLD, turned: true } } });
   await pass();
+  await pass();
   assert.deepEqual(told, []);
-  await underHold(HOLD, async () => {
-    await pass(false);
-    assert.deepEqual(told, []);
-    await pass();
-    await pass();
-    assert.equal(told.length, 1);
-    assert.match(told[0], /existing successor.*no new message.*did not schedule an archive/);
-    assert.deepEqual(frames, []);
-    assert.deepEqual(archived, []);
-    assert.equal(readOversize(d)[COLD].handedOffAt, undefined);
-  });
+  assert.deepEqual(frames, []);
+  assert.deepEqual(archived, []);
+  assert.equal(readOversize(d)[COLD].handedOffAt, undefined);
 });
 
-test('a hold declared while retirement is blocked warns once, before any archive', async (t) => {
-  const { pass, told, archived } = stoppedGiant(t, { existing: true, automation: true });
+test('an automation keeps the predecessor and the owner gets no archive receipt', async (t) => {
+  const { pass, told, archived, frames, listSuccessor } = stoppedGiant(t, { automation: true });
   await pass();
-  await underHold(HOLD, async () => {
-    await pass();
-    await pass();
-    assert.equal(told.length, 1);
-    assert.match(told[0], /previously recorded successor.*can archive/);
-    assert.deepEqual(archived, []);
-  });
+  const { prompt } = frames.find((m) => m.type === 'send_message');
+  assert.match(prompt, /check with the owner before.*Daily/is);
+  assert.doesNotMatch(prompt, /is being archived|Recreate active session automations/);
+  listSuccessor(prompt);
+  assert.ok((await pass()).actions.some((a) => a.reason === 'automation'));
+  assert.deepEqual(told, []);
+  assert.deepEqual(archived, []);
 });
 
 test('a failed archive report can reach the owner even after the predecessor and log are gone', async (t) => {
-  const { d, pass, rows, told, archived } = stoppedGiant(t, { existing: true });
+  const { d, pass, rows, told, archived, frames } = stoppedGiant(t, { existing: true });
   await pass();
-  await underHold(HOLD, async () => {
-    const tell = d.tell;
-    d.tell = async () => { throw new Error('offline'); };
+  const tell = d.tell;
+  d.tell = async () => { throw new Error('offline'); };
+  const result = await pass();
+  assert.equal(result.archived, 1);
+  assert.equal(result.actions.find((a) => a.what === 'owner')?.error, 'offline');
+  rows.shift();
+  d.historySize = () => 0;
+  d.tell = tell;
+  await pass(false);
+  assert.deepEqual(told, []);
+  await pass();
+  await pass();
+  assert.equal(told.length, 1);
+  assert.ok(told[0].includes(`shepherd restore-history ${COLD}`));
+  assert.equal(archived.length, 1);
+  assert.equal(frames.some((m) => m.type === 'send_message' || m.type === 'create_session'), false);
+  assert.equal(readOversize(d)[COLD], undefined);
+});
+
+test('an overlapping pass cannot erase a failed archive notice when it saves its size flags', async (t) => {
+  const { d, pass, told } = stoppedGiant(t, { existing: true });
+  await pass();
+  const tell = d.tell;
+  d.tell = async () => ({ ok: false, error: 'offline' });
+  sparseHistory(d.copilotHome, GIANT, 400 * MB);
+  d.send = async () => {
     const result = await pass();
-    assert.equal(result.actions.find((a) => a.what === 'owner').error, 'offline');
     assert.equal(result.archived, 1);
-    rows.shift();
-    d.historySize = () => 0;
-    d.tell = tell;
-    await pass();
-    await pass();
-    assert.equal(told.length, 1);
-    assert.ok(told[0].includes(`shepherd restore-history ${COLD}`));
-    assert.equal(archived.length, 1);
-    assert.equal(readOversize(d)[COLD], undefined);
-  });
+    return { ok: true };
+  };
+  await noticeOversizedSessions([row(GIANT, working)], d);
+  d.tell = tell;
+  d.historySize = () => 0;
+  await noticeOversizedSessions([], d, { autoHandoff: true });
+  assert.equal(told.length, 1);
+  assert.ok(told[0].includes(`shepherd restore-history ${COLD}`));
 });
 
 test('an unconfirmed archive never produces a receipt or restore instruction', async (t) => {
   const { d, pass, told } = stoppedGiant(t, { existing: true });
   d.archive = async () => false;
-  await underHold(HOLD, async () => {
-    await pass();
-    const second = await pass();
-    assert.ok(second.actions.some((a) => a.what === 'hold' && /did not confirm/.test(a.why)));
-    assert.equal(told.length, 1);
-    assert.doesNotMatch(told[0], /archived "Lane"|restore-history/);
-  });
+  await pass();
+  const second = await pass();
+  assert.ok(second.actions.some((a) => a.what === 'hold' && /did not confirm/.test(a.why)));
+  assert.deepEqual(told, []);
 });
 
 test('an ask gives a sleeping coordinator as long to load as any send', async () => {
@@ -480,8 +399,8 @@ test('an ask gives a sleeping coordinator as long to load as any send', async ()
   fs.rmSync(home, { recursive: true, force: true });
 });
 
-test('a hold and a Desk schedule both reach the owner and a running session', async (t) => {
-  const home = tmp('size-hold-schedule-');
+test('a Desk schedule reaches the owner and a running session', async (t) => {
+  const home = tmp('size-schedule-');
   process.env.DESK_DRAINS_DIR = home;
   t.after(() => { delete process.env.DESK_DRAINS_DIR; });
   sparseHistory(home, COLD, 614 * MB);
@@ -489,46 +408,40 @@ test('a hold and a Desk schedule both reach the owner and a running session', as
   const told = [];
   const { d, sent } = watchDeps(home, { tell: async (text) => { told.push(text); return { ok: true }; } });
   for (const running of [false, true]) {
-    await underHold(HOLD, () => noticeOversizedSessions([row(COLD, { name: 'Lane', state: running ? 'working' : 'idle', isRunning: running })], d, { autoHandoff: !running }));
+    await noticeOversizedSessions([row(COLD, { name: 'Lane', state: running ? 'working' : 'idle', isRunning: running })], d, { autoHandoff: !running });
   }
   assert.equal(told.length, 1);
   for (const text of [told[0], sent.at(-1)?.text]) {
-    assert.match(text, /^A hold is on for this Mac:/);
-    assert.match(text, /leave out the usual line that starts with `Succeeds:`/);
-    assert.match(text, /Desk schedules still wake the old session: "Builds"/);
-    assert.doesNotMatch(text, /verified successor/, 'a fresh session under a hold is not one');
+    assert.match(text, /"Builds".*Have the owner check or prepare one/);
+    assert.match(text, /Do not change Desk or archive the predecessor automatically/);
   }
 });
 
 test('a schedule that turns up after a hand-off reaches the owner once, and keeps the old session', async (t) => {
-  for (const hold of [null, HOLD]) {
-    const home = tmp('size-late-schedule-');
-    process.env.DESK_DRAINS_DIR = home;
-    t.after(() => { delete process.env.DESK_DRAINS_DIR; });
-    sparseHistory(home, COLD, 614 * MB);
-    const told = [];
-    let down = true;
-    const { d, archived } = watchDeps(home, { tell: async (text) => { told.push(text); return down ? { ok: false, error: 'down' } : { ok: true }; } });
-    const rows = [row(COLD, { name: 'Lane', state: 'idle', isRunning: false })];
-    const handoff = async () => {
-      fs.writeFileSync(path.join(home, 'schedules.json'), JSON.stringify({ schedules: [{ name: 'Builds', session: COLD, everyMinutes: 30, prompt: 'Check' }] }));
-      return { ok: true, successor_id: CHAT_SESSION, archived: false, desk_schedules: [{ name: 'Builds', session: COLD, source: 'schedules.json' }], note: 'Desk schedules: "Builds" in "schedules.json".' };
-    };
-    const pass = () => (hold ? underHold(hold, () => noticeOversizedSessions(rows, d, { autoHandoff: true, handoff })) : noticeOversizedSessions(rows, d, { autoHandoff: true, handoff }));
-    await pass();
-    rows.push(row(CHAT_SESSION));
-    down = false;
-    await pass();
-    await pass();
-    // Once the successor has worked, the same schedule is also shown as redirected to it. That is not news.
-    sessionHistory(home, CHAT_SESSION, `Succeeds: ${COLD}\n\nCarry on.`, { turned: true });
-    const after = await pass();
-    assert.ok(after.actions.some((action) => action.reason === 'desk-schedules' && action.desk_schedules[0].routing), 'the redirect is what this checks');
-    await pass();
-    const about = told.filter((text) => /Desk schedules still wake the old session/.test(text));
-    assert.equal(about.length, 2, 'the pass that could not reach the owner is made up for, then it stays quiet');
-    for (const text of about) assert.match(text, /handed off to [\w-]+: .*"Builds"/);
-    assert.equal(about.every((text) => text.startsWith('A hold is on')), Boolean(hold));
-    assert.deepEqual(archived, []);
-  }
+  const home = tmp('size-late-schedule-');
+  process.env.DESK_DRAINS_DIR = home;
+  t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+  sparseHistory(home, COLD, 614 * MB);
+  const told = [];
+  let down = true;
+  const { d, archived } = watchDeps(home, { tell: async (text) => { told.push(text); return down ? { ok: false, error: 'down' } : { ok: true }; } });
+  const rows = [row(COLD, { name: 'Lane', state: 'idle', isRunning: false })];
+  const handoff = async () => {
+    fs.writeFileSync(path.join(home, 'schedules.json'), JSON.stringify({ schedules: [{ name: 'Builds', session: COLD, everyMinutes: 30, prompt: 'Check' }] }));
+    return { ok: true, successor_id: CHAT_SESSION, archived: false, desk_schedules: [{ name: 'Builds', session: COLD, source: 'schedules.json' }], note: 'Desk schedules: "Builds" in "schedules.json".' };
+  };
+  const pass = () => noticeOversizedSessions(rows, d, { autoHandoff: true, handoff });
+  await pass();
+  rows.push(row(CHAT_SESSION));
+  down = false;
+  await pass();
+  await pass();
+  // Once the successor has worked, the same schedule is also shown as redirected to it. That is not news.
+  sessionHistory(home, CHAT_SESSION, `Succeeds: ${COLD}\n\nCarry on.`, { turned: true });
+  const after = await pass();
+  assert.ok(after.actions.some((action) => action.reason === 'desk-schedules' && action.desk_schedules[0].routing), 'the redirect is what this checks');
+  await pass();
+  assert.equal(told.length, 2, 'the pass that could not reach the owner is made up for, then it stays quiet');
+  for (const text of told) assert.match(text, /handed off to [\w-]+: .*"Builds"/);
+  assert.deepEqual(archived, []);
 });
