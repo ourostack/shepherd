@@ -8,7 +8,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { APP_DOWN, ShepherdError } from './error.mjs';
-import { ListingSocket, socketUrl } from './socket.mjs';
+import { exchange as direct, ListingSocket, socketUrl } from './socket.mjs';
 import { hasMessageFallback, runOperation } from './operate.mjs';
 import { deps } from './sessions.mjs';
 
@@ -22,88 +22,178 @@ export function servePath(copilotHome) {
   return path.join(os.tmpdir(), `shepherd-${process.getuid?.() ?? 'u'}-${key}.sock`);
 }
 
-// Queued reads reuse one socket. A dropped connection or an incomplete untagged exchange needs a fresh one on the next call.
+// These requests can get answers without an ID even when we supplied one.
+const untagged = (m) => !m.request_id || [
+  'list_workspaces', 'list_general_chat_sessions', 'list_models', 'set_session_model',
+  'list_repositories', 'list_projects', 'rename_session', 'set_session_mode', 'archive_session',
+].includes(m.type);
+
+// The watch owns one connection. Only exchanges that may receive untagged answers queue behind one another.
 export function heldExchange(copilotHome) {
   let current = null;
-  let opening = null;
+  let retryAt = 0, pause = 100, retry;
+  const stopped = new AbortController();
   const queue = new Set();
-  let busy = false;
-  const close = (connection) => {
-    if (current === connection) current = null;
-    try { connection?.socket.close(); } catch { /* closed */ }
+  const connections = new Set();
+  const unavailable = () => ({ type: 'socket_error', message: `the app is not serving. Fix: ${APP_DOWN}.` });
+  const backoff = () => {
+    retryAt = performance.now() + pause;
+    pause = Math.min(pause * 2, CONNECT_MS);
   };
-  const open = (deadline) => {
-    if (current) return Promise.resolve(current);
-    opening ??= new Promise((resolve) => {
-      let url;
-      try { url = socketUrl(copilotHome); } catch { resolve(null); return; }
-      let socket;
-      // Even a connection opened just for the greeting can serve a later listing.
-      try { socket = new ListingSocket(url); } catch { resolve(null); return; }
-      const connection = { socket, listener: null };
-      const timer = setTimeout(() => {
-        close(connection);
-        resolve(null);
-      }, deadline ? Math.min(CONNECT_MS, deadline - performance.now()) : CONNECT_MS);
-      const drop = () => {
-        if (current === connection) current = null;
-        connection.listener?.({ type: 'socket_error', message: 'the app closed the held socket' });
-      };
-      socket.addEventListener('open', () => { clearTimeout(timer); current = connection; resolve(connection); });
-      socket.addEventListener('message', (e) => { try { connection.listener?.(JSON.parse(String(e.data))); } catch { /* not JSON */ } });
-      socket.addEventListener('error', () => { clearTimeout(timer); drop(); close(connection); resolve(null); });
-      socket.addEventListener('close', () => { clearTimeout(timer); drop(); resolve(null); });
-    }).finally(() => { opening = null; });
-    return opening;
+  const drop = (connection) => {
+    if (!connections.delete(connection)) return;
+    if (current === connection) {
+      current = null;
+      backoff();
+    }
+    clearTimeout(connection.timer);
+    connection.socket.close();
+    for (const job of connection.jobs) job.finish(unavailable());
   };
-  const once = async (messages, { done = () => false, waitMs = 10000, keep = () => true, beforeSend, deadline } = {}) => {
-    if (deadline && performance.now() >= deadline) return [];
-    const connection = await open(deadline);
-    if (!connection) return [{ type: 'socket_error', message: `the app is not serving. Fix: ${APP_DOWN}.` }];
-    if (deadline && performance.now() >= deadline) return [];
-    if (beforeSend && !beforeSend()) return [];
-    return new Promise((resolve) => {
+  const open = (url) => {
+    const socket = new ListingSocket(url);
+    const connection = { url, socket, jobs: new Set(), opened: false, hello: false };
+    connections.add(connection);
+    connection.timer = setTimeout(() => drop(connection), CONNECT_MS);
+    socket.addEventListener('open', () => {
+      clearTimeout(connection.timer);
+      connection.opened = true;
+      for (const job of connection.jobs) void job.send();
+    });
+    socket.addEventListener('message', (e) => {
+      let frame;
+      try { frame = JSON.parse(String(e.data)); } catch { return; }
+      if (!frame?.type) return;
+      if (frame.type === 'socket_error' && !frame.request_id) return drop(connection);
+      if (frame.type === 'server_hello') connection.hello = true;
+      for (const job of connection.jobs) {
+        if (!job.sent) continue;
+        if (frame.request_id ? !job.ids.has(frame.request_id) : !job.untagged) continue;
+        job.receive(frame);
+      }
+    });
+    socket.addEventListener('error', () => drop(connection));
+    socket.addEventListener('close', () => drop(connection));
+    return connection;
+  };
+  function next() {
+    clearTimeout(retry);
+    if (!queue.size || stopped.signal.aborted) return;
+    const delay = retryAt - performance.now();
+    if (delay > 0) { retry = setTimeout(next, delay); return; }
+    try {
+      const url = socketUrl(copilotHome);
+      if (current && current.url !== url) {
+        const old = current;
+        current = null;
+        drop(old);
+      }
+      current ??= open(url);
+    } catch {
+      if (current) drop(current);
+      else backoff();
+      for (const job of queue) job.finish(unavailable());
+      return;
+    }
+    const connection = current;
+    for (const job of queue) {
+      if (connection !== current) break;
+      if (job.exclusive && connection.exclusive) continue;
+      queue.delete(job);
+      job.start(connection);
+    }
+  }
+  function exchange(messages, options = {}) {
+    const { done, waitMs = 10000, keep = () => true, beforeSend, deadline = Infinity } = options;
+    const exclusive = messages.some(untagged);
+    // Closing cancels a send. Creates can fail without an ID, and a guarded write can
+    // need a fresh sidebar listing in beforeSend. Give those writes their own socket.
+    if (messages.some((m) => m.type === 'send_message' || m.type.startsWith('create_')
+      || (beforeSend && untagged(m) && !m.type.startsWith('list_')))) {
+      return direct(copilotHome, messages, { ...options, deadline: Math.min(deadline, performance.now() + waitMs), signal: stopped.signal });
+    }
+    return new Promise((resolve, reject) => {
+      if (stopped.signal.aborted) return resolve([unavailable()]);
+      if (performance.now() >= deadline || waitMs <= 0) return resolve([]);
       const got = [];
+      // A queued listing has its own response budget. An absolute deadline also bounds its wait in line.
+      const queued = exclusive && current?.exclusive;
+      let end = queued ? deadline : Math.min(deadline, performance.now() + waitMs);
+      let timer = Number.isFinite(end) ? setTimeout(finish, end - performance.now()) : null;
       let over = false;
-      const finish = (last) => {
+      const job = {
+        exclusive, untagged: exclusive || !messages.length, ids: new Set(messages.map((m) => m.request_id)),
+        start(connection) {
+          if (queued) {
+            clearTimeout(timer);
+            end = Math.min(deadline, performance.now() + waitMs);
+            timer = setTimeout(finish, end - performance.now());
+          }
+          job.connection = connection;
+          if (exclusive) connection.exclusive = job;
+          connection.jobs.add(job);
+          if (connection.opened) void job.send();
+        },
+        async send() {
+          try {
+            if (performance.now() >= end) return finish();
+            if (beforeSend) {
+              const allowed = beforeSend();
+              if (!(allowed?.then ? await allowed : allowed)) return finish();
+            }
+            if (over || performance.now() >= end) return finish();
+            job.sent = true;
+            for (const m of messages) job.connection.socket.send(JSON.stringify(m));
+          } catch (error) { finish(null, error); }
+        },
+        receive(frame) {
+          try {
+            if (performance.now() >= end) return finish();
+            if (!keep(frame)) return;
+            got.push(frame);
+            if (done?.(frame, got)) {
+              if (messages.length && job.connection === current) pause = 100;
+              finish(frame);
+            }
+          } catch (error) { finish(null, error); }
+        },
+        finish,
+      };
+      function finish(last, error) {
         if (over) return;
         over = true;
         clearTimeout(timer);
-        connection.listener = null;
-        // A late untagged reply would otherwise look like the next caller's answer.
-        if ((!last || last.type === 'error' || last.type === 'socket_error') && messages.some((m) => !m.request_id)) close(connection);
-        resolve(got);
-      };
-      const timer = setTimeout(finish, deadline ? deadline - performance.now() : waitMs);
-      connection.listener = (j) => {
-        if (j.type !== 'socket_error' && !keep(j)) return;
-        got.push(j);
-        if (j.type === 'socket_error' || done(j, got)) finish(j);
-      };
-      try { for (const m of messages) connection.socket.send(JSON.stringify(m)); } catch { connection.listener({ type: 'socket_error' }); }
+        queue.delete(job);
+        const connection = job.connection;
+        if (last?.type === 'socket_error' && got.at(-1) !== last) got.push(last);
+        if (connection) {
+          connection.jobs.delete(job);
+          if (job.exclusive) connection.exclusive = null;
+          // A late untagged reply must never answer a later request. Let other callers finish
+          // on the old connection, but don't put new work on a socket that stopped answering.
+          const unanswered = job.sent && !last && (messages.length > 0 || !!done);
+          if (current === connection && (unanswered || (exclusive && last?.type === 'error') || (!connection.opened && !connection.jobs.size))) {
+            current = null;
+            if (unanswered || !connection.opened) backoff();
+          }
+          if (connection !== current && !connection.jobs.size) drop(connection);
+        }
+        if (error) reject(error);
+        else resolve(got);
+        queueMicrotask(next);
+      }
+      queue.add(job);
+      next();
     });
+  }
+  exchange.supportsBeforeSend = true;
+  exchange.greeted = () => current?.hello;
+  exchange.close = () => {
+    stopped.abort();
+    clearTimeout(retry);
+    for (const job of queue) job.finish(unavailable());
+    for (const connection of connections) drop(connection);
   };
-  const next = async () => {
-    if (busy) return;
-    busy = true;
-    for (const job of queue) {
-      queue.delete(job);
-      clearTimeout(job.timer);
-      try { job.resolve(await once(job.messages, job.opts)); } catch (error) { job.reject(error); }
-    }
-    busy = false;
-  };
-  const exchange = (messages, opts) => new Promise((resolve, reject) => {
-    const job = { messages, opts, resolve, reject };
-    // A queued history read can expire without interrupting the request that owns the socket.
-    if (opts?.deadline) job.timer = setTimeout(() => {
-      queue.delete(job);
-      resolve([]);
-    }, opts.deadline - performance.now());
-    queue.add(job);
-    void next();
-  });
-  exchange.close = () => close(current);
   return exchange;
 }
 
@@ -111,8 +201,8 @@ const wire = (e) => (e instanceof ShepherdError ? { code: e.code, problem: e.pro
 
 // Serves the read verbs on servePath(copilotHome) until close(). `d` is the usual deps; its exchange is replaced by the held one.
 // A request is one JSON line { verb, args }; the answer is one JSON line { ok: true, result } or { ok: false, error }.
-export async function startReadServer(d, { path: sockPath = servePath(d.copilotHome), catchUp = false, canResume = () => false } = {}) {
-  const held = heldExchange(d.copilotHome);
+export async function startReadServer(d, { path: sockPath = servePath(d.copilotHome), catchUp = false, canResume = () => false, shared } = {}) {
+  const held = shared ?? heldExchange(d.copilotHome);
   const served = { ...d, exchange: held };
   // A leftover file from a watch that died: removed when nothing answers on it, refused when another watch does.
   if (fs.existsSync(sockPath)) {
@@ -143,7 +233,7 @@ export async function startReadServer(d, { path: sockPath = servePath(d.copilotH
   });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(sockPath, resolve); });
   try { fs.chmodSync(sockPath, 0o600); } catch { /* the folder is already the user's */ }
-  return { path: sockPath, close: () => new Promise((resolve) => { held.close(); server.close(() => { fs.rmSync(sockPath, { force: true }); resolve(); }); }) };
+  return { path: sockPath, close: () => new Promise((resolve) => { if (!shared) held.close(); server.close(() => { fs.rmSync(sockPath, { force: true }); resolve(); }); }) };
 }
 
 // Asks a resident watch for a read. Resolves to its result, or null when nothing is serving (the caller reads directly);

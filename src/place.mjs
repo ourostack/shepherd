@@ -341,7 +341,7 @@ function miniState(d, freeBytes) {
   const now = d.now();
   const { latest, listing, capacity, why } = currentReadings(d.state, now);
   if (why) return { open: false, why };
-  if ('appMs' in latest && !nonnegative(latest.appMs)) return { open: false, why: 'the app did not answer its latest hello' };
+  if ('appMs' in latest && !nonnegative(latest.appMs)) return { open: false, why: 'the app did not answer the latest readiness check' };
   const issue = capacityIssue(capacity) || listingIssue(listing, now);
   return issue ? { open: false, why: issue } : { open: true, why: 'within limits' };
 }

@@ -54,7 +54,7 @@ export function sidebarPlan(projects, sessions, { homes = [] } = {}) {
 
 const UNCONFIRMED = 'the app did not confirm the sidebar change. Fix: run shepherd sidebar to see which changes remain.';
 
-// Asks the app to show or hide one project. Each request has its own socket, so any error on it is its own.
+// The app replies without a request ID. The watch runs these one at a time.
 async function setShown(deps, projectId, show, waitMs) {
   const got = await deps.exchange([{ type: 'set_project_sidebar_visibility', project_id: projectId, show_in_sidebar: show }], {
     keep: (j) => (j.type === 'project_updated' && j.project?.id === projectId) || j.type === 'error' || j.type === 'socket_error',

@@ -33,12 +33,14 @@ export async function runResident({ everyMs, duties, now = () => Date.now(), sle
     running.add(duty.name);
     Promise.resolve().then(() => duty.run()).catch((e) => log(`shepherd: ${duty.name} failed: ${e.message}`)).finally(() => { running.delete(duty.name); clearTimeout(timer); resolve(); });
   });
-  while (!stop()) {
-    const started = now();
-    for (const duty of duties) if (!running.has(duty.name)) await timeboxed(duty);
-    if (stop()) return;
-    await sleep(Math.max(0, everyMs - (now() - started)));
-  }
+  try {
+    while (!stop()) {
+      const started = now();
+      for (const duty of duties) if (!running.has(duty.name)) await timeboxed(duty);
+      if (stop()) return;
+      await sleep(Math.max(0, everyMs - (now() - started)));
+    }
+  } finally { await duties.close?.(); }
 }
 
 // A log that writes a line for each kind of trouble at most once every everyMs, and says how many it held back since, so a
@@ -55,34 +57,38 @@ export function rateLimited(log, { everyMs = TROUBLE_LOG_MS, now = () => Date.no
   };
 }
 
+export function watchDeps(options) {
+  const base = deps(options);
+  return { ...base, exchange: heldExchange(base.copilotHome) };
+}
+
 // The duties of one pass, in order. The responsiveness reading goes second, so a slow pass shows in its own numbers. The prompt tracker's connection starts on the first pass. The balancer's listener starts on the first pass that finds the balancer enabled. The
 // sidebar tidy runs at most every everyMinutes (sidebar.json), and only when that config is enabled. The size watch asks
 // oversized sessions to hand off and hands off the ones nobody can ask; a pass it skips (the app not serving) and a step that
 // fails each log a line, at most once every TROUBLE_LOG_MS per kind. The wake runners and the stuck
 // resume are off until wakes.json and stuck-resume.json say so; a runner's own cadence is checked on each pass.
-export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = () => {}, makeDeps = deps, listen = listenQuota, now = () => Date.now() } = {}) {
-  const health = healthDeps({ copilotHome });
+export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = () => {}, makeDeps = watchDeps, listen = listenQuota, now = () => Date.now() } = {}) {
+  const d = makeDeps({ copilotHome });
+  const health = healthDeps({ base: d });
   const sizeTrouble = rateLimited(log, { now });
-  let quota = null;
   let listener = null;
   let prompts = null;
   let lastTidy = -Infinity;
   const wakeDue = new Map();
   let reads = null;
-  return [
+  const duties = [
     {
-      // Holds one app connection and answers sessions, session and messages for the CLI over a local socket.
+      // The CLI's reads share the duties' connection.
       name: 'read server',
       run: async () => {
         if (reads) return;
-        reads = true;
-        try { reads = await startReadServer(deps({ copilotHome }), { catchUp: true, canResume: () => stuckResumeConfig().enabled }); } catch (e) { reads = null; log(`shepherd: read server: ${e.message}`); }
+        reads = startReadServer(d, { shared: d.exchange, catchUp: true, canResume: () => stuckResumeConfig().enabled });
+        try { await reads; } catch (e) { reads = null; log(`shepherd: read server: ${e.message}`); }
       },
     },
     {
       name: 'automation catch-up',
       run: async () => {
-        const d = makeDeps({ copilotHome });
         if (!hasCatchUp(d) || !await appReady(d)) return;
         const result = releaseDue(d);
         if (result.reason) log(`automation catch-up: ${result.reason}`);
@@ -91,13 +97,13 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
       },
     },
     { name: 'health watch', run: () => pass({}, health, (line) => { if (!quiet) say(line); }) },
+    { name: 'responsiveness', run: () => sampleResponsiveness(d) },
     // Holds one observer connection open, so the questions and plans the app announces are heard for answer and plan.
-    { name: 'responsiveness', run: () => sampleResponsiveness(deps({ copilotHome })) },
-    { name: 'prompt tracker', run: () => { prompts ??= listenPrompts(deps({ copilotHome })); } },
+    { name: 'prompt tracker', run: () => { prompts ??= listenPrompts(d); } },
     {
       name: 'plan backstop',
       run: async () => {
-        const approved = await approveStalePlans(deps({ copilotHome }));
+        const approved = await approveStalePlans(d);
         if (!quiet && approved.length) say(`plan backstop: ${approved.length} plan(s) nobody answered approved for autopilot`);
       },
     },
@@ -106,9 +112,8 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
       run: async () => {
         const cfg = quotaConfig();
         if (!cfg.enabled) return;
-        quota ??= makeDeps({ copilotHome });
-        listener ??= listen(quota, { log });
-        const r = await quotaTick(quota, { apply: true, cfg });
+        listener ??= listen(d, { log });
+        const r = await quotaTick(d, { apply: true, cfg });
         const moved = r.done?.moved?.length ?? 0;
         const resumed = r.done?.resumed?.length ?? 0;
         if (!quiet && (moved || resumed)) say(`quota balancer: ${moved} project(s) moved, ${resumed} session(s) messaged`);
@@ -122,7 +127,7 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
         const t = now();
         if (t - lastTidy < cfg.everyMinutes * 60000) return;
         lastTidy = t;
-        const r = await sidebarTidy(makeDeps({ copilotHome }), { homes: cfg.homes, apply: true });
+        const r = await sidebarTidy(d, { homes: cfg.homes, apply: true });
         const changed = r.done.filter((d) => d.ok).length;
         if (!quiet && changed) say(`sidebar tidy: ${changed} project(s) changed`);
         for (const d of r.done.filter((x) => !x.ok)) log(`shepherd: sidebar tidy: ${d.name || d.id} was not changed: ${d.error}`);
@@ -132,12 +137,11 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
     {
       name: 'size watch',
       run: async () => {
-        const d = retireDeps({ copilotHome });
         if (!await appReady(d)) {
           sizeTrouble('not ready', "shepherd: size watch: skipped: the app's socket did not answer, so over-cap sessions were not checked");
           return;
         }
-        const r = await watchRetire(d, { apply: true, autoHandoff: true });
+        const r = await watchRetire(retireDeps({ base: d }), { apply: true, autoHandoff: true });
         for (const err of r.errors) sizeTrouble(`error ${err.split(':')[0]}`, `shepherd: size watch: ${err}`);
         for (const e of r.size) {
           if (!e.done && e.error) sizeTrouble(`${e.what} ${e.id}`, `shepherd: size watch: ${actionLine(e)}`);
@@ -145,21 +149,14 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
         }
       },
     },
-    {
-      name: 'model fallback',
-      run: async () => {
-        const d = makeDeps({ copilotHome });
-        const exchange = heldExchange(d.copilotHome);
-        try { await recoverModels({ ...d, exchange }, log, quiet); } finally { exchange.close(); }
-      },
-    },
+    { name: 'model fallback', run: () => recoverModels(d, log, quiet) },
     {
       name: 'wake runners',
       maxMs: 12 * 60000,
       run: async () => {
         const cfg = wakesConfig();
         if (!cfg.enabled || !cfg.runners.length) return;
-        const states = await runDueWakes(deps({ copilotHome }), cfg.runners, wakeDue);
+        const states = await runDueWakes(d, cfg.runners, wakeDue);
         let delivered = 0;
         let pickups = 0;
         for (const [name, state] of Object.entries(states)) {
@@ -175,7 +172,6 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
       name: 'stuck resume',
       run: async () => {
         if (!stuckResumeConfig().enabled) return;
-        const d = deps({ copilotHome });
         const resumed = await resumeStuck(await sessionRows(d), d);
         if (!quiet && resumed) say(`stuck resume: ${resumed} session(s) resumed`);
       },
@@ -184,7 +180,7 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
       name: 'trust',
       run: async () => {
         if (!trustConfig().enabled) return;
-        const r = await trustAll(deps({ copilotHome }));
+        const r = await trustAll(d);
         if (r.skipped) log(`shepherd: trust: ${r.skipped}`);
         for (const p of r.trusted) log(`shepherd: trust: trusted ${p.name} (${p.id})`);
       },
@@ -194,7 +190,7 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
       run: async () => {
         const cfg = inboxConfig();
         if (!cfg.enabled) return;
-        const results = await pollInboxes(deps({ copilotHome }), cfg, { apply: true });
+        const results = await pollInboxes(d, cfg, { apply: true });
         for (const r of results) {
           if (r.error) log(`shepherd: inbox ${r.account}: ${r.error}`);
           for (const x of r.done ?? []) log(`shepherd: inbox ${r.account}: done ${x.repo} "${x.title}" [${x.reason}] ${x.why}`);
@@ -206,7 +202,6 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
     {
       name: 'morning sign-ins',
       run: async () => {
-        const d = deps({ copilotHome });
         const cfg = signinConfig();
         if (cfg.housesitter?.enabled) {
           const hs = await routeHousesitter(d, cfg);
@@ -222,4 +217,11 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
       },
     },
   ];
+  duties.close = async () => {
+    prompts?.stop();
+    listener?.stop();
+    d.exchange.close?.();
+    await (await reads)?.close();
+  };
+  return duties;
 }
