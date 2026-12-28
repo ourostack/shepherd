@@ -20,7 +20,7 @@ export { REMOTE_CONTRACT, deliverWake, readRecords as readRemoteWakes, remoteCon
 export { MAX_WAKE_DECISIONS, UNANSWERED, WAKE_DECISIONS, explicitStopReason, formatFallbackMessage, formatWakeDecision, planWakes, readWakeDecisions, readWakeStates, recordWakeDecisions, resolveWakeTarget, runDueWakes, runWakeRunners, runnerDeps, stoppedReason, unansweredWakes, wakeDecisionsFile, wakeStatusLines, wakesConfig, wakesFile } from './wakes.mjs';
 export { readPickups } from './pickups.mjs';
 export { verifySuccessionChain } from './handoff.mjs';
-export { resumeStuck, stuckPlan, stuckResumeConfig, stuckResumeFile } from './stuck-resume.mjs';
+export { resumeStuck, stuckLeft, stuckPlan, stuckResumeConfig, stuckResumeFile } from './stuck-resume.mjs';
 export { trustAll, trustConfig, trustFile, untrusted } from './trust.mjs';
 export { TARGETS as RESPONSIVENESS_TARGETS, judge as judgeResponsiveness, percentile, readReadings as readResponsiveness, render as renderResponsiveness, sample as sampleResponsiveness } from './responsiveness.mjs';
 export { LIMITS as PLACE_LIMITS, blockCloud, clearCloud, cloudBlocks, decide as decidePlace, laptopState, place, report as placeReport } from './place.mjs';
