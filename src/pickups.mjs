@@ -18,7 +18,7 @@ import { ownedLock, readJson } from './store.mjs';
 const COMMAND_MS = 2 * 60000;
 const MINUTE = 60000;
 // Longer than making a session and sending its first message can take.
-const STUCK_LOCK_MS = 30 * MINUTE;
+const STUCK_LOCK_MS = 40 * MINUTE;
 const RETRY_MINUTES = 5;
 const MAX_RETRY_MINUTES = 60;
 // The app refused to make the session, so the next try is a new create. Each one can leave an empty checkout behind.

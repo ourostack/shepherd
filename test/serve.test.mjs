@@ -229,7 +229,7 @@ test('keyed creates and kickoffs reuse an isolated connection without repeating 
     assert.equal((await create(watch, args)).reused, true);
   }
   assert.deepEqual(app.received.map((m) => m.type), Array(3).fill(['create_session', 'set_session_mode', 'send_message']).flat());
-  assert.equal(app.connections, 2, 'one shared connection for mode changes and one for creates and sends');
+  assert.equal(app.connections, 1, 'creates, mode changes and sends take turns on one connection');
 });
 
 test('a vetoed guarded write can check the sidebar without opening a new socket every time', async (t) => {
@@ -351,6 +351,17 @@ test('an untagged create refusal cannot fail a concurrent sidebar listing', asyn
   assert.equal(result.value[0].id, LANE);
   assert.deepEqual(refusal, [{ type: 'error', message: 'create refused' }]);
   assert.equal(app.received.filter((m) => m.type === 'create_session').length, 1);
+});
+
+test('a mode change waiting for its session to start does not hold up a sidebar listing', async (t) => {
+  const { held, app, d } = await withHeld(t, (m) => (m.type === 'set_session_mode' ? [] : copilotReplies({ workspaces })(m)));
+  const mode = held([{ type: 'set_session_mode', request_id: 'mode', session_id: LANE, mode: 'autopilot' }], {
+    keep: (f) => f.type === 'session_mode_result', done: () => true, waitMs: 60000,
+  });
+  await t.waitFor(() => assert.equal(app.received.length, 1), { timeout: 10000 });
+  assert.equal((await rows({ ...d, exchange: held }))[0].id, LANE);
+  app.push({ type: 'session_mode_result', session_id: LANE });
+  assert.equal((await mode)[0].session_id, LANE);
 });
 
 test('a guard still running when the watch stops cannot write a message', async (t) => {
