@@ -244,31 +244,35 @@ export function healthDeps({ home = os.homedir(), copilotHome, base = deps({ cop
 export const WHY = 'Shepherd\'s health watch reports a resumed session that stayed broken';
 
 const run = (file, argv, env) => new Promise((res) => {
-  execFile(file, argv, { timeout: 60000, maxBuffer: 16 << 20, env }, (err, stdout, stderr) => res({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout: String(stdout || ''), stderr: String(stderr || '') }));
+  execFile(file, argv, { timeout: 60000, maxBuffer: 16 << 20, env }, (err, stdout, stderr) => res({
+    code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout: String(stdout || ''), stderr: String(stderr || ''),
+    notSent: ['ENOENT', 'EACCES', 'E2BIG'].includes(err?.code),
+  }));
 });
 
 // One message to the agent, which tells the person. With a personal agent in signin.json (`personal.card`) it goes there
 // with `ouro a2a message`, which crosses machines; otherwise to `agent` on this Mac with `ouro msg`. Every attempt is
 // appended to told.log in the state folder. Never throws.
-export function tellAgent({ state, home = os.homedir(), agent = process.env.SHEPHERD_AGENT || 'ouroboros', env = process.env, personal = signinConfig(signinFile(env, home)).personal } = {}) {
+export function tellAgent({ state, home = os.homedir(), agent = process.env.SHEPHERD_AGENT || 'ouroboros', env = process.env, personal = signinConfig(signinFile(env, home)).personal, runPersonal } = {}) {
   return async (text, why = WHY) => {
-    let r = { code: 1, stderr: 'the ouro CLI was not found' };
+    let r = { code: 1, stderr: 'the ouro CLI was not found', notSent: true };
     try {
       if (personal) {
-        const sendA2a = ouroSender(personal, undefined, () => personal.ouro ?? findOuro(home, env), why);
+        const sendA2a = ouroSender(personal, runPersonal, () => personal.ouro ?? findOuro(home, env), why);
         const s = await sendA2a(personal.card, text);
-        r = s.ok ? { code: 0 } : { code: 1, stderr: s.error };
+        r = s.ok ? { code: 0, unconfirmed: s.unconfirmed } : { code: 1, stderr: s.error, notSent: true };
       } else {
         const ouro = findOuro(home, env);
         if (ouro) r = await run(ouro, ['msg', '--to', agent, '--why', why, text], env);
       }
     } catch (e) { r = { code: 1, stderr: e.message }; }
     const error = r.code === 0 ? null : String(r.stderr).trim().slice(0, 200);
+    const delivery = r.notSent ? { notSent: true } : r.unconfirmed || r.code !== 0 ? { unconfirmed: true } : {};
     try {
       fs.mkdirSync(state, { recursive: true });
-      fs.appendFileSync(path.join(state, 'told.log'), `${JSON.stringify({ at: new Date().toISOString(), ok: r.code === 0, text, ...(error ? { error } : {}) })}\n`);
+      fs.appendFileSync(path.join(state, 'told.log'), `${JSON.stringify({ at: new Date().toISOString(), ok: r.code === 0, text, ...delivery, ...(error ? { error } : {}) })}\n`);
     } catch { /* the log is a courtesy */ }
-    return { ok: r.code === 0, error };
+    return { ok: r.code === 0, error, ...delivery };
   };
 }
 

@@ -2,13 +2,15 @@
 // never poll a dependency, send to a session or change its ownership here.
 import fs from 'node:fs';
 import path from 'node:path';
+import { automaticMessages } from './automatic-messages.mjs';
 import { allSuccessions, liveSuccessorOf } from './handoff.mjs';
-import { derivedFromHistory, isPersonAbort, promptHash, TAIL_BYTES } from './history.mjs';
+import { derivedFromHistory, fromPerson, isPersonAbort, promptHash, readFrom, TAIL_BYTES } from './history.mjs';
 import { warm } from './quota.mjs';
 import { readReadings } from './responsiveness.mjs';
 import { parseLines, tailFacts } from './rows.mjs';
 import { STALE_MS } from './sessions.mjs';
 import { ownedLock, sessionsRoot, writeJson } from './store.mjs';
+import { TELL_WAIT_MS } from './stuck-resume.mjs';
 
 const fileOf = (state) => path.join(state, 'job-watch.json');
 const REVIEW_MS = 5 * 60000;
@@ -42,7 +44,8 @@ function declaredWait(text, saved = null) {
   const held = /^Hold:|^Blocked:|\b(?:hold|permission|approval)\b/im.test(visible) || /\b(?:and|until|unless)\b/i.test(line)
     || (visible.match(/^waiting (?:for|on) /gim)?.length ?? 0) > 1;
   const cited = !saved || (targetOf(saved) === target && saved[4] !== ref?.[4]) ? ref?.[4] : undefined;
-  return { kind, target, cited, held,
+  const citesReply = cited && /\[[^\]\n]*\b(?:reply|response|answer)\b[^\]\n]*\]\($/i.test(visible.slice(0, visible.indexOf(ref[0])));
+  return { kind, target, cited, citesReply, held,
     ...(utc(date) ? { lookAgainBy: date } : {}) };
 }
 
@@ -68,34 +71,74 @@ function observedThread({ command, text }) {
     return { saved: declaredWait(value.body, ref), target: targetOf(ref) };
   }
   if (ref[4]) return null;
-  return { target: targetOf(ref), url, value };
+  const { state, status, comments } = value;
+  const replies = Array.isArray(comments) ? comments.filter((c) => typeof c?.url === 'string' && c.url.startsWith(url)
+    && /^#issuecomment-\d+$/.test(c.url.slice(url.length)) && typeof c.body === 'string' && c.body.trim() && !c.isMinimized
+    && !c.body.includes('<!-- ouro-drain-status -->'))
+    .map(({ url, createdAt, updatedAt, viewerDidAuthor }) => ({ url, createdAt, updatedAt, viewerDidAuthor })) : [];
+  return { target: targetOf(ref), url, value: { state, status, comments: replies } };
+}
+
+function invalidateRead(threads, command) {
+  const request = /^gh (issue|pr|run) view (\S+)/.exec(command);
+  if (!request) return;
+  const url = THREAD.exec(request[2]);
+  if (url) return threads.delete(targetOf(url));
+  const repo = / (?:-R|--repo) ([\w.-]+\/[\w.-]+)(?: |$)/.exec(command)?.[1];
+  const separator = request[1] === 'run' ? ' run ' : '#';
+  const suffix = `${separator}${request[2]}`;
+  for (const key of threads.keys()) {
+    if (repo && !key.startsWith(`${repo}${separator}`)) continue;
+    if (/^\d+$/.test(request[2]) ? key.endsWith(suffix) : key.includes(separator)) threads.delete(key);
+  }
 }
 
 function answerTo(wait, observation) {
   if (!observation) return null;
   const { value, url, at } = observation;
-  if (wait.kind === 'merge' && value.state === 'MERGED' && url.includes('/pull/')) return { answer: 'merged', at };
-  if (wait.kind === 'closure' && value.state === 'CLOSED') return { answer: 'closed', at };
-  if (wait.kind === 'run' && value.status === 'completed') return { answer: 'run finished', at };
+  if (wait.kind === 'merge' && value.state === 'MERGED' && url.includes('/pull/')) return { answer: 'merged', at, firstSeen: observation.since };
+  if (wait.kind === 'closure' && value.state === 'CLOSED') return { answer: 'closed', at, firstSeen: observation.since };
+  if (wait.kind === 'run' && value.status === 'completed') return { answer: 'run finished', at, firstSeen: observation.since };
   if ((wait.kind === 'merge' || wait.kind === 'closure') && value.state === 'OPEN') return { answer: 'pending', at };
   if (wait.kind === 'run' && ['queued', 'in_progress'].includes(value.status)) return { answer: 'pending', at };
-  if (wait.kind === 'answer' && wait.cited && Array.isArray(value.comments)) {
-    const reply = value.comments.find((c) => c?.url === `${url}#issuecomment-${wait.cited}`);
-    if (reply && utc(reply.createdAt) && utc(reply.updatedAt ?? reply.createdAt)
-      && Date.parse(reply.createdAt) <= Date.parse(reply.updatedAt ?? at) && Date.parse(reply.updatedAt ?? reply.createdAt) <= Date.parse(at)
-      && typeof reply.body === 'string' && reply.body.trim() && !reply.body.includes('<!-- ouro-drain-status -->')) {
-      return { answer: 'reply to review', at, revision: reply.updatedAt ?? reply.createdAt };
+  if (wait.kind === 'answer') {
+    let latest = null;
+    for (const c of value.comments) {
+      const revision = c.updatedAt ?? c.createdAt;
+      if (!utc(c.createdAt) || !utc(revision) || Date.parse(c.createdAt) > Date.parse(revision) || Date.parse(revision) > Date.parse(at)) continue;
+      const linked = c.url === `${url}#issuecomment-${wait.cited}`;
+      if (linked ? !wait.citesReply : c.viewerDidAuthor !== false || Date.parse(revision) <= Date.parse(wait.since)) continue;
+      if (!latest || Date.parse(revision) > Date.parse(latest.revision[1])) {
+        latest = { answer: 'reply to review', at: c.seen, revision: [c.url, revision] };
+      }
     }
+    return latest;
   }
   return null;
 }
 
-function evidence(lines, id, now) {
+function observe(threads, observed, at) {
+  const prior = threads.get(observed.target);
+  const { value } = observed;
+  const previous = new Map(prior?.value.comments.map((c) => [c.url, c]));
+  for (const c of value.comments) {
+    const before = previous.get(c.url);
+    c.seen = before && before.createdAt === c.createdAt && before.updatedAt === c.updatedAt ? before.seen : at;
+  }
+  const same = prior && prior.value.state === value.state && prior.value.status === value.status;
+  threads.set(observed.target, { ...observed, at, since: same ? prior.since : at });
+}
+
+function scanState() {
+  return { calls: new Map(), threads: new Map(), checks: new Map(), shells: new Map(), agents: new Map(),
+    declared: new Map(), permissions: new Set(), lastProgress: null, fault: null, stopped: false, last: 0 };
+}
+
+function evidence(lines, id, now, isAutomatic, scan = scanState()) {
   const events = parseLines(lines);
   if (!events.length || lines.at(-1) !== '' || events.length !== lines.filter(Boolean).length) return null;
-  const calls = new Map(), threads = new Map(), checks = new Map(), shells = new Map(), agents = new Map();
-  const declared = new Map();
-  let lastProgress = null, edit, fault = null, stopped = false, question, last = 0;
+  const { calls, threads, checks, shells, agents, declared, permissions } = scan;
+  let { lastProgress, edit, fault, stopped, question, last } = scan;
   const progress = (what, at) => { lastProgress = { what, at }; declared.delete('current'); };
   const declare = (next, at, job = 'current') => {
     const wait = declared.get(job);
@@ -118,14 +161,16 @@ function evidence(lines, id, now) {
     if (type === 'session.start' || type === 'session.resume') {
       if (data?.sessionId && data.sessionId !== id) return null;
       calls.clear();
+      permissions.clear();
       shells.clear();
       agents.clear();
     }
+    if (type === 'permission.requested' && data?.requestId && !data.resolvedByHook) permissions.add(data.requestId);
+    if (type === 'permission.completed') permissions.delete(data?.requestId);
     if (type === 'session.task_complete' || type === 'session.shutdown' || (type === 'abort' && isPersonAbort(data?.reason))) stopped = true;
-    if (type === 'user.message' && !data?.agentAuthored && !data?.isAutopilotContinuation) {
+    if (type === 'user.message' && typeof data?.content === 'string' && data.content.trim() && fromPerson(data, isAutomatic)) {
       declared.clear();
       question = null;
-      calls.clear();
       shells.clear();
       agents.clear();
       threads.clear();
@@ -141,9 +186,16 @@ function evidence(lines, id, now) {
       const shell = shells.get(String(data.kind.shellId));
       if (shell && !shell.at) Object.assign(shell, { answer: 'shell finished', at });
     }
+    if (type === 'system.notification' && ['agent_completed', 'agent_failed'].includes(data?.kind?.type)) {
+      const agent = agents.get(data.kind.agentId);
+      if (agent && !agent.at) Object.assign(agent, { answer: data.kind.type === 'agent_failed' ? 'agent failed' : 'agent finished', at });
+    }
     if (type === 'tool.execution_start' && typeof data?.toolCallId === 'string' && data.toolCallId) {
       if (calls.has(data.toolCallId)) return null;
-      calls.set(data.toolCallId, { ...data, since: at });
+      const { toolName, toolCallId } = data;
+      const { command, mode, shellId } = data.arguments ?? {};
+      calls.set(toolCallId, { toolName, toolCallId, since: at, mode, shellId,
+        command: typeof command === 'string' && command.length <= 4096 ? command : null });
     }
     if (type !== 'tool.execution_complete') continue;
     const start = calls.get(data?.toolCallId);
@@ -151,13 +203,13 @@ function evidence(lines, id, now) {
     if (!start) continue;
     const name = start.toolName;
     const output = typeof data.result === 'string' ? data.result : data.result?.content;
-    const commandText = start.arguments?.command;
+    const commandText = start.command;
     const result = name === 'bash' && shellResult(commandText, output);
     if (name === 'bash' && /^gh (?:issue|pr|run) view /.test(commandText)
-      && (!result || result.code || data.error || data.success !== true)) threads.clear();
+      && (!result || result.code || data.error || data.success !== true)) invalidateRead(threads, commandText);
     if (data.error) continue;
     if (name === 'read_bash' || name === 'stop_bash') {
-      const key = String(start.arguments?.shellId);
+      const key = String(start.shellId);
       const shell = shells.get(key);
       if (name === 'stop_bash' && data.success === true) shells.delete(key);
       else if (shell && !shell.at && typeof output === 'string' && SHELL_EXIT.exec(output)?.[1] === key) {
@@ -175,9 +227,9 @@ function evidence(lines, id, now) {
     }
     if (data.success === true && name === 'create_pull_request' && typeof output === 'string' && /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/.test(output)) progress('opened a pull request', at);
     if (name !== 'bash') continue;
-    if (start.arguments?.mode === 'async' && data.success === true && typeof output === 'string') {
+    if (start.mode === 'async' && data.success === true && typeof output === 'string') {
       const handle = /(?:^|\n)<?shellId:\s*([\w-]+)>?\s*$/.exec(output)?.[1];
-      if (handle && String(start.arguments.shellId ?? handle) === handle) shells.set(handle, { answer: 'pending', since: start.since });
+      if (handle && String(start.shellId ?? handle) === handle) shells.set(handle, { answer: 'pending', since: start.since });
     }
     if (!result) continue;
     const { command, code, text } = result;
@@ -186,50 +238,60 @@ function evidence(lines, id, now) {
       if (observed && Object.hasOwn(observed, 'saved')) {
         if (observed.saved) declare(observed.saved, at, observed.target);
         else declared.delete(observed.target);
-      } else if (observed) {
-        const prior = threads.get(observed.target);
-        const same = prior && prior.value.state === observed.value.state && prior.value.status === observed.value.status
-          && JSON.stringify(prior.value.comments) === JSON.stringify(observed.value.comments);
-        if (!same) threads.set(observed.target, { ...observed, at });
-      } else if (/^gh (?:issue|pr|run) view .+ --json\b/.test(command)) threads.clear();
+      } else if (observed) observe(threads, observed, at);
+      else if (/^gh (?:issue|pr|run) view .+ --json\b/.test(command)) invalidateRead(threads, command);
       if (/^git commit(?: |$)/.test(command) && /^\[[^\n]+\b[0-9a-f]{7,64}\]/m.test(text)) progress('committed a change', at);
       if (/^git push(?: |$)/.test(command) && /(?:[0-9a-f]{7,}\.\.[0-9a-f]{7,}|\[new branch\])\s+.+ -> /m.test(text)) progress('pushed a change', at);
     }
     if (!/^(?:node --test|npm test)(?: |$)/.test(command)) continue;
     for (const [, failed, test] of text.matchAll(/^(not )?ok \d+ - (.+)$/gm)) {
       const key = promptHash(`${command}\n${test}`);
+      const prior = checks.get(key);
       if (failed && code) {
-        const prior = checks.get(key);
-        if (edit && prior && Date.parse(prior) < Date.parse(edit)) fault = { state: 'failed again', at, key };
-        if (!prior) checks.set(key, at);
-      } else if (!failed && !code && data.success === true && checks.delete(key)) {
+        if (!prior) checks.set(key, { first: at });
+        else if (Date.parse(prior.first) < Date.parse(edit)) {
+          if (prior.edit !== edit || prior.passed) Object.assign(prior, { edit, since: at, passed: false });
+          fault = { state: 'failed again', at, since: prior.since, key };
+        } else if (fault?.key === key) fault = null;
+      } else if (!failed && !code && data.success === true && prior && !prior.passed) {
+        prior.passed = true;
         fault = { state: 'passed on recheck', at, key };
         progress('verified a previously failing test', at);
       }
     }
   }
+  Object.assign(scan, { lastProgress, edit, fault, stopped, question, last });
   if (stopped) return { stopped };
-  const { awaiting } = tailFacts(events);
+  const { awaiting } = tailFacts([...calls.values()].map((data) => ({ type: 'tool.execution_start', data })));
   const waits = [];
   for (const [job, wait] of declared) {
-    const { held, cited, ...info } = wait;
+    const { held, cited, citesReply, ...info } = wait;
     let reply = answerTo(wait, threads.get(wait.target));
     if (wait.kind === 'shell') reply = shells.get(wait.target);
     if (wait.kind === 'agent') reply = agents.get(wait.target);
     if (wait.kind === 'answer' && !wait.target && Date.parse(question?.since) >= Date.parse(wait.since)) reply = question;
     const result = { ...info, answer: reply?.answer ?? 'unknown', ...(reply?.at ? { observedAt: reply.at } : {}), ...(held ? { held } : {}) };
-    if (job !== 'current') result.job = job;
-    if (reply?.at && reply.answer !== 'pending') result.signal = { reason: reply.answer, at: reply.at, key: [wait.target, cited, reply.answer, reply.revision ?? reply.since] };
-    if (wait.kind === 'verification' && fault?.state === 'failed again') result.signal = { reason: fault.state, at: fault.at, key: [fault.key, edit] };
+    // A write somewhere in a drain's checkout cannot be attributed to a specific issue.
+    if (job !== 'current') Object.assign(result, { job, lastProgress: null });
+    if (reply?.at && reply.answer !== 'pending') {
+      result.signal = { reason: reply.answer, at: reply.firstSeen ?? reply.at, key: [wait.target, reply.answer, reply.revision ?? reply.since] };
+    }
+    if (wait.kind === 'verification' && fault?.state === 'failed again') result.signal = { reason: fault.state, at: fault.since, key: [fault.key, fault.since] };
     waits.push(result);
   }
   for (const [kind, pending] of [['shell', shells], ['agent', agents]]) {
     for (const [target, job] of pending) {
-      if (!job.at && !waits.some((w) => w.kind === kind && w.target === target)) waits.push({ kind, target, ...job });
+      if (waits.some((w) => w.kind === kind && w.target === target)) continue;
+      if (!job.at) waits.push({ kind, target, ...job });
+      else if (!(Date.parse(lastProgress?.at) >= Date.parse(job.at))) {
+        waits.push({ kind, target, since: job.since, answer: job.answer, observedAt: job.at, native: true,
+          signal: { reason: job.answer, at: job.at, key: [kind, target, job.since] } });
+      }
     }
   }
   if (awaiting) waits.push({ kind: awaiting, answer: 'pending' });
-  return { waits, lastProgress, fault: fault && { state: fault.state, at: fault.at }, held: !!awaiting };
+  if (permissions.size) waits.push({ kind: 'permission', answer: 'pending' });
+  return { waits, lastProgress, fault: fault && { state: fault.state, at: fault.at }, held: !!awaiting || permissions.size > 0 };
 }
 
 function readJobs(state) {
@@ -270,17 +332,54 @@ const INVENTORY = `SELECT s.id, s.was_interrupted AS interrupted,
 function withListing(facts, readings, now) {
   const wait = facts?.waits?.find((w) => w.kind === 'session listing');
   if (!wait) return facts;
-  const latest = readings.findLast((r) => r.list && Number.isSafeInteger(r.at) && r.at > Date.parse(wait.since) && r.at <= now);
-  if (!latest || !['completed', 'timed_out'].includes(latest.list)) return facts;
+  const samples = readings.filter((r) => r.list && Number.isSafeInteger(r.at) && r.at <= now);
+  const latest = samples.at(-1);
+  if (!latest || latest.at <= Date.parse(wait.since)) return facts;
   const failed = latest.list === 'timed_out';
+  if (failed) {
+    const change = Date.parse(facts.lastProgress?.at);
+    if (!samples.some((r) => r.at < change && r.list === 'timed_out')) return facts;
+  } else if (latest.list !== 'completed' || !Number.isFinite(latest.listMs) || latest.listMs < 0) return facts;
   const at = new Date(latest.at).toISOString();
   const reason = failed ? 'listing timed out' : 'listing completed';
-  const signal = { reason, at, key: [reason, wait.since] };
+  const boundary = samples.findLastIndex((r) => r.at <= Date.parse(wait.since) || r.list !== latest.list
+    || (!failed && (!Number.isFinite(r.listMs) || r.listMs < 0)));
+  const since = new Date(samples[boundary + 1].at).toISOString();
+  const signal = { reason, at: since, key: [reason, wait.since] };
   const waits = facts.waits.map((w) => w === wait ? { ...w, answer: failed ? 'pending' : reason, observedAt: at, signal } : w);
   return { ...facts, waits, fault: failed ? { state: reason, at } : null };
 }
 
-async function jobs(d, now, busy) {
+// Large histories advance one bounded batch per pass. Until the prefix has
+// been accounted for, a late result cannot rule out an earlier stop or hold.
+const scans = new WeakMap();
+function historyFacts(d, id, stat, now, isAutomatic, cache) {
+  if (!stat?.isFile() || stat.nlink !== 1 || stat.mtimeMs > now) return null;
+  if (stat.size <= TAIL_BYTES) {
+    cache.delete(id);
+    const result = derivedFromHistory(d, id, now, 'job', ({ lines }) => ({
+      facts: evidence(lines, id, now, isAutomatic), changed: stat.ctimeMs,
+    }), (v) => !!v.facts && v.changed === stat.ctimeMs);
+    return result.facts;
+  }
+  let cursor = cache.get(id);
+  if (!cursor || cursor.ino !== stat.ino || stat.size < cursor.size || (stat.size === cursor.size && stat.ctimeMs !== cursor.changed)) {
+    cursor = { ino: stat.ino, offset: 0, scan: scanState() };
+    cache.set(id, cursor);
+  }
+  cursor.size = stat.size;
+  cursor.changed = stat.ctimeMs;
+  if (cursor.invalid) return null;
+  if (cursor.offset === stat.size) return cursor.facts;
+  const batch = readFrom(d.historyPath(id), cursor.offset, TAIL_BYTES, undefined, () => { cursor.invalid = true; }, true);
+  if (!batch.lines.length || cursor.invalid) return null;
+  cursor.offset = batch.offset;
+  cursor.facts = evidence([...batch.lines, ''], id, now, isAutomatic, cursor.scan);
+  if (!cursor.facts) cursor.invalid = true;
+  return cursor.offset === stat.size ? cursor.facts : null;
+}
+
+async function jobs(d, now, busy, previous) {
   const app = new Map();
   let incomplete = false;
   if (fs.existsSync(path.join(d.copilotHome, 'data.db'))) {
@@ -307,6 +406,11 @@ async function jobs(d, now, busy) {
   }
   const successions = allSuccessions(d);
   const readings = readReadings(d, now);
+  const prior = new Map(previous?.sessions.map((s) => [s.id, s.waits]));
+  const isAutomatic = automaticMessages(d.state);
+  const cache = scans.get(d) ?? new Map();
+  scans.set(d, cache);
+  for (const id of cache.keys()) if (!live.has(id) || !histories.get(id)) cache.delete(id);
   const sessions = [];
   for (const id of live) {
     const stat = histories.get(id);
@@ -314,16 +418,18 @@ async function jobs(d, now, busy) {
     if (liveSuccessorOf(id, live, successions)) continue;
     const row = app.get(id);
     const source = row ? 'app' : incomplete ? 'unknown' : 'cli';
-    const clipped = stat?.size > TAIL_BYTES;
-    const facts = stat && stat.isFile() && stat.nlink === 1 && stat.mtimeMs <= now
-      ? withListing(derivedFromHistory(d, id, now, 'job', ({ lines }) => evidence(lines, id, now), Boolean), readings, now) : null;
+    const facts = withListing(historyFacts(d, id, stat, now, isAutomatic, cache), readings, now);
     if (facts?.stopped) continue;
     const { waits = [], lastProgress = null, fault = null, held } = facts ?? {};
     const moved = Date.parse(lastProgress?.at ?? '') || 0;
-    const item = { id, source, waits: [], lastProgress, fault, state: waits.length ? 'waiting' : moved ? 'progress observed' : 'unknown' };
-    if (!facts || clipped) item.problem = 'history incomplete';
-    for (const { signal, ...wait } of waits) {
-      if (signal && !wait.held && !held && !clipped && !incomplete && !row?.interrupted && !busy.has(id) && moved < Date.parse(signal.at)
+    const item = { id, source, waits: [], lastProgress, fault, state: moved ? 'progress observed' : 'unknown' };
+    if (!facts) item.problem = 'history incomplete';
+    for (const { signal, native, ...wait } of waits) {
+      // A normal command starting and finishing between looks isn't a wait.
+      if (native && (waits.some((w) => w.held) || !prior.get(id)?.some((w) =>
+        w.kind === wait.kind && w.target === wait.target && w.since === wait.since))) continue;
+      if (item.state !== 'needs review') item.state = 'waiting';
+      if (signal && !wait.held && !held && !incomplete && !row?.interrupted && !busy.has(id) && (wait.job || moved < Date.parse(signal.at))
         && now - Math.max(Date.parse(signal.at), Date.parse(wait.since)) >= REVIEW_MS && now - Date.parse(signal.at) <= STALE_MS) {
         item.state = 'needs review';
         wait.reason = signal.reason;
@@ -336,9 +442,17 @@ async function jobs(d, now, busy) {
   return { checked: new Date(now).toISOString(), sessions, ...(incomplete ? { problem: 'app inventory unavailable' } : {}) };
 }
 
+function waitLine(w) {
+  const job = w.job && w.job !== w.target ? `${w.job}: ` : '';
+  const answer = `${w.answer}${w.observedAt ? ` at ${w.observedAt}` : ''}`;
+  const look = w.lookAgainBy ? `; look again by ${w.lookAgainBy}` : '';
+  const notice = w.notice ? `; notice ${w.notice}` : '';
+  return `${job}${w.kind}${w.target ? ` on ${w.target}` : ''}: ${answer}${look}${w.held ? '; held' : ''}${notice}`;
+}
+
 function jobLine(job) {
-  const wait = job.waits.map((w) => `${w.job && w.job !== w.target ? `${w.job}: ` : ''}${w.kind}${w.target ? ` on ${w.target}` : ''}: ${w.answer}${w.observedAt ? ` at ${w.observedAt}` : ''}${w.lookAgainBy ? `; look again by ${w.lookAgainBy}` : ''}${w.held ? '; held' : ''}${w.notice ? `; notice ${w.notice}` : ''}`).join('; ');
-  const last = job.lastProgress;
+  const wait = job.waits.map(waitLine).join('; ');
+  const last = job.waits.some((w) => w.job) ? null : job.lastProgress;
   return `${job.source} ${job.id}: ${job.state}; ${wait || 'dependency unknown'}; last progress: ${last ? `${last.what} at ${last.at}` : 'unknown'}; fault: ${job.fault ? `${job.fault.state} at ${job.fault.at}` : 'unknown'}${job.problem ? `; ${job.problem}` : ''}`;
 }
 
@@ -350,6 +464,7 @@ export function renderJobs({ sessions, checked, problem }) {
   for (const job of [...review, ...waits]) lines.push(`  ${jobLine(job)}`);
   if (review.length) lines.push('  Check the evidence with the current owner. Keep all holds; a reply is not permission.');
   if (review.some((s) => s.waits.some((w) => w.notice === 'unconfirmed'))) lines.push('  Check told.log before contacting the owner.');
+  if (review.some((s) => s.waits.some((w) => w.notice === 'not sent'))) lines.push('  Check told.log and the sender. Shepherd will retry after the backoff.');
   if (unknown) lines.push('  See shepherd watch --status --json for individual jobs and gaps in their histories.');
   return lines.join('\n');
 }
@@ -361,14 +476,16 @@ export async function watchJobs(d, tell, busy) {
   const marker = ownedLock(lock, 'jobs');
   try {
     const now = d.now();
-    const result = await jobs(d, now, busy);
     const previous = readJobs(d.state);
+    const result = await jobs(d, now, busy, previous);
     const told = Object.fromEntries(Object.entries(previous?.told ?? {}).filter(([, entry]) => now - entry.at <= STALE_MS));
     const fresh = [];
     for (const session of result.sessions) {
       const waits = [];
       for (const w of session.waits) {
-        if (!w.noticeKey || Object.hasOwn(told, w.noticeKey)) continue;
+        if (!w.noticeKey) continue;
+        const prior = told[w.noticeKey];
+        if (prior && (prior.delivery !== 'not sent' || now - prior.at < TELL_WAIT_MS)) continue;
         told[w.noticeKey] = { at: now, delivery: 'unconfirmed' };
         waits.push(w);
       }
@@ -378,10 +495,10 @@ export async function watchJobs(d, tell, busy) {
     // Persist before dispatch. An interrupted or unconfirmed notice is not safe to repeat.
     save();
     if (!fresh.length) return;
-    const response = await tell(`Review these waits with the current owner. Check the evidence and keep all holds. A reply is not permission to take over or start another writer.\n${fresh.map(jobLine).join('\n')}`,
-      'Shepherd saw a finished dependency or a repeated failure while a job waited');
-    if (response?.ok) {
-      for (const s of fresh) for (const w of s.waits) told[w.noticeKey].delivery = 'sent';
+    const response = await tell(`Check these results with the current owner. If the wait has ended or the fault persists, ask the owner to continue authorized work or arrange a handoff. Keep all holds. A reply is not permission to take over or start another writer.\n${fresh.map(jobLine).join('\n')}`,
+      'Shepherd saw new evidence about a waiting job');
+    if (!response?.unconfirmed && (response?.ok === true || response?.notSent === true)) {
+      for (const s of fresh) for (const w of s.waits) told[w.noticeKey].delivery = response.ok ? 'sent' : 'not sent';
       save();
     }
   } finally {

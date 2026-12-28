@@ -7,7 +7,8 @@ import path from 'node:path';
 import { startFakeApp, writeHistory } from './fake-app.mjs';
 import { nativeRetirementDb } from './fake-retire.mjs';
 import { deps } from '../src/sessions.mjs';
-import { renderWatch, watchStatus } from '../src/health-watch.mjs';
+import { renderWatch, tellAgent, watchStatus } from '../src/health-watch.mjs';
+import { noteAutomatic } from '../src/automatic-messages.mjs';
 import { watchDuties } from '../src/resident.mjs';
 import { FILE } from '../src/responsiveness.mjs';
 
@@ -128,7 +129,7 @@ test('a fresh app listing can disprove a fix while the waiting CLI history stays
   const f = fixture();
   f.history('verify', [...change, message('Waiting for a successful session listing.\nLook again by: 2030-05-04T10:00Z', 20)], true);
   const watch = f.duty();
-  const sample = (list, minutes) => fs.appendFileSync(path.join(f.home, FILE), `${JSON.stringify({ at: at(minutes), list })}\n`);
+  const sample = (list, minutes, listMs) => fs.appendFileSync(path.join(f.home, FILE), `${JSON.stringify({ at: at(minutes), list, listMs })}\n`);
   sample('timed_out', 26);
   sample('unavailable', 19);
   await watch.run();
@@ -142,7 +143,10 @@ test('a fresh app listing can disprove a fix while the waiting CLI history stays
   sample('timed_out', 10);
   await f.duty().run();
   assert.equal(f.notices.length, 1);
-  sample('completed', 2);
+  sample('completed', 3);
+  await watch.run();
+  assert.equal(job().waits[0].answer, 'unknown');
+  sample('completed', 2, 300);
   await watch.run();
   assert.equal(job().waits[0].answer, 'listing completed');
   assert.equal(job().fault, null);
@@ -278,7 +282,7 @@ test('one drain can still owe two answers, with independent notices and status e
     return [
       ...shell(`gh issue view ${number} --json url,comments`, JSON.stringify({ url, comments: [cited] }), minutes + 1),
       ...shell(`gh api repos/example/widgets/issues/comments/${number} -X PATCH -F body=@status`,
-        JSON.stringify({ html_url: `${url}#issuecomment-${number}`, body: `${body ?? `Waiting for an answer on ${cited.url}`}\n<!-- ouro-drain-status -->` }), minutes),
+        JSON.stringify({ html_url: `${url}#issuecomment-${number}`, body: `${body ?? `Waiting for an answer on [the reply](${cited.url})`}\n<!-- ouro-drain-status -->` }), minutes),
     ];
   };
   const first = status(17, 16);
@@ -308,4 +312,146 @@ test('an exact read_bash terminal receipt settles its shell even without a notif
   assert.equal(f.notices.length, 1);
   assert.match(f.notices[0], /cli ended:.*shell finished/);
   assert.doesNotMatch(f.notices[0], /cli (other|quoted):/);
+});
+
+test('a test can regress after passing and repeated failures do not restart the review clock', async () => {
+  const f = fixture();
+  const fail = (minutes) => shell('node --test', 'not ok 1 - save', minutes, 1);
+  const passed = shell('node --test', 'ok 1 - save', 22);
+  const start = [...fail(27), ...change, ...passed, message('Waiting for verification.', 20)];
+  f.history('regression', [...start, ...fail(15), ...fail(1)], true);
+  f.history('still-broken', [...fail(26), ...change, message('Waiting for verification.', 18), ...fail(12), ...fail(1)], true);
+  await f.duty().run();
+  assert.equal(f.notices.length, 1);
+  for (const job of f.status().jobs.sessions) {
+    assert.equal(job.state, 'needs review');
+    assert.equal(job.fault.state, 'failed again');
+    assert.equal(job.fault.at, iso(1));
+  }
+});
+
+test('another issue’s read failure and an unrelated edit cannot retire a saved issue wait', async () => {
+  const f = fixture();
+  const saved = shell('gh api repos/example/widgets/issues/comments/250 -X PATCH -F body=@status',
+    JSON.stringify({ html_url: `${link}#issuecomment-250`, body: `${waiting}\n<!-- ouro-drain-status -->` }), 16);
+  const a = [...snapshot(link, [reply]), ...saved];
+  f.history('other-read', [...a, ...shell('gh issue view 18 -R example/widgets --json url,comments', 'offline', 14, 1)], true);
+  f.history('other-edit', [...a, ...call('edit', {}, 'ok', 9)], true);
+  f.history('same-read', [...a, ...shell('gh issue view 17 -R example/widgets --json url,comments', 'offline', 14, 1)], true);
+  await f.duty().run();
+  assert.equal(f.notices.length, 1);
+  assert.match(f.notices[0], /cli other-read:/);
+  assert.match(f.notices[0], /cli other-edit:/);
+  assert.doesNotMatch(f.notices[0], /cli same-read:|changed a file/);
+});
+
+test('a marked or recorded automatic message cannot clear a wait or lift a person’s stop', async () => {
+  const f = fixture();
+  noteAutomatic(f.home, 'recorded notice');
+  const wait = [...snapshot(link, [reply]), message(waiting, 14)];
+  const wake = ['user.message', { content: 'wake\n<!-- shepherd-wake: abc -->' }, at(13)];
+  const notice = ['user.message', { content: 'recorded notice' }, at(12)];
+  f.history('kept', [...wait, wake, notice], true);
+  f.history('stopped', [['abort', { reason: 'user_abort' }, at(27)], ['user.message', { content: 'recorded notice' }, at(26)], ...wait], true);
+  f.history('person', [...wait, ['user.message', { content: 'A new job' }, at(12)]], true);
+  await f.duty().run();
+  assert.match(f.notices[0], /cli kept:/);
+  assert.doesNotMatch(f.notices[0], /cli (stopped|person):/);
+});
+
+test('an issue-only wait finds a later external reply, but the question and own updates cannot answer it', async () => {
+  const f = fixture();
+  const question = { ...reply, createdAt: iso(25), viewerDidAuthor: true };
+  const later = { ...reply, url: `${link}#issuecomment-302`, viewerDidAuthor: false };
+  f.history('question', [message(`Waiting for an answer to [my question](${comment}).`, 23), ...snapshot(link, [question])], true);
+  for (const [id, change] of [['external', {}], ['own', { viewerDidAuthor: true }], ['status', { body: '<!-- ouro-drain-status -->' }]]) {
+    f.history(id, [message(`Waiting for an answer on ${link}.`, 23), ...snapshot(link, [question, { ...later, ...change }])], true);
+  }
+  await f.duty().run();
+  assert.equal(f.notices.length, 1);
+  assert.match(f.notices[0], /cli external:.*reply to review/);
+  assert.doesNotMatch(f.notices[0], /cli (question|own|status):/);
+});
+
+test('a terminal event resolves a previously observed native wait without requiring magic words', async () => {
+  const f = fixture();
+  const shellStart = call('bash', { mode: 'async', shellId: '7' }, '<shellId: 7>', 24);
+  const agentStart = [['subagent.started', { executionMode: 'background', toolCallId: 'read' }, at(23)]];
+  const ended = ['system.notification', { kind: { type: 'shell_completed', shellId: 7 } }, at(12)];
+  f.history('shell', shellStart, true);
+  f.history('agent', agentStart, true);
+  f.history('notified', agentStart, true);
+  await f.duty().run();
+  assert.equal(f.notices.length, 0);
+  f.history('shell', [...shellStart, ended], true);
+  f.history('agent', [...agentStart, ['subagent.completed', { toolCallId: 'read' }, at(14)]], true);
+  f.history('notified', [...agentStart, ['system.notification', { kind: { type: 'agent_completed', agentId: 'read' } }, at(13)]], true);
+  f.history('fast', [...shellStart, ended], true);
+  await f.duty().run();
+  await f.duty().run();
+  assert.equal(f.notices.length, 1);
+  assert.match(f.notices[0], /cli shell:.*shell finished/);
+  assert.match(f.notices[0], /cli agent:.*agent finished/);
+  assert.match(f.notices[0], /cli notified:.*agent finished/);
+  assert.doesNotMatch(f.notices[0], /cli fast:/);
+});
+
+test('a missing sender can recover after backoff; a personal timeout never claims receipt or retries', async () => {
+  for (const timeout of [true, false]) {
+    const f = fixture();
+    f.history('waiting', [...snapshot(link, [reply]), message(waiting, 14)], true);
+    const personal = timeout ? { card: 'fake', ouro: path.join(f.home, 'fake') } : null;
+    const send = tellAgent({ home: f.home, state: f.home, env: { PATH: f.home }, personal,
+      runPersonal: (_file, _args, _opts, cb) => cb(Object.assign(new Error('timeout'), { killed: true }), '', '') });
+    let attempts = 0;
+    f.d.tell = (...args) => ++attempts === 1 ? send(...args) : { ok: true };
+    await f.duty().run();
+    await f.duty().run();
+    assert.equal(attempts, 1);
+    const delivery = () => watchStatus(f.home, { now: f.d.now() }).jobs.sessions[0].waits[0].notice;
+    assert.equal(delivery(), timeout ? 'unconfirmed' : 'not sent');
+    f.d.now = () => now + 31 * 60000;
+    await f.duty().run();
+    assert.equal(attempts, timeout ? 1 : 2);
+    assert.equal(delivery(), timeout ? 'unconfirmed' : 'sent');
+  }
+});
+
+test('a first timeout does not prove recurrence', async () => {
+  const f = fixture();
+  f.history('first', [...change, message('Waiting for a successful session listing.', 20)], true);
+  fs.writeFileSync(path.join(f.home, FILE), JSON.stringify({ at: at(16), list: 'timed_out' }));
+  await f.duty().run();
+  assert.equal(f.status().jobs.sessions[0].fault, null);
+  assert.equal(f.notices.length, 0);
+});
+
+test('large histories catch up in bounded reads while older unanswered permissions still stand', async () => {
+  const f = fixture();
+  const filler = Array.from({ length: 10 }, () => message('x'.repeat(512 * 1024), 25));
+  const recent = [...filler, ...snapshot(link, [reply]), message(waiting, 14)];
+  f.history('large', recent, true);
+  f.history('permission', [['permission.requested', { requestId: 'p' }, at(29)], ...recent], true);
+  f.history('earlier-hold', [message(`${waiting}\nHold: h7:build`, 27), ...recent], true);
+  const watch = f.duty();
+  await watch.run();
+  await watch.run();
+  await watch.run();
+  assert.equal(f.notices.length, 1);
+  assert.match(f.notices[0], /cli large:/);
+  assert.doesNotMatch(f.notices[0], /cli (permission|earlier-hold):/);
+});
+
+test('a new reply can earn another review, while rereading the same comments cannot', async () => {
+  const f = fixture();
+  const first = { ...reply, viewerDidAuthor: false };
+  const second = { ...reply, viewerDidAuthor: false, url: `${link}#issuecomment-303`, createdAt: iso(15) };
+  const start = [message(`Waiting for an answer on ${link}.`, 24), ...snapshot(link, [first])];
+  f.history('two', start, true);
+  await f.duty().run();
+  const next = shell('gh issue view 17 --json url,comments', JSON.stringify({ url: link, comments: [first, second] }), 13);
+  f.history('two', [...start, ...next], true);
+  await f.duty().run();
+  await f.duty().run();
+  assert.equal(f.notices.length, 2);
 });
