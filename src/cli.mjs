@@ -498,7 +498,7 @@ export const COMMANDS = [
     name: 'place', summary: 'where to run a lane: cloud first, otherwise the mini, then the laptop. Run from the checkout. Local hosts need a fresh health check and 20 GiB free on the working volume and, for the mini, the state volume. Wait (exit 3) if none qualify. A refused cloud start closes cloud automatically. Use cloud-status to read recorded blocks without changing them. cloud-blocked adds or extends a block; cloud-open clears it (all blocks without a scope). report counts where lanes ran', effect: 'private',
     args: [sub('place', ['ask', 'report', 'cloud-status', 'cloud-blocked', 'cloud-open'], 'ask')],
     flags: {
-      repo: { type: 'string', placeholder: '<owner/name>', description: 'the lane\'s repository: a block for one repository or its owner holds only its lanes' },
+      repo: { type: 'string', placeholder: '<owner/name>', description: 'the lane\'s repository. For cloud work, place checks the owner\'s usage if configured in place.json (billing: { owner: { includedCents, reserveCents } }). See cloud.usage and cloud.note in JSON' },
       owner: { type: 'string', placeholder: '<owner>', description: 'cloud-blocked or cloud-open: change the block for all repositories billed to this owner' },
       local: { type: 'boolean', description: 'the lane needs local tools or state, so cloud is not an answer' },
       'mini-only': { type: 'boolean', description: 'the lane needs state only the mini has: recommend the mini or wait' },

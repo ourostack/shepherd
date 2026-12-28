@@ -391,7 +391,7 @@ test('the laptop config is read from ~/.config/shepherd (or SHEPHERD_PLACE_CONFI
   const gh = path.join(dir, 'gh');
   fs.writeFileSync(gh, '#!/bin/sh\necho \'{"interval_sec":600}\'\n', { mode: 0o755 });
   assert.equal(placeConfigFile({}, '/h'), path.join('/h', '.config', 'shepherd', 'place.json'));
-  const cfg = path.join(dir, 'place.json');
+  const cfg = path.join(dir, 'override.json');
   assert.equal(placeConfigFile({ SHEPHERD_PLACE_CONFIG: cfg }, '/h'), cfg);
   const d = { state: dir };
   const saved = process.env.SHEPHERD_PLACE_CONFIG;
@@ -402,6 +402,8 @@ test('the laptop config is read from ~/.config/shepherd (or SHEPHERD_PLACE_CONFI
     assert.deepEqual(await laptopBeat(d), { interval_sec: 600 }, 'the state folder copy still works');
     fs.writeFileSync(cfg, JSON.stringify({ laptop: { gist: 'g', gh: '/nonexistent' } }));
     assert.equal(await laptopBeat(d), null, 'the config file wins over the state folder copy');
+    fs.writeFileSync(cfg, '{');
+    assert.deepEqual(await laptopBeat(d), { interval_sec: 600 }, 'a damaged primary file still falls back to the state folder');
   } finally {
     if (saved === undefined) delete process.env.SHEPHERD_PLACE_CONFIG; else process.env.SHEPHERD_PLACE_CONFIG = saved;
   }
@@ -730,6 +732,94 @@ test('no cloud starts are read for --local or --mini-only', async () => {
   healthy(d);
   const localProbes = { ...probes(d), starts: () => assert.fail('read cloud starts for a local lane') };
   for (const opts of [{ local: true }, { miniOnly: true }]) assert.equal((await place(d, opts, localProbes)).place, 'mini');
+});
+
+function billingFixture(d, { amount = 7, repos = [[{ name: 'free', private: false }], [{ name: 'paid', private: true }]], broken = false } = {}) {
+  const file = path.join(d.state, 'fake-gh');
+  const row = (product, grossAmount, repositoryName) => ({ product, grossAmount, netAmount: 0, repositoryName, organizationName: 'Example', date: '2001-09-08T00:00:00Z' });
+  const usage = [{ usageItems: [row('sandbox', amount), row('actions', 500, 'free')] },
+    { usageItems: [row('Actions', 1.50, 'example/paid'), row('packages', 100, 'paid')] }];
+  fs.writeFileSync(file, `#!/bin/sh
+echo called >> "${d.state}/requests"
+case "$*" in
+  "api --paginate --slurp organizations/example/settings/billing/usage?year=2001&month=9") ${broken ? 'echo "private error" >&2; exit 1' : `echo '${JSON.stringify(usage)}'`} ;;
+  "api --paginate --slurp orgs/example/repos?type=all&per_page=100") echo '${JSON.stringify(repos)}' ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(d.state, 'place.json'), JSON.stringify({ billing: { Example: { includedCents: 1000, reserveCents: 150, gh: file } } }));
+}
+
+test('placement uses monthly sandbox and private Actions gross charges before recommending cloud', async () => {
+  const d = withHome();
+  billingFixture(d, { amount: 6.99 });
+  assert.equal((await ask(d, { repo: 'another/project' })).place, 'cloud');
+  await ask(d, { local: true });
+  await ask(d, { miniOnly: true });
+  assert.equal(fs.existsSync(path.join(d.state, 'requests')), false);
+  const below = await ask(d);
+  assert.equal(below.place, 'cloud');
+  assert.deepEqual(below.cloud.usage, [{ owner: 'example', status: 'below', usedCents: 849, stopCents: 850 }]);
+  billingFixture(d, { amount: 7.01 });
+  const over = await ask(d, { repo: null });
+  assert.deepEqual([over.place, over.cloud.owner, over.cloud.reason, over.cloud.until], ['mini', 'example', 'spent', Date.parse('2001-10-01T00:00:00Z')]);
+  assert.match(over.why, /usage.*reserve.*2001-10-01/);
+  assert.deepEqual(over.cloud.usage, [{ owner: 'example', status: 'reached', usedCents: 851, stopCents: 850 }]);
+  assert.equal((await ask(d, { repo: 'another/project' })).place, 'cloud');
+  billingFixture(d, { broken: true });
+  assert.equal((await ask(d)).place, 'mini', 'an unavailable reading does not erase the block');
+  assert.equal(cloudState(d, 'example/project', over.cloud.until).blocked, false);
+  clearCloud(d, { owner: 'example' });
+  billingFixture(d, { amount: 6.5 });
+  assert.equal((await ask(d)).place, 'cloud');
+  billingFixture(d);
+  assert.equal((await ask(d)).cloud.usage[0].status, 'reached', 'the exact threshold counts');
+  assert.equal(cloudBlocks(d).length, 1);
+  assert.deepEqual(leaks(d, over, 'example/paid', 'private error', 'grossAmount'), []);
+});
+
+test('unreadable usage and missing repository visibility are reported without exposing the bill', async () => {
+  for (const options of [{ broken: true }, { repos: [[]] }, { amount: 'bad' }, { repos: [{ error: 'private error' }] }]) {
+    const d = withHome();
+    billingFixture(d, options);
+    const r = await ask(d);
+    assert.deepEqual(r.cloud.usage, [{ owner: 'example', status: 'unavailable' }]);
+    assert.match(renderPlace(r), /could not read.*usage.*example/);
+    assert.deepEqual(leaks(d, r, 'private error', 'example/paid', 'grossAmount'), []);
+    assert.equal(cloudBlocks(d).length, 0);
+  }
+  const d = withHome();
+  fs.writeFileSync(path.join(d.state, 'place.json'), JSON.stringify({ billing: { example: { includedCents: 1000 } } }));
+  assert.match(renderPlace(await ask(d)), /reserveCents/);
+  fs.writeFileSync(path.join(d.state, 'place.json'), '{"billing":');
+  assert.match(renderPlace(await ask(d)), /could not read.*place.json/);
+});
+
+test('known charges can close cloud even when private Actions usage is incomplete', async () => {
+  const d = withHome();
+  billingFixture(d, { amount: 8.5, repos: [[]] });
+  const r = await ask(d);
+  assert.equal(r.cloud.blocked, true);
+  assert.equal(r.cloud.usage[0].status, 'unavailable');
+  assert.match(renderPlace(r), /could not read.*usage/);
+  const broken = await place(d, { repo: 'example/project' }, { usage: async () => { throw new Error('private details'); } });
+  assert.equal(broken.cloud.blocked, true);
+  assert.equal(broken.cloud.usage[0].status, 'unavailable');
+  assert.deepEqual(leaks(d, broken, 'private details'), []);
+});
+
+test('a late bill cannot undo an explicit reopening or impose the previous month’s block in the new month', async () => {
+  for (const crossing of [false, true]) {
+    const d = withHome();
+    billingFixture(d);
+    const r = await place(d, { repo: 'example/project' }, { usage: async () => {
+      d.now = () => crossing ? Date.parse('2001-10-01T00:00:00Z') : NOW + MIN;
+      if (!crossing) clearCloud(d, { owner: 'example' });
+      return { usedCents: 900, complete: true };
+    } });
+    assert.equal(r.place, 'cloud');
+    assert.equal(cloudBlocks(d).length, 0);
+  }
 });
 
 test('a leftover hold.json does not hide a refused cloud start', async (t) => {
