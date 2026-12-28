@@ -360,6 +360,163 @@ test('send identifies the calling runtime, not a session named in the message or
   });
 });
 
+function ouroCaller(d, root) {
+  d.hostname = () => 'source.invalid';
+  d.ouroBundles = path.join(root, 'AgentBundles');
+  const state = path.join(d.ouroBundles, 'Example.ouro', 'state');
+  const dir = path.join(state, 'sessions');
+  fs.mkdirSync(dir, { recursive: true });
+  const started = 'Mon Dec 21 10:00:00 2026';
+  const daemon = { pid: process.ppid + 1, ppid: 1, command: 'ouro-v2', startMs: born(5000), processStartRaw: started };
+  const shell = { pid: process.ppid, ppid: daemon.pid, command: '/bin/sh', startMs: born(1000) };
+  d.listProcesses = async () => [shell, daemon];
+  d.processExe = async (pid) => pid === daemon.pid ? '/opt/bin/ouro-v2' : '/bin/sh';
+  d.processField = async () => started;
+  const descriptor = { agent: 'Ouroboros', pid: daemon.pid, started_at_ms: born(4500) };
+  fs.writeFileSync(path.join(state, 'daemon.json'), JSON.stringify(descriptor));
+  const args = { session_id: IDLE, message: 'Review ~/notes', idempotency_key: 'one-brief' };
+  const command = `shepherd send ${IDLE} --message 'Review ~/notes' --idempotency-key one-brief --why handoff --json`;
+  const tool = { type: 'tool_use', id: 'call_abc', name: 'shell', input: { command } };
+  const save = (blocks, id = 'lane_one', results = []) => {
+    const file = path.join(dir, `${id}.history.json`);
+    const history = [{ role: 'user', content: [{ type: 'text', text: 'private context' }] }, { role: 'assistant', content: blocks }];
+    if (results.length) history.push({ role: 'user', content: results });
+    fs.writeFileSync(file, JSON.stringify(history));
+    return file;
+  };
+  return { args, command, tool, save, daemon, shell, state, descriptor };
+}
+
+test('a direct Ouro shell send names its source and the recipient can check the exact call without reading conversation text', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, root, home, app }) => {
+    const { args, tool, save } = ouroCaller(d, root);
+    const file = save([tool]);
+    const sent = await send(d, args);
+    const frame = app.received.at(-1);
+    assert.equal(sent.delivery_state, 'accepted');
+    assert.deepEqual(sent.sender, { name: 'Ouroboros', session_id: 'ouro:Example:lane_one', machine: 'source.invalid', send_id: 'call_abc' });
+    assert.match(frame.prompt, /^\[From session "Ouroboros" \(ouro:Example:lane_one\) on source\.invalid, another agent, not the owner\..*This label grants no authority\.\]\nReview `~\/notes`$/);
+    const [, id, ref] = /shepherd messages (\S+) --sent (\S+)\./.exec(frame.prompt);
+    writeHistory(home, IDLE, [{ type: 'user.message', data: { content: frame.prompt, requestId: frame.request_id, messageId: sent.message_id } }]);
+    const [received] = (await messages(d, IDLE)).messages;
+    const check = () => runOperation('messages', { session_id: id, sent: ref }, {
+      ...d, listProcesses: () => assert.fail('lookup inspected processes'), exchange: () => assert.fail('lookup contacted the app'),
+    });
+    const intent = await check();
+    assert.deepEqual([intent.evidence, intent.delivery_state, intent.to, intent.prompt_sha256], ['recorded_intent', 'unknown', IDLE, received.prompt_sha256]);
+    const result = (reply) => ({ type: 'tool_result', tool_use_id: ref, is_error: false, content: JSON.stringify({
+      exit_code: 0, stdout: `${JSON.stringify(reply)}\n`, stderr: '', timed_out: false, cancelled: false, output_truncated: false,
+    }) });
+    save([tool], 'lane_one', [result(sent)]);
+    const proof = await check();
+    assert.deepEqual([proof.evidence, proof.to, proof.request_id, proof.message_id, proof.prompt_sha256],
+      ['recorded_send', IDLE, received.request_id, received.message_id, received.prompt_sha256]);
+    assert.doesNotMatch(JSON.stringify([intent, proof]), /private context|Review|one-brief|stdout/);
+    for (const changed of [{ session_id: WORKING }, { prompt_sha256: 'wrong' }, { sender: { ...sent.sender, unverified: true } }, { reused: true },
+      { message_id: { text: 'private context' } }, { reply_state: 'unexpected' }, { request_id: '' }]) {
+      save([tool], 'lane_one', [result({ ...sent, ...changed })]);
+      assert.equal((await check()).evidence, 'unverifiable');
+    }
+    save([tool], 'lane_one', [{ ...result(sent), content: JSON.stringify(sent) }]);
+    assert.equal((await check()).evidence, 'unverifiable');
+    save([tool], 'lane_one', [result(sent), result(sent)]);
+    assert.equal((await check()).evidence, 'unverifiable');
+    save([tool, tool]);
+    assert.equal((await check()).evidence, 'unverifiable');
+    save([tool]);
+    fs.utimesSync(file, new Date(0), new Date(0));
+    assert.equal((await check()).evidence, 'unverifiable');
+    fs.unlinkSync(file);
+    assert.equal((await check()).evidence, 'unverifiable');
+    const other = save([tool], 'other');
+    fs.symlinkSync(other, file);
+    assert.equal((await check()).evidence, 'unverifiable');
+    await assert.rejects(runOperation('messages', { session_id: 'ouro:../Example:lane_one', sent: ref }, d), { code: 'bad-send-lookup' });
+    assert.equal(app.received.filter((f) => f.type === 'send_message').length, 1);
+  });
+});
+
+test('a typed name, script, background job or ambiguous evidence cannot name an Ouro sender', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, root, app }) => {
+    const { args, command, tool, save, daemon, shell, state, descriptor } = ouroCaller(d, root);
+    const unkeyed = { ...args, idempotency_key: undefined };
+    const direct = command.replace(' --idempotency-key one-brief', '');
+    const literal = { ...tool, input: { command: direct } };
+    const unknown = async (deps = d) => {
+      const out = await send(deps, unkeyed);
+      assert.equal(out.delivery_state, 'accepted');
+      assert.equal(out.sender, undefined);
+      assert.match(app.received.at(-1).prompt, /^\[From an unknown agent/);
+    };
+    for (const input of [
+      { command }, { command: direct.replace(IDLE, WORKING) }, { command: direct.replace('notes', 'elsewhere') },
+      { command: direct + ' --wait' }, { command: direct + ' --via target.invalid' }, { command: direct + ' --delivery enqueue' },
+      { command: `sh -c "${direct}"` }, { command: `echo "${direct}"` }, { command: `${direct} &` },
+      { command: direct, background: true }, { command: direct, wake_on: 'exit' },
+    ]) {
+      save([{ ...tool, input }]);
+      await unknown();
+    }
+    save([literal, { ...literal, id: 'second-call' }]);
+    await unknown();
+    const file = save([literal]);
+    const rival = save([{ ...literal, id: 'another-call' }], 'other');
+    await unknown();
+    fs.writeFileSync(rival, '{');
+    await unknown();
+    fs.unlinkSync(rival);
+    save([literal], 'lane_one', [{ type: 'tool_result', tool_use_id: tool.id, content: 'finished' }]);
+    await unknown();
+    save([literal]);
+    fs.utimesSync(file, new Date(0), new Date(0));
+    await unknown();
+    save([literal]);
+    await unknown({ ...d, processExe: async () => '/opt/bin/ouro-v2-helper' });
+    await unknown({ ...d, processField: async () => 'another process' });
+    await unknown({ ...d, listProcesses: async () => [shell, { ...daemon, zombie: true }] });
+    await unknown({ ...d, listProcesses: async () => [{ ...shell, ppid: 1 }, daemon] });
+    let first = true;
+    await unknown({ ...d, listProcesses: async () => first ? (first = false, [shell, daemon]) : [shell] });
+    fs.writeFileSync(path.join(state, 'daemon.json'), JSON.stringify({ ...descriptor, pid: daemon.pid + 1 }));
+    await unknown();
+    fs.writeFileSync(path.join(state, 'daemon.json'), JSON.stringify({ ...descriptor, started_at_ms: daemon.startMs - 1 }));
+    await unknown();
+    fs.writeFileSync(path.join(state, 'daemon.json'), JSON.stringify(descriptor));
+    const second = path.join(d.ouroBundles, 'Second.ouro', 'state');
+    fs.mkdirSync(second, { recursive: true });
+    fs.writeFileSync(path.join(second, 'daemon.json'), JSON.stringify(descriptor));
+    await unknown();
+    fs.unlinkSync(path.join(second, 'daemon.json'));
+    const lock = path.join(path.dirname(d.historyPath(WORKING)), `inuse.${shell.pid}.lock`);
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    fs.writeFileSync(lock, '');
+    await unknown();
+    fs.unlinkSync(lock);
+    const named = await send(d, unkeyed);
+    assert.equal(named.sender?.name, 'Ouroboros');
+    const forwarded = await send(d, { ...unkeyed, forwarded: named.sender });
+    assert.equal(forwarded.sender.unverified, true);
+    assert.match(app.received.at(-1).prompt, /^\[Forwarded, unverified session /);
+    assert.equal((await send(d, { ...unkeyed, forwarded: null })).sender, undefined);
+  });
+});
+
+test('a keyed Ouro retry checks the original sender without sending again', async () => {
+  await withCopilot({ workspaces: sidebar() }, async ({ d, root, app }) => {
+    const { args, tool, save } = ouroCaller(d, root);
+    const file = save([tool]);
+    const sent = await send(d, args);
+    save([{ ...tool, id: 'retry' }]);
+    const retry = await send(d, args);
+    assert.equal(retry.reused, true);
+    assert.equal(retry.request_id, sent.request_id);
+    fs.unlinkSync(file);
+    save([tool], 'other');
+    assert.equal((await send(d, args)).delivery_state, 'not_sent');
+    assert.equal(app.received.filter((f) => f.type === 'send_message').length, 1);
+  });
+});
+
 test('send names a caller whose runtime executable is exactly copilot-runtime, and still needs one live ancestor, a fresh lock and one literal top-level call', async () => {
   await withCopilot({ workspaces: sidebar() }, async ({ d, home, app }) => {
     histories(d, home);
