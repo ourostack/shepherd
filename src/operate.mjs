@@ -794,7 +794,7 @@ function sendReceipt(d, args, mode) {
     throw new ShepherdError({ code: 'bad-idempotency-key', problem: 'the idempotency key is empty or not text', fix: 'pass --idempotency-key <key> or omit it for a new send' });
   }
   const file = path.join(d.state, 'send-receipts', `${digest(args.idempotency_key)}.json`);
-  const fingerprint = digest([d.copilotHome, args.session_id, args.message, mode, args.as_user === true]);
+  const fingerprint = digest([d.copilotHome, args.session_id, args.message, mode, args.as_user === true, ...(args.named === true ? ['named'] : [])]);
   const failure = (delivery_state, error) => ({ result: { ok: false, status: 'failed', session_id: args.session_id, delivery_state, error } });
   const read = () => {
     let saved;
@@ -919,10 +919,11 @@ export async function send(d, args) {
   }
   let row = found.row;
   let via = followed(found);
-  // The agent's own message goes to whoever holds the job now, so the busy check and the reply wait follow the hand-off too.
-  const heir = args.as_user !== true && found.listed ? followChain(row.id, found.listed, allSuccessions(d)) : null;
+  // An agent message normally follows the hand-off; --named leaves a listed predecessor's retained work there.
+  const heir = args.as_user !== true && args.named !== true && found.listed ? followChain(row.id, found.listed, allSuccessions(d)) : null;
   if (heir) {
     via = followed({ ...heir, from: found.from ?? row.id });
+    if (!found.from) via.note += '; for a new message about work the listed predecessor kept, use --named (do not resend this message blindly)';
     row = heir.row;
   }
   const original = via.followed_from && found.listed?.find((r) => r.id === via.followed_from);
