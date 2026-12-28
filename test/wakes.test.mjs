@@ -11,6 +11,7 @@ import path from 'node:path';
 import { UNANSWERED, UNANSWERED_KEEP_MS, WAKE_HOLD_MS, explicitStopReason, formatWakeDecision, parseWakeOutput, planWakes, readWakeDecisions, readWakeStates, recordWakeDecisions, resolveWakeTarget, runCommand, runDueWakes, runWakeRunner, runWakeRunners, runnerDeps, stoppedReason, unansweredWakes, wakeDelivered, wakeSender, wakeStatusLines, wakesConfig, withdrawQueued } from '../src/wakes.mjs';
 import { resolveRoleSession, send as operateSend } from '../src/operate.mjs';
 import { deps as realDeps, stateDir } from '../src/sessions.mjs';
+import { heldExchange } from '../src/serve.mjs';
 import { drainsDir, drainTargets } from '../src/store.mjs';
 import { remoteFile } from '../src/remote-wakes.mjs';
 import { startFakeApp } from './fake-app.mjs';
@@ -1249,6 +1250,171 @@ test('an interrupted idle issue drain gets the actual Desk wake in one ordinary 
   assert.equal(result.lastDelivered, 1);
   assert.equal(result.open[DRAIN_1].message, wake.message);
   assert.equal(readWakeDecisions(d.state)[0].decision, 'delivered');
+});
+
+test('an unanswered workspace lookup can use a fresh plain listing for the same issue drain', async (t) => {
+  const { home, d, go, wake, reports, workspaces } = issuePoll(t);
+  workspaces[0].archivedAt = null;
+  let listings = 0;
+  const app = await startFakeApp(home, { reply(m) {
+    if (m.type === 'list_workspaces') {
+      if (++listings === 2 || m.prefer_hydrated) return [];
+      return [{ type: 'workspace_list', request_id: m.request_id, workspaces, hydration_complete: false }];
+    }
+    if (m.type === 'list_general_chat_sessions') return [{ type: 'general_chat_sessions_list', request_id: m.request_id, sessions: [] }];
+    if (m.type === 'get_session_queue') return [{ type: 'session_queue', request_id: m.request_id, data: { items: [] } }];
+  } });
+  const held = heldExchange(home);
+  t.after(async () => { held.close(); await app.close(); });
+  d.exchange = (messages, opts) => held(messages, messages[0].type === 'list_workspaces' && listings === 1
+    ? { ...opts, waitMs: 100 } : opts);
+  d.exchange.supportsBeforeSend = true;
+  const result = await go();
+  assert.equal(result.lastDelivered, 1, result.lastError);
+  assert.deepEqual(reports, [wake.done]);
+  assert.deepEqual(app.received.filter((m) => m.type === 'send_message').map((m) => [m.session_id, m.prompt]), [[DRAIN_1, wake.message]]);
+  assert.ok(listings >= 5, 'routing, timeout, fresh lookup, dispatch check and acknowledgement check');
+});
+
+for (const [problem, change] of [
+  ['missing host', ([w]) => { delete w.session.executionLocation; }],
+  ['conflicting host', ([w]) => { w.hostId = 'other'; }],
+  ['missing archive state', ([w]) => { delete w.archivedAt; }],
+  ['conflicting archive state', ([w]) => { w.session.isArchived = true; }],
+  ['archived target', ([w]) => { w.archivedAt = new Date(NOW).toISOString(); }],
+  ['conflicting session', ([w]) => { w.activeSessionId = OTHER; }],
+  ['conflicting project', ([w]) => { w.projectSessionId = OTHER; w.session.projectSessionId = OWNER; }],
+  ['unknown running state', ([w]) => { delete w.session.isRunning; }],
+  ['missing session', (ws) => { ws.shift(); }],
+  ['prefix only', ([w]) => { w.session.sessionId += '-longer'; }],
+  ['shared alias', (ws, chats) => { chats.push({ id: OTHER, sessionAliases: [DRAIN_1] }); }],
+  ['incomplete chat list', (_ws, _chats, frame) => { frame.hasMore = true; }],
+]) test(`a plain drain listing holds without using the owner: ${problem}`, async (t) => {
+  const { d, runner, app, workspaces, go, reports } = issuePoll(t);
+  runner.fallback = OWNER;
+  const chats = [];
+  const chatList = { type: 'general_chat_sessions_list', sessions: chats };
+  workspaces[0].archivedAt = null;
+  Object.assign(workspaces[0].session, { wasInterrupted: false, isRunning: true });
+  change(workspaces, chats, chatList);
+  const writes = [];
+  d.exchange = async (messages, opts) => {
+    const [m] = messages;
+    if (m.type === 'list_workspaces') return [{ type: 'workspace_list', workspaces, hydration_complete: false }, chatList];
+    if (m.type !== 'get_session_queue') writes.push(m.type);
+    return app.exchange(messages, opts);
+  };
+  const result = await go();
+  assert.match(result.lastError, /held: issue-/);
+  assert.deepEqual(writes, []);
+  assert.equal(reports[0].at(-2), '--error');
+});
+
+test('a drain retries a silent workspace request only once and needs both lists again', async (t) => {
+  const { go, app, d, workspaces } = issuePoll(t);
+  workspaces[0].archivedAt = null;
+  let lists = 0;
+  d.exchange = async (messages, opts) => {
+    if (messages[0].type !== 'list_workspaces') return app.exchange(messages, opts);
+    return ++lists === 1 ? [{ type: 'general_chat_sessions_list', sessions: [] }] : [{ type: 'workspace_list', workspaces }];
+  };
+  assert.match((await go()).lastError, /held: issue-list-timeout: .*chat/);
+  assert.equal(lists, 2);
+  assert.deepEqual(app.sent, []);
+});
+
+test('a second listing cannot erase a chat that also claimed the drain ID', async (t) => {
+  const { go, app, d, workspaces } = issuePoll(t);
+  workspaces[0].archivedAt = null;
+  let first = true;
+  d.exchange = async (messages, opts) => {
+    if (!first) return app.exchange(messages, opts);
+    first = false;
+    return [{ type: 'general_chat_sessions_list', sessions: [{ id: OTHER, sessionAliases: [DRAIN_1] }] }];
+  };
+  assert.match((await go()).lastError, /held: issue-/);
+  assert.deepEqual(app.sent, []);
+});
+
+test('an unfinished workspace cannot hide a verified drain or share its address', async (t) => {
+  const { go, wake, workspaces, app, reports } = issuePoll(t);
+  workspaces[0].archivedAt = null;
+  const unfinished = { id: 'building', session: {}, sessionAliases: [DRAIN_1] };
+  workspaces.push(unfinished);
+  assert.match((await go()).lastError, /held: issue-identity-shared/);
+  unfinished.sessionAliases = [OTHER];
+  unfinished.session.isRunning = true;
+  assert.match((await go()).lastError, /held: issue-list-running/);
+  delete unfinished.session;
+  assert.equal((await go()).lastDelivered, 1);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+  assert.deepEqual(reports.at(-1), wake.done);
+});
+
+for (const change of ['remote', 'unknown archive state', 'moved']) {
+  test(`a running drain verified on a plain list is checked again before writing: ${change}`, async (t) => {
+    const { go, workspaces, app, d, wake } = issuePoll(t);
+    const [drain] = workspaces;
+    drain.archivedAt = null;
+    Object.assign(drain.session, { isRunning: true, wasInterrupted: false });
+    const writes = [];
+    let changed = false;
+    d.exchange = async (messages, opts) => {
+      const [m] = messages;
+      if (m.type === 'get_session_queue') {
+        changed = true;
+        if (change === 'remote') drain.session.hostId = 'other';
+        if (change === 'unknown archive state') delete drain.archivedAt;
+        if (change === 'moved') drain.id = 'moved';
+        return [{ request_id: m.request_id, data: { items: [{ id: 'old', kind: 'message', source: 'user', display_text: wake.message }] } }];
+      }
+      if (m.type !== 'list_workspaces') writes.push(m.type);
+      const frames = await app.exchange(messages, opts);
+      if (!changed) frames[0].hydration_complete = false;
+      return frames;
+    };
+    assert.match((await go()).lastError, /held: issue-/);
+    assert.equal(changed, true);
+    assert.deepEqual(writes, []);
+  });
+}
+
+test('a mixed poll keeps the drain lookup separate from ordinary wakes', async (t) => {
+  const { go, workspaces, app, poll, wake } = issuePoll(t);
+  workspaces[0].archivedAt = null;
+  workspaces.push({ id: 'building' });
+  poll.wakes.push({ session: OWNER, message: 'Ordinary wake' });
+  assert.equal((await go()).lastDelivered, 2);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }, { id: OWNER, text: 'Ordinary wake' }]);
+});
+
+test('a stopped plain drain keeps its name and ID out of the hold reason', async (t) => {
+  const poll = issuePoll(t);
+  poll.workspaces[0].archivedAt = null;
+  poll.workspaces.push({ id: 'building' });
+  poll.d.historySize = () => 501 * 1024 * 1024;
+  checkIssueReason(poll, await poll.go(), 'held', 'stopped');
+});
+
+for (const [index, [reason, responses]] of [
+  ['list-refused', ([w]) => [{ type: 'error', request_id: w.request_id, message: 'private' }]],
+  ['list-refused', (_messages, [w, c]) => [{ ...w, ok: false, error: 'private' }, c]],
+  ['list-unavailable', () => [{ type: 'socket_error', message: 'private' }]],
+  ['list-multiple', (_messages, [w, c]) => [w, w, c]],
+  ['list-mismatch', ([w], [ws, c]) => [ws, { ...c, request_id: w.request_id }]],
+  ['list-incomplete', (_messages, [w]) => [{ ...w, partial: true }]],
+].entries()) test(`a drain lookup reports issue-${reason} without retrying or exposing the reply (case ${index + 1})`, async (t) => {
+  const poll = issuePoll(t);
+  const { d, app, runner } = poll;
+  runner.fallback = OWNER;
+  let lists = 0;
+  d.exchange = async (messages, opts) => {
+    const frames = await app.exchange(messages, opts);
+    if (messages[0].type === 'list_workspaces' && ++lists === 2) return responses(messages, frames);
+    return frames;
+  };
+  checkIssueReason(poll, await poll.go(), 'held', reason);
+  assert.equal(lists, 2);
 });
 
 for (const interrupted of [false, true]) test(`a mixed Desk receipt poll sends the named batch only once (interrupted: ${interrupted})`, async (t) => {
