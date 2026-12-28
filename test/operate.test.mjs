@@ -477,8 +477,14 @@ test('a typed name, script, background job or ambiguous evidence cannot name an 
     const file = save([literal]);
     const rival = save([{ ...literal, id: 'another-call' }], 'other');
     await unknown();
-    save([{ ...literal, id: 'wrapper', input: { command: `exec ${direct}` } }], 'other');
+    const wrapper = { ...literal, id: 'wrapper', input: { command: `exec ${direct}` } };
+    save([wrapper], 'other');
     await unknown();
+    const handle = { type: 'tool_result', tool_use_id: wrapper.id, content: JSON.stringify({ job_id: 'job-1' }) };
+    save([{ ...wrapper, input: { ...wrapper.input, background: true } }], 'other', [handle]);
+    await unknown();
+    save([wrapper], 'other', [{ ...handle, content: JSON.stringify({ exit_code: 0, stdout: '' }) }]);
+    assert.equal((await send(d, unkeyed)).sender?.send_id, tool.id);
     save([{ ...literal, id: 'distinct', input: { command: direct.replace('notes', 'other') } }], 'other');
     assert.equal((await send(d, unkeyed)).sender?.send_id, tool.id);
     fs.writeFileSync(rival, '{');

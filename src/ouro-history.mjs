@@ -102,14 +102,11 @@ export function activeOuroCall(d, root, proc, matches) {
       if (history.modified > d.now() + 1) return null;
       for (const call of shellCalls(history.data)) {
         if (call.done && call.foreground) continue;
-        // An opaque shell (even `exec shepherd ...`) can produce exactly this process chain.
-        // Only a different literal send rules an unfinished rival out.
+        // A job can keep running after returning a handle. An opaque command (even
+        // `exec shepherd ...`) can produce this same process chain, so it cannot be ruled out.
         const match = matches(call.command);
-        if (match === null && !call.done) return null;
-        if (!match) continue;
-        // A job can still be running after its shell call returned a handle.
-        if (!call.foreground) return null;
-        if (found || !call.last) return null;
+        if (match === false) continue;
+        if (match === null || !call.foreground || found || !call.last) return null;
         const session_id = `ouro:${bundle}:${file.slice(0, -HISTORY.length)}`;
         if (!OURO_SOURCE.test(session_id)) return null;
         found = { name, session_id, send_id: call.ref };
