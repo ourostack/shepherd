@@ -792,8 +792,13 @@ const SHARED_DRAIN_ID = 'issue-identity-shared: another entry shares a drain ID'
 const UNVERIFIED_DRAIN = 'issue-list-incomplete: the plain list did not confirm the exact local, unarchived drain';
 const CLAIM_CHANGED = 'issue-claim-changed: the saved issue claim changed or became unavailable before dispatch';
 const CONFIRMATION_MISSING = 'issue-confirmation-missing: the app did not confirm the drain identity, local host and unarchived state';
-const SUCCESSOR_STOP = 'issue-stopped: the app did not confirm an uninterrupted successor';
 const drainListing = (listed) => listedForDrain(listed) ?? { reason: 'issue-list-incomplete: the app did not provide a complete, consistent session list' };
+function successorProblem(facts, session, successor) {
+  if (!successor) return null;
+  if (!facts.uninterrupted?.has(session)) return 'issue-stopped: the app did not confirm an uninterrupted successor';
+  const prior = [successor.from, successor.predecessor, successor.unconfirmed].filter(Boolean).map((id) => id.toLowerCase());
+  return facts.folders.get(session).some((id) => prior.includes(id.toLowerCase())) ? SHARED_DRAIN_ID : null;
+}
 function drainIdentityProblem(facts, session, requireProof = facts.plain) {
   const ids = facts.folders.get(session);
   if (!ids) return 'issue-identity-missing: the listed drain has no matching session entry';
@@ -826,7 +831,8 @@ function resolveListedWake(d, listed, spec, { write = false, now = d?.now?.() ??
       const changed = issue.current(row);
       if (changed) return { ...hold(changed), session: row.id };
       if (!facts.confirmed?.has(row.id)) return hold(CONFIRMATION_MISSING);
-      if (issue.successor && !facts.uninterrupted?.has(row.id)) return hold(SUCCESSOR_STOP);
+      const unsafe = successorProblem(facts, row.id, issue.successor);
+      if (unsafe) return hold(unsafe);
     }
     const check = targetKind === 'session' && !extra.from ? issue?.check : null;
     const blocked = issue?.check && extra.from
@@ -1391,7 +1397,8 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         if (!batch.current()) return CLAIM_CHANGED;
         requireProof ||= facts.plain || issue.requiresProof();
         if (requireProof && !facts.confirmed?.has(row.id)) return CONFIRMATION_MISSING;
-        if (issue.successor && !facts.uninterrupted?.has(row.id)) return SUCCESSOR_STOP;
+        const unsafe = successorProblem(facts, row.id, issue.successor);
+        if (unsafe) return unsafe;
         // Idle drains have their own stillCurrent check. A running drain must also recheck the offer before writing.
         if (batch.retry || fallback || requireProof || (issue.original && !target.from && !options?.issue)) {
           return batch.mismatch({ ...target, row }, from);

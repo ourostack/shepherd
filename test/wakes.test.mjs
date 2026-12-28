@@ -1087,6 +1087,36 @@ test('a serving successor checks the claim owner against the configured session,
   assert.deepEqual(app.sent, [{ id: DRAIN_2, text: wake.message }]);
 });
 
+for (const warning of [true, false]) test(`a serving successor cannot use a stale digest after the warning changes (warning: ${warning})`, async (t) => {
+  const poll = servingDrain(issuePoll(t), { warning });
+  if (warning) delete poll.successor.unconfirmed;
+  else poll.successor.unconfirmed = DRAIN_1;
+  poll.save();
+  checkIssueReason(poll, await poll.go(), 'held', 'message');
+});
+
+test('a serving successor cannot take an earlier owner’s offer when both owner records change together', async (t) => {
+  const poll = servingDrain(issuePoll(t));
+  const { app, d, record, config, wake, save } = poll;
+  const changeOwner = (account) => {
+    fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: DRAIN_1, account, claimAs: 'worker' }] }));
+    record.claimOwner = JSON.stringify([account, 'worker', DRAIN_1]);
+    save();
+  };
+  changeOwner('first');
+  let checked = false;
+  d.exchange = async (messages, opts) => {
+    if (messages[0].type === 'get_session_queue') {
+      checked = true;
+      changeOwner('second');
+    }
+    return app.exchange(messages, opts);
+  };
+  const result = await poll.go();
+  assert.equal(checked, true);
+  checkIssueReason(poll, result, 'held', 'claim-owner');
+});
+
 for (const [name, change] of [
   ['interrupted', ({ worker }) => { worker.session.wasInterrupted = true; }],
   ['workspace interrupted', ({ worker }) => { worker.wasInterrupted = true; }],
@@ -1111,6 +1141,10 @@ for (const [name, change] of [
     workspaces.shift();
     worker.sessionAliases = [DRAIN_1];
   }],
+  ['hidden predecessor alias', ({ worker, workspaces }) => {
+    workspaces.shift();
+    worker.aliases = [DRAIN_1];
+  }],
   ['different destination', ({ successor }) => { successor.to = OTHER; }],
   ['candidate', ({ record }) => { record.targetGone = { candidate: { session: DRAIN_2 } }; }],
   ['held', ({ record }) => { record.hold = 'private'; }],
@@ -1133,6 +1167,10 @@ for (const [name, change] of [
 for (const [name, change] of [
   ['interruption', ({ worker }) => { worker.session.wasInterrupted = true; }],
   ['workspace interruption', ({ worker }) => { worker.wasInterrupted = true; }],
+  ['hidden predecessor alias', ({ worker, workspaces }) => {
+    workspaces.shift();
+    worker.session.sessionIds = [DRAIN_1];
+  }],
   ['different route', ({ successor }) => { successor.from = OTHER; }],
   ['replacement with the same destination', ({ successor }) => { successor.at = new Date(NOW).toISOString(); }],
   ['pending target', ({ record }) => { record.targetGone = { candidate: { session: OTHER } }; }],

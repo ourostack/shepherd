@@ -59,6 +59,7 @@ function pollArguments(args, dir) {
 // Desk identifies the offered events but prints only the first 20 titles, each on one line.
 const issueId = (repo, events) => createHash('sha1').update(JSON.stringify([repo, events])).digest('hex').slice(0, 16);
 const fullId = (value) => typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
+const WARNING_TEXT = " may already have seen some of these: the app would not resume it to confirm delivery (history_preserved), so check each issue's latest comments and labels before acting on it.";
 
 function issueMessage(prefix, events) {
   const shown = events.slice(0, 20).map(({ number, title, why }) => {
@@ -117,8 +118,7 @@ export function issueWakeCheck(runner, wake, remote) {
   const readState = () => readJson(files.state, null)?.[repo];
   const initial = readState();
   const successor = initial?.successor?.to === session ? initial.successor : null;
-  const warning = fullId(successor?.unconfirmed)
-    ? ` Session ${successor.unconfirmed} may already have seen some of these: the app would not resume it to confirm delivery (history_preserved), so check each issue's latest comments and labels before acting on it.` : '';
+  const warning = fullId(successor?.unconfirmed) ? ` Session ${successor.unconfirmed}${WARNING_TEXT}` : '';
   const legacy = issueMessage(replaces, events) + warning;
   const original = message === legacy;
   // Only the configured poll's state can attest to richer wording. Once seen, that evidence must
@@ -163,6 +163,8 @@ export function issueWakeCheck(runner, wake, remote) {
         return 'issue-drain-changed: the wake does not name the configured drain or its serving successor';
       }
       if (state.targetGone || state.recoverAt || state.hold || matches[0].pickupJournal) return 'issue-drain-held: Desk has not confirmed the serving successor';
+      if (warning ? !message.endsWith(warning) : message.endsWith(WARNING_TEXT)) return 'issue-message: the warning does not match the current handoff';
+      if (state.claimOwner !== initial.claimOwner) return 'issue-claim-owner: the owner changed after the offer';
       if (redirected || row.id !== session || requested !== session) return 'issue-session-changed: the successor must be the exact destination';
       for (const prior of [successor.from, successor.predecessor, successor.unconfirmed]) {
         if (!prior) continue;
@@ -192,7 +194,7 @@ export function issueWakeCheck(runner, wake, remote) {
     if (row.state !== 'idle') return 'issue-not-idle: the drain session is no longer idle';
     return current(row);
   }
-  return { check, current, original, successor, hasSavedMessage: savedMessage, requiresProof: () => !!successor || savedMessage() };
+  return { check, current, original, successor, claimOwner: initial?.claimOwner, hasSavedMessage: savedMessage, requiresProof: () => !!successor || savedMessage() };
 }
 
 const digest = (value) => promptHash(JSON.stringify(value));
@@ -237,7 +239,7 @@ export function reserveIssueBatch(stateDir, runner, wake, issue, app, now) {
     marker = ownedLock(`${file}.lock`, 'issue');
     const binding = digest([app.copilotHome, runner.command, runner.delivery, runner.fallback, runner.fallbackRole,
       wake.id, wake.repo, wake.session, wake.events, wake.message, wake.replaces, wake.done, wake.fallback, wake.fallbackRole,
-      ...(issue?.successor ? [issue.successor] : [])]);
+      ...(issue?.successor ? [issue.successor, issue.claimOwner] : [])]);
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
     if (stat) {
       since = stat.mtimeMs;
