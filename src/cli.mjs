@@ -18,7 +18,7 @@ import { coordinatorPreview, renderCoordinatorPreview, validCoordinatorId } from
 import { healthDeps, pass, renderWatch, watchStatus } from './health-watch.mjs';
 import * as signin from './signin.mjs';
 import { install, installCli, renderCliInstall } from './install.mjs';
-import { blockCloud, clearCloud, cloudBlocks, cloudState, cloudStatus, describeBlock, place, placementStatus, renderPlace, renderPlacementStatus, renderReport, report, validOwner } from './place.mjs';
+import { blockCloud, clearCloud, cloudBlocks, cloudStatus, describeBlock, place, placementStatus, renderPlace, renderPlacementStatus, renderReport, report, validOwner } from './place.mjs';
 import { renderQuota, renderReadings } from './quota.mjs';
 import { remoteStatus } from './remote-wakes.mjs';
 import { previewClaimLines } from './wakes.mjs';
@@ -536,9 +536,10 @@ export const COMMANDS = [
           const own = before > kept.length ? `cleared the block for ${owner}'s repositories` : `${owner} has no owner block`;
           return withText({ blocks: kept }, `${own}; ${global ? describeBlock(global) : `blocks left: ${kept.length}`}`);
         }
-        const still = repo ? cloudState(d, repo) : { blocked: false };
+        const still = repo ? cloudStatus(d, repo)[0] : null;
         const own = before > kept.length ? `cleared ${repo}'s own block, but` : `${repo} has no block of its own;`;
-        return withText({ blocks: kept }, still.blocked ? `${own} ${still.why}; shepherd place cloud-open opens every repository` : `cloud is open ${repo ? `for ${repo}` : 'for every repository'}; blocks left: ${kept.length}`);
+        const open = still?.owner ? `shepherd place cloud-open --owner ${still.owner} clears the owner block` : 'shepherd place cloud-open opens every repository';
+        return withText({ blocks: kept }, still ? `${own} ${describeBlock(still)}; ${open}` : `cloud is open ${repo ? `for ${repo}` : 'for every repository'}; blocks left: ${kept.length}`);
       }
       const r = await place(d, { repo, local: input.local === true, miniOnly: input['mini-only'] === true });
       return withText(r, renderPlace(r));

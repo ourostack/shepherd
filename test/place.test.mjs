@@ -640,6 +640,9 @@ test('cloud-status only reads recorded blocks; cloud-blocked shows the effective
   const narrower = json('cloud-blocked', '--repo', 'example/project');
   assert.deepEqual([narrower.effective.owner, narrower.effective.until], ['example', kept.until]);
   assert.match(run('cloud-blocked', '--repo', 'example/project').stdout, new RegExp(`example.*${new Date(kept.until).toISOString()}`));
+  const still = run('cloud-open', '--repo', 'example/project');
+  assert.match(still.stdout, new RegExp(`example's repositories.*${new Date(kept.until).toISOString()}.*cloud-open --owner example`));
+  json('cloud-blocked', '--repo', 'example/project');
   assert.equal(json('cloud-open', '--owner', 'example').blocks.length, 1);
   assert.equal(json('cloud-open').blocks.length, 0);
 });
@@ -658,7 +661,7 @@ test('shepherd place records spent compute from the app\'s own history, end to e
   assert.doesNotMatch(first.stdout, /Payment Required|limit reached/);
   assert.equal(run('cloud-blocked', '--spent', '--minutes', '5').status, 2, '--spent and --minutes do not go together');
   const one = spawnSync(process.execPath, [bin, 'place', 'cloud-open', '--repo', 'example/project', '--copilot-home', home], { encoding: 'utf8' });
-  assert.match(one.stdout, /^example\/project has no block of its own; cloud's included compute is spent for example's repositories .*; shepherd place cloud-open opens every repository/);
+  assert.match(one.stdout, /^example\/project has no block of its own; cloud is closed for example's repositories .*included compute spent.*; shepherd place cloud-open --owner example/);
   assert.equal(run('cloud-open').status, 0);
   const opened = run('--repo', 'example/project');
   assert.deepEqual([opened.status, JSON.parse(opened.stdout).place], [0, 'cloud']);
