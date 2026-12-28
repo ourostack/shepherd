@@ -1428,7 +1428,7 @@ function createReceipt(d, args, key) {
     kickoffStage = `kickoff-${n}`;
     previous = read(kickoffStage);
   }
-  return { read, claim, kickoffStage, previous };
+  return { read, claim, kickoffStage, previous, current: () => createReceipt(d, args, key).previous };
 }
 
 // Whether this key's receipts still name the session it made.
@@ -1588,7 +1588,7 @@ export async function create(d, args, first = null) {
   // Every caller of this stops before the kickoff is reserved, so the first message was not sent.
   const unknown = (reason, candidate) => {
     // An overlapping call may have reached the kickoff while this one waited for the app.
-    const done = receipt && createReceipt(d, args, args.idempotency_key).previous;
+    const done = receipt?.current();
     if (done) return { ...done, reused: true };
     const canFind = knownWorkspace || recoverableBranch(request);
     let key, warning;
@@ -1635,7 +1635,12 @@ export async function create(d, args, first = null) {
         error: `Creation request not sent (${reply.error}). After fixing the error, ${retry}` });
     }
     if (reply.frame?.request_id === requestId && /^(error|session_creation_failed|workspace_creation_failed)$/.test(reply.frame.type)) {
-      return finish({ ok: false, created: false, ...request.registration, error: reply.error });
+      const refused = { ok: false, created: false, ...request.registration, error: reply.error };
+      if (!receipt) return refused;
+      const latest = createReceipt(d, args, args.idempotency_key);
+      const existing = latest.previous ?? latest.claim(latest.kickoffStage, refused);
+      if (existing) return { ...(receipt.current() ?? existing), reused: true };
+      return reused ? { ...refused, reused: true } : refused;
     }
     return unknown(reply.error ?? 'the app did not confirm the requested session');
   };
@@ -1668,6 +1673,8 @@ export async function create(d, args, first = null) {
     if (!made.ok) return failed(made, request.request_id);
     workspace = made.frame.workspace;
   }
+  const completed = receipt?.current();
+  if (completed) return { ...completed, reused: true };
   if (!session) {
     let id, cwd;
     if (!chat) {
@@ -1697,6 +1704,8 @@ export async function create(d, args, first = null) {
         ...(chat ? compact({ cwd: os.homedir(), session_type: 'general_chat', permission_mode: str(kickoff.permission_mode) })
           : { workspace_id: knownWorkspace, cwd, permission_mode: permissionMode }),
       }, 'session_created', chat ? REQUEST_WAIT_MS : CREATE_WAIT_MS, () => {
+        const completed = receipt?.current();
+        if (completed) return completed;
         if (chat) return receipt?.claim('request', request);
         open = { workspace_id: knownWorkspace, request_id };
         return receipt?.claim('open', open);
@@ -1727,13 +1736,21 @@ async function finishCreate(d, args, session, registration, receipt, first) {
   if (name) setup.push(['name', 'rename_session', 'session_title_updated', 'title', name]);
   if (mode && (receipt || mode !== 'interactive')) setup.push(['mode', 'set_session_mode', 'session_mode_result', 'mode', mode]);
   for (const [step, type, confirmation, field, value] of setup) {
+    let completed = receipt?.current();
+    if (completed) return { ...completed, reused: true };
     if (receipt?.read(step)?.session_id === id) continue;
-    const answer = await ask(d, { type, session_id: id, [field]: value }, (reply, requestId) => {
+    const checking = receipt ? { exchange: (frames, options) => guardedExchange(d, frames, options, () => {
+      completed = receipt.current();
+      return !completed;
+    }) } : d;
+    const answer = await ask(checking, { type, session_id: id, [field]: value }, (reply, requestId) => {
       if (reply.type !== confirmation || reply.session_id !== id || (reply.request_id && reply.request_id !== requestId)) return 'ignore';
       if (reply.error || reply.ok === false || reply.success === false) return 'fail';
       return reply[field] === value || (step === 'mode' && reply.mode === undefined) ? 'ok' : 'fail';
     }, step === 'mode' ? MODE_WAIT_MS : REQUEST_WAIT_MS);
     if (!receipt) continue;
+    completed ??= receipt.current();
+    if (completed) return { ...completed, reused: true };
     if (!answer.ok) {
       const reason = answer.error === confirmation ? `unexpected ${step} reply` : answer.error;
       return {
@@ -1748,7 +1765,7 @@ async function finishCreate(d, args, session, registration, receipt, first) {
     const text = first ? prompt : labelled(prompt, args.as_user === true);
     let concurrent, refused, reserved = false;
     const claim = () => {
-      concurrent = receipt.claim(receipt.kickoffStage, { ...result, ok: false, delivery_state: 'unknown', error: `Kickoff delivery is unknown. Run shepherd messages ${id} to look for it. Not finding it there does not make sending again safe; do not create another session` });
+      concurrent = receipt.current() ?? receipt.claim(receipt.kickoffStage, { ...result, ok: false, delivery_state: 'unknown', error: `Kickoff delivery is unknown. Run shepherd messages ${id} to look for it. Not finding it there does not make sending again safe; do not create another session` });
       reserved = !concurrent;
       return reserved;
     };
