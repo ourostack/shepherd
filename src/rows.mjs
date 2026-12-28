@@ -86,7 +86,7 @@ function plainDrainEntry(kind, item, levels, meta) {
       && (x.projectSessionId == null || x.projectSessionId === (meta.projectSessionId ?? meta.id))
       && (x.isRunning === undefined || x.isRunning === session.isRunning));
 }
-function listingFacts(workspaces, chats, { drain = false, priorChatIds } = {}) {
+function listingFacts(workspaces, chats, { drain = false, retry = false, priorChats } = {}) {
   if (![[workspaces, 'workspaces'], [chats, 'sessions']].every(([f, key]) => f && usableList(f, key) && !f.hasMore && !f.nextCursor)) return null;
   const invalid = (reason) => ({ drain: { reason } });
   const folders = new Map();
@@ -95,7 +95,7 @@ function listingFacts(workspaces, chats, { drain = false, priorChatIds } = {}) {
   const archivedRemote = new Set();
   const elsewhere = new Set();
   const seen = new Set();
-  const shared = new Set();
+  const shared = new Set(priorChats?.shared);
   const permissionConflicts = new Set();
   const confirmed = new Set();
   let unfinished = false;
@@ -111,7 +111,7 @@ function listingFacts(workspaces, chats, { drain = false, priorChatIds } = {}) {
       // A direct wake needs one unambiguous destination, not a caller's lock inventory.
       // Keep every alias, including those retained by a workspace with no current session.
       for (const id of new Set(ids.map((s) => s.toLowerCase()))) {
-        if (seen.has(id) || (kind === 'workspace' && priorChatIds?.has(id))) shared.add(id);
+        if (seen.has(id) || (kind === 'workspace' && priorChats?.seen.has(id))) shared.add(id);
         seen.add(id);
       }
       const host = str(item.hostId)?.trim();
@@ -156,7 +156,12 @@ function listingFacts(workspaces, chats, { drain = false, priorChatIds } = {}) {
           folders.set(m.id, ids);
           if (places.some((v) => v !== 'local')) remote.add(m.id);
           else if (places.length) local.add(m.id);
-          if (drain && local.has(m.id) && !permissionConflicts.has(m.id) && plainDrainEntry(kind, item, levels, m)) confirmed.add(m.id);
+          if (drain && local.has(m.id) && !permissionConflicts.has(m.id) && plainDrainEntry(kind, item, levels, m)) {
+            // A retry must not turn a different chat's alias, or a previously unsafe chat, into a destination.
+            const prior = kind === 'chat' && priorChats;
+            const previous = prior && prior.folders.get(m.id);
+            if (!prior || (prior.confirmed.has(m.id) && previous.length === ids.length && ids.every((id) => previous.includes(id)))) confirmed.add(m.id);
+          }
           continue;
         }
       }
@@ -168,7 +173,7 @@ function listingFacts(workspaces, chats, { drain = false, priorChatIds } = {}) {
     }
   }
   for (const ids of folders.values()) for (const id of ids) elsewhere.delete(id);
-  const plain = drain && (unfinished || priorChatIds !== undefined || workspaces.hydration_complete === false || chats.hydration_complete === false);
+  const plain = drain && (unfinished || retry || workspaces.hydration_complete === false || chats.hydration_complete === false);
   return {
     attribution: callerComplete ? { folders, remote, elsewhere: [...elsewhere] } : null,
     drain: { folders, remote, local, archivedRemote, shared, ...(drain ? { plain, confirmed, unfinished, seen } : {}) },
@@ -374,7 +379,7 @@ function factsOf(d, id) {
 // Only these fixed reasons, never a socket's error text, may appear in a wake decision.
 export class DrainListError extends Error {}
 
-async function sidebarItems(d, { drain = false, priorChatIds } = {}) {
+async function sidebarItems(d, { drain = false, retry = false, priorChats } = {}) {
   let opened = false;
   const requests = [{ type: 'list_workspaces' }, { type: 'list_general_chat_sessions' }];
   if (drain) for (const request of requests) request.request_id = randomUUID();
@@ -409,10 +414,10 @@ async function sidebarItems(d, { drain = false, priorChatIds } = {}) {
     // `sessions` already uses these plain requests. After an unanswered workspace list the resident retires
     // that socket. Ask once on a fresh exchange; never patch together two snapshots or retry a refusal.
     if (drain && connected) {
-      if (!priorChatIds && !workspaces) {
+      if (!retry && !workspaces) {
         const prior = chats && listingFacts({ workspaces: [] }, chatList, { drain }).drain;
         if (prior?.reason) throw new DrainListError(prior.reason);
-        return sidebarItems(d, { drain, priorChatIds: prior?.seen ?? new Set() });
+        return sidebarItems(d, { drain, retry: true, priorChats: prior });
       }
       const missing = workspaces ? 'chat list' : chats ? 'workspace list' : 'workspace and chat lists';
       throw new DrainListError(`issue-list-timeout: the app did not return the ${missing} in time`);
@@ -425,7 +430,7 @@ async function sidebarItems(d, { drain = false, priorChatIds } = {}) {
   }
   // For caller and drain checks: exactly one usable answer of each kind, as #1275's listing check requires. The rows
   // themselves still come from the first of each, as before.
-  const facts = listingFacts(workspaceList, chatList, { drain, priorChatIds });
+  const facts = listingFacts(workspaceList, chatList, { drain, retry, priorChats });
   return { workspaces: arr(workspaces.workspaces), chats: arr(chats.sessions), facts };
 }
 

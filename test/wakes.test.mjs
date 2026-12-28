@@ -1336,6 +1336,30 @@ test('a second listing cannot erase a chat that also claimed the drain ID', asyn
   assert.deepEqual(app.sent, []);
 });
 
+for (const prior of ['same', 'shared', 'remote', 'archived', 'different owner']) {
+  test(`a retry checks the earlier chat evidence for a chat drain: ${prior}`, async (t) => {
+    const { go, app, d, wake } = issuePoll(t);
+    const chat = { id: DRAIN_1, executionLocation: 'local', archivedAt: null, isRunning: false };
+    const earlier = [{ ...chat }];
+    if (prior === 'shared') earlier.push({ id: OTHER, sessionAliases: [DRAIN_1] });
+    if (prior === 'remote') earlier[0].executionLocation = 'remote';
+    if (prior === 'archived') earlier[0].archivedAt = new Date(NOW).toISOString();
+    if (prior === 'different owner') earlier[0] = { ...chat, id: OTHER, sessionAliases: [DRAIN_1] };
+    let lists = 0;
+    d.exchange = async (messages, opts) => {
+      if (messages[0].type !== 'list_workspaces') return app.exchange(messages, opts);
+      if (++lists === 1) return [{ type: 'general_chat_sessions_list', sessions: earlier }];
+      return [{ type: 'workspace_list', workspaces: [] }, { type: 'general_chat_sessions_list', sessions: [chat] }];
+    };
+    const result = await go();
+    if (prior === 'same') assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+    else {
+      assert.match(result.lastError, /held: issue-/);
+      assert.deepEqual(app.sent, []);
+    }
+  });
+}
+
 test('an unfinished workspace cannot hide a verified drain or share its address', async (t) => {
   const { go, wake, workspaces, app, reports } = issuePoll(t);
   workspaces[0].archivedAt = null;
