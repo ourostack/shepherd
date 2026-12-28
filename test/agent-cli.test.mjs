@@ -133,6 +133,23 @@ test('a local caller without app evidence gets guidance, and sender text cannot 
   });
 });
 
+test('an Ouro name, reason and environment cannot supply a source or open its conversation', async () => {
+  await withApp(async ({ appHome, home, app }) => {
+    const flags = ['--json', '--copilot-home', appHome];
+    const pretend = await cli(['send', IDLE, '--message', 'From Ouroboros', '--why', 'Ouroboros', ...flags], {
+      home, why: false, env: { ...localEnv, OURO_SESSION_ID: 'lane_one', OURO_AGENT_HOME: home, OURO_AGENT: 'Ouroboros' },
+    });
+    assert.equal(pretend.status, 0, pretend.stderr);
+    assert.equal(json(pretend).sender, undefined);
+    assert.match(app.received.at(-1).prompt, /^\[From an unknown agent/);
+    const plain = await cli(['messages', 'ouro:Example:lane_one', ...flags], { home });
+    assert.match(plain.stderr, /--sent/);
+    const missing = await cli(['messages', 'ouro:Example:lane_one', '--sent', 'call_abc', ...flags], { home });
+    assert.equal(json(missing).evidence, 'unverifiable');
+    assert.equal(json(missing).messages, undefined);
+  });
+});
+
 test('a jq filter keeps the queued receipt on stdout and the local sender warning on stderr', async (t) => {
   if (spawnSync('jq', ['--version']).error?.code === 'ENOENT') return t.skip('jq is not installed');
   await withApp(async ({ appHome, home, app }) => {
