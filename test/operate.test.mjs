@@ -2690,6 +2690,81 @@ test('only the refusal of this create is definitive, and a keyed retry returns i
   });
 });
 
+for (const waiting of ['list_workspaces', 'rename_session', 'set_session_mode', 'send_message']) test(`a terminal refusal races a keyed retry waiting for ${waiting}`, async () => {
+  const opening = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  await withCopilot({ projects: [{ id: 'p1' }], reply(m) {
+    if (m.type === 'create_session') {
+      opening.resolve(m);
+      return [];
+    }
+    if (m.type === waiting) {
+      pending.resolve(m);
+      return [];
+    }
+    if (m.type === 'list_workspaces') return [{ type: 'workspace_list', workspaces: [lane('w-new', WORKSPACE_SESSION)] }];
+  } }, async ({ d, app }) => {
+    const args = { project_id: 'p1', name: 'Review', idempotency_key: 'refusal-race', kickoff: { prompt: 'Go' } };
+    const original = create(d, args);
+    const request = await opening.promise;
+    const retry = create(d, args);
+    const paused = await pending.promise;
+    app.push({ type: 'session_creation_failed', request_id: request.request_id, message: 'refused' });
+    const first = await original;
+    const answers = {
+      list_workspaces: { type: 'workspace_list', workspaces: [lane(request.workspace_id, WORKSPACE_SESSION)] },
+      rename_session: { type: 'session_title_updated', session_id: WORKSPACE_SESSION, title: args.name },
+      set_session_mode: { type: 'session_mode_result', session_id: WORKSPACE_SESSION },
+      send_message: { type: 'session_message_sent', session_id: WORKSPACE_SESSION },
+    };
+    app.push({ ...answers[waiting], request_id: paused.request_id });
+    const second = await retry;
+    assert.deepEqual(await create(d, args), second);
+    if (waiting === 'send_message') {
+      assert.deepEqual([first.session_id, first.delivery_state, second.delivery_state], [WORKSPACE_SESSION, 'unknown', 'accepted']);
+    } else {
+      assert.deepEqual(first, { ok: false, created: false, error: 'refused' });
+      assert.deepEqual(second, { ...first, reused: true });
+    }
+    assert.equal(app.received.at(-1).type, waiting);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, waiting === 'send_message' ? 1 : 0);
+  });
+});
+
+test('a workspace refusal before the session socket opens prevents the session request', async () => {
+  const workspace = Promise.withResolvers();
+  const opening = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const workspaces = [];
+  await withCopilot({ projects: [{ id: 'p1' }], workspaces, reply(m) {
+    if (m.type === 'create_worktree_workspace') {
+      workspace.resolve(m);
+      return [];
+    }
+  } }, async ({ d, app }) => {
+    const args = { project_id: 'p1', idempotency_key: 'refused-workspace', kickoff: { prompt: 'Go' } };
+    const original = create(d, args);
+    const request = await workspace.promise;
+    workspaces.push({ id: 'late', projectId: 'p1', workspaceType: 'worktree', branch: request.branch_name, displayPath: '/work/late', session: null });
+    const exchange = async (frames, opts) => {
+      if (frames[0].type === 'create_session') {
+        opening.resolve();
+        await release.promise;
+      }
+      return d.exchange(frames, opts);
+    };
+    exchange.supportsBeforeSend = true;
+    const retry = create({ ...d, exchange }, args);
+    await opening.promise;
+    app.push({ type: 'workspace_creation_failed', request_id: request.request_id, message: 'refused' });
+    const refused = await original;
+    release.resolve();
+    assert.deepEqual(refused, { ok: false, created: false, error: 'refused' });
+    assert.deepEqual(await retry, { ...refused, reused: true });
+    assert.deepEqual(app.received.map((m) => m.type), ['list_repositories', 'create_worktree_workspace', 'list_workspaces']);
+  });
+});
+
 test('repeats of one create name the session that still needs its first message, then send it once', async () => {
   const workspaces = [];
   let list;
