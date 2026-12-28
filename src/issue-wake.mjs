@@ -109,11 +109,19 @@ export function issueWakeCheck(runner, wake, remote) {
   if (args[7] !== files.config) return { reason: 'issue-ack-config: the callback uses a different drain configuration' };
   if (args[9] !== files.state) return { reason: 'issue-ack-state: the callback uses a different drain state file' };
 
-  const original = message === issueMessage(replaces, events);
+  const legacy = issueMessage(replaces, events);
+  const original = message === legacy;
   // Only the configured poll's state can attest to richer wording. Once seen, that evidence must
   // survive every check, even for a message that would also match the legacy renderer.
   let witnessed = false;
   const hasSavedMessage = (state) => witnessed ||= Object.hasOwn(state?.wakeWatch ?? {}, 'messageSha256');
+  const readState = () => readJson(files.state, null)?.[repo];
+  // A legacy successor warning may go once to a healthy successor, never lift a stop or authorize recovery.
+  function unknownMessage() {
+    if (original || witnessed) return false;
+    const state = readState();
+    return !hasSavedMessage(state) && !(state?.successor?.to === session && message.startsWith(`${legacy} `));
+  }
   function current(row, redirected = false, requested = session) {
     const states = readJson(files.state, null);
     if (!states) return 'issue-state-unavailable: the drain state is unreadable';
@@ -145,6 +153,7 @@ export function issueWakeCheck(runner, wake, remote) {
     const configured = matches[0].session.trim();
     if (session !== configured) return 'issue-drain-changed: the wake does not name the configured drain';
     if (witnessed && (matches[0].claimAs !== undefined || state.claimOwner !== undefined || events.some((event) => event.carryOn))) {
+      if (state.hold) return 'issue-drain-held: Desk has put this drain on hold';
       const { account, claimAs } = matches[0];
       if (typeof account !== 'string' || !account.trim() || typeof claimAs !== 'string' || !/^[\w-][\w.-]*$/.test(claimAs)
         || state.claimOwner !== JSON.stringify([account.toLowerCase(), claimAs, session])) {
@@ -164,7 +173,7 @@ export function issueWakeCheck(runner, wake, remote) {
     if (row.state !== 'idle') return 'issue-not-idle: the drain session is no longer idle';
     return current(row);
   }
-  return { check, current, hasSavedMessage: () => witnessed || hasSavedMessage(readJson(files.state, null)?.[repo]) };
+  return { check, current, unknownMessage, hasSavedMessage: () => witnessed || hasSavedMessage(readState()) };
 }
 
 const digest = (value) => promptHash(JSON.stringify(value));
@@ -217,7 +226,7 @@ export function reserveIssueBatch(stateDir, runner, wake, issue, app, now) {
       const data = verifiedData(raw);
       if (!data) throw new Error();
       since = data.since;
-      if (!issue?.check || data.binding !== binding || data.trusted !== true || !['unknown', 'not_sent'].includes(data.phase)
+      if (!issue?.check || data.binding !== binding || data.trusted !== true || (data.witnessed && !issue.hasSavedMessage()) || !['unknown', 'not_sent'].includes(data.phase)
         || ![1, 2].includes(data.attempt) || !data.check?.request_id || !data.check.session_id || !data.check.hash) throw new Error();
       record = data;
     }
@@ -285,7 +294,7 @@ export function reserveIssueBatch(stateDir, runner, wake, issue, app, now) {
         const check = { session_id: target.session, request_id: requestId, hash: promptHash(message),
           cursor: checkpoint(app, target.session), sent_at: new Date(app.now()).toISOString() };
         return save({ binding, since: since ?? now, attempt: record ? 2 : 1, phase: 'unknown', check, previous: record?.check, fallback: !!primary,
-          destination: destination(target, primary), trusted }) ? requestId : null;
+          destination: destination(target, primary), trusted, witnessed: issue.hasSavedMessage() }) ? requestId : null;
       },
       finish(sent, refused) {
         if (!current()) return false;

@@ -1383,6 +1383,15 @@ test('a prompt mismatch during a plain dispatch is not reported as a changed cla
   assert.deepEqual(poll.writes, []);
 });
 
+test('a running drain cannot take unknown wording without saved message evidence', async (t) => {
+  const poll = issuePoll(t);
+  poll.workspaces[0].archivedAt = null;
+  Object.assign(poll.workspaces[0].session, { isRunning: true, wasInterrupted: false });
+  poll.wake.message += ' private';
+  poll.runner.fallback = OWNER;
+  checkIssueReason(poll, await poll.go(), 'held', 'message');
+});
+
 for (const missing of ['archivedAt', 'isRunning', 'host']) {
   test(`a complete list after a plain one still needs the drain's ${missing}`, async (t) => {
     const poll = issuePoll(t);
@@ -1493,6 +1502,40 @@ test('a later offer with the same events cannot use an earlier message digest', 
   assert.deepEqual(reports.at(-1), wake.done);
 });
 
+for (const direction of ['full to short', 'short to full', 'short retained', 'same prefix', 'full']) {
+  test(`the saved alert identity cannot substitute for a full drain destination: ${direction}`, async (t) => {
+    const poll = issuePoll(t);
+    const { wake, config, workspaces, app, go, reports } = poll;
+    const [drain] = workspaces;
+    drain.archivedAt = null;
+    drain.session.wasInterrupted = false;
+    const prefix = DRAIN_1.slice(0, 8);
+    const { watch, save } = savedOffer(poll);
+    if (direction === 'short to full') {
+      watch.session = watch.offeredSession = prefix;
+      save();
+      watch.session = watch.offeredSession = DRAIN_1;
+    }
+    if (direction === 'full to short') {
+      watch.offeredSession = wake.session = prefix;
+      wake.done[7] = `--session=${prefix}`;
+      fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: prefix }] }));
+    }
+    if (direction === 'short retained') watch.session = prefix;
+    if (direction === 'same prefix') watch.session = `${prefix}${DRAIN_2.slice(8)}`;
+    save();
+    const result = await go();
+    if (direction === 'full' || direction === 'short to full') {
+      assert.equal(result.lastDelivered, 1, result.lastError);
+      assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+      assert.deepEqual(reports, [wake.done]);
+    } else {
+      assert.deepEqual(app.sent, []);
+      assert.match(result.lastError, /held: issue-(session|message):/);
+    }
+  });
+}
+
 for (const [problem, change] of [
   ['missing host', ([w]) => { delete w.session.executionLocation; }],
   ['conflicting host', ([w]) => { w.hostId = 'other'; }],
@@ -1525,6 +1568,62 @@ for (const [problem, change] of [
   assert.match(result.lastError, /held: issue-/);
   assert.deepEqual(writes, []);
   assert.equal(reports[0].at(-2), '--error');
+});
+
+test('a malformed offer cannot reach a running drain or call an unverified callback', async (t) => {
+  const poll = issuePoll(t);
+  const { wake, workspaces, runner, app, go, reports } = poll;
+  workspaces[0].archivedAt = null;
+  Object.assign(workspaces[0].session, { isRunning: true, wasInterrupted: false });
+  savedOffer(poll);
+  runner.fallback = OWNER;
+  wake.done[6] = 'private';
+  assert.match((await go()).lastError, /held: issue-ack-batch:/);
+  assert.deepEqual(app.sent, []);
+  assert.deepEqual(reports, []);
+});
+
+for (const refused of [true, false]) test(`a missing saved digest cannot authorize recovery (refused: ${refused})`, async (t) => {
+  const poll = capturedIssue(t, (m) => refused ? [{ type: 'error', request_id: m.request_id, message: 'session not found' }] : []);
+  const { go, workspaces, land, sends, reports } = poll;
+  workspaces[0].archivedAt = null;
+  const { watch, save } = savedOffer(poll);
+  await go();
+  if (!refused) land();
+  delete watch.messageSha256;
+  save();
+  assert.match((await go()).lastError, /held:/);
+  assert.equal(sends.length, 1);
+  assert.ok(reports.every((argv) => argv.includes('--error')));
+});
+
+for (const confirmed of [true, false]) test(`a witnessed refusal checks the fallback before spending a retry (confirmed: ${confirmed})`, async (t) => {
+  const poll = capturedIssue(t, (m, count) => count === 1 ? [{ type: 'error', request_id: m.request_id, message: 'session not found' }]
+    : [{ type: 'session_message_sent', request_id: m.request_id }]);
+  const { go, workspaces, runner, sends, reports, file, wake } = poll;
+  workspaces[0].archivedAt = null;
+  if (confirmed) workspaces[1].archivedAt = null;
+  savedOffer(poll);
+  runner.fallback = OWNER;
+  const result = await go();
+  assert.deepEqual(sends.map((m) => m.session_id), confirmed ? [DRAIN_1, OWNER] : [DRAIN_1]);
+  if (confirmed) assert.deepEqual(reports, [wake.done]);
+  else {
+    assert.match(result.lastError, /issue-confirmation-missing/);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).data.attempt, 1);
+  }
+});
+
+test('a new Desk hold blocks an otherwise unchanged claim before any queue write', async (t) => {
+  const poll = plainDispatch(t);
+  const { record, save } = savedOffer(poll);
+  const { wake, config } = poll;
+  fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: wake.session, account: 'example', claimAs: 'worker' }] }));
+  record.claimOwner = JSON.stringify(['example', 'worker', wake.session]);
+  save();
+  poll.onQueue = () => { record.hold = 'private'; save(); };
+  checkIssueReason(poll, await poll.go(), 'held', 'drain-held');
+  assert.deepEqual(poll.writes, []);
 });
 
 test('a drain retries a silent workspace request only once and needs both lists again', async (t) => {

@@ -915,7 +915,7 @@ function isDefiniteSendRefusal(sent) {
 export const wakeSender = (d) => async (session, message, delivery, replaces, opts = null) => {
   const issue = opts?.issue;
   const guardIssue = opts?.issueBatch || issue;
-  const drain = Boolean(issue || opts?.issueBatch?.direct);
+  const drain = Boolean(issue || opts?.issueBatch?.direct || opts?.issueBatch?.requireProof);
   // Resolves Copilot session ids, project-session ids, aliases and hand-off chains to the live Copilot session id;
   // falls back to sending as named when the sidebar has no match (for example in unit tests with an empty fake sidebar).
   const lookup = async () => {
@@ -1295,16 +1295,21 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     // Once a lookup needed explicit proof, keep requiring it through dispatch and acknowledgement.
     let requireProof = listedForDrain(listed)?.plain || issue?.hasSavedMessage?.();
     const holdIssue = async (report = false, problem = null) => {
-      const age = deps.now - batch.since;
+      const age = deps.now - batch?.since;
       const elapsed = age >= WAKE_HOLD_MS ? ` ${ageLabel(age)} ago` : '';
       const stopped = primary?.reason?.includes('interrupted') ? '; the session is interrupted' : '';
       const reason = problem ? `held: ${problem}` : `held: issue-delivery-unknown: this issue batch was already claimed${elapsed}${stopped}. Leave it pending while Shepherd checks for a receipt`;
       decisions.push(makeDecision({ at: nowIso, runner: runner.name, decision: 'held', repo: wake.repo, target: wake.session,
-        resolvedSession: batch.prior?.check.session_id, seenAt: wake.seenAt, reason }));
+        resolvedSession: batch?.prior?.check.session_id, seenAt: wake.seenAt, reason }));
       if (report) await finishWake(wake, reason);
       else problems.push(`could not deliver a wake: ${reason}`);
     };
     if (batch?.held) return holdIssue();
+    // A malformed issue offer must not fall through to an ordinary send, prefix match or owner callback.
+    if (primary?.ok || fallbackSpec) {
+      if (issue?.reason) return holdIssue(false, issue.reason);
+      if (issue?.unknownMessage()) return holdIssue(true, 'issue-message: the saved offer does not confirm this message');
+    }
     if (!primarySpec) {
       const reason = 'the wake names no session and the runner has none';
       decisions.push(makeDecision({ at: nowIso, runner: runner.name, decision: 'undeliverable', repo: wake.repo, seenAt: wake.seenAt, reason }));
@@ -1320,7 +1325,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     };
     const freshTarget = async () => {
       try {
-        const fresh = await deps.listSessions({ drain: !batch.fallback && !primary.from });
+        const fresh = await deps.listSessions({ drain: requireProof || (!batch.fallback && !primary.from) });
         const route = await deps.resolveTarget(fresh, primarySpec, issue);
         const target = batch.fallback ? await deps.resolveTarget(fresh, fallbackSpec) : route;
         if (matches(fresh, target, route) && batch.current() && remote.authorized(wake)) return target;
@@ -1377,6 +1382,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
       if (!batch) return confirmed(await remote.sendLocal(wake, target.session, message, options));
       const from = fallback && primary;
       if (prior && (batch.mismatch(target, from) || prior.check.hash !== promptHash(message))) return holdIssue();
+      if (fallback && requireProof && !listedForDrain(listed)?.confirmed?.has(target.session)) return holdIssue(false, CONFIRMATION_MISSING);
       const requestId = batch.begin(target, message, from);
       if (!requestId) return holdIssue();
       const dispatchProblem = (row, facts) => {
@@ -1392,7 +1398,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         const destination = await freshTarget();
         return destination && (!batch.retry || batch.historyClear()) && batch.current() && !batch.mismatch({ ...target, row: destination.row }, from);
       });
-      const issueBatch = { requestId, dispatchProblem, beforeRetry, direct: !fallback && !target.from, retrySession: batch.retry?.session_id };
+      const issueBatch = { requestId, dispatchProblem, beforeRetry, requireProof, direct: !fallback && !target.from, retrySession: batch.retry?.session_id };
       const sent = confirmed(await remote.sendLocal(wake, target.session, message, { ...options, issueBatch }));
       if (!batch.finish(sent, refused(sent))) {
         const lostClaim = sent?.held && sent.notSent && !batch.current();
