@@ -15,6 +15,7 @@ import { REMOTE_NODES, REMOTE_SHEPHERD, deliveriesDir, findWake, judgeRemote, ma
 import { parseWakeOutput, runDueWakes, runWakeRunner, runWakeRunners, wakeSender } from '../src/wakes.mjs';
 import { historyFile, stateDir } from '../src/sessions.mjs';
 import { retireLegacySchedule } from '../src/schedule-retirement.mjs';
+import * as shepherd from '../src/index.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { copilotReplies } from './fake-copilot.mjs';
 
@@ -138,6 +139,251 @@ const schedule = (release, id = token) => wake('scheduled', 'A gate passed.', {
     'schedule', 'ack', '--config', '/config', '--name', 'nightly', '--wake', id, '--state', '/state'],
 });
 const accepted = { ok: true, changed: true, id: token, reason: 'recorded' };
+
+// Exercise the public entry with a private home, one check-only transport on PATH and a recording callback.
+function confirmationHome(t) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'confirm-'));
+  const state = stateDir(home);
+  const config = path.join(home, '.config', 'shepherd');
+  const dir = path.join(home, 'ouroboros-skills', 'desk', 'drains');
+  const script = path.join(dir, 'releases', 'a'.repeat(40), 'plugins', 'desk', 'mcp', 'scripts', 'drains.js');
+  const launcher = path.join(dir, 'run.mjs');
+  const bin = path.join(home, 'bin');
+  for (const folder of [config, bin, path.dirname(script)]) fs.mkdirSync(folder, { recursive: true });
+  const { HOME, XDG_STATE_HOME, PATH } = process.env;
+  t.after(() => Object.assign(process.env, { HOME, XDG_STATE_HOME, PATH }));
+  Object.assign(process.env, { HOME: home, XDG_STATE_HOME: home, PATH: bin });
+  const runner = { ...RUNNER, command: [process.execPath, launcher, 'schedule', 'poll', '--config', '/config', '--state', '/state'] };
+  const configure = (over = {}) => fs.writeFileSync(path.join(config, 'wakes.json'), JSON.stringify({ enabled: true, runners: [{ ...runner, ...over }] }));
+  configure();
+  fs.writeFileSync(path.join(config, 'remote.json'), JSON.stringify({ sessions: { [FAR]: { host: 'far' } } }));
+  fs.writeFileSync(launcher, "throw Error('must never poll')");
+  const log = path.join(home, 'effects');
+  fs.writeFileSync(log, '');
+  const effects = () => fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+  fs.writeFileSync(path.join(bin, 'ssh'), `#!/bin/sh\nexec "${process.execPath}" "${home}/check.cjs" "$@"\n`, { mode: 0o700 });
+  fs.writeFileSync(path.join(home, 'check.cjs'), `
+    const fs = require('node:fs');
+    const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+    const check = process.argv.at(-2) === 'far' && process.argv.at(-1).includes("'--check'");
+    fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ check, id: input.wake_id }) + '\\n');
+    if (!check) process.exit(2);
+    const file = process.env.HOME + '/reply';
+    const answer = reply => console.log(JSON.stringify({ ...input, contract: 1, state: 'present', ...reply }));
+    const replies = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file)) : {};
+    if (replies.pause) {
+      fs.writeFileSync(file + '.ready', '');
+      const until = Date.now() + 15000;
+      const wait = () => {
+        if (fs.existsSync(file + '.resume')) return answer({});
+        if (Date.now() > until) process.exit(3);
+        setTimeout(wait, 20);
+      };
+      wait();
+    } else if (Array.isArray(replies)) replies.forEach(answer);
+    else answer(replies);
+  `);
+  fs.writeFileSync(script, `
+    const fs = require('node:fs');
+    fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv) + '\\n');
+    if (fs.existsSync(process.env.HOME + '/publishing')) fs.writeFileSync(fs.readFileSync(process.env.HOME + '/publishing', 'utf8'), '{');
+    const file = process.env.HOME + '/receipt';
+    const finish = () => console.log(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : JSON.stringify({ ok: true, changed: true, reason: 'recorded', id: process.argv[process.argv.indexOf('--wake') + 1] }));
+    if (fs.existsSync(file + '.pause')) {
+      const until = Date.now() + 15000;
+      const wait = () => {
+        if (fs.existsSync(file + '.resume')) return finish();
+        if (Date.now() > until) process.exit(3);
+        setTimeout(wait, 20);
+      };
+      wait();
+    } else finish();
+  `);
+  const land = async (minute) => {
+    const now = new Date(Date.UTC(2026, 0, 1, 1, minute)).toISOString();
+    const occurrence = createHash('sha1').update(JSON.stringify(['nightly', now])).digest('hex').slice(0, 16);
+    const finding = { ...schedule('a', randomUUID()), occurrence, nextAt: now, seenAt: now };
+    finding.done[1] = script;
+    delete finding.gate;
+    const w = runnerWorld(state);
+    w.answer = () => 'uncertain';
+    await w.go([finding]);
+    w.answer = () => 'present';
+    await w.go([]);
+    const pin = readRecord(state, occurrence).pin;
+    assert.equal(pin.phase, 'landed');
+    assert.equal(pin.lastError, 'no current offer authorizes this receipt');
+    assert.deepEqual(w.reports, []);
+    return pin;
+  };
+  const confirm = (pin, authorize = () => true) => shepherd.confirmScheduleReceipt({ occurrence: pin.occurrence, offerId: pin.offerId, authorize });
+  return { home, state, land, configure, effects, confirm };
+}
+
+test('origin confirmation checks four existing findings out of order and invokes only their original callbacks once', async (t) => {
+  const w = confirmationHome(t);
+  const pins = [];
+  for (const minute of [1, 2, 3, 4]) pins.push(await w.land(minute));
+  const newer = await w.land(5);
+  const expected = [];
+  for (const pin of pins.reverse()) {
+    const before = readRecord(w.state, pin.occurrence).pin;
+    const seen = [];
+    assert.deepEqual(await w.confirm(pin, (candidate) => { seen.push(candidate); return true; }),
+      { ok: true, changed: true, id: pin.manifest.id, offerId: pin.offerId, occurrence: pin.occurrence });
+    assert.deepEqual(seen, [before, before]);
+    expected.push({ check: true, id: pin.wakeId }, pin.done);
+    const saved = readRecord(w.state, pin.occurrence);
+    assert.equal(saved.pin.phase, 'acked');
+    assert.deepEqual(saved.scheduleSettlement, { id: pin.manifest.id, retired: [] });
+    await assert.rejects(w.confirm(pin));
+  }
+  assert.deepEqual(w.effects(), expected);
+  assert.deepEqual(readRecord(w.state, newer.occurrence).pin, newer);
+  assert.equal(readRecords(w.state).length, 5);
+});
+
+test('origin confirmation races can consume the original callback only once', async (t) => {
+  const w = confirmationHome(t);
+  const pin = await w.land(1);
+  const results = await Promise.allSettled([w.confirm(pin), w.confirm(pin)]);
+  assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1);
+  assert.deepEqual(w.effects().filter(Array.isArray), [pin.done]);
+  assert.ok(w.effects().filter((effect) => !Array.isArray(effect)).every((effect) => effect.check));
+  assert.equal(readRecord(w.state, pin.occurrence).pin.phase, 'acked');
+});
+
+test('origin confirmation survives an empty poll and a new finding during its callback', async (t) => {
+  const w = confirmationHome(t);
+  const original = await w.land(1);
+  fs.writeFileSync(path.join(w.home, 'receipt.pause'), '');
+  const pending = w.confirm(original);
+  await settle(() => w.effects().some(Array.isArray));
+  const other = runnerWorld(w.state);
+  await other.go([]);
+  const newer = await w.land(2);
+  fs.writeFileSync(path.join(w.home, 'receipt.resume'), '');
+  assert.equal((await pending).id, original.manifest.id);
+  assert.deepEqual(other.calls, []);
+  assert.deepEqual(w.effects().filter(Array.isArray), [original.done]);
+  assert.equal(readRecord(w.state, original.occurrence).pin.phase, 'acked');
+  assert.deepEqual(readRecord(w.state, newer.occurrence).pin, newer);
+});
+
+test('origin confirmation invalidates a pending positive check when a later check contradicts it', async (t) => {
+  const w = confirmationHome(t);
+  const pin = await w.land(1);
+  const file = path.join(w.home, 'reply');
+  fs.writeFileSync(file, JSON.stringify({ pause: true }));
+  const first = assert.rejects(w.confirm(pin));
+  await settle(() => fs.existsSync(`${file}.ready`));
+  fs.writeFileSync(file, JSON.stringify({ state: 'mismatch' }));
+  await assert.rejects(w.confirm(pin));
+  fs.writeFileSync(`${file}.resume`, '');
+  await first;
+  assert.deepEqual(w.effects().filter(Array.isArray), []);
+  assert.equal(readRecord(w.state, pin.occurrence).pin.phase, 'landed');
+});
+
+test('origin confirmation rejects multiple transport answers', async (t) => {
+  const w = confirmationHome(t);
+  const pin = await w.land(1);
+  fs.writeFileSync(path.join(w.home, 'reply'), JSON.stringify([{ state: 'mismatch' }, { state: 'present' }]));
+  await assert.rejects(w.confirm(pin));
+  assert.deepEqual(w.effects().filter(Array.isArray), []);
+});
+
+test('origin confirmation ignores an unpublished unrelated binding while recording a receipt', async (t) => {
+  const w = confirmationHome(t);
+  const pin = await w.land(1);
+  const staged = path.join(w.state, 'schedule-occurrences', `${randomUUID()}.json.123.1234567890.abcdef`);
+  fs.writeFileSync(path.join(w.home, 'publishing'), staged);
+  assert.equal((await w.confirm(pin)).changed, true);
+  assert.equal(readRecord(w.state, pin.occurrence).pin.phase, 'acked');
+  assert.deepEqual(w.effects().filter(Array.isArray), [pin.done]);
+});
+
+test('origin confirmation refuses missing evidence and changed authority without making a new pin or binding', async (t) => {
+  const w = confirmationHome(t);
+  const pin = await w.land(1);
+  await assert.rejects(w.confirm({ ...pin, occurrence: '0'.repeat(16) }));
+  await assert.rejects(w.confirm({ ...pin, offerId: randomUUID() }));
+  await assert.rejects(w.confirm(pin, () => false));
+  await assert.rejects(w.confirm(pin, async () => true));
+  w.configure({ name: 'wrong' });
+  await assert.rejects(w.confirm(pin));
+  w.configure();
+  const file = path.join(w.state, 'schedule-occurrences', `${pin.manifest.id}.json`);
+  fs.renameSync(file, `${file}.old`);
+  await assert.rejects(w.confirm(pin));
+  assert.equal(fs.existsSync(file), false);
+  fs.renameSync(path.dirname(file), path.join(w.home, 'unavailable-index'));
+  await assert.rejects(w.confirm(pin));
+  assert.equal(fs.existsSync(path.dirname(file)), false);
+  assert.deepEqual(w.effects(), []);
+  assert.deepEqual(readRecords(w.state), [pin]);
+});
+
+test('origin confirmation refuses a second UUID claiming the same landing and a changed callback file', async (t) => {
+  const w = confirmationHome(t);
+  const pin = await w.land(1);
+  const id = randomUUID();
+  const file = path.join(w.state, 'schedule-occurrences', `${id}.json`);
+  fs.writeFileSync(file, JSON.stringify({ id, occurrence: pin.occurrence }));
+  await assert.rejects(w.confirm(pin));
+  assert.deepEqual(w.effects(), []);
+  fs.renameSync(file, path.join(w.home, 'other-binding'));
+  let calls = 0;
+  await assert.rejects(w.confirm(pin, () => {
+    if (++calls === 2) fs.appendFileSync(pin.done[1], '\n// no longer the same release\n');
+    return true;
+  }));
+  assert.deepEqual(w.effects(), [{ check: true, id: pin.wakeId }]);
+  assert.equal(readRecord(w.state, pin.occurrence).pin.phase, 'landed');
+});
+
+test('origin confirmation fences changes to runner, callback, generation, pin or producer during authorization', async (t) => {
+  const w = confirmationHome(t);
+  for (const change of ['runner', 'callback', 'generation', 'replacement', 'withdrawal']) {
+    w.configure();
+    const pin = await w.land(w.effects().length + 1);
+    let calls = 0;
+    await assert.rejects(w.confirm(pin, () => {
+      if (++calls === 1) return true;
+      if (change === 'withdrawal') return false;
+      if (change === 'runner') w.configure({ name: 'different' });
+      else {
+        const slot = readRecord(w.state, pin.occurrence);
+        if (change === 'callback') slot.pin.done[1] = slot.pin.done[1].replace('a'.repeat(40), 'b'.repeat(40));
+        if (change === 'generation') slot.pin.generation++;
+        if (change === 'replacement') slot.pin.offerId = randomUUID();
+        slot.pin.wakeId = wakeId(wireOccurrence(slot.pin), pin.session, pin.digest);
+        saveRecord(w.state, slot);
+      }
+      return true;
+    }));
+    assert.equal(calls, 2);
+    assert.equal(readRecord(w.state, pin.occurrence).pin.phase, 'landed');
+  }
+  assert.equal(w.effects().length, 5);
+  assert.ok(w.effects().every((effect) => effect.check));
+});
+
+test('origin confirmation never reports an ambiguous check or retries an ambiguous receipt', async (t) => {
+  const w = confirmationHome(t);
+  const pin = await w.land(1);
+  for (const reply of [{ state: 'absent' }, { state: 'refused' }, { journal: null }, { wake_id: randomUUID() }]) {
+    fs.writeFileSync(path.join(w.home, 'reply'), JSON.stringify(reply));
+    await assert.rejects(w.confirm(pin));
+  }
+  assert.ok(w.effects().every((effect) => effect.check));
+  fs.writeFileSync(path.join(w.home, 'reply'), '{}');
+  fs.writeFileSync(path.join(w.home, 'receipt'), JSON.stringify({ ...accepted, id: randomUUID() }));
+  await assert.rejects(w.confirm(pin));
+  await assert.rejects(w.confirm(pin));
+  assert.deepEqual(w.effects().filter(Array.isArray), [pin.done]);
+  assert.equal(readRecord(w.state, pin.occurrence).pin.phase, 'landed');
+});
 
 async function waitingSchedule(original = schedule('a')) {
   const w = runnerWorld();

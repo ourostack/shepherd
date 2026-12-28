@@ -537,6 +537,16 @@ export function readRemoteWakes(stateDir: string, now?: number): Array<{
   wakeId: string; digest: string; phase: 'pending' | 'landed' | 'acked'; dispatched?: boolean; firstAt: string; lastError?: string;
 } & ({ blocked?: false; host: string | null; session: string } | { blocked: true; host: string | null; session: string | null })>;
 export function remoteWakeLines(records: ReturnType<typeof readRemoteWakes>, now: number): string[];
+/** Check a late Desk finding without sending. Rejects unless Desk authorizes the same landing twice, synchronously. */
+export function confirmScheduleReceipt(input: {
+  occurrence: string;
+  offerId: string;
+  authorize: (pin: {
+    occurrence: string; offerId: string; generation: number; runner: string; name: string; session: string;
+    host: string; delivery: 'immediate' | 'enqueue'; phase: 'landed'; message: string; done: string[];
+    manifest: Record<string, unknown> & { id: string; receipt: 'desk-schedule-v1' };
+  }) => boolean;
+}): Promise<{ ok: true; changed: true; id: string; offerId: string; occurrence: string }>;
 export function wakesFile(env?: Record<string, string | undefined>, home?: string): string;
 export function runWakeRunners(stateDir: string, runners: WakeRunner[], runnerDeps: object, only?: Set<string>): Promise<Record<string, WakeState>>;
 export function runnerDeps(deps: Deps, now: number): object;
