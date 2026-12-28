@@ -9,7 +9,8 @@ import { sidebarConfig, tidy as sidebarTidy, unsupportedLine } from './sidebar.m
 import { actionLine, retireDeps, watchRetire } from './retire.mjs';
 import { rows as sessionRows } from './rows.mjs';
 import { runDueWakes, wakesConfig } from './wakes.mjs';
-import { resumeStuck, stuckResumeConfig } from './stuck-resume.mjs';
+import { resumeStuck, stuckLeft, stuckResumeConfig } from './stuck-resume.mjs';
+import { watchJobs } from './job-watch.mjs';
 import { trustAll, trustConfig } from './trust.mjs';
 import { inboxConfig, pollInboxes } from './inbox.mjs';
 import { morning as signinMorning, routeHousesitter, signinConfig, undeliveredMorning } from './signin.mjs';
@@ -98,6 +99,17 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
     },
     { name: 'health watch', run: () => pass({}, health, (line) => { if (!quiet) say(line); }) },
     { name: 'responsiveness', run: () => sampleResponsiveness(d) },
+    {
+      name: 'job watch',
+      run: () => {
+        const roster = health.readState().roster;
+        const busy = new Set(stuckLeft(d.state, d.now())?.sessions.map((s) => s.id));
+        if (Date.parse(roster?.until) > d.now()) {
+          for (const [id, s] of Object.entries(roster.sessions)) if (s.status !== 'ok') busy.add(id);
+        }
+        return watchJobs(d, d.tell ?? health.tell, busy);
+      },
+    },
     // Holds one observer connection open, so the questions and plans the app announces are heard for answer and plan.
     { name: 'prompt tracker', run: () => { prompts ??= listenPrompts(d); } },
     {

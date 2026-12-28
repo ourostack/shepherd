@@ -598,7 +598,10 @@ export function ouroSender(personal, run = execFile, ouro = () => personal.ouro 
       try { r = JSON.parse(String(stdout).trim().split('\n').pop()); } catch {}
       if (r?.ok === false) return resolve({ ok: false, error: plain(r.reason ?? r.message ?? 'refused', 240) });
       if (err?.killed) return resolve({ ok: true, error: null, unconfirmed: true });
-      if (err) return resolve({ ok: false, error: plain(String(stderr || err.message), 240) || 'ouro a2a message failed' });
+      if (err) {
+        const notSent = ['ENOENT', 'EACCES', 'E2BIG', 'ECONNREFUSED'].includes(err.code);
+        return resolve({ ok: false, error: plain(String(stderr || err.message), 240) || 'ouro a2a message failed', ...(!notSent ? { unconfirmed: true } : {}) });
+      }
       resolve({ ok: true, error: null });
     });
   });
