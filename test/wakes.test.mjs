@@ -1927,19 +1927,22 @@ for (const [token, change] of [
   checkIssueReason(poll, result, 'undeliverable', token);
 });
 
-test('an interrupted successor stays stopped even when Desk names it directly in the poll and ack', async (t) => {
+test('an interrupted successor gets the issue wake only once Desk names it in the poll, the ack and its hand-off record', async (t) => {
   const { go, wake, state, workspaces, home, app, d } = issuePoll(t);
   fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events, successor: { from: DRAIN_1, to: DRAIN_2 } } }));
   assert.match((await go()).lastError, /interrupted/);
-  workspaces.push(lane(DRAIN_2, 'Next worker', { wasInterrupted: true }));
+  workspaces.push({ ...lane(DRAIN_2, 'Next worker', { wasInterrupted: true }), archivedAt: null });
   sessionHistory(home, DRAIN_2, `Succeeds: ${DRAIN_1}`, { turned: true });
   assert.match((await go()).lastError, /issue-handoff: .*interrupted/);
   assert.equal(readWakeDecisions(d.state).at(-1).resolvedSession, DRAIN_2);
   wake.session = DRAIN_2;
   wake.done[7] = `--session=${DRAIN_2}`;
-  assert.match((await go()).lastError, /issue-stopped: .*interrupted/);
-  assert.equal(readWakeDecisions(d.state).at(-1).resolvedSession, DRAIN_2);
+  assert.match((await go()).lastError, /issue-drain-changed/);
   assert.deepEqual(app.sent, []);
+  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events, successor: { from: DRAIN_1, to: DRAIN_2, predecessor: DRAIN_1 } } }));
+  const result = await go();
+  assert.equal(result.lastDelivered, 1, result.lastError);
+  assert.deepEqual(app.sent, [{ id: DRAIN_2, text: wake.message }]);
 });
 
 test('an interrupted remote drain cannot use the local issue exception', async (t) => {
@@ -1961,7 +1964,7 @@ test('a Desk successor warning cannot bypass the previous issue batch reservatio
   assert.match((await go()).lastError, /held:/);
   assert.match((await go()).lastError, /held:/);
   workspaces.at(-1).session.wasInterrupted = true;
-  assert.match((await go()).lastError, /interrupted/);
+  assert.match((await go()).lastError, /held:/);
   assert.deepEqual(app.sent.map((send) => send.id), [DRAIN_1]);
 });
 
