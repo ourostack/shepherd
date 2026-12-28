@@ -1,5 +1,5 @@
 {
-  "generator": "ouro-actions 1.17.15",
+  "generator": "ouro-actions 1.17.17",
   "set": "shepherd",
   "tool": "shepherd",
   "actions": [
