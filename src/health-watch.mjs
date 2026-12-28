@@ -19,7 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { loopDetails, tookTurnSince } from './history.mjs';
 import { MAX_HISTORY_BYTES, deps, snapshot, stateDir } from './sessions.mjs';
-import { sendTo } from './socket.mjs';
+import { appReady, sendTo } from './socket.mjs';
 import { hhmm, resumeText, short } from './resume.mjs';
 import { findOuro } from './store.mjs';
 import { ouroSender, signinConfig, signinFile, undeliveredMorning } from './signin.mjs';
@@ -139,7 +139,7 @@ export async function pass(opts, deps, say = () => {}) {
   const rows = new Map((await deps.rows(Object.keys(r.sessions))).map((x) => [x.id, x]));
   const snap = new Map((await snapshot(deps, now, skip)).map((x) => [x.id, x]));
   const acts = [];
-  let ps;
+  let ps, serving;
   const processes = () => {
     if (ps === undefined) ps = (deps.processes ?? processList)();
     return ps;
@@ -159,6 +159,8 @@ export async function pass(opts, deps, say = () => {}) {
     if (!dx) { if (s.status !== 'ok') out(`${short(id)} ${s.title || ''}: healthy${s.resent ? ' after the second resume' : ''}`); s.status = 'ok'; delete s.problem; continue; }
     if (dx.kind === 'gone') { s.status = 'gone'; continue; }
     if (dx.kind === 'waiting') { s.status = 'pending'; s.problem = dx.why; continue; }
+    // With the app away nothing can be asked again, and no session can answer, so its one second message is kept for later.
+    if (!(serving ??= await appReady(deps))) { s.status = 'pending'; s.problem = 'the app is not running'; continue; }
     s.problem = `${dx.kind}: ${dx.why}`;
     if (!s.resent) {
       if (opts.dry_run) { acts.push({ id, would: 'resend', problem: s.problem }); continue; }
