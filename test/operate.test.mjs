@@ -2722,6 +2722,7 @@ for (const waiting of ['list_workspaces', 'rename_session', 'set_session_mode', 
     assert.deepEqual(await create(d, args), second);
     if (waiting === 'send_message') {
       assert.deepEqual([first.session_id, first.delivery_state, second.delivery_state], [WORKSPACE_SESSION, 'unknown', 'accepted']);
+      assert.match(first.error, /delivery is unknown/i);
     } else {
       assert.deepEqual(first, { ok: false, created: false, error: 'refused' });
       assert.deepEqual(second, { ...first, reused: true });
