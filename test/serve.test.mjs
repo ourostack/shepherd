@@ -10,10 +10,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { messages } from '../src/operate.mjs';
+import { deliver, messages } from '../src/operate.mjs';
 import { deps } from '../src/sessions.mjs';
 import { rows } from '../src/rows.mjs';
-import { appReady } from '../src/socket.mjs';
+import { appReady, sendOnce } from '../src/socket.mjs';
 import { heldExchange, readViaWatch, servePath, startReadServer } from '../src/serve.mjs';
 import { startFakeApp, writeHistory } from './fake-app.mjs';
 import { copilotReplies } from './fake-copilot.mjs';
@@ -81,6 +81,149 @@ async function withHeld(t, reply, options = {}) {
   const d = { ...deps({ copilotHome: home }), exchange: (frames, opts) => held(frames, { ...opts, waitMs: 1000 }) };
   return { app, d, held, home };
 }
+
+const question = (held, id, options) => held([{ type: 'get_session_queue', request_id: id, session_id: id }], {
+  keep: (f) => f.type === 'session_queue', done: () => true, waitMs: 1500, ...options,
+});
+
+test('concurrent questions get only their own answers, even out of order on the first connection', async (t) => {
+  const pending = [];
+  const { held, app } = await withHeld(t, (m) => {
+    if (pending.length === 2) return copilotReplies()(m);
+    pending.push({ type: 'session_queue', request_id: m.request_id, session_id: m.session_id });
+    return pending.length === 2 ? [{ type: 'session_queue', request_id: 'unrelated' }, ...pending.reverse()] : [];
+  });
+  const results = await Promise.all([question(held, 'first'), question(held, 'second')]);
+  assert.deepEqual(results.map((frames) => frames.map((f) => f.session_id)), [['first'], ['second']]);
+  for (let i = 2; i < 20; i++) assert.equal((await question(held, String(i)))[0].session_id, String(i));
+  assert.equal(app.received.length, 20);
+  assert.equal(app.connections, 1);
+});
+
+test('a held socket checks for a fresh answer after hello and replaces a silent peer', async (t) => {
+  let silent = false;
+  const { held, app } = await withHeld(t, (m) => silent ? [] : copilotReplies()(m), { ignoreClose: true });
+  assert.equal(await appReady({ exchange: held }), true);
+  assert.equal(await appReady({ exchange: held }), true);
+  assert.equal(app.connections, 1);
+  silent = true;
+  assert.equal(await appReady({ exchange: held }), false);
+  await t.waitFor(() => assert.equal(app.active, 0));
+  silent = false;
+  assert.equal((await question(held, 'new'))[0].session_id, 'new');
+  assert.equal(app.connections, 2);
+});
+
+test('a restart ends outstanding questions and the next call reads the new port and token', async (t) => {
+  const { held, app, home } = await withHeld(t, () => []);
+  const pending = question(held, 'old');
+  await t.waitFor(() => assert.equal(app.received.length, 1));
+  await app.close();
+  assert.equal((await pending)[0].type, 'socket_error');
+  const replacement = await startFakeApp(home, { token: 'replacement', reply: copilotReplies() });
+  t.after(() => replacement.close());
+  assert.equal((await question(held, 'new'))[0].session_id, 'new');
+  assert.deepEqual(replacement.received.map((m) => m.session_id), ['new']);
+});
+
+test('a replacement app gets the next question even if the old socket still answers', async (t) => {
+  const { held, app, home } = await withHeld(t, copilotReplies());
+  assert.equal((await question(held, 'old'))[0].session_id, 'old');
+  const replacement = await startFakeApp(home, { token: 'replacement', reply: copilotReplies() });
+  t.after(() => replacement.close());
+  assert.equal((await question(held, 'new'))[0].session_id, 'new');
+  assert.deepEqual(app.received.map((m) => m.session_id), ['old']);
+  assert.deepEqual(replacement.received.map((m) => m.session_id), ['new']);
+});
+
+test('a held request checks permission at dispatch and never writes after its deadline', async (t) => {
+  const { held, app } = await withHeld(t, copilotReplies());
+  assert.equal(await appReady({ exchange: held }), true);
+  const check = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const pending = question(held, 'late', {
+    deadline: performance.now() + 300, beforeSend: () => { started.resolve(); return check.promise; },
+  });
+  await started.promise;
+  assert.deepEqual(await pending, []);
+  check.resolve(true);
+  assert.deepEqual(await question(held, 'denied', { beforeSend: async () => false }), []);
+  await assert.rejects(question(held, 'failed', { beforeSend: async () => { throw new Error('guard failed'); } }), /guard failed/);
+  assert.equal((await question(held, 'allowed'))[0].session_id, 'allowed');
+  assert.deepEqual(app.received.map((m) => m.session_id), ['allowed']);
+  assert.equal(app.connections, 1);
+});
+
+test('one expired question cannot cancel an outstanding answer', async (t) => {
+  const { held, app } = await withHeld(t, () => []);
+  const long = question(held, 'long');
+  await t.waitFor(() => assert.equal(app.received.length, 1));
+  assert.deepEqual(await question(held, 'short', { waitMs: 150 }), []);
+  app.push({ type: 'session_queue', request_id: 'long', session_id: 'long' });
+  assert.equal((await long)[0].session_id, 'long');
+  await t.waitFor(() => assert.equal(app.active, 0));
+});
+
+test('an untagged create refusal cannot fail a concurrent sidebar listing', async (t) => {
+  const { held, app, d } = await withHeld(t, (m) => m.type === 'create_session'
+    ? [{ type: 'error', message: 'create refused' }] : []);
+  const listing = Promise.allSettled([rows({ ...d, exchange: held })]);
+  await t.waitFor(() => assert.equal(app.received.length, 2));
+  const refusal = await held([{ type: 'create_session', request_id: 'create' }], {
+    beforeSend: () => true, keep: (f) => f.type === 'error', done: () => true, waitMs: 1500,
+  });
+  app.push({ type: 'workspace_list', workspaces });
+  app.push({ type: 'general_chat_sessions_list', sessions: [] });
+  const [result] = await listing;
+  assert.equal(result.status, 'fulfilled', result.reason?.message);
+  assert.equal(result.value[0].id, LANE);
+  assert.deepEqual(refusal, [{ type: 'error', message: 'create refused' }]);
+  assert.equal(app.received.filter((m) => m.type === 'create_session').length, 1);
+});
+
+test('a guard still running when the watch stops cannot write a message', async (t) => {
+  const { held, app, d } = await withHeld(t, copilotReplies());
+  const check = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const guarded = { ...d, exchange: (frames, opts) => held(frames, { ...opts, beforeSend: () => {
+    started.resolve();
+    return check.promise;
+  } }) };
+  const pending = sendOnce(guarded, LANE, 'late', 5000, 'immediate', { deliveryEvidence: true });
+  await started.promise;
+  held.close();
+  assert.equal((await pending).notSent, true);
+  check.resolve(true);
+  await t.waitFor(() => assert.equal(app.active, 0));
+  assert.deepEqual(app.received, []);
+});
+
+test('a cancelled send closes only its own socket and never becomes safe to repeat after a write', async (t) => {
+  const { held, app, d } = await withHeld(t, (m) => m.type === 'send_message' ? [] : copilotReplies()(m));
+  assert.equal((await question(held, 'first'))[0].session_id, 'first');
+  const guarded = { ...d, exchange: (frames, opts) => held(frames, { ...opts, beforeSend: async () => false }) };
+  const denied = await sendOnce(guarded, LANE, 'denied', 1500, 'immediate', { deliveryEvidence: true });
+  assert.equal(denied.notSent, true);
+  const result = await deliver({ ...d, exchange: held, sendWaitMs: 500 }, LANE, 'once', 'immediate');
+  assert.equal(result.delivery_state, 'unknown');
+  await t.waitFor(() => assert.equal(app.active, 1));
+  const before = app.connections;
+  assert.equal((await question(held, 'next'))[0].session_id, 'next');
+  assert.equal(app.connections, before);
+  assert.deepEqual(app.received.filter((m) => m.type === 'send_message').map((m) => m.prompt), ['once']);
+});
+
+test('stopping the watch while a send is unconfirmed closes the socket without replaying it', async (t) => {
+  const { held, app, d } = await withHeld(t, () => []);
+  const pending = sendOnce({ ...d, exchange: held }, LANE, 'once', 5000, 'immediate', { deliveryEvidence: true });
+  await t.waitFor(() => assert.equal(app.received.length, 1));
+  held.close();
+  const result = await pending;
+  assert.equal(result.ok, false);
+  assert.equal(result.notSent, undefined);
+  await t.waitFor(() => assert.equal(app.active, 0));
+  assert.equal(app.received.length, 1);
+});
 
 test('a slow second listing on the resident connection needs no second greeting', async (t) => {
   const reply = copilotReplies({ workspaces });

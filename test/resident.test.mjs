@@ -5,7 +5,36 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runResident } from '../src/resident.mjs';
+import { runResident, watchDuties } from '../src/resident.mjs';
+import { readViaWatch } from '../src/serve.mjs';
+import { startFakeApp } from './fake-app.mjs';
+import { copilotReplies } from './fake-copilot.mjs';
+
+test('the watch and its read server ask 20 questions across passes on one connection', async (t) => {
+  const copilotHome = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-questions-'));
+  process.env.SHEPHERD_STUCK_RESUME_CONFIG = path.join(copilotHome, 'stuck-resume.json');
+  fs.writeFileSync(process.env.SHEPHERD_STUCK_RESUME_CONFIG, '{"enabled":true}');
+  t.after(() => { delete process.env.SHEPHERD_STUCK_RESUME_CONFIG; });
+  const sidebar = copilotReplies({ chats: [{ id: 'chat' }] });
+  let workspaces;
+  const app = await startFakeApp(copilotHome, { reply(m) {
+    // Neither question gets an answer until both have arrived.
+    if (m.type === 'list_workspaces') { workspaces = sidebar(m); return []; }
+    return [...sidebar(m), ...workspaces];
+  } });
+  t.after(() => app.close());
+  const duties = watchDuties({ copilotHome });
+  const run = (name) => duties.find((d) => d.name === name).run();
+  try {
+    await run('read server');
+    for (let i = 0; i < 9; i++) await run('stuck resume');
+    const listed = await readViaWatch(copilotHome, 'sessions', {});
+    assert.equal(listed.sessions[0].id, 'chat');
+    assert.equal(app.received.length, 20);
+    assert.equal(app.connections, 1);
+  } finally { await duties.close(); }
+  await t.waitFor(() => assert.equal(app.active, 0));
+});
 
 function fakeClock() {
   let t = 0;
