@@ -1924,7 +1924,11 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
       const claimed = updateRecord(remote.state, occurrence, (slot) => {
         if (!currentOffer(slot)) throw new Error(STALE_OFFER);
         if (scheduleChanged(slot, reserved)) throw new Error(STALE_OFFER);
-        if (slot.claimed !== false || !rec.offerId || rec.phase !== 'pending' || rec.attempts || rec.dispatched) return;
+        if (slot.claimed !== false || !rec.offerId || rec.phase !== 'pending' || rec.attempts || rec.dispatched) {
+          // Once a try has answered, ask for the same offer again. The far Mac reads its log, journal and queue before it sends.
+          if (!rejection && rec.host !== null && rec.phase === 'pending' && rec.attempts) check = false;
+          return;
+        }
         if (rejection) throw new Error(rejection);
         slot.claimed = true;
         slot.sendOwner = token;

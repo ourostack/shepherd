@@ -402,7 +402,7 @@ test('a terminal event resolves a previously observed native wait without requir
   assert.doesNotMatch(f.notices[0], /cli fast:/);
 });
 
-test('a missing sender can recover after backoff; a personal timeout never claims receipt or retries', async () => {
+test('a missing sender can recover after backoff; a personal timeout never claims receipt and goes again too', async () => {
   for (const timeout of [true, false]) {
     const f = fixture();
     f.history('waiting', [...observedReply, message(waiting, 14)], true);
@@ -418,8 +418,8 @@ test('a missing sender can recover after backoff; a personal timeout never claim
     assert.equal(delivery(), timeout ? 'unconfirmed' : 'not sent');
     f.d.now = () => now + 31 * 60000;
     await f.duty().run();
-    assert.equal(attempts, timeout ? 1 : 2);
-    assert.equal(delivery(), timeout ? 'unconfirmed' : 'sent');
+    assert.equal(attempts, 2);
+    assert.equal(delivery(), 'sent');
   }
 });
 
@@ -504,7 +504,7 @@ test('a torn pass cannot consume a native wait or manufacture completion of a re
   assert.doesNotMatch(f.notices[0], /cli reused:/);
 });
 
-test('a personal command failure after possible submission is not proof of non-dispatch', async () => {
+test('a personal command failure after possible submission stays unconfirmed and goes again only after the backoff', async () => {
   const f = fixture();
   const pr = 'https://github.com/example/widgets/pull/4';
   f.history('waiting', [message(`Waiting for ${pr} to merge.`, 19),
@@ -513,9 +513,11 @@ test('a personal command failure after possible submission is not proof of non-d
   f.d.tell = tellAgent({ home: f.home, state: f.home, personal: { card: 'fake', ouro: path.join(f.home, 'fake') },
     runPersonal: (_file, _args, _opts, cb) => { attempts++; cb(Object.assign(new Error('lost reply'), { code: 1 }), '', 'disconnected'); } });
   await f.duty().run();
-  f.d.now = () => now + 31 * 60000;
   await f.duty().run();
   assert.equal(attempts, 1);
+  f.d.now = () => now + 31 * 60000;
+  await f.duty().run();
+  assert.equal(attempts, 2);
   assert.equal(watchStatus(f.home, { now: f.d.now() }).jobs.sessions[0].waits[0].notice, 'unconfirmed');
 });
 
