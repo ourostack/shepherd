@@ -734,11 +734,11 @@ test('no cloud starts are read for --local or --mini-only', async () => {
   for (const opts of [{ local: true }, { miniOnly: true }]) assert.equal((await place(d, opts, localProbes)).place, 'mini');
 });
 
-function billingFixture(d, { amount = 7, repos = [[{ name: 'free', private: false }], [{ name: 'paid', private: true }]], broken = false, failAt, date = '2001-09-08T00:00:00Z' } = {}) {
+function billingFixture(d, { amount = 7, publicAmount = 0, privateAmount = 1.5, repos = [[{ name: 'free', private: false }], [{ name: 'paid', private: true }]], includedCents = 1000, reserveCents = 150, broken = false, failAt, date = '2001-09-08T00:00:00Z' } = {}) {
   const file = path.join(d.state, 'fake-gh');
   const row = (product, grossAmount, repositoryName) => ({ product, grossAmount, netAmount: 0, repositoryName, organizationName: 'Example', date });
-  const usage = [{ usageItems: [row('sandbox', amount), row('actions', 500, 'free')] },
-    { usageItems: [row('Actions', 1.50, 'example/paid'), row('packages', 100, 'paid')] }];
+  const usage = [{ usageItems: [row('sandbox', amount), row('actions', publicAmount, 'free')] },
+    { usageItems: [row('Actions', privateAmount, 'example/paid'), row('packages', 100, 'paid')] }];
   const billEndpoint = `organizations/example/settings/billing/usage?year=${new Date(date).getUTCFullYear()}&month=${new Date(date).getUTCMonth() + 1}`;
   fs.writeFileSync(file, `#!/bin/sh
 echo called >> "${d.state}/requests"
@@ -748,10 +748,10 @@ case "$*" in
   *) exit 2 ;;
 esac
 `, { mode: 0o755 });
-  fs.writeFileSync(path.join(d.state, 'place.json'), JSON.stringify({ billing: { Example: { includedCents: 1000, reserveCents: 150, gh: file } } }));
+  fs.writeFileSync(path.join(d.state, 'place.json'), JSON.stringify({ billing: { Example: { includedCents, reserveCents, gh: file } } }));
 }
 
-test('placement uses monthly sandbox and private Actions gross charges before recommending cloud', async () => {
+test('placement uses monthly sandbox and listed Actions gross charges before recommending cloud', async () => {
   const d = withHome();
   let now = NOW;
   d.now = () => now;
@@ -832,7 +832,35 @@ test('a failed first bill after rollover is not cached or recorded as spent, and
   assert.deepEqual(recovered.cloud.usage, [{ owner: 'example', status: 'below', usedCents: 849, stopCents: 850 }]);
 });
 
-test('unreadable usage and missing repository visibility are reported without exposing the bill', async () => {
+test('billed Actions from a currently public repository count toward below, spent, and exact-stop decisions', async () => {
+  const setup = ({ includedCents, reserveCents, publicAmount }) => {
+    const d = withHome();
+    billingFixture(d, { amount: 228.61, publicAmount, privateAmount: 0, includedCents, reserveCents });
+    return d;
+  };
+  const below = await ask(setup({ includedCents: 33000, reserveCents: 3000, publicAmount: 67.95 }));
+  assert.equal(below.place, 'cloud');
+  assert.deepEqual(below.cloud.usage, [{ owner: 'example', status: 'below', usedCents: 29656, stopCents: 30000 }]);
+
+  const spentHome = setup({ includedCents: 30000, reserveCents: 3000, publicAmount: 67.95 });
+  const spent = await ask(spentHome);
+  assert.notEqual(spent.place, 'cloud');
+  assert.deepEqual(spent.cloud.usage, [{ owner: 'example', status: 'reached', usedCents: 29656, stopCents: 27000 }]);
+  assert.equal(spent.cloud.reason, 'spent');
+  assert.match(spent.why, /usage.*reserve/);
+  const cached = await ask(spentHome);
+  assert.notEqual(cached.place, 'cloud');
+  assert.equal(cached.cloud.reason, 'spent');
+  assert.equal(cached.cloud.usage[0].status, 'reached');
+
+  const boundaryHome = withHome();
+  billingFixture(boundaryHome, { amount: 228.61, publicAmount: 41.39, privateAmount: 0, includedCents: 30000, reserveCents: 3000 });
+  const boundary = await ask(boundaryHome);
+  assert.notEqual(boundary.place, 'cloud');
+  assert.deepEqual(boundary.cloud.usage, [{ owner: 'example', status: 'reached', usedCents: 27000, stopCents: 27000 }]);
+});
+
+test('unreadable usage and missing repository listings are reported without exposing the bill', async () => {
   for (const options of [{ broken: true }, { repos: [[]] }, { amount: 'bad' }, { repos: [{ error: 'private error' }] }]) {
     const d = withHome();
     billingFixture(d, options);
@@ -850,7 +878,7 @@ test('unreadable usage and missing repository visibility are reported without ex
   assert.match(renderPlace(await ask(d)), /could not read.*place.json/);
 });
 
-test('known charges can close cloud even when private Actions usage is incomplete', async () => {
+test('known charges can close cloud even when Actions usage is incomplete', async () => {
   const d = withHome();
   billingFixture(d, { amount: 8.5, repos: [[]] });
   const r = await ask(d);
