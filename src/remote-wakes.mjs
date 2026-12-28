@@ -9,17 +9,19 @@
 // exact session and the payload digest. The id travels as the message's last line (`<!-- shepherd-wake: <id> -->`), because
 // the app assigns its own message ids.
 //
-// Here, one file per stable occurrence protects every offer, including across runner changes. Only the first reservation
-// can send. Every later lookup checks its original destination. A check can prove arrival but never non-dispatch.
+// Here, one file per stable occurrence protects every offer, including across runner changes. While the original is still
+// offered, each poll asks its original destination to deliver it again, with the same id. A withdrawn offer is only checked.
 //
 // There, on the far Mac: `deliver-wake` reads the session's log first. If the id is there, it answers `present`. If a journal
-// in `<state>/wake-deliveries/` says it was dispatched before, it answers `uncertain` and never sends again. Only with neither
-// does it check that the exact id is a live session (never following a hand-off), write the journal, and send.
+// in `<state>/wake-deliveries/` says it was dispatched under RESEND_MS ago, or the app still has it queued, it answers `uncertain`.
+// Otherwise it checks that the exact id is a live session (never following a hand-off), writes the journal, and sends. A second
+// copy costs one turn and carries the same id; a lost wake leaves its schedule dead.
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { REMOTE_NODES, REMOTE_SHEPHERD } from './far.mjs';
+import { sessionActivity } from './delivery.mjs';
 import { execFileGroup } from './group-exec.mjs';
 import { ShepherdError } from './error.mjs';
 import { rows } from './rows.mjs';
@@ -33,6 +35,8 @@ export const SSH_CONNECT_SECONDS = 10;
 // The whole ssh call's deadline, around the far side's own wait for its app to take the message.
 export const REMOTE_TIMEOUT_MS = SEND_WAIT_MS + 60000;
 export const LAND_WAIT_MS = 5000;
+export const RESEND_MS = 5 * 60000;
+const QUEUE_WAIT_MS = 5000;
 // The far Mac's Shepherd, as Housesitter deploys it, and the node it runs with (far.mjs keeps them for send --via too).
 export { REMOTE_NODES, REMOTE_SHEPHERD };
 export const WAKE_WHY = 'a wake runner on another Mac is delivering a scheduled wake to a session here';
@@ -216,23 +220,32 @@ export async function deliverWake(d, input, { check = false, landWaitMs = LAND_W
   if (seen === 'present') return answer('present');
   if (seen === 'mismatch') return answer('mismatch', { error: MISMATCH });
   const journal = path.join(deliveriesDir(d.state), `${id}.json`);
-  const earlier = () => answer('uncertain', { journal: readJson(journal, null), error: `it was dispatched before but is not in the session's log; held, never sent twice. Check shepherd messages ${echo.session_id} on this Mac` });
-  if (fs.existsSync(journal)) return earlier();
+  // The journal stays through every answer from here, so a refusal now never denies the earlier send.
+  const earlier = (why = 'it goes again 5 minutes after the last send') => answer('uncertain', { journal: readJson(journal, null), error: `it was dispatched before but is not in the session's log; ${why}` });
+  const sentAt = fs.statSync(journal, { throwIfNoEntry: false })?.mtimeMs;
+  if (sentAt !== undefined && (check || d.now() - sentAt < RESEND_MS)) return earlier();
   if (check) return answer('absent');
+  const blocked = sentAt === undefined ? refuse : (why) => earlier(`not sent again: ${why}`);
   let listed;
-  try { listed = await rows(d); } catch (e) { return refuse(`could not list the app's sessions (${e.problem ?? e.message})`); }
+  try { listed = await rows(d); } catch (e) { return blocked(`could not list the app's sessions (${e.problem ?? e.message})`); }
   const row = listed.find((r) => r.id === echo.session_id);
-  if (!row) return refuse(`${echo.session_id} is not a live session in this app; a wake is never redirected`);
+  if (!row) return blocked(`${echo.session_id} is not a live session in this app; a wake is never redirected`);
   const stopped = stoppedReason(d, row);
-  if (stopped) return refuse(`session "${row.name}" (${short(row.id)}) ${stopped}`);
+  if (stopped) return blocked(`session "${row.name}" (${short(row.id)}) ${stopped}`);
+  if (sentAt !== undefined) {
+    // A long turn can keep the first copy queued. An app that can't answer doesn't stop a second one.
+    const { items } = await sessionActivity(d, echo.session_id, QUEUE_WAIT_MS);
+    if (items?.some((item) => String(item.text ?? item.display_text).includes(markerLine(id)))) return earlier('the app still has it queued');
+  }
   try {
-    reserveFile(journal, { at: new Date(d.now()).toISOString(), session_id: echo.session_id, occurrence: echo.occurrence, wake_id: id, payload_digest: echo.payload_digest, phase: 'dispatching' });
+    (sentAt === undefined ? reserveFile : writeJson)(journal, { at: new Date(d.now()).toISOString(), session_id: echo.session_id, occurrence: echo.occurrence, wake_id: id, payload_digest: echo.payload_digest, phase: 'dispatching' });
   } catch (e) {
     if (e.code === 'EEXIST') return earlier();
     return refuse(`could not write the delivery journal (${e.code ?? e.message})`);
   }
   const sent = await sendOnce(d, echo.session_id, markedText(v.message, id), SEND_WAIT_MS, v.delivery_mode).catch((e) => ({ ok: false, reply: 'no reply', error: e.message }));
   if (sent.reply === 'model_fallback_failed') {
+    if (sentAt !== undefined) return earlier(`not sent again: ${sent.error}`);
     fs.rmSync(journal, { force: true });
     return refuse(sent.error);
   }
@@ -245,7 +258,7 @@ export async function deliverWake(d, input, { check = false, landWaitMs = LAND_W
     await d.sleep(250);
   }
   const why = sent.ok ? `the app took it (${sent.reply}) but it is not in the session's log yet` : `the app did not confirm it (${sent.error ?? sent.reply})`;
-  return answer('uncertain', { dispatched: true, error: `${why}; held, never sent twice` });
+  return answer('uncertain', { dispatched: true, error: `${why}; if it doesn't arrive, it goes again in 5 minutes` });
 }
 
 // The shell line ssh runs on the far Mac: its Shepherd with its node, and fixed arguments only (everything else is on stdin).

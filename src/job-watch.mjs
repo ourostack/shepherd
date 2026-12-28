@@ -516,7 +516,7 @@ export function renderJobs({ sessions, checked, problem }) {
   const lines = [`job watch: ${review.length} for review, ${waits.length} waiting, ${sessions.length - review.length - waits.length - unknown} with observed progress, ${unknown} unknown${checked ? ` as of ${checked}` : ''}${problem ? `; ${problem}` : ''}`];
   for (const job of [...review, ...waits]) lines.push(`  ${jobLine(job)}`);
   if (review.length) lines.push('  Check the evidence with the current owner. Keep all holds; a reply is not permission.');
-  if (review.some((s) => s.waits.some((w) => w.notice === 'unconfirmed'))) lines.push('  Check told.log before contacting the owner.');
+  if (review.some((s) => s.waits.some((w) => w.notice === 'unconfirmed'))) lines.push('  Check told.log before contacting the owner. Shepherd will send the notice again after the backoff.');
   if (review.some((s) => s.waits.some((w) => w.notice === 'not sent'))) lines.push('  Check told.log and the sender. Shepherd will retry after the backoff.');
   if (unknown) lines.push('  See shepherd watch --status --json for individual jobs and gaps in their histories.');
   return lines.join('\n');
@@ -538,19 +538,20 @@ export async function watchJobs(d, tell, busy) {
       for (const w of session.waits) {
         if (!w.noticeKey) continue;
         const prior = told[w.noticeKey];
-        if (prior && (prior.delivery !== 'not sent' || now - prior.at < TELL_WAIT_MS)) continue;
+        if (prior && (prior.delivery === 'sent' || now - prior.at < TELL_WAIT_MS)) continue;
         told[w.noticeKey] = { at: now, delivery: 'unconfirmed' };
         waits.push(w);
       }
       if (waits.length) fresh.push({ ...session, waits });
     }
     const save = () => writeJson(file, { ...result, told }, { strict: true });
-    // Persist before dispatch. An interrupted or unconfirmed notice is not safe to repeat.
+    // Persist before dispatch, so an interrupted or unconfirmed notice waits TELL_WAIT_MS before it goes again.
     save();
     if (!fresh.length) return;
     const response = await tell(`Check these results with the current owner. If the wait has ended or the fault persists, ask the owner to continue authorized work or arrange a handoff. Keep all holds. A reply is not permission to take over or start another writer.\n${fresh.map(jobLine).join('\n')}`,
       'Shepherd saw new evidence about a waiting job');
-    if (!response?.unconfirmed && (response?.ok === true || response?.notSent === true)) {
+    // A reply that timed out still means the agent has the notice, so it counts as sent.
+    if (response?.ok === true || response?.notSent === true) {
       for (const s of fresh) for (const w of s.waits) told[w.noticeKey].delivery = response.ok ? 'sent' : 'not sent';
       save();
     }
