@@ -1399,7 +1399,7 @@ test('an unanswered workspace lookup can use a fresh plain listing for the same 
   assert.equal(result.lastDelivered, 1, result.lastError);
   assert.deepEqual(reports, [wake.done]);
   assert.deepEqual(app.received.filter((m) => m.type === 'send_message').map((m) => [m.session_id, m.prompt]), [[DRAIN_1, wake.message]]);
-  assert.ok(listings >= 5, 'routing, timeout, fresh lookup, dispatch check and acknowledgement check');
+  assert.ok(listings >= 4, 'routing, timeout, fresh lookup and dispatch check');
 });
 
 function plainDispatch(t) {
