@@ -536,10 +536,10 @@ export const COMMANDS = [
           const own = before > kept.length ? `cleared the block for ${owner}'s repositories` : `${owner} has no owner block`;
           return withText({ blocks: kept }, `${own}; ${global ? describeBlock(global) : `blocks left: ${kept.length}`}`);
         }
-        const still = repo ? cloudStatus(d, repo)[0] : null;
+        const still = repo ? cloudStatus(d, repo) : [];
         const own = before > kept.length ? `cleared ${repo}'s own block, but` : `${repo} has no block of its own;`;
-        const open = still?.owner ? `shepherd place cloud-open --owner ${still.owner} clears the owner block` : 'shepherd place cloud-open opens every repository';
-        return withText({ blocks: kept }, still ? `${own} ${describeBlock(still)}; ${open}` : `cloud is open ${repo ? `for ${repo}` : 'for every repository'}; blocks left: ${kept.length}`);
+        const remaining = still.map((b) => b.owner ? `${describeBlock(b)}; shepherd place cloud-open --owner ${b.owner} clears the owner block` : describeBlock(b));
+        return withText({ blocks: kept }, still.length ? `${own} ${remaining.join('\n  ')}` : `cloud is open ${repo ? `for ${repo}` : 'for every repository'}; blocks left: ${kept.length}`);
       }
       const r = await place(d, { repo, local: input.local === true, miniOnly: input['mini-only'] === true });
       return withText(r, renderPlace(r));

@@ -642,8 +642,12 @@ test('cloud-status only reads recorded blocks; cloud-blocked shows the effective
   assert.match(run('cloud-blocked', '--repo', 'example/project').stdout, new RegExp(`example.*${new Date(kept.until).toISOString()}`));
   const still = run('cloud-open', '--repo', 'example/project');
   assert.match(still.stdout, new RegExp(`example's repositories.*${new Date(kept.until).toISOString()}.*cloud-open --owner example`));
+  const global = json('cloud-blocked', '--minutes', '60000');
+  const both = run('cloud-open', '--repo', 'example/project');
+  assert.match(both.stdout, new RegExp(`every repository.*${new Date(global.until).toISOString()}`));
+  assert.match(both.stdout, new RegExp(`example's repositories.*${new Date(kept.until).toISOString()}.*cloud-open --owner example`));
   json('cloud-blocked', '--repo', 'example/project');
-  assert.equal(json('cloud-open', '--owner', 'example').blocks.length, 1);
+  assert.equal(json('cloud-open', '--owner', 'example').blocks.length, 2);
   assert.equal(json('cloud-open').blocks.length, 0);
 });
 
