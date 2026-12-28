@@ -106,8 +106,11 @@ test('a running command-line session is reached while the app does not answer', 
   const sent = await send({ ...d, sql: async () => [] }, { session_id: ID, message: 'Hello' });
   assert.equal(sent.receipt_state, 'queued');
   assert.match(hook('postToolUse').additionalContext, /Hello/);
+  const noDatabase = { ...d, sql: async () => { throw Object.assign(new Error('no database'), { code: 'no-database' }); } };
+  assert.equal((await send(noDatabase, { session_id: ID, message: 'Hello again' })).receipt_state, 'queued');
   processes.length = 0;
   assert.match((await send({ ...d, sql: async () => [] }, { session_id: ID, message: 'Hello' })).error, /has ended/);
+  assert.match((await send(noDatabase, { session_id: ID, message: 'Hello' })).error, /sidebar-unlisted/, 'with no database, the app\'s reason stands');
 }));
 
 test('a message Copilot would cut off is refused whole', () => withCli(async ({ d, hook }) => {
