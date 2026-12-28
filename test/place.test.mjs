@@ -7,8 +7,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { blockCloud, clearCloud, cloudStartCalls, cloudState, decide, judgeStart, laptopBeat, laptopState, liveProbes, nextReset, place, placeConfigFile, renderPlace, report } from '../src/place.mjs';
+import { blockCloud, clearCloud, cloudBlocks, cloudStartCalls, cloudState, decide, judgeStart, laptopBeat, laptopState, liveProbes, nextReset, place, placeConfigFile, renderPlace, report } from '../src/place.mjs';
 import { stateDir } from '../src/sessions.mjs';
+import { ownedLock } from '../src/store.mjs';
 import { fakeHistoryDeps } from './fake-history.mjs';
 import { historyFile } from '../src/index.mjs';
 
@@ -550,13 +551,97 @@ test('by hand: --spent lasts until the reset, a by-hand block never replaces one
   const b = blockCloud(d, { spent: true });
   assert.deepEqual([b.reason, b.until], ['spent', Date.parse('2027-01-01T00:00:00Z')]);
   assert.match(cloudState(d, 'o/a').why, /^cloud's included compute is spent \(recorded by hand\), so cloud is closed until 2027-01-01 00:00 UTC/);
-  blockCloud(d, { minutes: 10 });
-  assert.equal(cloudState(d, 'o/a').reason, 'manual', 'a by-hand block replaces the one recorded by hand');
+  const shorter = blockCloud(d);
+  assert.deepEqual([shorter.kept, shorter.reason, shorter.until], [true, 'spent', b.until]);
+  assert.deepEqual(cloudBlocks(d), [b]);
+  assert.equal(cloudState(d, 'o/a', d.now() + 61 * MIN).reason, 'spent');
+  clearCloud(d);
+  d.now = () => Date.parse('2026-12-20T15:10:00Z');
   coordinator(d.copilotHome, 'coord', { repository: null, starts: [{ call: 'c10', asked: d.now() - 3 * MIN, end: failed('403 Forbidden', d.now() - 2 * MIN) }] });
   await ask(d);
   blockCloud(d, { minutes: 5 });
   assert.equal(cloudState(d, 'example/project').reason, 'refused', 'the refusal a start recorded stays under a shorter by-hand block');
-  assert.match(decide({ laptop: silent, cloud: cloudState(d, 'example/project') }).why, /^cloud refused a start at 2026-12-20 14:58 UTC/);
+  assert.match(decide({ laptop: silent, cloud: cloudState(d, 'example/project') }).why, /^cloud refused a start at 2026-12-20 15:08 UTC/);
+});
+
+test('manual blocks can extend one owner without changing other scopes or restoring a cleared refusal', async () => {
+  const d = withHome();
+  blockCloud(d, { owner: 'Example', minutes: 90 });
+  blockCloud(d, { owner: 'example', minutes: 5 });
+  assert.equal(cloudState(d, 'example/b').minutesLeft, 90);
+  assert.equal(cloudState(d, 'different/b').blocked, false);
+  blockCloud(d, { owner: 'example', minutes: 120 });
+  assert.equal(cloudState(d, 'EXAMPLE/b').minutesLeft, 120);
+  assert.equal(cloudBlocks(d).length, 1);
+  blockCloud(d, { repo: 'example/a', minutes: 10 });
+  blockCloud(d, { owner: 'different', spent: true });
+  coordinator(d.copilotHome, 'coord', { starts: [{ call: 'before', asked: NOW - MIN, end: failed('403 Forbidden', NOW) }] });
+  clearCloud(d, { owner: 'EXAMPLE' });
+  assert.equal((await ask(d, { repo: 'example/b' })).place, 'cloud');
+  assert.equal(cloudState(d, 'example/a').minutesLeft, 10);
+  assert.equal(cloudState(d, 'different/b').reason, 'spent');
+});
+
+test('an invalid duration cannot replace a valid block with an unusable deadline', () => {
+  const d = fresh();
+  const spent = blockCloud(d, { spent: true });
+  for (const minutes of [1e308, NaN, 2e11, -1]) {
+    assert.throws(() => blockCloud(d, { minutes }), /minutes/);
+    assert.deepEqual(cloudBlocks(d), [spent]);
+  }
+});
+
+test('a competing cloud writer retries after the active update and preserves its longer deadline', (t) => {
+  const d = fresh();
+  const lock = path.join(d.state, 'cloud-blocks.json.lock');
+  const marker = ownedLock(lock, 'cloud');
+  const spent = { repo: null, until: nextReset(NOW), reason: 'spent', at: NOW };
+  const stat = fs.lstatSync;
+  t.mock.method(fs, 'lstatSync', (file, ...args) => {
+    const result = stat(file, ...args);
+    if (file === marker) {
+      fs.writeFileSync(path.join(d.state, 'cloud-blocks.json'), JSON.stringify([spent]));
+      fs.unlinkSync(marker);
+      fs.rmdirSync(lock);
+    }
+    return result;
+  });
+  assert.equal(blockCloud(d).kept, true);
+  assert.deepEqual(cloudBlocks(d), [spent]);
+});
+
+test('cloud-status only reads recorded blocks; cloud-blocked shows the effective deadline, including longer overlapping blocks', () => {
+  const home = tmp('place-status-');
+  const bin = path.resolve(import.meta.dirname, '../bin/shepherd.mjs');
+  const run = (...args) => spawnSync(process.execPath, [bin, 'place', ...args], { env: { ...process.env, HOME: home }, encoding: 'utf8' });
+  const json = (...args) => {
+    const r = run(...args, '--json');
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    return JSON.parse(r.stdout);
+  };
+  assert.match(run('cloud-blocked', '--help').stdout, /cloud-status/);
+  const block = json('cloud-blocked', '--spent', '--owner', 'Example');
+  const until = new Date(block.until).toISOString();
+  const d = { state: stateDir(home), now: Date.now };
+  const file = path.join(d.state, 'cloud-blocks.json');
+  const before = fs.readFileSync(file, 'utf8');
+  assert.match(run('cloud-status').stdout, new RegExp(`example.*${until}`));
+  assert.deepEqual(json('cloud-status', '--repo', 'elsewhere/project').blocks, []);
+  assert.equal(json('cloud-status', '--repo', 'example/project').blocks[0].reason, 'spent');
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  assert.deepEqual(fs.readdirSync(d.state), ['cloud-blocks.json']);
+  assert.equal(run('cloud-open', '--owner', 'example', '--repo', 'example/project').status, 2);
+  assert.equal(run('cloud-open', '--owner', 'bad/name').status, 2);
+  // Use a fixed long duration even in the last hour of the month.
+  json('cloud-blocked', '--owner', 'example', '--minutes', '50000');
+  const kept = json('cloud-blocked', '--owner', 'example');
+  assert.equal(kept.kept, true);
+  assert.match(run('cloud-blocked', '--owner', 'example').stdout, /kept.*example/i);
+  const narrower = json('cloud-blocked', '--repo', 'example/project');
+  assert.deepEqual([narrower.effective.owner, narrower.effective.until], ['example', kept.until]);
+  assert.match(run('cloud-blocked', '--repo', 'example/project').stdout, new RegExp(`example.*${new Date(kept.until).toISOString()}`));
+  assert.equal(json('cloud-open', '--owner', 'example').blocks.length, 1);
+  assert.equal(json('cloud-open').blocks.length, 0);
 });
 
 test('shepherd place records spent compute from the app\'s own history, end to end: wait (exit 3) with the reason, then cloud-open', () => {
