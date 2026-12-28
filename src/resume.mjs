@@ -47,7 +47,7 @@ export function pickTargets({ before, after, also = [] }) {
 }
 
 // fn over items, at most `limit` at a time; results in the order of items.
-async function pooled(items, limit, fn) {
+export async function pooled(items, limit, fn) {
   const out = new Array(items.length);
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
