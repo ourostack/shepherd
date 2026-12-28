@@ -1416,8 +1416,8 @@ export async function runWakeRunner(runner, deps, previous = {}) {
         return holdIssue(false, lostClaim ? CLAIM_CHANGED : null);
       }
       if (sent?.held && issueBatch.beforeRetry) return holdIssue();
-      // A normal handoff warning can be sent and acknowledged, but never authorizes recovery.
-      if (sent?.ok && (batch.trusted || batch.retry) && !await freshTarget()) return holdIssue();
+      // Desk's own files say whether it moved the drain again; the app's slow list must not decide what was delivered.
+      if (sent?.ok && issue.successor && issue.current(target.row)) return holdIssue();
       return sent;
     };
     let fallbackReason = null;

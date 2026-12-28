@@ -1006,14 +1006,14 @@ for (const change of ['workspace', 'workspace host', 'session host']) {
   });
 }
 
-for (const change of ['workspace', 'host', 'fallback primary']) test(`a changed ${change} during issue retry acceptance blocks only the ack`, async (t) => {
-  const fallback = change === 'fallback primary';
-  const { go, home, runner, wake, workspaces, land, reports, sends } = capturedIssue(t, (m, count) => {
+for (const change of ['workspace', 'host', 'fallback primary']) test(`a changed ${change} during issue retry acceptance still tells Desk it was sent`, async (t) => {
+  const { go, home, runner, wake, workspaces, reports, sends } = capturedIssue(t, (m, count) => {
     if (count === 1) return [{ type: 'error', request_id: m.request_id, code: 'session_not_found' }];
     if (change === 'workspace') workspaces[0].id = 'changed';
     else workspaces[0].session.hostId = 'elsewhere';
     return [{ type: 'session_message_sent', request_id: m.request_id }];
   });
+  const fallback = change === 'fallback primary';
   if (fallback) {
     runner.fallback = OWNER;
     sessionHistory(home, OWNER, 'First turn.', { turned: true });
@@ -1021,15 +1021,20 @@ for (const change of ['workspace', 'host', 'fallback primary']) test(`a changed 
   await go();
   if (!fallback) await go();
   assert.equal(sends.length, 2);
-  assert.ok(reports.every((argv) => argv.includes('--error')));
-  land();
-  assert.match((await go()).lastError, /held:/);
-  assert.ok(reports.every((argv) => argv.includes('--error')));
-  workspaces[0].id = 'w-1111';
-  delete workspaces[0].session.hostId;
-  await go();
   assert.deepEqual(reports.filter((argv) => !argv.includes('--error')), [wake.done]);
-  assert.equal(sends.length, 2);
+});
+
+test('an issue wake the app took is reported to Desk even when the session list then fails', async (t) => {
+  const { go, d, wake, reports, sends } = capturedIssue(t, (m) => [{ type: 'session_message_sent', request_id: m.request_id }]);
+  const exchange = d.exchange;
+  d.exchange = (frames, opts) => {
+    if (sends.length && frames[0].type === 'list_workspaces') throw new Error('the app did not answer');
+    return exchange(frames, opts);
+  };
+  const result = await go();
+  assert.equal(result.lastDelivered, 1, result.lastError);
+  assert.deepEqual(reports, [wake.done]);
+  assert.equal(sends.length, 1);
 });
 
 test('a busy issue lock still shows the original claim age without trusting a damaged timestamp', async (t) => {
@@ -1394,7 +1399,7 @@ test('an unanswered workspace lookup can use a fresh plain listing for the same 
   assert.equal(result.lastDelivered, 1, result.lastError);
   assert.deepEqual(reports, [wake.done]);
   assert.deepEqual(app.received.filter((m) => m.type === 'send_message').map((m) => [m.session_id, m.prompt]), [[DRAIN_1, wake.message]]);
-  assert.ok(listings >= 5, 'routing, timeout, fresh lookup, dispatch check and acknowledgement check');
+  assert.ok(listings >= 4, 'routing, timeout, fresh lookup and dispatch check');
 });
 
 function plainDispatch(t) {
@@ -1816,15 +1821,18 @@ test('a selected row absent from the verified session IDs has its own hold reaso
   assert.match(result.reason, /^issue-identity-missing: /);
 });
 
-test('an ordinary issue wake can still queue behind a running drain', async (t) => {
+for (const late of [false, true]) test(`an ordinary issue wake can still queue behind a running drain${late ? ' that was idle when listed' : ''}`, async (t) => {
   const { workspaces, wake, runner, d, app, go } = issuePoll(t);
   workspaces[0].session.wasInterrupted = false;
-  workspaces[0].session.isRunning = true;
+  workspaces[0].session.isRunning = !late;
   workspaces.push(remoteWorkspace());
   runner.delivery = 'enqueue';
   const modes = [];
   d.exchange = async (messages, opts) => {
-    for (const m of messages) if (m.type === 'send_message') modes.push(m.delivery_mode);
+    for (const m of messages) {
+      if (m.type === 'send_message') modes.push(m.delivery_mode);
+      if (m.type === 'get_session_queue') workspaces[0].session.isRunning = true;
+    }
     return app.exchange(messages, opts);
   };
   assert.equal((await go()).lastDelivered, 1);
@@ -2025,7 +2033,6 @@ for (const [index, [reason, alter]] of [
     workspaces.push(lane(DRAIN_2, 'Next worker'));
     sessionHistory(home, DRAIN_2, `Succeeds: ${DRAIN_1}`, { turned: true });
   }],
-  ['running', ({ workspaces }) => { workspaces[0].session.isRunning = true; }],
   ['not-idle', ({ home }) => { writeHistory(home, DRAIN_1, [{ type: 'assistant.turn_start', at: NOW - 600_000 }]); }],
   ['alias-changed', ({ workspaces }) => { delete workspaces[0].sessionAliases; }],
   ['routing-unavailable', () => { fs.writeFileSync(remoteFile(), 'private'); }],
