@@ -19,11 +19,12 @@ const hookFile = (d) => path.join(d.copilotHome, 'hooks', 'shepherd.json');
 const quote = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
 const names = (dir) => { try { return fs.readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { return []; } };
 
-// It runs after every tool call of every session, so the shell starts Node only for a session with a message of its own.
+// It runs after every tool call of every session, so the shell starts Node only for a session with a message of its own. It reads
+// its input either way, or Copilot could be left writing to a closed pipe.
 function hookText(d, node) {
   const dir = root(d);
   const command = (event) => ({ type: 'command', timeoutSec: 60,
-    bash: `for f in ${quote(path.join(dir, 'waiting'))}/*.json; do [ -e "$f" ] || break; [ -n "$call" ] || call=$(cat); id=\${f##*/}; id=\${id%%.*}; case "$call" in *"$id"*) printf %s "$call" | ${quote(node)} ${quote(path.join(dir, 'hook.mjs'))} ${quote(dir)} ${event}; exit;; esac; done; echo '{}'` });
+    bash: `call=$(cat); for f in ${quote(path.join(dir, 'waiting'))}/*.json; do [ -e "$f" ] || break; id=\${f##*/}; id=\${id%%.*}; case "$call" in *"$id"*) printf %s "$call" | ${quote(node)} ${quote(path.join(dir, 'hook.mjs'))} ${quote(dir)} ${event}; exit;; esac; done; echo '{}'` });
   return `${JSON.stringify({ version: 1, hooks: { postToolUse: [command('postToolUse')], agentStop: [command('agentStop')] } }, null, 2)}\n`;
 }
 

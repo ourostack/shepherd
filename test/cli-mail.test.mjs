@@ -48,7 +48,7 @@ test('send leaves a message a running command-line session reads after its tool 
   assert.equal(app.received.filter((r) => r.type === 'send_message').length, 0);
 
   assert.deepEqual(hook('postToolUse', { agentId: 'sub' }), {}, 'a subagent does not take it');
-  assert.deepEqual(hook('postToolUse', { sessionId: 'someone-else' }), {});
+  assert.deepEqual(hook('postToolUse', { sessionId: 'someone-else', toolResult: 'x'.repeat(1 << 20) }), {}, 'it reads a large input it does not need');
   const { additionalContext } = hook('postToolUse');
   assert.match(additionalContext, /not the owner[\s\S]*The plan changed/);
   assert.deepEqual(hook('postToolUse'), {}, 'it arrives once');
