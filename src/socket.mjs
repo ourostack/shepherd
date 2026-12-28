@@ -52,7 +52,7 @@ export class ListingSocket extends EventTarget {
 // Keep the evidence on the local result, not a frame from the app. A timeout can return an empty
 // array both before and after a write; only this exchange knows which happened.
 const unwritten = new WeakSet();
-function beforeWrite(frames) {
+export function beforeWrite(frames) {
   unwritten.add(frames);
   return frames;
 }
@@ -112,13 +112,19 @@ export function exchange(copilotHome, messages, { done = () => false, waitMs = 1
   });
 }
 
+// The app greets a connection only once. A fresh ID checks that it still answers after sleep.
+export function readinessCheck(greeted) {
+  const request_id = greeted ? randomUUID() : null;
+  return {
+    message: request_id ? { type: 'list_workflows', request_id } : null,
+    answer: request_id ? (j) => j.request_id === request_id && j.type === 'workflow_list' : (j) => j.type === 'server_hello',
+    waitMs: 3000,
+  };
+}
+
 export async function appReady(deps) {
-  // The app greets a connection only once. On a warm socket ask a read-only question with
-  // a fresh ID: yesterday's greeting doesn't tell us the app still answers after sleep.
-  const request_id = deps.exchange.greeted?.() ? randomUUID() : null;
-  const messages = request_id ? [{ type: 'list_workflows', request_id }] : [];
-  const answer = request_id ? (j) => j.request_id === request_id && j.type === 'workflow_list' : (j) => j.type === 'server_hello';
-  return (await deps.exchange(messages, { done: answer, keep: answer, waitMs: 3000 })).some(answer);
+  const { message, answer, waitMs } = readinessCheck(deps.exchange.greeted?.());
+  return (await deps.exchange(message ? [message] : [], { done: answer, keep: answer, waitMs })).some(answer);
 }
 
 // The app's own words for a send that failed: its message, else its error text, else which reply it gave. A success is null.

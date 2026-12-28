@@ -10,10 +10,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { deliver, messages } from '../src/operate.mjs';
+import { create, deliver, messages } from '../src/operate.mjs';
+import { sessionActivity } from '../src/delivery.mjs';
+import { recoverModels } from '../src/model-fallback.mjs';
 import { deps } from '../src/sessions.mjs';
 import { rows } from '../src/rows.mjs';
-import { appReady, sendOnce } from '../src/socket.mjs';
+import { appReady, archive, sendOnce } from '../src/socket.mjs';
 import { heldExchange, readViaWatch, servePath, startReadServer } from '../src/serve.mjs';
 import { startFakeApp, writeHistory } from './fake-app.mjs';
 import { copilotReplies } from './fake-copilot.mjs';
@@ -154,14 +156,184 @@ test('a held request checks permission at dispatch and never writes after its de
   assert.equal(app.connections, 1);
 });
 
-test('one expired question cannot cancel an outstanding answer', async (t) => {
-  const { held, app } = await withHeld(t, () => []);
+test('one expired question cannot cancel an outstanding answer or discard its responsive connection', async (t) => {
+  const { held, app } = await withHeld(t, (m) => m.session_id === 'next' ? copilotReplies()(m) : []);
   const long = question(held, 'long');
   await t.waitFor(() => assert.equal(app.received.length, 1));
   assert.deepEqual(await question(held, 'short', { waitMs: 150 }), []);
   app.push({ type: 'session_queue', request_id: 'long', session_id: 'long' });
   assert.equal((await long)[0].session_id, 'long');
-  await t.waitFor(() => assert.equal(app.active, 0));
+  assert.equal((await question(held, 'next'))[0].session_id, 'next');
+  assert.equal(app.connections, 1);
+  assert.equal(app.active, 1);
+});
+
+test('a background health check does not block a short queue read', async (t) => {
+  const { held, app } = await withHeld(t, (m) => m.session_id === 'next' ? copilotReplies()(m) : []);
+  assert.equal(await appReady({ exchange: held }), true);
+  assert.deepEqual(await question(held, 'silent', { waitMs: 150 }), []);
+  const answer = await question(held, 'next', { waitMs: 250 });
+  assert.equal(answer[0]?.session_id, 'next');
+  assert.equal(app.connections, 1);
+});
+
+test('an answered queue check with a missing runtime reply does not discard the read connection', async (t) => {
+  let late;
+  const { held, app, d } = await withHeld(t, (m, say) => {
+    if (m.type === 'probe_session_liveness') {
+      late = () => say({ type: 'session_liveness_result', request_id: m.request_id, status: 'responsive', is_running: false });
+      return [];
+    }
+    late?.();
+    return copilotReplies()(m);
+  });
+  assert.equal(await appReady({ exchange: held }), true);
+  for (let i = 0; i < 3; i++) {
+    const result = await sessionActivity({ ...d, exchange: held }, LANE, 250, true);
+    assert.deepEqual(result.items, []);
+    assert.equal(result.idle, false, 'the late answer to a previous probe cannot establish idleness');
+  }
+  assert.equal(await appReady({ exchange: held }), true);
+  assert.equal(app.connections, 1);
+});
+
+test('an unanswered session probe or tagged model refusal does not disconnect a responsive app', async (t) => {
+  let refuse = false;
+  const { held, app, d, home } = await withHeld(t, (m) => {
+    if (m.type === 'list_models') return [refuse ? { type: 'error', request_id: m.request_id, message: 'unavailable' }
+      : { type: 'models', request_id: m.request_id, models: ['available'] }];
+    if (m.type === 'probe_session_liveness') return [];
+    return copilotReplies()(m);
+  });
+  const watch = { ...d, state: home, sql: async () => ['one', 'two', 'three'].map((id) => ({ id, model: 'old' })),
+    exchange: (messages, opts) => held(messages, { ...opts, waitMs: messages[0].type === 'probe_session_liveness' ? 250 : 3000 }) };
+  assert.equal(await appReady({ exchange: held }), true);
+  await recoverModels(watch, () => {}, true);
+  const saved = () => JSON.parse(fs.readFileSync(path.join(home, 'model-fallback.json')));
+  assert.deepEqual(saved().unanswered, ['one', 'two', 'three']);
+  refuse = true;
+  await recoverModels(watch, () => {}, true);
+  assert.match(saved().error, /unavailable/);
+  assert.equal(await appReady({ exchange: held }), true);
+  assert.equal(app.connections, 1);
+  assert.deepEqual(app.received.filter((m) => m.session_id).map((m) => m.session_id), ['one', 'two', 'three']);
+});
+
+test('keyed creates and kickoffs reuse an isolated connection without repeating either write', async (t) => {
+  const { held, app, d, home } = await withHeld(t, copilotReplies());
+  const watch = { ...d, state: home, exchange: held, sql: async () => [] };
+  for (let i = 0; i < 3; i++) {
+    const args = { idempotency_key: `chat-${i}`, kickoff: { prompt: `start ${i}` } };
+    const result = await create(watch, args);
+    assert.equal(result.delivery_state, 'accepted', result.error);
+    assert.equal((await create(watch, args)).reused, true);
+  }
+  assert.deepEqual(app.received.map((m) => m.type), Array(3).fill(['create_session', 'set_session_mode', 'send_message']).flat());
+  assert.equal(app.connections, 2, 'one shared connection for mode changes and one for creates and sends');
+});
+
+test('a vetoed guarded write can check the sidebar without opening a new socket every time', async (t) => {
+  const { held, app, d } = await withHeld(t, copilotReplies({ workspaces }));
+  let checks = 0;
+  for (let i = 0; i < 3; i++) {
+    const result = await held([{ type: 'archive_session', request_id: `guard-${i}`, session_id: LANE }], {
+      beforeSend: async () => {
+        checks++;
+        assert.equal((await rows({ ...d, exchange: held }))[0].id, LANE);
+        return false;
+      },
+      keep: (f) => f.type === 'general_chat_sessions_changed',
+      waitMs: 3000,
+    });
+    assert.deepEqual(result, []);
+  }
+  assert.equal(checks, 3);
+  assert.equal(app.received.some((m) => m.type === 'archive_session'), false);
+  assert.equal(app.connections, 2, 'one read socket and one reserved for writes');
+});
+
+test('an untagged late create notification cannot confirm a later archive', async (t) => {
+  let late;
+  const { held, app, d } = await withHeld(t, (m, say) => {
+    if (m.type === 'create_session') {
+      late = () => say({ type: 'general_chat_sessions_changed' });
+      return copilotReplies()(m);
+    }
+    if (m.type === 'archive_session') {
+      late();
+      return [{ type: 'error', message: 'archive refused', request_id: m.request_id }];
+    }
+    return [];
+  });
+  await held([{ type: 'create_session', request_id: 'create' }], {
+    keep: (f) => f.type === 'session_created', done: () => true,
+  });
+  const result = await archive({ ...d, exchange: held }, { id: LANE }, { compress: false, waitMs: 3000 });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'archive refused');
+  assert.equal(app.connections, 2);
+});
+
+test('a timed-out send on a reused connection leaves the other send and the read socket alone', async (t) => {
+  let finish;
+  const { held, app, d } = await withHeld(t, (m, say) => {
+    if (m.prompt === 'slow') {
+      finish = () => say({ type: 'session_message_sent', request_id: m.request_id, message_id: 'accepted' });
+      return [];
+    }
+    if (m.prompt === 'timeout') return [
+      { type: 'session_message_sent', request_id: 'warm', session_id: LANE },
+      { type: 'session_message_sent', session_id: LANE },
+    ];
+    return copilotReplies()(m);
+  });
+  const watch = { ...d, exchange: held };
+  assert.equal(await appReady(watch), true);
+  const send = (text, waitMs = 5000) => sendOnce(watch, LANE, text, waitMs, 'immediate', { requestId: text });
+  assert.equal((await send('warm')).ok, true);
+  const timed = send('timeout', 750);
+  await t.waitFor(() => assert.ok(app.received.some((m) => m.prompt === 'timeout')));
+  const slow = sendOnce(watch, LANE, 'slow', 5000, 'immediate', { deliveryEvidence: true });
+  await t.waitFor(() => assert.ok(finish));
+  const result = await timed;
+  assert.equal(result.ok, false);
+  assert.equal(result.notSent, undefined);
+  await t.waitFor(() => assert.equal(app.active, 2));
+  finish();
+  assert.equal((await slow).message_id, 'accepted');
+  assert.equal((await send('next')).ok, true);
+  assert.equal(await appReady(watch), true);
+  assert.equal(app.connections, 3);
+  assert.deepEqual(app.received.filter((m) => m.prompt).map((m) => m.prompt), ['warm', 'timeout', 'slow', 'next']);
+});
+
+test('an app restart during a warm send guard leaves the request unwritten, never replayed', async (t) => {
+  const { held, app, d, home } = await withHeld(t, copilotReplies());
+  const send = (prompt, beforeSend) => sendOnce({
+    ...d, exchange: (frames, opts) => held(frames, { ...opts, beforeSend }),
+  }, LANE, prompt, 3000, 'immediate', { deliveryEvidence: true });
+  assert.equal((await send('warm')).ok, true);
+  let replacement;
+  const result = await send('held', async () => {
+    replacement = await startFakeApp(home, { token: 'replacement', reply: copilotReplies() });
+    t.after(() => replacement.close());
+    return true;
+  });
+  assert.equal(result.notSent, true);
+  assert.equal((await send('next')).ok, true);
+  assert.deepEqual(app.received.map((m) => m.prompt), ['warm']);
+  assert.deepEqual(replacement.received.map((m) => m.prompt), ['next']);
+  assert.equal(app.connections, 1);
+});
+
+test('a dead app after a missing runtime reply is dropped without retrying the request', async (t) => {
+  const { held, app } = await withHeld(t, () => [], { ignoreClose: true });
+  assert.equal(await appReady({ exchange: held }), true);
+  assert.deepEqual(await question(held, 'silent', { waitMs: 200 }), []);
+  await t.waitFor(() => assert.equal(app.active, 0), { timeout: 5000 });
+  assert.equal(await appReady({ exchange: held }), true);
+  assert.equal(app.connections, 2);
+  assert.deepEqual(app.received.filter((m) => m.session_id).map((m) => m.session_id), ['silent']);
 });
 
 test('an untagged create refusal cannot fail a concurrent sidebar listing', async (t) => {
