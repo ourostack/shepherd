@@ -904,10 +904,11 @@ export async function send(d, args) {
   try { found = await resolved(d, args.session_id); }
   catch (error) {
     let cli = error?.code === 'no-session' && !error.inApp ? cliSessionId(d, args.session_id) : null;
-    // With no list from the app, only a session its database does not know and that can read a message now is taken for a command-line one.
+    // With no list from the app, a session is a command-line one only when the app's database answers and does not know it, or
+    // this machine has no such database.
     if (error?.code === 'sidebar-unlisted') {
       cli = cliSessionId(d, args.session_id);
-      if (cli && ((await lookupSessionIds(d, cli, { exactOnly: true, strict: true }).catch(() => [cli])).length || await cliProblem(d, cli))) cli = null;
+      if (cli && (await lookupSessionIds(d, cli, { exactOnly: true, strict: true }).catch((e) => (e.code === 'no-database' ? [] : [cli]))).length) cli = null;
     }
     if (cli) return sendToCli(d, args, { id: cli, message, wait, forwarded, receipt, finish });
     if (!(error instanceof ShepherdError) || error.code !== 'sidebar-unlisted') throw error;

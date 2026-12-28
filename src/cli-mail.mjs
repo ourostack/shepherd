@@ -132,7 +132,8 @@ export async function observeCliMail(d, check) {
     if (!live) seen = evidence(d, check);
     if (seen === 'read') return { ...checked, receipt_state: 'received', receipt_note: 'The agent took its next step with this message in front of it.' };
     // Take it back, so a session resumed later cannot read what its sender was told it never read.
-    if (!live) { const left = find('waiting'); if (left) move(path.join(dir, 'waiting', left), path.join(dir, 'unread', left)); }
+    if (!live) for (const box of ['waiting', 'claimed']) { const left = find(box); if (left) move(path.join(dir, box, left), path.join(dir, 'unread', left)); }
+    if (!live && seen) return { ...checked, receipt_state: 'not_observed', receipt_note: 'The session ended before its agent took a step with this message. It is in the history, so the agent sees it if the session is resumed.' };
     if (!live || find('unread')) return { ...checked, receipt_state: 'not_observed', receipt_note: 'The session ended before its agent read this message, and it will not be delivered now.' };
     return { ...checked, receipt_state: 'queued', receipt_note: !seen && find('waiting')
       ? 'The agent has not read it yet. It arrives when a tool call succeeds or the agent is about to finish; an idle session gets it in its next turn.'
@@ -151,6 +152,9 @@ export async function tendCliMail(d) {
   const at = (box, name = '') => path.join(root(d), box, name);
   const age = (file) => d.now() - (fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? d.now());
   for (const name of names(at('claimed'))) if (age(at('claimed', name)) > CLAIM_MS) move(at('claimed', name), at('waiting', name));
-  for (const name of names(at('waiting'))) if (await heldSince(d, name.split('.')[0]) === null) move(at('waiting', name), at('unread', name));
+  for (const name of names(at('waiting'))) {
+    // One session that cannot be checked is left for the next pass.
+    if (await heldSince(d, name.split('.')[0]).catch(() => undefined) === null) move(at('waiting', name), at('unread', name));
+  }
   for (const box of ['given', 'unread']) for (const name of names(at(box))) if (age(at(box, name)) > KEEP_MS) fs.rmSync(at(box, name), { force: true });
 }

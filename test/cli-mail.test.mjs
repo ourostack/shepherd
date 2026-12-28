@@ -99,13 +99,15 @@ test('a session that started before the hook is told apart, and --wait is refuse
   });
 });
 
-test('a running command-line session is reached while the app does not answer', () => withCli(async ({ d, app, hook }) => {
+test('a running command-line session is reached while the app does not answer', () => withCli(async ({ d, app, hook, processes }) => {
   await app.close();
   const known = await send({ ...d, sql: async () => [{ sessionId: ID, id: ID, session_id: ID }] }, { session_id: ID, message: 'Hello' });
   assert.equal(known.delivery_state, 'not_sent', 'a session the app knows waits for the app');
   const sent = await send({ ...d, sql: async () => [] }, { session_id: ID, message: 'Hello' });
   assert.equal(sent.receipt_state, 'queued');
   assert.match(hook('postToolUse').additionalContext, /Hello/);
+  processes.length = 0;
+  assert.match((await send({ ...d, sql: async () => [] }, { session_id: ID, message: 'Hello' })).error, /has ended/);
 }));
 
 test('a message Copilot would cut off is refused whole', () => withCli(async ({ d, hook }) => {
