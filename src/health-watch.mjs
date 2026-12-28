@@ -27,6 +27,7 @@ import { readReadings } from './responsiveness.mjs';
 import { latestAppMemory, renderAppMemory } from './app-memory.mjs';
 import { sidebarUnsupported, unsupportedLine } from './sidebar.mjs';
 import { stuckLeft } from './stuck-resume.mjs';
+import { jobStatus, renderJobs } from './job-watch.mjs';
 
 export { findOuro };
 
@@ -287,7 +288,9 @@ export function readWatch(state = stateDir(), { now = Date.now(), signinCfg } = 
   const models = readJson(path.join(state, 'model-fallback.json'));
   const sidebar = sidebarUnsupported({ state });
   const stuck = stuckLeft(state, now);
+  const jobs = jobStatus(state, now);
   return { watch: w.roster || null, last_pass: w.last_pass || null, ...latestAppMemory(readReadings({ state }, now)), ...(signin ? { signin } : {}),
+    ...(jobs ? { jobs } : {}),
     ...(models?.failures?.length || models?.deferred?.length || models?.error ? { models } : {}), ...(sidebar ? { sidebar: { unsupported: sidebar } } : {}), ...(stuck ? { stuck } : {}) };
 }
 
@@ -307,6 +310,7 @@ export function renderWatch(r, now = Date.now()) {
     L.push(`health watch: ${Object.keys(w.sessions).length} session(s) resumed after ${w.why} at ${hhmm(w.since)}: ${c.ok} healthy, ${c.pending} waiting, ${c['asked-again']} asked again, ${c.broken} BROKEN${c.gone ? `, ${c.gone} gone` : ''}; ${over ? 'the six hours ended ' : 'following until '}${hhmm(Date.parse(w.until))}`);
     for (const [id, s] of Object.entries(w.sessions)) if (s.status !== 'ok' && s.status !== 'gone') L.push(`  ${s.status} ${short(id)} ${s.title || ''}${s.problem ? `: ${s.problem}` : ''}`);
   }
+  if (r.jobs) L.push(renderJobs(r.jobs));
   if (r.stuck) {
     L.push(`stuck resume: ${r.stuck.sessions.length} session(s) STILL STOPPED with work waiting, as of ${hhmm(Date.parse(r.stuck.checked))}`);
     for (const s of r.stuck.sessions) L.push(`  ${short(s.id)} ${s.name}: ${s.why}\n    fix: ${s.fix}`);
