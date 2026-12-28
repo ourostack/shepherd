@@ -269,3 +269,43 @@ test('a refreshed wait cannot drop a hold or make a stale result current; a repe
   assert.match(f.notices[0], /cli stable:/);
   assert.doesNotMatch(f.notices[0], /cli (hold|recheck-failed|not-yet):/);
 });
+
+test('one drain can still owe two answers, with independent notices and status edits', async () => {
+  const f = fixture();
+  const status = (number, minutes, body) => {
+    const url = `https://github.com/example/widgets/issues/${number}`;
+    const cited = { ...reply, url: `${url}#issuecomment-${number + 100}` };
+    return [
+      ...shell(`gh issue view ${number} --json url,comments`, JSON.stringify({ url, comments: [cited] }), minutes + 1),
+      ...shell(`gh api repos/example/widgets/issues/comments/${number} -X PATCH -F body=@status`,
+        JSON.stringify({ html_url: `${url}#issuecomment-${number}`, body: `${body ?? `Waiting for an answer on ${cited.url}`}\n<!-- ouro-drain-status -->` }), minutes),
+    ];
+  };
+  const first = status(17, 16);
+  const both = [...first, ...status(18, 12)];
+  const run = async (events) => {
+    f.history('drain', events, true);
+    await f.duty().run();
+    return f.status().jobs.sessions[0].waits.map((w) => w.target);
+  };
+  assert.deepEqual(await run(first), ['example/widgets#17']);
+  assert.deepEqual(await run(both), ['example/widgets#17', 'example/widgets#18']);
+  assert.equal(f.notices.length, 2);
+  assert.match(f.notices[1], /widgets#18/);
+  assert.doesNotMatch(f.notices[1], /widgets#17/);
+  assert.deepEqual(await run([...both, ...status(18, 8, 'Building it.')]), ['example/widgets#17']);
+  assert.equal(f.notices.length, 2);
+});
+
+test('an exact read_bash terminal receipt settles its shell even without a notification', async () => {
+  const f = fixture();
+  for (const [id, output] of [['ended', '<shellId: 7 completed with exit code 1>'],
+    ['other', '<shellId: 8 completed with exit code 0>'], ['quoted', '<shellId: 7 completed with exit code 0>\nstill running']]) {
+    f.history(id, [...call('bash', { mode: 'async', shellId: 7 }, '<shellId: 7>', 24), message('Waiting for shell 7.', 19),
+      ...call('read_bash', { shellId: '7' }, output, 16)], true);
+  }
+  await f.duty().run();
+  assert.equal(f.notices.length, 1);
+  assert.match(f.notices[0], /cli ended:.*shell finished/);
+  assert.doesNotMatch(f.notices[0], /cli (other|quoted):/);
+});

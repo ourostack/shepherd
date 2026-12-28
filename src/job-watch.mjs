@@ -12,6 +12,7 @@ import { ownedLock, sessionsRoot, writeJson } from './store.mjs';
 
 const fileOf = (state) => path.join(state, 'job-watch.json');
 const REVIEW_MS = 5 * 60000;
+const SHELL_EXIT = /(?:^|\n)<shellId: ([\w-]+) completed with exit code (-?\d+)>\s*$/;
 const THREAD = /https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(issues|pull|actions\/runs)\/([1-9]\d*)(?:#issuecomment-(\d+))?\b/;
 const utc = (s) => typeof s === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?Z$/.test(s) && Number.isFinite(Date.parse(s));
 const targetOf = (ref) => `${ref[1]}${ref[2] === 'actions/runs' ? ' run ' : '#'}${ref[3]}`;
@@ -49,8 +50,8 @@ function declaredWait(text, saved = null) {
 // successful shell wrapper around a failed command proves nothing.
 function shellResult(command, output) {
   if (typeof command !== 'string' || typeof output !== 'string' || /[\n;&|`$<>]/.test(command)) return null;
-  const exit = /(?:^|\n)<shellId: [\w-]+ completed with exit code (\d+)>\s*$/.exec(output);
-  return exit && { command: command.trim(), code: Number(exit[1]), text: output.slice(0, exit.index).trim() };
+  const exit = SHELL_EXIT.exec(output);
+  return exit && { command: command.trim(), code: Number(exit[2]), text: output.slice(0, exit.index).trim() };
 }
 
 function observedThread({ command, text }) {
@@ -93,11 +94,13 @@ function evidence(lines, id, now) {
   const events = parseLines(lines);
   if (!events.length || lines.at(-1) !== '' || events.length !== lines.filter(Boolean).length) return null;
   const calls = new Map(), threads = new Map(), checks = new Map(), shells = new Map(), agents = new Map();
-  let wait, lastProgress = null, edit, fault = null, stopped = false, question, last = 0;
-  const progress = (what, at) => { lastProgress = { what, at }; wait = null; };
-  const declare = (next, at) => {
+  const declared = new Map();
+  let lastProgress = null, edit, fault = null, stopped = false, question, last = 0;
+  const progress = (what, at) => { lastProgress = { what, at }; declared.delete('current'); };
+  const declare = (next, at, job = 'current') => {
+    const wait = declared.get(job);
     const same = wait?.kind === next.kind && wait.target === next.target && wait.cited === next.cited;
-    wait = { ...next, since: same ? wait.since : at, held: next.held || !!wait?.held };
+    declared.set(job, { ...next, since: same ? wait.since : at, held: next.held || !!wait?.held });
   };
   for (const { type, timestamp: at, data, agentId } of events) {
     if (typeof type !== 'string') return null;
@@ -120,7 +123,7 @@ function evidence(lines, id, now) {
     }
     if (type === 'session.task_complete' || type === 'session.shutdown' || (type === 'abort' && isPersonAbort(data?.reason))) stopped = true;
     if (type === 'user.message' && !data?.agentAuthored && !data?.isAutopilotContinuation) {
-      wait = null;
+      declared.clear();
       question = null;
       calls.clear();
       shells.clear();
@@ -153,6 +156,15 @@ function evidence(lines, id, now) {
     if (name === 'bash' && /^gh (?:issue|pr|run) view /.test(commandText)
       && (!result || result.code || data.error || data.success !== true)) threads.clear();
     if (data.error) continue;
+    if (name === 'read_bash' || name === 'stop_bash') {
+      const key = String(start.arguments?.shellId);
+      const shell = shells.get(key);
+      if (name === 'stop_bash' && data.success === true) shells.delete(key);
+      else if (shell && !shell.at && typeof output === 'string' && SHELL_EXIT.exec(output)?.[1] === key) {
+        Object.assign(shell, { answer: 'shell finished', at });
+      }
+      continue;
+    }
     if (['ask_user', 'ask_followup_question', 'request_user_input'].includes(name) && data.success === true && typeof output === 'string' && output.trim()) {
       question = { answer: 'question returned', at, since: start.since };
     }
@@ -172,8 +184,8 @@ function evidence(lines, id, now) {
     if (data.success === true && !code) {
       const observed = observedThread(result);
       if (observed && Object.hasOwn(observed, 'saved')) {
-        if (observed.saved) declare(observed.saved, at);
-        else if (wait?.target === observed.target) wait = null;
+        if (observed.saved) declare(observed.saved, at, observed.target);
+        else declared.delete(observed.target);
       } else if (observed) {
         const prior = threads.get(observed.target);
         const same = prior && prior.value.state === observed.value.state && prior.value.status === observed.value.status
@@ -199,16 +211,17 @@ function evidence(lines, id, now) {
   if (stopped) return { stopped };
   const { awaiting } = tailFacts(events);
   const waits = [];
-  let signal;
-  if (wait) {
+  for (const [job, wait] of declared) {
     const { held, cited, ...info } = wait;
     let reply = answerTo(wait, threads.get(wait.target));
     if (wait.kind === 'shell') reply = shells.get(wait.target);
     if (wait.kind === 'agent') reply = agents.get(wait.target);
     if (wait.kind === 'answer' && !wait.target && Date.parse(question?.since) >= Date.parse(wait.since)) reply = question;
-    waits.push({ ...info, answer: reply?.answer ?? 'unknown', ...(reply?.at ? { observedAt: reply.at } : {}), ...(held ? { held } : {}) });
-    if (reply?.at && reply.answer !== 'pending') signal = { reason: reply.answer, at: reply.at, key: [wait.target, cited, reply.answer, reply.revision ?? reply.since] };
-    if (wait.kind === 'verification' && fault?.state === 'failed again') signal = { reason: fault.state, at: fault.at, key: [fault.key, edit] };
+    const result = { ...info, answer: reply?.answer ?? 'unknown', ...(reply?.at ? { observedAt: reply.at } : {}), ...(held ? { held } : {}) };
+    if (job !== 'current') result.job = job;
+    if (reply?.at && reply.answer !== 'pending') result.signal = { reason: reply.answer, at: reply.at, key: [wait.target, cited, reply.answer, reply.revision ?? reply.since] };
+    if (wait.kind === 'verification' && fault?.state === 'failed again') result.signal = { reason: fault.state, at: fault.at, key: [fault.key, edit] };
+    waits.push(result);
   }
   for (const [kind, pending] of [['shell', shells], ['agent', agents]]) {
     for (const [target, job] of pending) {
@@ -216,7 +229,7 @@ function evidence(lines, id, now) {
     }
   }
   if (awaiting) waits.push({ kind: awaiting, answer: 'pending' });
-  return { waits, lastProgress, fault: fault && { state: fault.state, at: fault.at }, signal, held: !!awaiting || wait?.held || waits.length > 1 };
+  return { waits, lastProgress, fault: fault && { state: fault.state, at: fault.at }, held: !!awaiting };
 }
 
 function readJobs(state) {
@@ -238,8 +251,9 @@ export function jobStatus(state, now) {
     const { checked, sessions, told, problem } = jobs;
     const age = now - Date.parse(checked);
     if (age < 0 || age >= 3600000) return { checked, sessions: [], problem: 'no recent pass; check the resident watch' };
-    return { checked, ...(problem ? { problem } : {}), sessions: sessions.map(({ noticeKey, ...s }) =>
-      noticeKey ? { ...s, notice: told[noticeKey]?.delivery } : s) };
+    return { checked, ...(problem ? { problem } : {}), sessions: sessions.map((s) => ({
+      ...s, waits: s.waits.map(({ noticeKey, ...w }) => noticeKey ? { ...w, notice: told[noticeKey]?.delivery } : w),
+    })) };
   } catch {
     return { checked: null, sessions: [], problem: 'cannot read job-watch.json; check the resident watch log' };
   }
@@ -261,8 +275,9 @@ function withListing(facts, readings, now) {
   const failed = latest.list === 'timed_out';
   const at = new Date(latest.at).toISOString();
   const reason = failed ? 'listing timed out' : 'listing completed';
-  const waits = facts.waits.map((w) => w === wait ? { ...w, answer: failed ? 'pending' : reason, observedAt: at } : w);
-  return { ...facts, waits, fault: failed ? { state: reason, at } : null, signal: { reason, at, key: [reason, wait.since] } };
+  const signal = { reason, at, key: [reason, wait.since] };
+  const waits = facts.waits.map((w) => w === wait ? { ...w, answer: failed ? 'pending' : reason, observedAt: at, signal } : w);
+  return { ...facts, waits, fault: failed ? { state: reason, at } : null };
 }
 
 async function jobs(d, now, busy) {
@@ -303,16 +318,18 @@ async function jobs(d, now, busy) {
     const facts = stat && stat.isFile() && stat.nlink === 1 && stat.mtimeMs <= now
       ? withListing(derivedFromHistory(d, id, now, 'job', ({ lines }) => evidence(lines, id, now), Boolean), readings, now) : null;
     if (facts?.stopped) continue;
-    const { waits = [], lastProgress = null, fault = null, signal, held } = facts ?? {};
+    const { waits = [], lastProgress = null, fault = null, held } = facts ?? {};
     const moved = Date.parse(lastProgress?.at ?? '') || 0;
-    const waiting = waits.some((w) => !w.since || Date.parse(w.since) >= moved);
-    const item = { id, source, waits, lastProgress, fault, state: waiting ? 'waiting' : moved ? 'progress observed' : 'unknown' };
+    const item = { id, source, waits: [], lastProgress, fault, state: waits.length ? 'waiting' : moved ? 'progress observed' : 'unknown' };
     if (!facts || clipped) item.problem = 'history incomplete';
-    if (signal && !held && !clipped && !incomplete && !row?.interrupted && !busy.has(id) && moved < Date.parse(signal.at)
-      && now - Math.max(Date.parse(signal.at), Date.parse(waits[0].since)) >= REVIEW_MS && now - Date.parse(signal.at) <= STALE_MS) {
-      item.state = 'needs review';
-      item.reason = signal.reason;
-      item.noticeKey = promptHash(JSON.stringify([id, ...signal.key, lastProgress]));
+    for (const { signal, ...wait } of waits) {
+      if (signal && !wait.held && !held && !clipped && !incomplete && !row?.interrupted && !busy.has(id) && moved < Date.parse(signal.at)
+        && now - Math.max(Date.parse(signal.at), Date.parse(wait.since)) >= REVIEW_MS && now - Date.parse(signal.at) <= STALE_MS) {
+        item.state = 'needs review';
+        wait.reason = signal.reason;
+        wait.noticeKey = promptHash(JSON.stringify([id, wait.job ?? wait.target, ...signal.key]));
+      }
+      item.waits.push(wait);
     }
     sessions.push(item);
   }
@@ -320,7 +337,7 @@ async function jobs(d, now, busy) {
 }
 
 function jobLine(job) {
-  const wait = job.waits.map((w) => `${w.kind}${w.target ? ` on ${w.target}` : ''}: ${w.answer}${w.observedAt ? ` at ${w.observedAt}` : ''}${w.lookAgainBy ? `; look again by ${w.lookAgainBy}` : ''}${w.held ? '; held' : ''}`).join('; ');
+  const wait = job.waits.map((w) => `${w.job && w.job !== w.target ? `${w.job}: ` : ''}${w.kind}${w.target ? ` on ${w.target}` : ''}: ${w.answer}${w.observedAt ? ` at ${w.observedAt}` : ''}${w.lookAgainBy ? `; look again by ${w.lookAgainBy}` : ''}${w.held ? '; held' : ''}${w.notice ? `; notice ${w.notice}` : ''}`).join('; ');
   const last = job.lastProgress;
   return `${job.source} ${job.id}: ${job.state}; ${wait || 'dependency unknown'}; last progress: ${last ? `${last.what} at ${last.at}` : 'unknown'}; fault: ${job.fault ? `${job.fault.state} at ${job.fault.at}` : 'unknown'}${job.problem ? `; ${job.problem}` : ''}`;
 }
@@ -330,9 +347,9 @@ export function renderJobs({ sessions, checked, problem }) {
   const waits = sessions.filter((s) => s.state === 'waiting');
   const unknown = sessions.filter((s) => s.state === 'unknown').length;
   const lines = [`job watch: ${review.length} for review, ${waits.length} waiting, ${sessions.length - review.length - waits.length - unknown} with observed progress, ${unknown} unknown${checked ? ` as of ${checked}` : ''}${problem ? `; ${problem}` : ''}`];
-  for (const job of [...review, ...waits]) lines.push(`  ${jobLine(job)}${job.notice ? `; notice ${job.notice}` : ''}`);
+  for (const job of [...review, ...waits]) lines.push(`  ${jobLine(job)}`);
   if (review.length) lines.push('  Check the evidence with the current owner. Keep all holds; a reply is not permission.');
-  if (review.some((s) => s.notice === 'unconfirmed')) lines.push('  Check told.log before contacting the owner.');
+  if (review.some((s) => s.waits.some((w) => w.notice === 'unconfirmed'))) lines.push('  Check told.log before contacting the owner.');
   if (unknown) lines.push('  See shepherd watch --status --json for individual jobs and gaps in their histories.');
   return lines.join('\n');
 }
@@ -347,8 +364,16 @@ export async function watchJobs(d, tell, busy) {
     const result = await jobs(d, now, busy);
     const previous = readJobs(d.state);
     const told = Object.fromEntries(Object.entries(previous?.told ?? {}).filter(([, entry]) => now - entry.at <= STALE_MS));
-    const fresh = result.sessions.filter((s) => s.noticeKey && !Object.hasOwn(told, s.noticeKey));
-    for (const s of fresh) told[s.noticeKey] = { at: now, delivery: 'unconfirmed' };
+    const fresh = [];
+    for (const session of result.sessions) {
+      const waits = [];
+      for (const w of session.waits) {
+        if (!w.noticeKey || Object.hasOwn(told, w.noticeKey)) continue;
+        told[w.noticeKey] = { at: now, delivery: 'unconfirmed' };
+        waits.push(w);
+      }
+      if (waits.length) fresh.push({ ...session, waits });
+    }
     const save = () => writeJson(file, { ...result, told }, { strict: true });
     // Persist before dispatch. An interrupted or unconfirmed notice is not safe to repeat.
     save();
@@ -356,7 +381,7 @@ export async function watchJobs(d, tell, busy) {
     const response = await tell(`Review these waits with the current owner. Check the evidence and keep all holds. A reply is not permission to take over or start another writer.\n${fresh.map(jobLine).join('\n')}`,
       'Shepherd saw a finished dependency or a repeated failure while a job waited');
     if (response?.ok) {
-      for (const s of fresh) told[s.noticeKey].delivery = 'sent';
+      for (const s of fresh) for (const w of s.waits) told[w.noticeKey].delivery = 'sent';
       save();
     }
   } finally {
