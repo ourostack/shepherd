@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { observeCliMail } from './cli-mail.mjs';
 import { promptHash, readFrom, readTail, TAIL_BYTES } from './history.mjs';
 import { parseLines, tailFacts } from './rows.mjs';
 import { readPending } from './store.mjs';
@@ -180,6 +181,7 @@ export function historyMatches(d, check) {
 }
 
 export async function observeDelivery(d, check, remaining = PROBE_MS) {
+  if (check.cli) return observeCliMail(d, check);
   const { activity, hits, ambiguous } = historyMatches(d, check);
   const { items } = !hits && remaining > 0 ? await sessionActivity(d, check.session_id, Math.min(PROBE_MS, remaining)) : {};
   const matches = items?.map((item) => item.kind === 'message' ? match(check, item, item.text ?? item.display_text) : 'different');
