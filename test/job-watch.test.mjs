@@ -558,3 +558,50 @@ test('an ordinary restart can show fresh evidence but never lifts an explicit st
   assert.match(f.notices[0], /cli resumed:/);
   assert.doesNotMatch(f.notices[0], /cli aborted:/);
 });
+
+test('a repeated assistant wait shares the saved hold, its original time and its clear in either order', async () => {
+  const f = fixture();
+  const wait = `Waiting for an answer on ${link}.`;
+  const saved = (minutes, body) => shell('gh api repos/example/widgets/issues/comments/250 -X PATCH -F body=@status',
+    JSON.stringify({ html_url: `${link}#issuecomment-250`, body: `${body}\n<!-- ouro-drain-status -->` }), minutes);
+  const unrelated = shell('gh api repos/example/widgets/issues/comments/251 -X PATCH -F body=@status',
+    JSON.stringify({ html_url: `${link}0#issuecomment-251`, body: `Waiting for ${link}0 to close.\n<!-- ouro-drain-status -->` }), 26);
+  const held = `${wait}\nLook again by: 2030-05-04T10:00Z\nHold: h7:build`;
+  for (const savedFirst of [true, false]) {
+    const id = `saved-first-${savedFirst}`;
+    const steps = savedFirst ? [...saved(24, held), message(wait, 22)] : [message(wait, 24), ...saved(22, held)];
+    f.history(id, [...unrelated, ...steps, ...snapshot(link, [reply])], true);
+    f.history(`cleared-${id}`, [...unrelated, ...steps, ...snapshot(link, [reply]), ...saved(11, 'No longer waiting.')], true);
+  }
+  await f.duty().run();
+  for (const job of f.status().jobs.sessions) {
+    assert.equal(job.waits[0].target, 'example/widgets#170');
+    if (job.id.startsWith('cleared-')) assert.equal(job.waits.length, 1);
+    else {
+      assert.equal(job.waits.length, 2);
+      assert.equal(job.waits[1].held, true);
+      assert.equal(job.waits[1].since, iso(24));
+      assert.equal(job.waits[1].lookAgainBy, '2030-05-04T10:00Z');
+    }
+  }
+  assert.deepEqual(f.notices, []);
+});
+
+test('a fresh job after an automatic wake can move; finished work and a person’s stop stay retired', async () => {
+  const f = fixture();
+  const done = [...change, ...observedReply, ['session.task_complete', { summary: 'finished the first job' }, at(17)]];
+  const wake = ['user.message', { content: 'new work\n<!-- shepherd-wake: next -->' }, at(15)];
+  const fresh = [message(`Waiting for ${link} to close.`, 14),
+    ...shell('gh issue view 17 --json url,state', JSON.stringify({ url: link, state: 'CLOSED' }), 12)];
+  f.history('fresh', [...done, wake, ...fresh], true);
+  f.history('retired', [...done, wake], true);
+  f.history('no-wake', [...done, ...fresh], true);
+  f.history('stopped', [...done, ['abort', { reason: 'user_initiated' }, at(16)], wake, ...fresh], true);
+  await f.duty().run();
+  const jobs = f.status().jobs.sessions;
+  assert.deepEqual(jobs.map((j) => j.id), ['fresh']);
+  assert.equal(jobs[0].lastProgress, null);
+  assert.deepEqual(jobs[0].waits.map((w) => w.answer), ['closed']);
+  assert.equal(f.notices.length, 1);
+  assert.match(f.notices[0], /cli fresh:/);
+});

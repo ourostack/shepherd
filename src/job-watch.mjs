@@ -131,25 +131,46 @@ function observe(threads, observed, at) {
 
 function scanState() {
   return { calls: new Map(), threads: new Map(), checks: new Map(), shells: new Map(), agents: new Map(),
-    declared: new Map(), permissions: new Set(), lastProgress: null, fault: null, stopped: false, last: 0 };
+    declared: new Map(), permissions: new Set(), lastProgress: null, fault: null, stopped: false, completed: false, last: 0 };
+}
+
+// The saved claim and a restatement in chat describe the same dependency.
+// Keep the first ask and every hold under the claim that can later clear it.
+function declare(waits, next, at, job = 'current') {
+  const matches = (w) => w?.kind === next.kind && w.target === next.target;
+  const merge = (prior) => matches(prior)
+    ? { ...prior, ...next, questionId: prior.questionId, held: prior.held || next.held }
+    : { ...next, since: at };
+  if (next.target && job === 'current') {
+    let saved = false;
+    for (const [key, wait] of waits) {
+      if (key === 'current' || !matches(wait)) continue;
+      waits.set(key, merge(wait));
+      saved = true;
+    }
+    if (saved) return;
+  }
+  if (next.target && job !== 'current' && matches(waits.get('current'))) {
+    if (!waits.has(job)) waits.set(job, waits.get('current'));
+    waits.delete('current');
+  }
+  waits.set(job, merge(waits.get(job)));
 }
 
 function evidence(lines, id, now, isAutomatic, scan = scanState()) {
   const events = parseLines(lines);
   if (!events.length || lines.at(-1) !== '' || events.length !== lines.filter(Boolean).length) return null;
   const { calls, threads, checks, shells, agents, declared, permissions } = scan;
-  let { lastProgress, edit, fault, stopped, shutdown, question, last } = scan;
+  let { lastProgress, edit, fault, stopped, shutdown, completed, woken, question, last } = scan;
   const progress = (what, at) => { lastProgress = { what, at }; declared.delete('current'); };
-  const declare = (next, at, job = 'current') => {
-    const current = declared.get('current');
-    if (job !== 'current' && current?.target === job && current.kind === next.kind) {
-      if (!declared.has(job)) declared.set(job, current);
-      declared.delete('current');
-    }
-    const wait = declared.get(job);
-    const same = wait?.kind === next.kind && wait.target === next.target;
-    declared.set(job, { ...next, questionId: same ? wait.questionId : next.questionId,
-      since: same ? wait.since : at, held: next.held || !!wait?.held });
+  const retireJob = () => {
+    declared.clear();
+    calls.clear();
+    shells.clear();
+    agents.clear();
+    threads.clear();
+    checks.clear();
+    lastProgress = edit = fault = question = null;
   };
   for (const { type, timestamp: at, data, agentId } of events) {
     if (typeof type !== 'string') return null;
@@ -175,20 +196,25 @@ function evidence(lines, id, now, isAutomatic, scan = scanState()) {
     if (type === 'permission.requested' && data?.requestId && !data.resolvedByHook) permissions.add(data.requestId);
     if (type === 'permission.completed') permissions.delete(data?.requestId);
     if (type === 'session.shutdown') shutdown = true;
-    if (type === 'session.task_complete' || (type === 'abort' && isPersonAbort(data?.reason))) stopped = true;
-    if (type === 'user.message' && typeof data?.content === 'string' && data.content.trim() && fromPerson(data, isAutomatic)) {
-      declared.clear();
-      question = null;
-      shells.clear();
-      agents.clear();
-      threads.clear();
-      checks.clear();
-      lastProgress = edit = fault = null;
-      stopped = shutdown = false;
+    if (type === 'abort' && isPersonAbort(data?.reason)) stopped = true;
+    if (type === 'session.task_complete') {
+      retireJob();
+      completed = true;
+      woken = false;
+    }
+    if (type === 'user.message' && typeof data?.content === 'string' && data.content.trim()) {
+      if (fromPerson(data, isAutomatic)) {
+        retireJob();
+        stopped = shutdown = completed = false;
+      } else if (completed) woken = true;
+    }
+    if (completed) {
+      if (!woken || !['assistant.turn_start', 'assistant.message', 'tool.execution_start'].includes(type)) continue;
+      completed = false;
     }
     if (type === 'assistant.message') {
       const next = declaredWait(data?.content);
-      if (next) declare(next, at);
+      if (next) declare(declared, next, at);
     }
     if (type === 'system.notification' && data?.kind?.type === 'shell_completed') {
       const shell = shells.get(String(data.kind.shellId));
@@ -244,7 +270,7 @@ function evidence(lines, id, now, isAutomatic, scan = scanState()) {
     if (data.success === true && !code) {
       const observed = observedThread(result);
       if (observed && Object.hasOwn(observed, 'saved')) {
-        if (observed.saved) declare(observed.saved, at, observed.target);
+        if (observed.saved) declare(declared, observed.saved, at, observed.target);
         else declared.delete(observed.target);
       } else if (observed) observe(threads, observed, at);
       else if (/^gh (?:issue|pr|run) view .+ --json\b/.test(command)) invalidateRead(threads, command);
@@ -268,8 +294,8 @@ function evidence(lines, id, now, isAutomatic, scan = scanState()) {
       }
     }
   }
-  Object.assign(scan, { lastProgress, edit, fault, stopped, shutdown, question, last });
-  if (stopped || shutdown) return { stopped: true };
+  Object.assign(scan, { lastProgress, edit, fault, stopped, shutdown, completed, woken, question, last });
+  if (stopped || shutdown || completed) return { stopped: true };
   const { awaiting } = tailFacts([...calls.values()].map((data) => ({ type: 'tool.execution_start', data })));
   const waits = [];
   for (const [job, wait] of declared) {
