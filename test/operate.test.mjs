@@ -2765,6 +2765,40 @@ test('a workspace refusal before the session socket opens prevents the session r
   });
 });
 
+for (const waiting of ['rename_session', 'set_session_mode', 'send_message']) test(`a refusal before the ${waiting} socket opens prevents the write`, async () => {
+  const opening = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  await withCopilot({ projects: [{ id: 'p1' }], reply(m) {
+    if (m.type === 'create_session') {
+      opening.resolve(m);
+      return [];
+    }
+    if (m.type === 'list_workspaces') return [{ type: 'workspace_list', workspaces: [lane('w-new', WORKSPACE_SESSION)] }];
+  } }, async ({ d, app }) => {
+    const args = { project_id: 'p1', name: 'Review', idempotency_key: 'socket-refusal', kickoff: { prompt: 'Go' } };
+    const original = create(d, args);
+    const request = await opening.promise;
+    const exchange = async (frames, opts) => {
+      if (frames[0].type === waiting) {
+        pending.resolve();
+        await release.promise;
+      }
+      return d.exchange(frames, opts);
+    };
+    exchange.supportsBeforeSend = true;
+    const retry = create({ ...d, exchange }, args);
+    await pending.promise;
+    app.push({ type: 'session_creation_failed', request_id: request.request_id, message: 'refused' });
+    const refused = await original;
+    release.resolve();
+    assert.deepEqual(refused, { ok: false, created: false, error: 'refused' });
+    assert.deepEqual(await retry, { ...refused, reused: true });
+    assert.equal(app.received.some((m) => m.type === waiting), false);
+    assert.equal(app.received.some((m) => m.type === 'send_message'), false);
+  });
+});
+
 test('repeats of one create name the session that still needs its first message, then send it once', async () => {
   const workspaces = [];
   let list;
