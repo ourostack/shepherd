@@ -2064,6 +2064,10 @@ test('explicit AX booleans preserve the actual wait mode and never attribute own
         assert.equal((await runOperation('messages', { session_id: WORKING, sent: 'literal' }, d)).evidence, 'unverifiable');
       }
     }
+    const command = `shepherd send ${IDLE} --message Brief --named --why handoff`;
+    fs.writeFileSync(file, entry('tool.execution_start', { toolCallId: 'literal', toolName: 'bash', arguments: { command } }));
+    assert.equal((await send(d, { session_id: IDLE, message: 'Brief', named: true })).sender?.session_id, WORKING);
+    assert.equal((await send(d, { session_id: IDLE, message: 'Brief' })).sender, undefined);
   });
 });
 
@@ -2205,6 +2209,17 @@ test('a named send is forwarded to the remote Shepherd', async () => {
       assert.equal(result.session_id, OLD);
       assert.equal(app.received.find((m) => m.type === 'send_message').session_id, OLD);
     });
+  });
+});
+
+test('an older remote Shepherd refusing named input is never mistaken for delivery', async () => {
+  await withCopilot({}, async ({ d }) => {
+    d.ssh = async () => ({ exit: 2, output: JSON.stringify({ error: { exit: 2, code: 'bad-input', thing: 'send', problem: 'unknown input key "named" for send' } }) });
+    const result = await send(d, { session_id: OLD, message: 'Answer', named: true, via: 'target.invalid' });
+    assert.equal(result.ok, false);
+    assert.equal(result.delivery_state, 'unknown');
+    assert.match(result.error, /unknown input key "named"/);
+    assert.match(result.error, /Do not resend/);
   });
 });
 

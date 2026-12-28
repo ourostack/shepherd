@@ -87,8 +87,24 @@ test('toolArgs reads one JSON object from --input, and a flag wins over the inpu
   const input = JSON.stringify({ session_id: IDLE, message: 'from input', delivery_mode: 'immediate' });
   assert.deepEqual(toolArgs('send', { input, delivery: 'enqueue' }), { session_id: IDLE, message: 'from input', delivery_mode: 'enqueue' });
   assert.deepEqual(toolArgs('send', { input: JSON.stringify({ session_id: IDLE, message: 'm', delivery: 'enqueue', 'as-user': true }) }), { session_id: IDLE, message: 'm', delivery_mode: 'enqueue', as_user: true }, 'a flag\'s own name is taken for its key');
+  assert.equal(toolArgs('send', { input: JSON.stringify({ named: true }) }).named, true);
   const c = toolArgs('create', { input: JSON.stringify({ project_id: 'Shepherd', kickoff: { prompt: 'go', permission_mode: 'manual' } }) });
   assert.deepEqual(c, { project_id: 'Shepherd', kickoff: { prompt: 'go', permission_mode: 'manual' } });
+});
+
+test('send --named delivers retained work to the listed working predecessor', async () => {
+  await withApp(async ({ appHome, home, app, state }) => {
+    fs.writeFileSync(path.join(state, 'lineage.json'), JSON.stringify({ sessions: { [IDLE]: { predecessor: WORKING, marker: 'structured', at: new Date().toISOString() } } }));
+    const args = ['send', WORKING, '--message', 'Answer to your retained work', '--json', '--copilot-home', appHome];
+    const ordinary = await cli(args, { home });
+    assert.equal(ordinary.status, 0, ordinary.stderr);
+    assert.equal(json(ordinary).session_id, IDLE);
+    assert.match(json(ordinary).note, /--named/);
+    const named = await cli([...args, '--named'], { home });
+    assert.equal(named.status, 0, named.stderr);
+    assert.equal(json(named).session_id, WORKING);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').at(-1).session_id, WORKING);
+  });
 });
 
 test('toolArgs refuses what it cannot read, with the verb\'s help as the fix', () => {
