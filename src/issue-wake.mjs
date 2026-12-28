@@ -56,7 +56,7 @@ function pollArguments(args, dir) {
   } catch { return { reason: 'issue-poll-arguments: the poll options are invalid' }; }
 }
 
-// Desk identifies the whole pending batch but prints only the first 20 titles, each on one line.
+// Desk identifies the offered events but prints only the first 20 titles, each on one line.
 const issueId = (repo, events) => createHash('sha1').update(JSON.stringify([repo, events])).digest('hex').slice(0, 16);
 
 function issueMessage(prefix, events) {
@@ -136,7 +136,9 @@ export function issueWakeCheck(runner, wake, remote) {
     if (state.successor?.from === configured) return 'issue-successor-from: the configured drain has a successor';
     if (state.successor?.to === session) return 'issue-successor-to: the wake names a successor';
     if (state.targetGone?.candidate) return 'issue-target-gone: Desk is checking a missing drain target';
-    if (JSON.stringify(state.pending) !== JSON.stringify(events)) return 'issue-pending-changed: the pending issues no longer match the wake';
+    // Desk leaves unread siblings pending and excludes them from both the offer and its acknowledgement.
+    const offered = Array.isArray(state.pending) && state.pending.filter((event) => event?.waitForRead !== true);
+    if (JSON.stringify(offered) !== JSON.stringify(events)) return 'issue-pending-changed: the pending issues no longer match the wake';
     return null;
   }
   function check(row) {
@@ -223,16 +225,22 @@ export function reserveIssueBatch(stateDir, runner, wake, issue, app, now) {
         return false;
       }
     };
-    const trustedRoute = (target, primary) => !!target.row
-      && !issue.current(target.row, !!primary || !!target.from, target.targetKind === 'session' ? target.target : undefined)
-      && (!primary?.row || !issue.current(primary.row, !!primary.from));
+    const routeProblem = (target, primary) => {
+      if (!target.row) return 'issue-identity-missing: the destination has no session entry';
+      return issue.current(target.row, !!primary || !!target.from, target.targetKind === 'session' ? target.target : undefined)
+        ?? (primary?.row ? issue.current(primary.row, !!primary.from) : null);
+    };
     return {
       close, current, since, prior: record,
       get retry() { return record?.previous; },
       get fallback() { return record.fallback; },
       get trusted() { return record.trusted; },
-      matches: (target, primary) => target.ok && target.row && record.destination === destination(target, primary)
-        && record.check.session_id === target.session && trustedRoute(target, primary),
+      mismatch(target, primary) {
+        if (!target.ok || !target.row || record.destination !== destination(target, primary) || record.check.session_id !== target.session) {
+          return 'issue-destination-changed: the destination no longer matches the saved issue claim';
+        }
+        return routeProblem(target, primary);
+      },
       async retryClear() {
         const observation = await observeDelivery(app, { ...record.previous, marked: false });
         return !contradicts(observation.receipt_state);
@@ -252,7 +260,7 @@ export function reserveIssueBatch(stateDir, runner, wake, issue, app, now) {
       },
       begin(target, message, primary) {
         if (record && (record.phase !== 'not_sent' || record.attempt !== 1)) return null;
-        const trusted = trustedRoute(target, primary);
+        const trusted = !routeProblem(target, primary);
         if ((record || primary) && !trusted) return null;
         original = record;
         const requestId = randomUUID();

@@ -1276,6 +1276,112 @@ test('an unanswered workspace lookup can use a fresh plain listing for the same 
   assert.ok(listings >= 5, 'routing, timeout, fresh lookup, dispatch check and acknowledgement check');
 });
 
+function plainDispatch(t) {
+  const poll = issuePoll(t);
+  const { d, app, workspaces, wake } = poll;
+  const [drain] = workspaces;
+  drain.archivedAt = null;
+  drain.session.isRunning = true;
+  drain.session.wasInterrupted = false;
+  const writes = [];
+  let listings = 0;
+  d.exchange = async (messages, opts) => {
+    const [m] = messages;
+    if (m.type === 'list_workspaces') {
+      const frames = await app.exchange(messages, opts);
+      if (++listings === 2) return [frames[1]];
+      if (listings === 3) frames[0].hydration_complete = false;
+      return frames;
+    }
+    if (m.type === 'get_session_queue') {
+      poll.onQueue?.();
+      return [{ request_id: m.request_id, data: { items: [{ id: 'old', kind: 'message', source: 'user', display_text: wake.message }] } }];
+    }
+    writes.push(m.type);
+    return app.exchange(messages, opts);
+  };
+  return Object.assign(poll, { drain, writes });
+}
+
+test('a plain dispatch checks the offered batch, leaving unread siblings pending', async (t) => {
+  const { go, wake, app, state, reports, drain } = plainDispatch(t);
+  drain.projectSessionId = OTHER;
+  drain.sessionAliases = [SESSION];
+  const unread = { ...wake.events[0], number: 43, waitForRead: true };
+  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: [unread, ...wake.events] } }));
+  const result = await go();
+  assert.equal(result.lastDelivered, 1, result.lastError);
+  assert.deepEqual(reports, [wake.done]);
+  assert.match((await go()).lastError, /already claimed/);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+});
+
+test('one poll distinguishes three lookup outcomes for the same drain', async (t) => {
+  const { go, wake, app, poll, state, config, d, workspaces } = issuePoll(t);
+  const [drain] = workspaces;
+  Object.assign(drain, { archivedAt: null, projectSessionId: OTHER });
+  for (const [repo, id] of [['example/paper', '43b59ce0f57f1e10'], ['example/ink', 'ab1635b625279b4e']]) {
+    poll.wakes.push({ ...wake, id, repo, message: wake.message.replace(wake.repo, repo), replaces: wake.replaces.replace(wake.repo, repo),
+      done: wake.done.map((part) => part === wake.repo ? repo : part === wake.id ? id : part) });
+  }
+  fs.writeFileSync(config, JSON.stringify({ drains: poll.wakes.map(({ repo, session }) => ({ repo, session })) }));
+  const states = Object.fromEntries(poll.wakes.map(({ repo, events }) => [repo, { pending: events }]));
+  states['example/ink'].pending = [...wake.events, { ...wake.events[0], number: 43, waitForRead: true }];
+  fs.writeFileSync(state, JSON.stringify(states));
+  let listings = 0;
+  d.exchange = async (messages, opts) => {
+    if (messages[0].type === 'list_workspaces') {
+      if (++listings === 2) throw new Error('private');
+      if ([3, 4, 5].includes(listings)) return [{ type: 'general_chat_sessions_list', sessions: [] }];
+    }
+    return app.exchange(messages, opts);
+  };
+  assert.equal((await go()).lastDelivered, 1);
+  const [failed, timeout, sent] = readWakeDecisions(d.state);
+  assert.match(failed.reason, /^held: issue-list-unavailable:/);
+  assert.match(timeout.reason, /^held: issue-list-timeout:/);
+  assert.equal(sent.decision, 'delivered');
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: poll.wakes[2].message }]);
+});
+
+test('a replaced claim stops a plain dispatch without touching its replacement or calling Desk', async (t) => {
+  const poll = plainDispatch(t);
+  const { d, wake, go, writes, reports } = poll;
+  const file = path.join(d.state, 'issue-wakes', wake.id);
+  poll.onQueue = () => fs.writeFileSync(file, 'private replacement');
+  assert.match((await go()).lastError, /held: issue-claim-changed:/);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'private replacement');
+  assert.deepEqual(writes, []);
+  assert.deepEqual(reports, []);
+});
+
+for (const [index, [reason, change]] of [
+  ['confirmation-missing', ({ drain }) => { delete drain.archivedAt; }],
+  ['destination-changed', ({ drain }) => { drain.id = 'private'; }],
+  ['destination-changed', ({ drain }) => { drain.projectSessionId = OTHER; }],
+  ['pending-changed', ({ state, wake }) => { fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: [] } })); }],
+  ['pending-changed', ({ state, wake }) => {
+    fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: [...wake.events, { ...wake.events[0], number: 43, waitForRead: 'true' }] } }));
+  }],
+  ['pending-changed', ({ state, wake }) => {
+    fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: [{ ...wake.events[0], waitForRead: true }] } }));
+  }],
+  ['drain-changed', ({ config, wake }) => { fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: OTHER }] })); }],
+].entries()) test(`a plain dispatch distinguishes issue-${reason} from a changed claim (case ${index + 1})`, async (t) => {
+  const poll = plainDispatch(t);
+  poll.onQueue = () => change(poll);
+  const result = await poll.go();
+  assert.deepEqual(poll.writes, []);
+  checkIssueReason(poll, result, 'held', reason);
+});
+
+test('a prompt mismatch during a plain dispatch is not reported as a changed claim', async (t) => {
+  const poll = plainDispatch(t);
+  poll.wake.message += ' private';
+  checkIssueReason(poll, await poll.go(), 'held', 'message');
+  assert.deepEqual(poll.writes, []);
+});
+
 for (const [problem, change] of [
   ['missing host', ([w]) => { delete w.session.executionLocation; }],
   ['conflicting host', ([w]) => { w.hostId = 'other'; }],
