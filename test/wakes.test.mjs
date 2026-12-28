@@ -5,6 +5,7 @@ import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1276,6 +1277,265 @@ test('an unanswered workspace lookup can use a fresh plain listing for the same 
   assert.ok(listings >= 5, 'routing, timeout, fresh lookup, dispatch check and acknowledgement check');
 });
 
+function plainDispatch(t) {
+  const poll = issuePoll(t);
+  const { d, app, workspaces, wake } = poll;
+  const [drain] = workspaces;
+  drain.archivedAt = null;
+  drain.session.isRunning = true;
+  drain.session.wasInterrupted = false;
+  const writes = [];
+  let listings = 0;
+  d.exchange = async (messages, opts) => {
+    const [m] = messages;
+    if (m.type === 'list_workspaces') {
+      const frames = await app.exchange(messages, opts);
+      if (++listings === 2) return [frames[1]];
+      if (listings === 3) frames[0].hydration_complete = false;
+      return frames;
+    }
+    if (m.type === 'get_session_queue') {
+      poll.onQueue?.();
+      return [{ request_id: m.request_id, data: { items: [{ id: 'old', kind: 'message', source: 'user', display_text: wake.message }] } }];
+    }
+    writes.push(m.type);
+    return app.exchange(messages, opts);
+  };
+  return Object.assign(poll, { drain, writes });
+}
+
+test('a plain dispatch checks the offered batch, leaving unread siblings pending', async (t) => {
+  const { go, wake, app, state, reports, drain } = plainDispatch(t);
+  drain.projectSessionId = OTHER;
+  drain.sessionAliases = [SESSION];
+  const unread = { ...wake.events[0], number: 43, waitForRead: true };
+  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: [unread, ...wake.events] } }));
+  const result = await go();
+  assert.equal(result.lastDelivered, 1, result.lastError);
+  assert.deepEqual(reports, [wake.done]);
+  assert.match((await go()).lastError, /already claimed/);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+});
+
+test('one poll distinguishes three lookup outcomes for the same drain', async (t) => {
+  const { go, wake, app, poll, state, config, d, workspaces } = issuePoll(t);
+  const [drain] = workspaces;
+  Object.assign(drain, { archivedAt: null, projectSessionId: OTHER });
+  for (const [repo, id] of [['example/paper', '43b59ce0f57f1e10'], ['example/ink', 'ab1635b625279b4e']]) {
+    poll.wakes.push({ ...wake, id, repo, message: wake.message.replace(wake.repo, repo), replaces: wake.replaces.replace(wake.repo, repo),
+      done: wake.done.map((part) => part === wake.repo ? repo : part === wake.id ? id : part) });
+  }
+  fs.writeFileSync(config, JSON.stringify({ drains: poll.wakes.map(({ repo, session }) => ({ repo, session })) }));
+  const states = Object.fromEntries(poll.wakes.map(({ repo, events }) => [repo, { pending: events }]));
+  states['example/ink'].pending = [...wake.events, { ...wake.events[0], number: 43, waitForRead: true }];
+  fs.writeFileSync(state, JSON.stringify(states));
+  let listings = 0;
+  d.exchange = async (messages, opts) => {
+    if (messages[0].type === 'list_workspaces') {
+      if (++listings === 2) throw new Error('private');
+      if ([3, 4, 5].includes(listings)) return [{ type: 'general_chat_sessions_list', sessions: [] }];
+    }
+    return app.exchange(messages, opts);
+  };
+  assert.equal((await go()).lastDelivered, 1);
+  const [failed, timeout, sent] = readWakeDecisions(d.state);
+  assert.match(failed.reason, /^held: issue-list-unavailable:/);
+  assert.match(timeout.reason, /^held: issue-list-timeout:/);
+  assert.equal(sent.decision, 'delivered');
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: poll.wakes[2].message }]);
+});
+
+test('a replaced claim stops a plain dispatch without touching its replacement or calling Desk', async (t) => {
+  const poll = plainDispatch(t);
+  const { d, wake, go, writes, reports } = poll;
+  const file = path.join(d.state, 'issue-wakes', wake.id);
+  poll.onQueue = () => fs.writeFileSync(file, 'private replacement');
+  assert.match((await go()).lastError, /held: issue-claim-changed:/);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'private replacement');
+  assert.deepEqual(writes, []);
+  assert.deepEqual(reports, []);
+});
+
+for (const [index, [reason, change]] of [
+  ['confirmation-missing', ({ drain }) => { delete drain.archivedAt; }],
+  ['destination-changed', ({ drain }) => { drain.id = 'private'; }],
+  ['destination-changed', ({ drain }) => { drain.projectSessionId = OTHER; }],
+  ['pending-changed', ({ state, wake }) => { fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: [] } })); }],
+  ['pending-changed', ({ state, wake }) => {
+    fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: [...wake.events, { ...wake.events[0], number: 43, waitForRead: 'true' }] } }));
+  }],
+  ['pending-changed', ({ state, wake }) => {
+    fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: [{ ...wake.events[0], waitForRead: true }] } }));
+  }],
+  ['drain-changed', ({ config, wake }) => { fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: OTHER }] })); }],
+].entries()) test(`a plain dispatch distinguishes issue-${reason} from a changed claim (case ${index + 1})`, async (t) => {
+  const poll = plainDispatch(t);
+  poll.onQueue = () => change(poll);
+  const result = await poll.go();
+  assert.deepEqual(poll.writes, []);
+  checkIssueReason(poll, result, 'held', reason);
+});
+
+test('a prompt mismatch during a plain dispatch is not reported as a changed claim', async (t) => {
+  const poll = plainDispatch(t);
+  poll.wake.message += ' private';
+  checkIssueReason(poll, await poll.go(), 'held', 'message');
+  assert.deepEqual(poll.writes, []);
+});
+
+test('a running drain cannot take unknown wording without saved message evidence', async (t) => {
+  const poll = issuePoll(t);
+  poll.workspaces[0].archivedAt = null;
+  Object.assign(poll.workspaces[0].session, { isRunning: true, wasInterrupted: false });
+  poll.wake.message += ' private';
+  poll.runner.fallback = OWNER;
+  checkIssueReason(poll, await poll.go(), 'held', 'message');
+});
+
+for (const missing of ['archivedAt', 'isRunning', 'host']) {
+  test(`a complete list after a plain one still needs the drain's ${missing}`, async (t) => {
+    const poll = issuePoll(t);
+    const { d, app, workspaces } = poll;
+    const [drain] = workspaces;
+    drain.archivedAt = null;
+    let lists = 0;
+    d.exchange = async (messages, opts) => {
+      const frames = await app.exchange(messages, opts);
+      if (messages[0].type === 'list_workspaces') {
+        frames[0].hydration_complete = ++lists > 1;
+        if (lists > 1) {
+          if (missing === 'archivedAt') delete drain.archivedAt;
+          if (missing === 'isRunning') delete drain.session.isRunning;
+          if (missing === 'host') delete drain.session.executionLocation;
+        }
+      }
+      return frames;
+    };
+    checkIssueReason(poll, await poll.go(), 'held', 'confirmation-missing');
+  });
+}
+
+function savedOffer(poll) {
+  const { wake, state } = poll;
+  const watch = { id: wake.id, session: wake.session, offeredSession: wake.session, numbers: wake.events.map((e) => e.number),
+    messageSha256: createHash('sha256').update(wake.message).digest('hex') };
+  const record = { pending: wake.events, wakeWatch: watch };
+  const save = () => fs.writeFileSync(state, JSON.stringify({ [wake.repo]: record }));
+  save();
+  return { record, watch, save };
+}
+
+test('a verified Desk message reaches the same interrupted drain once, including its review instructions', async (t) => {
+  const poll = plainDispatch(t);
+  const { go, wake, drain, reports, app } = poll;
+  Object.assign(drain.session, { isRunning: false, wasInterrupted: true });
+  wake.message += ' Review the ended hold before resuming: café.';
+  savedOffer(poll);
+  const result = await go();
+  assert.equal(result.lastDelivered, 1, result.lastError);
+  assert.deepEqual(reports, [wake.done]);
+  assert.match((await go()).lastError, /already claimed/);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+});
+
+for (const [change, alter] of [
+  ['bad digest', (watch) => { watch.messageSha256 = null; }],
+  ['different prompt', (watch) => { watch.messageSha256 = 'a'.repeat(64); }],
+  ['wrong batch', (watch) => { watch.id = 'private'; }],
+  ['wrong destination', (watch) => { watch.offeredSession = OTHER; }],
+  ['wrong session', (watch) => { watch.session = OTHER; }],
+  ['wrong issues', (watch) => { watch.numbers = [43]; }],
+]) test(`invalid Desk evidence cannot fall through to a legacy running drain: ${change}`, async (t) => {
+  const poll = issuePoll(t);
+  Object.assign(poll.workspaces[0].session, { isRunning: true, wasInterrupted: false });
+  const { watch, save } = savedOffer(poll);
+  alter(watch);
+  save();
+  poll.runner.fallback = OWNER;
+  checkIssueReason(poll, await poll.go(), 'held', 'message');
+});
+
+for (const change of ['removed', 'replaced', 'pending']) test(`a saved Desk offer is checked again before withdrawing a queue item: ${change}`, async (t) => {
+  const poll = plainDispatch(t);
+  const { record, watch, save } = savedOffer(poll);
+  poll.onQueue = () => {
+    if (change === 'removed') delete watch.messageSha256;
+    if (change === 'replaced') watch.messageSha256 = 'a'.repeat(64);
+    if (change === 'pending') record.pending = [];
+    save();
+  };
+  checkIssueReason(poll, await poll.go(), 'held', change === 'pending' ? 'pending-changed' : 'message');
+  assert.deepEqual(poll.writes, []);
+});
+
+for (const [index, [reason, change]] of [
+  ['confirmation-missing', ({ drain }) => { delete drain.archivedAt; }],
+  ['confirmation-missing', ({ drain }) => { delete drain.session.executionLocation; }],
+  ['message', ({ wake }) => { wake.message = 'Unrelated private text'; }],
+  ['claim-owner', ({ config, wake }) => { fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: wake.session, account: 'example', claimAs: 'other' }] })); }],
+  ['successor-to', ({ record }) => { record.successor = { from: OTHER, to: DRAIN_1, unconfirmed: OTHER }; }],
+  ['pending-changed', ({ record }) => { record.pending = []; }],
+  ['drain-changed', ({ config, wake }) => { fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: OTHER }] })); }],
+].entries()) test(`a matching Desk digest alone cannot authorize a send: ${reason} (case ${index + 1})`, async (t) => {
+  const poll = issuePoll(t);
+  const [drain] = poll.workspaces;
+  drain.archivedAt = null;
+  Object.assign(drain.session, { isRunning: true, wasInterrupted: false });
+  poll.wake.message += ' Check the review reminder.';
+  const { record, save, watch } = savedOffer(poll);
+  change({ ...poll, drain, record });
+  watch.messageSha256 = createHash('sha256').update(poll.wake.message).digest('hex');
+  save();
+  checkIssueReason(poll, await poll.go(), 'held', reason);
+});
+
+test('a later offer with the same events cannot use an earlier message digest', async (t) => {
+  const poll = plainDispatch(t);
+  const { wake, go, app, reports } = poll;
+  wake.message += ' Check this review.';
+  savedOffer(poll);
+  wake.message += ' The earlier session may already have seen it.';
+  checkIssueReason(poll, await go(), 'held', 'message');
+  savedOffer(poll);
+  assert.equal((await go()).lastDelivered, 1);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+  assert.deepEqual(reports.at(-1), wake.done);
+});
+
+for (const direction of ['full to short', 'short to full', 'short retained', 'same prefix', 'full']) {
+  test(`the saved alert identity cannot substitute for a full drain destination: ${direction}`, async (t) => {
+    const poll = issuePoll(t);
+    const { wake, config, workspaces, app, go, reports } = poll;
+    const [drain] = workspaces;
+    drain.archivedAt = null;
+    drain.session.wasInterrupted = false;
+    const prefix = DRAIN_1.slice(0, 8);
+    const { watch, save } = savedOffer(poll);
+    if (direction === 'short to full') {
+      watch.session = watch.offeredSession = prefix;
+      save();
+      watch.session = watch.offeredSession = DRAIN_1;
+    }
+    if (direction === 'full to short') {
+      watch.offeredSession = wake.session = prefix;
+      wake.done[7] = `--session=${prefix}`;
+      fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: prefix }] }));
+    }
+    if (direction === 'short retained') watch.session = prefix;
+    if (direction === 'same prefix') watch.session = `${prefix}${DRAIN_2.slice(8)}`;
+    save();
+    const result = await go();
+    if (direction === 'full' || direction === 'short to full') {
+      assert.equal(result.lastDelivered, 1, result.lastError);
+      assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+      assert.deepEqual(reports, [wake.done]);
+    } else {
+      assert.deepEqual(app.sent, []);
+      assert.match(result.lastError, /held: issue-(session|message):/);
+    }
+  });
+}
+
 for (const [problem, change] of [
   ['missing host', ([w]) => { delete w.session.executionLocation; }],
   ['conflicting host', ([w]) => { w.hostId = 'other'; }],
@@ -1308,6 +1568,86 @@ for (const [problem, change] of [
   assert.match(result.lastError, /held: issue-/);
   assert.deepEqual(writes, []);
   assert.equal(reports[0].at(-2), '--error');
+});
+
+for (const fault of ['ack-batch', 'prefix']) test(`a malformed offer cannot reach a running drain or call an unverified callback: ${fault}`, async (t) => {
+  const poll = issuePoll(t);
+  const { wake, workspaces, runner, app, go, reports } = poll;
+  workspaces[0].archivedAt = null;
+  Object.assign(workspaces[0].session, { isRunning: true, wasInterrupted: false });
+  savedOffer(poll);
+  runner.fallback = OWNER;
+  if (fault === 'ack-batch') wake.done[6] = 'private';
+  else wake.replaces = wake.message = 'private';
+  assert.match((await go()).lastError, new RegExp(`held: issue-${fault}:`));
+  assert.deepEqual(app.sent, []);
+  assert.deepEqual(reports, []);
+});
+
+test('an unread sibling becoming deliverable stops a running legacy drain before queue withdrawal', async (t) => {
+  const poll = issuePoll(t);
+  const { workspaces, wake, state, d, app } = poll;
+  Object.assign(workspaces[0].session, { isRunning: true, wasInterrupted: false });
+  const sibling = { ...wake.events[0], number: 43, waitForRead: true };
+  const save = () => fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: [...wake.events, sibling] } }));
+  save();
+  const writes = [];
+  d.exchange = async (messages, opts) => {
+    const [m] = messages;
+    if (m.type === 'get_session_queue') {
+      delete sibling.waitForRead;
+      save();
+      return [{ request_id: m.request_id, data: { items: [{ id: 'old', kind: 'message', source: 'user', display_text: wake.message }] } }];
+    }
+    if (m.type !== 'list_workspaces') writes.push(m.type);
+    return app.exchange(messages, opts);
+  };
+  const result = await poll.go();
+  assert.deepEqual(writes, []);
+  checkIssueReason(poll, result, 'held', 'pending-changed');
+});
+
+for (const refused of [true, false]) test(`a missing saved digest cannot authorize recovery (refused: ${refused})`, async (t) => {
+  const poll = capturedIssue(t, (m) => refused ? [{ type: 'error', request_id: m.request_id, message: 'session not found' }] : []);
+  const { go, workspaces, land, sends, reports } = poll;
+  workspaces[0].archivedAt = null;
+  const { watch, save } = savedOffer(poll);
+  await go();
+  if (!refused) land();
+  delete watch.messageSha256;
+  save();
+  assert.match((await go()).lastError, /held:/);
+  assert.equal(sends.length, 1);
+  assert.ok(reports.every((argv) => argv.includes('--error')));
+});
+
+for (const confirmed of [true, false]) test(`a witnessed refusal checks the fallback before spending a retry (confirmed: ${confirmed})`, async (t) => {
+  const poll = capturedIssue(t, (m, count) => count === 1 ? [{ type: 'error', request_id: m.request_id, message: 'session not found' }]
+    : [{ type: 'session_message_sent', request_id: m.request_id }]);
+  const { go, workspaces, runner, sends, reports, file, wake } = poll;
+  workspaces[0].archivedAt = null;
+  if (confirmed) workspaces[1].archivedAt = null;
+  savedOffer(poll);
+  runner.fallback = OWNER;
+  const result = await go();
+  assert.deepEqual(sends.map((m) => m.session_id), confirmed ? [DRAIN_1, OWNER] : [DRAIN_1]);
+  if (confirmed) assert.deepEqual(reports, [wake.done]);
+  else {
+    assert.match(result.lastError, /issue-confirmation-missing/);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).data.attempt, 1);
+  }
+});
+
+test('a new Desk hold blocks an otherwise unchanged claim before any queue write', async (t) => {
+  const poll = plainDispatch(t);
+  const { record, save } = savedOffer(poll);
+  const { wake, config } = poll;
+  fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: wake.session, account: 'example', claimAs: 'worker' }] }));
+  record.claimOwner = JSON.stringify(['example', 'worker', wake.session]);
+  save();
+  poll.onQueue = () => { record.hold = 'private'; save(); };
+  checkIssueReason(poll, await poll.go(), 'held', 'drain-held');
+  assert.deepEqual(poll.writes, []);
 });
 
 test('a drain retries a silent workspace request only once and needs both lists again', async (t) => {
