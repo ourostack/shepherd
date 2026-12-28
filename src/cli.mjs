@@ -114,10 +114,10 @@ export const COMMANDS = [
     flags: {
       ...WAIT_FLAGS,
       quiet: { type: 'boolean', description: 'print nothing unless something needs saying' },
-      status: { type: 'boolean', description: 'what the health watch is following: healthy, waiting, asked again, broken; latest Copilot RSS including WebKit on macOS' },
+      status: { type: 'boolean', description: 'what the health watch is following: healthy, waiting, asked again, broken; sessions still stopped after their resume messages, or too big to resume, each with why and the fix; latest Copilot RSS including WebKit on macOS' },
       every: { type: 'number', min: 1, placeholder: '<seconds>', description: 'stay resident: follow health, move sessions off retired models (model_fallback in create.json), and run configured duties' },
     },
-    output: 'with a session: a wait (wait/1); --status: { watch, last_pass, counts, signin?, models?, appMemory?, sidebar? }; a pass: { action, counts }',
+    output: 'with a session: a wait (wait/1); --status: { watch, last_pass, counts, signin?, models?, appMemory?, sidebar?, stuck? }; a pass: { action, counts }',
     exit: () => 'ok',
     text: (r, input) => (r === null ? '' : isWait(r) ? waitText(r) : r.watch !== undefined ? renderWatch(r) : !input.quiet && r.action === 'none' ? 'health watch: nothing to follow yet' : ''),
     async run(input) {
@@ -293,7 +293,7 @@ export const COMMANDS = [
       const enabled = stuckResumeConfig(file).enabled;
       const d = deps({ copilotHome: copilotHome(input) });
       const sessions = stuckPlan(await rows(d), d);
-      return withText({ enabled, file, sessions }, lines(!enabled ? `stuck resume is off: ${file} does not say "enabled": true` : null, !sessions.length ? 'no stuck sessions' : null, sessions.map((s) => `${s.resume ? 'would resume' : 'would leave'}  ${s.id.slice(0, 8)}  ${s.name}  (${s.why})`)));
+      return withText({ enabled, file, sessions }, lines(!enabled ? `stuck resume is off: ${file} does not say "enabled": true` : null, !sessions.length ? 'no stuck sessions' : null, sessions.map((s) => `${s.resume ? 'would resume' : s.needs_somebody ? 'needs you' : 'would leave'}  ${s.id.slice(0, 8)}  ${s.name}  (${s.why})${s.fix ? `\n  fix: ${s.fix}` : ''}`)));
     },
   }),
   command({

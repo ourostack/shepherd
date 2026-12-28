@@ -11,6 +11,7 @@ import { REMOTE_TIMEOUT_MS } from '../src/remote-wakes.mjs';
 import { SEND_WAIT_MS } from '../src/store.mjs';
 import { WAKE_SEND_MS } from '../src/wakes.mjs';
 import { RESUME_SEND_MS, RESUME_TEXT, resumeStuck, stuckPlan, stuckResumeConfig } from '../src/stuck-resume.mjs';
+import { renderWatch, watchStatus } from '../src/health-watch.mjs';
 import { NOW, fakeApp, iso, row, sparseHistory, testDeps, writeHistory } from './fake-sidebar.mjs';
 
 // At 15:49 UTC the stopped session had stopped half an hour earlier.
@@ -221,21 +222,230 @@ test('a stuck session, a local wake and a wake to another Mac all give a slow se
   assert.ok(REMOTE_TIMEOUT_MS > SEND_WAIT_MS, 'ssh outlasts the wait on the far side');
 });
 
-test('a resume is on record before it is sent, and a session that carried on during a slow one before it is left alone', async () => {
+test('a resume is on record before it is sent, and a session that carried on while it waited its turn is left alone', async (t) => {
   const home = tmp();
-  try {
-    const stuck = [{ type: 'user.message', data: { content: 'Go.' } }];
-    for (const id of [TRACKER, SMALL]) writeHistory(home, id, stuck, NOW - 300_000);
-    const d = testDeps(home, { app: fakeApp() });
-    const listed = [TRACKER, SMALL].map((id) => row(id, { state: 'idle', wasInterrupted: true, lastActivity: STOPPED }));
-    const sent = [];
-    const count = await resumeStuck(listed, d, NOW, { send: async (id) => {
-      sent.push(id);
-      const saved = JSON.parse(fs.readFileSync(path.join(d.state, 'stuck-resume.json'), 'utf8'));
-      assert.equal(saved.resumed[id].ok, false);
-      writeHistory(home, SMALL, [...stuck, { type: 'assistant.turn_start' }], NOW + 60_000);
-      return { ok: true };
-    } });
-    assert.deepEqual([count, sent], [1, [TRACKER]]);
-  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const cut = [{ type: 'user.message', data: { content: 'Go.' } }];
+  const ids = [1, 2, 3, 4, 5].map((n) => `${n}`.repeat(8) + TRACKER.slice(8)), last = ids[4];
+  for (const id of ids) writeHistory(home, id, cut, NOW - 300_000);
+  const d = testDeps(home, { app: fakeApp() });
+  const sent = [];
+  const count = await resumeStuck(ids.map((id) => row(id, { state: 'idle', wasInterrupted: true, lastActivity: STOPPED })), d, NOW, { send: async (id) => {
+    sent.push(id);
+    const saved = JSON.parse(fs.readFileSync(path.join(d.state, 'stuck-resume.json'), 'utf8'));
+    assert.equal(saved.resumed[id].ok, false);
+    writeHistory(home, last, [...cut, { type: 'assistant.turn_start' }], NOW + 60_000);
+    return { ok: true };
+  } });
+  assert.deepEqual([count, sent], [4, ids.slice(0, 4)]);
+});
+
+test('a session that will not wake does not hold up the others', { timeout: 20_000 }, async (t) => {
+  const home = tmp();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const ids = [1, 2, 3, 4, 5, 6].map((n) => `${n}`.repeat(8) + TRACKER.slice(8)), others = ids.slice(1);
+  const d = testDeps(home, { app: fakeApp() });
+  let giveUp;
+  const sent = [];
+  // The first send only settles once every other session has been sent its message.
+  const count = await resumeStuck(ids.map((id) => stuck(id)), d, NOW, { send: (id) => {
+    if (id === ids[0]) return new Promise((resolve) => { giveUp = () => resolve({ ok: false, reply: 'no reply', error: null }); });
+    sent.push(id);
+    if (sent.length === others.length) giveUp();
+    return Promise.resolve({ ok: true });
+  } });
+  assert.deepEqual([count, sent], [5, others]);
+  const { resumed } = recorded(d);
+  assert.deepEqual(ids.map((id) => resumed[id].delivery), ['unknown', ...others.map(() => 'accepted')]);
+});
+
+// 2026-12-27: the app was killed, the one resume message to a session failed, and the session stayed stopped until another
+// agent happened to message it.
+const MIN = 60_000;
+const CUT = [{ type: 'user.message', data: { content: 'Go.' }, at: NOW - 30 * MIN }, { type: 'assistant.turn_start', at: NOW - 30 * MIN }];
+const crashed = (id, over = {}) => row(id, { name: 'Long task', state: 'idle', wasInterrupted: true, lastActivity: STOPPED, ...over });
+function afterCrash(t, answers) {
+  const home = tmp();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  writeHistory(home, TRACKER, CUT);
+  const told = [], sent = [];
+  const d = { ...testDeps(home, { app: fakeApp() }), tell: async (text) => { told.push(text); return { ok: true }; } };
+  let clock = NOW;
+  const pass = (minutes, listed = [crashed(TRACKER)]) => resumeStuck(listed, d, (clock = NOW + minutes * MIN), { send: async (id) => { sent.push(id); return answers.shift() ?? { ok: true }; } });
+  const status = (at = clock) => watchStatus(d.state, { now: at, signinCfg: { enabled: false } });
+  return { home, d, told, sent, pass, status };
+}
+const FAILURES = {
+  'was never written': { ok: false, reply: 'socket_error', notSent: true, error: 'socket_error' },
+  'was refused': { ok: false, reply: 'error', error: 'inactive' },
+  'has an unknown delivery': { ok: false, reply: 'no reply', error: null },
+};
+
+for (const [what, failure] of Object.entries(FAILURES)) {
+  test(`a resume that ${what} is sent again by a later pass, after a wait`, async (t) => {
+    const w = afterCrash(t, [failure]);
+    assert.equal(await w.pass(0), 0);
+    assert.equal(await w.pass(4), 0);
+    assert.equal(w.sent.length, 1, 'not before the wait is over');
+    // The failed try may have loaded the session, which clears the app's banner.
+    assert.equal(await w.pass(5, [crashed(TRACKER, { wasInterrupted: false })]), 1);
+    assert.equal(w.sent.length, 2);
+    assert.deepEqual(w.told, []);
+  });
+}
+
+test('a session that took a turn after a resume of unknown delivery is not messaged again, even from an old listing', async (t) => {
+  const w = afterCrash(t, [FAILURES['has an unknown delivery']]);
+  await w.pass(0);
+  writeHistory(w.home, TRACKER, [...CUT, { type: 'user.message', at: NOW + MIN }, { type: 'assistant.turn_start', at: NOW + MIN }]);
+  assert.equal(await w.pass(30), 0);
+  assert.equal(w.sent.length, 1);
+  assert.equal(w.status().stuck, undefined);
+});
+
+test('a message that arrived and started no turn counts toward the same stop, so the tries stay bounded', async (t) => {
+  const w = afterCrash(t, []);
+  await w.pass(0);
+  writeHistory(w.home, TRACKER, [...CUT, { type: 'user.message', data: { content: 'Carry on.' }, at: NOW + MIN }]);
+  const again = [crashed(TRACKER, { lastActivity: iso(NOW + MIN) })];
+  assert.equal(await w.pass(2, again), 0, 'it gets the wait to start its turn');
+  assert.equal(await w.pass(5, again), 1);
+  assert.equal(recorded(w.d).resumed[TRACKER].tries, 2);
+});
+
+test('a session still stopped after the last try shows in the watch status and the plan, and the agent is told once', async (t) => {
+  const refused = FAILURES['was refused'];
+  const w = afterCrash(t, [refused, refused, refused]);
+  for (const at of [0, 5, 10, 11, 12, 60]) await w.pass(at);
+  assert.equal(w.sent.length, 3);
+  assert.deepEqual(w.status().stuck.sessions, [{ id: TRACKER, name: 'Long task', why: 'it is still stopped after 3 resume messages (the last: inactive)', since: STOPPED, fix: `shepherd send ${TRACKER} --message "Carry on where you left off."` }]);
+  assert.equal(w.status(NOW + 3 * 60 * MIN).stuck, undefined, 'a list no pass has checked for an hour is not shown');
+  assert.match(renderWatch(w.status()), /1 session\(s\) STILL STOPPED[^\n]*\n {2}aaaaaaaa Long task: it is still stopped after 3[^\n]*\n {4}fix: shepherd send /);
+  assert.equal(stuckPlan([crashed(TRACKER)], w.d, NOW + 60 * MIN)[0].needs_somebody, true);
+  assert.equal(w.told.length, 1);
+  assert.match(w.told[0], /"Long task" \(aaaaaaaa\): it is still stopped/);
+  await w.pass(26 * 60, [crashed(TRACKER, { wasInterrupted: false })]);
+  assert.equal(w.status().stuck.sessions.length, 1, 'a day of silence does not make it quiet');
+  await w.pass(27 * 60, [crashed(TRACKER, { isRunning: true, state: 'working' })]);
+  assert.equal(w.status().stuck, undefined, 'it clears once the session runs');
+});
+
+test('a message the app took is not repeated, and a session that never started a turn on it is reported', async (t) => {
+  const w = afterCrash(t, []);
+  for (const at of [0, 4]) await w.pass(at);
+  assert.equal(w.status().stuck, undefined);
+  await w.pass(5);
+  assert.equal(w.sent.length, 1);
+  assert.match(w.status().stuck.sessions[0].why, /took its resume message, but no turn started/);
+});
+
+test('a session left alone for its size is reported with a hand-off as its fix, and its notice is left to the size watch', async (t) => {
+  const w = afterCrash(t, []);
+  sparseHistory(w.home, GIANT, 501 * 1024 * 1024);
+  await w.pass(0, [stuck(GIANT)]);
+  const [left] = w.status().stuck.sessions;
+  assert.equal(left.why, 'its history is over 500 MB');
+  assert.match(left.fix, new RegExp(`Succeeds: ${GIANT}`));
+  assert.deepEqual([w.told, w.sent], [[], []]);
+});
+
+test('a notice the agent did not get is tried again after half an hour, not every pass', async (t) => {
+  const refused = FAILURES['was refused'];
+  const w = afterCrash(t, [refused, refused, refused]);
+  let calls = 0;
+  w.d.tell = async () => { calls += 1; return { ok: calls > 1 }; };
+  for (const at of [0, 5, 10, 11, 12, 20]) await w.pass(at);
+  assert.equal(calls, 1);
+  for (const at of [41, 42, 80]) await w.pass(at);
+  assert.equal(calls, 2);
+});
+
+test('a reported session that works again and ends its turn is not called stopped, though the app\'s banner is gone', async (t) => {
+  const refused = FAILURES['was refused'];
+  const w = afterCrash(t, [refused, refused, refused]);
+  for (const at of [0, 5, 10, 11]) await w.pass(at);
+  assert.equal(w.status().stuck.sessions.length, 1);
+  // It woke, left a shell running and ended its turn, all between two passes.
+  const shell = { toolCallId: 'c1', toolName: 'bash', arguments: { mode: 'async', command: 'sleep 900' } };
+  writeHistory(w.home, TRACKER, [...CUT, { type: 'user.message', data: { content: 'Go on.' }, at: NOW + 12 * MIN }, { type: 'assistant.turn_start', at: NOW + 12 * MIN },
+    { type: 'tool.execution_start', data: shell, at: NOW + 12 * MIN }, { type: 'assistant.turn_end', at: NOW + 13 * MIN }]);
+  await w.pass(14, [crashed(TRACKER, { wasInterrupted: false, lastActivity: iso(NOW + 13 * MIN) })]);
+  assert.equal(w.sent.length, 3);
+  assert.equal(w.status().stuck, undefined);
+});
+
+test('loading a session that only closes its cut-off turn is not a new stop', async (t) => {
+  const w = afterCrash(t, [FAILURES['has an unknown delivery']]);
+  await w.pass(0);
+  writeHistory(w.home, TRACKER, [...CUT, { type: 'abort', data: { reason: 'system' }, at: NOW + MIN }]);
+  const again = [stuck(TRACKER, { lastActivity: iso(NOW + MIN) })];
+  assert.equal(await w.pass(2, again), 0);
+  assert.equal(await w.pass(5, again), 1);
+  assert.equal(recorded(w.d).resumed[TRACKER].tries, 2);
+});
+
+test('a try that fails just before a session has been idle a day is still followed up', async (t) => {
+  const w = afterCrash(t, [FAILURES['was refused']]);
+  const listed = [crashed(TRACKER, { lastActivity: iso(NOW - 24 * 60 * MIN + MIN) })];
+  await w.pass(0, listed);
+  assert.equal(await w.pass(5, listed), 1);
+});
+
+test('while one send hangs, a later pass resumes a session that stopped since and leaves the hung one alone', { timeout: 20_000 }, async (t) => {
+  const home = tmp();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const d = testDeps(home, { app: fakeApp() });
+  const sent = [];
+  let giveUp;
+  const first = resumeStuck([stuck(TRACKER)], d, NOW, { send: (id) => { sent.push(id); return new Promise((resolve) => { giveUp = () => resolve({ ok: false, reply: 'no reply' }); }); } });
+  const both = [stuck(TRACKER), stuck(SMALL)];
+  const send = async (id) => { sent.push(id); return { ok: true }; };
+  assert.equal(await resumeStuck(both, d, NOW + 6 * MIN, { send }), 1);
+  assert.deepEqual(sent, [TRACKER, SMALL]);
+  assert.equal(stuckPlan(both, d, NOW + 7 * MIN)[0].why, 'its resume message is on its way');
+  giveUp();
+  await first;
+  const { resumed } = recorded(d);
+  assert.deepEqual([resumed[TRACKER].delivery, resumed[SMALL].delivery], ['unknown', 'accepted'], 'neither pass overwrites the other');
+  // A Shepherd that died mid-send leaves the mark behind; it lapses.
+  resumed[TRACKER].delivery = 'sending';
+  fs.writeFileSync(path.join(d.state, 'stuck-resume.json'), JSON.stringify({ resumed }));
+  assert.equal(await resumeStuck([stuck(TRACKER)], d, NOW + 12 * MIN, { send }), 1);
+});
+
+test('overlapping passes share four places, and a queued session is judged again from the newer listing', { timeout: 20_000 }, async (t) => {
+  const home = tmp();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const ids = [1, 2, 3, 4, 5, 6].map((n) => `${n}`.repeat(8) + TRACKER.slice(8));
+  const d = testDeps(home, { app: fakeApp() });
+  const sent = [], out = new Map();
+  const send = (id) => { sent.push(id); return new Promise((resolve) => out.set(id, () => resolve({ ok: true }))); };
+  const listing = ids.map((id) => stuck(id));
+  const first = resumeStuck(listing, d, NOW, { send });
+  await resumeStuck(listing, d, NOW + MIN, { send });
+  assert.deepEqual(sent, ids.slice(0, 4), 'no place is free');
+  out.get(ids[0])();
+  out.get(ids[1])();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(sent, ids.slice(0, 4), 'the older pass starts nothing from its old listing');
+  // The fifth is running by now, so only the sixth is sent.
+  const next = resumeStuck(listing.map((r) => (r.id === ids[4] ? { ...r, isRunning: true } : r)), d, NOW + 2 * MIN, { send });
+  assert.deepEqual(sent.slice(4), [ids[5]]);
+  for (const id of [ids[2], ids[3], ids[5]]) out.get(id)();
+  await Promise.all([first, next]);
+});
+
+test('a load that starts no turn neither repeats the notice nor drops a session from the list, even a day later', async (t) => {
+  const refused = FAILURES['was refused'];
+  const w = afterCrash(t, Array(9).fill(refused));
+  const load = (minutes) => {
+    writeHistory(w.home, TRACKER, [...CUT, { type: 'session.resume', at: NOW + minutes * MIN }]);
+    return [crashed(TRACKER, { wasInterrupted: false, lastActivity: iso(NOW + minutes * MIN) })];
+  };
+  for (const at of [0, 5, 10, 11]) await w.pass(at);
+  await w.pass(20, load(19));
+  assert.equal(w.told.length, 1);
+  assert.equal(w.status().stuck.sessions.length, 1);
+  const late = load(26 * 60);
+  assert.equal(stuckPlan(late, w.d, NOW + 26 * 60 * MIN).length, 1);
 });

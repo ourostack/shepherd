@@ -568,10 +568,12 @@ export function wakeStatusLines(runners: WakeRunner[], states: Record<string, Wa
 export function stuckResumeFile(env?: Record<string, string | undefined>, home?: string): string;
 /** The stuck-resume config from stuck-resume.json (SHEPHERD_STUCK_RESUME_CONFIG overrides the path). No file: { enabled: false }. */
 export function stuckResumeConfig(file?: string): { enabled: boolean };
-/** Every stuck session with what a resume would do now. Changes nothing. */
-export function stuckPlan(listed: AppSessionRow[], deps: Deps, now?: number): { id: string; name: string; resume: boolean; why: string }[];
-/** Sends one resume message to each stuck session whose loop stopped since it was last resumed. Returns how many the app took. */
-export function resumeStuck(listed: AppSessionRow[], deps: Deps, now?: number, opts?: { send?: (id: string, text: string) => Promise<{ ok: boolean; error: string | null }> }): Promise<number>;
+/** Every stuck session with what a resume would do now; needs_somebody marks one the stuck resume could not get going. Changes nothing. */
+export function stuckPlan(listed: AppSessionRow[], deps: Deps, now?: number): { id: string; name: string; resume: boolean; why: string; needs_somebody?: true; fix?: string }[];
+/** The stopped sessions the last pass could not get going, or null when there are none or no pass has looked for an hour. `since` is each one's last activity. */
+export function stuckLeft(state: string, now?: number): { checked: string; sessions: { id: string; name: string; why: string; since: string; fix: string }[] } | null;
+/** Sends a resume message to each stuck session, up to three times per stop when one fails, and tells the agent once (deps.tell) about any still stopped. Returns how many the app took. */
+export function resumeStuck(listed: AppSessionRow[], deps: Deps, now?: number, opts?: { send?: (id: string, text: string) => Promise<{ ok: boolean; error?: string | null; reply?: string; notSent?: boolean; said?: string | null }> }): Promise<number>;
 
 export interface RetainedDeliveries {
   scope: 'retained-only';

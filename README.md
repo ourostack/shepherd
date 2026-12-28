@@ -85,7 +85,7 @@ shepherd status --json                           # the same as data
 shepherd restore-history <id>                    # put back an archived session's compressed history
 shepherd retire plan                             # what retirement and the size watch would archive, flag or ask
 shepherd retire plan --coordinator <session-uuid> # preview one coordinator's idle children; nothing is sent or archived
-shepherd watch --status                          # what the health watch is following
+shepherd watch --status                          # what the health watch is following, and sessions still stopped
 shepherd quota                                   # each Copilot account's quota, and the balancer's last tick
 shepherd spend                                   # which model each coordinator's lanes ran on, this week and today
 shepherd sidebar                                 # which projects the sidebar shows, and what apply would change
@@ -469,7 +469,11 @@ On macOS, `shepherd watch --status` and `shepherd responsiveness` show the same 
 
 When a session ends because you pressed Stop, even on another device, stuck resume and wakes leave it alone and hand-off retirement keeps it. A later message can start new work. Reaching a credit limit does not count as pressing Stop.
 
-A session with work waiting is sent one message to carry on, once per stop, every time it stops; there is no daily count. Its own history decides: its agent loop stopped (its last turn called tools and no next turn started), or the app flags it as interrupted and it was cut off with work running or a message unanswered. Sessions left alone: one a live session has taken over (`Succeeds:`), idle for over a day, a history over 500 MB (the app loads all of it on resume), remote, or waiting on a person. It does nothing until `~/.config/shepherd/stuck-resume.json` says `{ "enabled": true }` (`SHEPHERD_STUCK_RESUME_CONFIG` overrides the file). `shepherd stuck` lists the stopped sessions and what a resume would do, and changes nothing.
+A session with work waiting is sent a message to carry on every time it stops; there is no daily count. Its own history decides: its agent loop stopped (its last turn called tools and no next turn started), or the app flags it as interrupted and it was cut off with work running or a message unanswered. Sessions left alone: one a live session has taken over (`Succeeds:`), idle for over a day, a history over 500 MB (the app loads all of it on resume), remote, or waiting on a person. It does nothing until `~/.config/shepherd/stuck-resume.json` says `{ "enabled": true }` (`SHEPHERD_STUCK_RESUME_CONFIG` overrides the file). `shepherd stuck` lists the stopped sessions and what a resume would do, and changes nothing.
+
+A message that fails is tried again after 5 minutes, up to three messages per stop. Up to four sessions are resumed at a time, and later passes carry on while a slow one is still loading, so one that will not wake does not hold up the rest. Before each one Shepherd reads the session's history: a session that has taken a turn since the last message is not sent another for that stop. A message the app took is not repeated unless it reached the history and still started no turn.
+
+A session still stopped after that, one whose message the app took without a turn starting, and one over 500 MB are listed in `shepherd watch --status` (`stuck.sessions` in JSON) and as `needs you` in `shepherd stuck`, each with why and what to do about it. Shepherd also tells the agent once per stop, the same way the health watch does, except about one over 500 MB, which the size watch asks to have handed off.
 
 ## Quota balancing
 
