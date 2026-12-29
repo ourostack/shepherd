@@ -253,6 +253,7 @@ const FAILURES = [
 ];
 const SPEND = /\bbudget\b|spending limit|included (?:compute )?usage|compute (?:usage|allowance)|sandbox usage|payment method/i;
 const SPENT = /\b(?:reached|exceeded|exhausted|used up|use up|ran out|run out|depleted|insufficient|blocked)\b|limit reached|no valid payment method|stop usage/i;
+const USED_MINUTES = /(?:^|[.:;!])\s*all \d+ included compute minutes are used up\b/i;
 const REFUSED = /\b40[23]\b|payment required|forbidden|denied|not (?:allowed|permitted|enabled|entitled)|refused/i;
 const CREATE = /(?:^|[._-])create_session$/;
 
@@ -307,7 +308,7 @@ export function judgeStart(start) {
   const text = String(start.done.text ?? '').replace(/\s+/g, ' ').slice(0, 4000);
   const failure = FAILURES.find(([, re]) => re.test(text));
   if (failure) return { reason: 'failed', kind: failure[0], at };
-  if (SPEND.test(text) && SPENT.test(text)) return { reason: 'spent', at };
+  if (USED_MINUTES.test(text) || (SPEND.test(text) && SPENT.test(text))) return { reason: 'spent', at };
   if (REFUSED.test(text)) return { reason: 'refused', at };
   return { reason: 'failed', kind: 'an error Shepherd does not recognise', at };
 }
