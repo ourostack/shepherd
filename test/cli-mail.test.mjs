@@ -52,6 +52,10 @@ test('the installed hook tells a session of a block written while it runs, once,
   quiet();
   assert.deepEqual(hook('userPromptSubmitted', { prompt: 'Go on' }), {});
   assert.match(hook('postToolUse').additionalContext, /Hello/);
+  // A look at a session says nothing new, so it doesn't put off the reminder.
+  const file = path.join(d.state, 'cloud-shown', ID), before = fs.statSync(file).mtimeMs;
+  assert.deepEqual(hook('postToolUse', { toolName: 'get_session' }, 1), {});
+  assert.equal(fs.statSync(file).mtimeMs, before);
   // Told again after six hours and when the closure changes, but not when the file is only written again.
   const told = path.join(d.state, 'cloud-shown', ID);
   const old = new Date(Date.now() - 7 * 3600000);

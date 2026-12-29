@@ -41,8 +41,11 @@ test('get_session on a finished cloud worker names its branch, and no other sess
   assert.deepEqual(await get(worker, { ...d, sql: async () => [{ id: 'session', env: 'ssh' }] }), {});
   assert.deepEqual(await get(worker, { ...d, sql: async () => [{ id: 'session', env: null }] }), {});
   assert.deepEqual(await get({ ...worker, projectRepo: 'other/project' }), {});
-  // Without a cloud worker in the database, the app isn't asked.
-  assert.deepEqual(await cloudHook({ ...d, sql: async () => [{ id: 'session', env: null }] }, 'postToolUse', { sessionId: 'coordinator', toolName: 'app-get_session', toolArgs: { project_session_id: 'project-session' } }, { list: async () => assert.fail('listed') }), {});
+  // The app isn't asked when the database has no cloud worker, or shows that this one is local.
+  const unlisted = (project_session_id, sessions) => cloudHook({ ...d, sql: async () => sessions }, 'postToolUse', { sessionId: 'coordinator', toolName: 'app-get_session', toolArgs: { project_session_id } }, { list: async () => assert.fail('listed') });
+  const local = { id: 'session', workspaceId: 'workspace', env: null, host: 'local' };
+  assert.deepEqual(await unlisted('project-session', [local]), {});
+  assert.deepEqual(await unlisted('workspace', [local, { id: 'other', workspaceId: 'cloud', env: 'managed-sandbox' }]), {});
   assert.equal(log(), '');
   assert.deepEqual(await get({ ...worker, remote: true }, { ...d, sql: async () => [{ id: 'session', env: null, location: '{"kind":"remote"}' }] }), {});
   assert.match(log(), /location unavailable/);

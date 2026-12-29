@@ -17,12 +17,14 @@ function log(d, problem) {
   try { fs.appendFileSync(path.join(d.state, 'cloud-hook.log'), `${new Date(d.now()).toISOString()} ${problem}\n`); } catch { /* best effort */ }
 }
 
+const maybeCloud = (w) => w.env === 'managed-sandbox' || (!w.env && ((w.host && w.host !== 'local') || /remote/.test(w.location)));
+
 function told(marker) {
   try { return { at: 0, said: '', ...JSON.parse(fs.readFileSync(marker, 'utf8')) }; } catch { return { at: 0, said: '' }; }
 }
 
 // The line for every agent, at its first prompt or tool call after the closure changes and again after a few hours. The marker
-// keeps what was said and is rewritten whatever the answer, so the shell starts Node once and not at every call.
+// keeps what was said. It is made newer than the block list whatever the answer, so the shell starts Node once and not at every call.
 function general(d, call, blocks) {
   if (!/^[a-z0-9-]+$/i.test(call.sessionId ?? '')) return {};
   const marker = path.join(d.state, SHOWN, call.sessionId);
@@ -30,8 +32,12 @@ function general(d, call, blocks) {
   // A list that can't be read says nothing about whether cloud is open.
   const said = blocks ? blocks.map((b) => `${scope(b)} until ${day(b.until)}`).sort().join('; ') : last.said;
   const again = said !== last.said || (blocks && said && d.now() - last.at >= AGAIN_MINUTES * 60000);
-  fs.mkdirSync(path.dirname(marker), { recursive: true });
-  fs.writeFileSync(marker, JSON.stringify({ at: again ? d.now() : last.at, said }));
+  // Its age is the shell's clock for saying it again, so a call that says nothing leaves a fresh one alone.
+  const seen = fs.statSync(marker, { throwIfNoEntry: false })?.mtimeMs;
+  if (again || !(seen > fs.statSync(path.join(d.state, BLOCKS)).mtimeMs && d.now() - seen < AGAIN_MINUTES * 60000)) {
+    fs.mkdirSync(path.dirname(marker), { recursive: true });
+    fs.writeFileSync(marker, JSON.stringify({ at: again ? d.now() : last.at, said }));
+  }
   if (!again) return {};
   if (!said) return { additionalContext: 'The cloud closure you were told about is over. `shepherd place` says where work can go now.' };
   return { additionalContext: `Cloud is closed because its included compute is spent: ${said}. Until then, creating a cloud session or messaging a finished one runs it on the account owner's bill. Give that work to a local session, on the same branch if there is one. A cloud session still running can finish and push.` };
@@ -42,9 +48,10 @@ async function finishedWorker(d, call, blocks, list) {
   if (typeof args === 'string') try { args = JSON.parse(args); } catch { return {}; }
   const id = args?.project_session_id;
   if (typeof id !== 'string' || !id || !blocks?.length) return {};
-  // Listing sessions asks the app, so the database first says whether any could be a cloud worker.
+  // Listing sessions asks the app, so the database first says whether this could be a cloud worker.
   const workers = await d.sql(SESSIONS);
-  if (!workers.some((w) => w.env === 'managed-sandbox' || (!w.env && (w.host || /remote/.test(w.location))))) return {};
+  const known = workers.find((w) => w.workspaceId === id || w.id === id);
+  if (known ? !maybeCloud(known) : !workers.some(maybeCloud)) return {};
   const matches = (await list(d)).filter((r) => rowIds(r).includes(id));
   if (matches.length !== 1) throw new Error('session not found');
   const [row] = matches;
