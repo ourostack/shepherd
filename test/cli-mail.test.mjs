@@ -41,12 +41,25 @@ async function withCli(fn, { startedAfterHook = 5000 } = {}) {
   }
 }
 
-test('the installed hook shows a spent block at session start without taking mail or blocking', () => withCli(async ({ d, hook }) => {
-  fs.writeFileSync(path.join(d.state, 'cloud-blocks.json'), JSON.stringify([{ owner: 'example', reason: 'spent', until: Date.now() + 86400000 }]));
+test('the installed hook tells a session of a block written while it runs, once, and leaves its mail alone', () => withCli(async ({ d, hook }) => {
+  const blocks = path.join(d.state, 'cloud-blocks.json');
+  const quiet = () => assert.deepEqual(hook('postToolUse', { toolName: 'bash' }, 1), {});
+  assert.deepEqual(hook('userPromptSubmitted', { prompt: 'Go' }), {});
+  quiet();
+  fs.writeFileSync(blocks, JSON.stringify([{ owner: 'example', reason: 'spent', until: Date.now() + 86400000 }]));
   await send(d, { session_id: ID, message: 'Hello' });
-  assert.match(hook('sessionStart').additionalContext, /cloud is closed.*local worker/i);
-  assert.deepEqual(hook('postToolUse', { toolName: 'unrelated' }, 1), {});
+  assert.match(hook('postToolUse', { toolName: 'bash' }, 1).additionalContext, /cloud is closed.*example's repositories.*local session/i);
+  quiet();
+  assert.deepEqual(hook('userPromptSubmitted', { prompt: 'Go on' }), {});
   assert.match(hook('postToolUse').additionalContext, /Hello/);
+  // Told again after six hours, and for a newer block.
+  const told = path.join(d.state, 'cloud-shown', ID);
+  const old = new Date(Date.now() - 7 * 3600000);
+  fs.utimesSync(blocks, new Date(old - 3600000), new Date(old - 3600000));
+  fs.utimesSync(told, old, old);
+  assert.match(hook('userPromptSubmitted', { prompt: 'And now' }).additionalContext, /cloud is closed/i);
+  fs.utimesSync(blocks, new Date(Date.now() + 1000), new Date(Date.now() + 1000));
+  assert.match(hook('postToolUse', { toolName: 'bash' }, 1).additionalContext, /cloud is closed/i);
 }));
 
 test('send leaves a message a running command-line session reads after its tool call, and says when it was read', () => withCli(async ({ d, app, log, hook, state }) => {
