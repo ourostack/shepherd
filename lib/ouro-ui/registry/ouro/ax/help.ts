@@ -1,10 +1,10 @@
-export { commandManifest, DEFAULT_WIDTH, definitionLines, flagLines, helpJson, renderCommand, renderOverview, wrap };
+export { commandManifest, DEFAULT_WIDTH, definitionLines, flagLines, groupJson, helpJson, renderCommand, renderGroup, renderOverview, wrap };
 export type { CommandManifest, OverviewOptions };
 
 // The export list comes first because the shadcn CLI drops comments before a file's
 // first statement, which would take the JSDoc below with it.
 
-import { argUsage, BUILTIN_FLAGS, flagsOf, flagUsage, inputSchema, invocation, usageOf, type Cli, type CommandDef, type JsonSchema } from "./ax-command.ts";
+import { argUsage, BUILTIN_FLAGS, flagsOf, flagUsage, groupCommands, inputSchema, invocation, usageOf, type Cli, type CommandDef, type JsonSchema } from "./ax-command.ts";
 import { agentKindWords, DRY_RUN_FLAG, WHY_FLAG } from "./effects.ts";
 import { shellWord } from "./problem.ts";
 import { voiceLines } from "./voice.ts";
@@ -67,6 +67,53 @@ function rows(cli: Cli, effect: "private" | "others"): { name: string; summary: 
   return out;
 }
 
+/** Prints a row as its name, then its summary in a column that starts after the longest name and wraps under itself. */
+function rowLine(all: readonly { name: string }[], width: number) {
+  const pad = Math.max(...all.map((r) => r.name.length)) + 2;
+  return (r: { name: string; summary: string }) => {
+    const [first, ...more] = wrap(r.summary, pad + 3, pad + 3, width);
+    return [`  ${r.name.padEnd(pad)} ${first.slice(pad + 3)}`, ...more];
+  };
+}
+
+/** The words only the person acts on that start with a group's words. */
+const groupPersonOnly = (cli: Cli, group: string) => Object.entries(cli.personOnly).filter(([name]) => name.startsWith(`${group} `));
+
+/**
+ * A group's help (`help draft`): its summary when the tool gives it one, then each command by its whole name with what
+ * it is for, under the overview's headings. An unknown command under a group sends the reader here.
+ *
+ * @claim "each command by its whole name with what it is for" registry/ouro/ax/help.test.mts verify:testExists(registry/ouro/ax/help.test.mts::a group's help lists its commands by whole name with what each is for, and leaves out hidden ones)
+ */
+function renderGroup(cli: Cli, group: string, width: number = DEFAULT_WIDTH): string {
+  const commands = groupCommands(cli, group.split(" "));
+  const line = rowLine(commands, width);
+  const under = (effect: "private" | "others", heading: string) => {
+    const some = commands.filter((c) => c.effect === effect);
+    return some.length ? [heading, ...some.flatMap(line), ""] : [];
+  };
+  const theirsOnly = groupPersonOnly(cli, group).map(([name]) => name);
+  return [
+    ...wrap(`${cli.name} ${group}: ${cli.groups[group] ?? "a group of commands."}`, 2, 0, width),
+    "",
+    ...under("private", cli.headings.private),
+    ...under("others", cli.headings.others),
+    ...(theirsOnly.length ? [...wrap(`Only the person does these, never you: ${theirsOnly.join(", ")}.`, 0, 0, width), ""] : []),
+    `Details: ${cli.name} help ${group} <command>`,
+    "",
+  ].join("\n");
+}
+
+/** A group's help as data: its name, its summary or null, its commands as `help --json` gives them, and its person-only words. */
+function groupJson(cli: Cli, group: string) {
+  return {
+    group,
+    summary: cli.groups[group] ?? null,
+    commands: groupCommands(cli, group.split(" ")).map((c) => commandManifest(cli, c)),
+    personOnly: groupPersonOnly(cli, group).map(([name, p]) => ({ name, reason: p.reason, how: p.how })),
+  };
+}
+
 /**
  * The overview: what the tool is, the commands under "Only you see these" and "Other people see these", the words only
  * the person acts on, the footer. A tool defined with `command` shows its one command's usage and summary in place of
@@ -86,12 +133,7 @@ function renderOverview(cli: Cli, options: OverviewOptions = {}): string {
   }
   const mine = rows(cli, "private");
   const theirs = rows(cli, "others");
-  const pad = Math.max(...[...mine, ...theirs].map((r) => r.name.length)) + 2;
-  // A summary longer than the line wraps under itself, so no overview line is wider than `width`.
-  const line = (r: { name: string; summary: string }) => {
-    const [first, ...more] = wrap(r.summary, pad + 3, pad + 3, width);
-    return [`  ${r.name.padEnd(pad)} ${first.slice(pad + 3)}`, ...more];
-  };
+  const line = rowLine([...mine, ...theirs], width);
   const theirsOnly = Object.keys(cli.personOnly);
   const person = theirsOnly.length ? [...wrap(`Only the person does these, never you: ${theirsOnly.join(", ")}. Why and where: ${cli.name} help --json.`, 0, 0, width), ""] : [];
   const def = cli.defaultCommand;
