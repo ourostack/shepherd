@@ -141,7 +141,7 @@ const AUTOMATIC_MESSAGE = new RegExp(`^(?:${[
 ].join('|')})`);
 
 // The app marks what autopilot, a skill or another agent sent.
-function fromPerson(data, isAutomatic) {
+export function fromPerson(data, isAutomatic) {
   if (data?.isAutopilotContinuation || data?.agentAuthored || (data?.source && data.source !== 'user')) return false;
   const text = typeof data?.content === 'string' ? data.content : '';
   return !AUTOMATIC_MESSAGE.test(text) && !text.includes('<!-- shepherd-wake: ') && !isAutomatic(text);

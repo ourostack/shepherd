@@ -2,7 +2,7 @@
 import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,7 +19,8 @@ const lowBytes = 553708 * 1024;
 const ago = (min) => new Date(NOW - min * 60000).toISOString();
 const tmp = (n) => fs.mkdtempSync(path.join(os.tmpdir(), n));
 const fresh = () => ({ state: tmp('place-'), now: () => NOW });
-const beat = (over = {}) => ({ at: ago(1), interval_sec: 600, hub: { connected: true }, healthy: true, disk: { free_bytes: 256 * GiB, free_gb: 275 }, ...over });
+const capacity = (over = {}) => ({ at: ago(1), load1: 2, load5: 2, cores: 12, pressure: 1, swapout_per_s: 0, ...over });
+const beat = (over = {}) => ({ at: ago(1), interval_sec: 600, hub: { connected: true }, healthy: true, disk: { free_bytes: 256 * GiB, free_gb: 275 }, admission: capacity(), ...over });
 const reading = (over = {}) => ({ at: NOW, load1: 4, cores: 18, pressure: 1, swapPct: 96, swapInsPerSec: 0, ...over });
 const listed = (over = {}) => reading({ list: 'completed', listMs: 30, ...over });
 const record = (d, ...rows) => fs.writeFileSync(path.join(d.state, 'responsiveness.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
@@ -28,6 +29,229 @@ const alive = laptopState(beat(), NOW);
 const silent = laptopState(null, NOW);
 const open = { blocked: false };
 const blocked = { blocked: true, minutesLeft: 30 };
+
+const configure = (d, cfg) => fs.writeFileSync(path.join(d.state, 'place.json'), JSON.stringify(cfg));
+const extraHost = (d, id = 'spare', over = {}) => {
+  const heartbeat = path.join(d.state, `${id}.json`);
+  fs.writeFileSync(heartbeat, JSON.stringify({ at: ago(1), available: true }));
+  return { id, heartbeat, start: ['worker', 'open', id], ...over };
+};
+const fullHosts = { mini: () => ({ open: false, why: 'no room' }), laptop: async () => null };
+const provisioner = (over = {}) => ({ command: ['capacity', 'ensure', '--work-id', '{workId}'], idempotent: true, ...over });
+
+test('a configured host with room is offered by the existing placement request', async () => {
+  const d = fresh();
+  configure(d, { hosts: [extraHost(d)] });
+  const r = await place(d, {}, { ...fullHosts, starts: () => [] });
+  assert.equal(r.place, 'cloud', 'the unblocked cloud default is unchanged');
+  blockCloud(d);
+  const offered = await place(d, {}, fullHosts);
+  assert.equal(offered.place, 'host');
+  assert.equal(offered.host, 'spare');
+  assert.deepEqual(offered.start, { route: 'command', command: ['worker', 'open', 'spare'] });
+  assert.deepEqual(offered.hosts, [{ id: 'spare', local: false, eligible: true, why: 'owner reports room; capacity reading 1 min old' }]);
+  assert.match(renderPlace(offered), /host: .*spare.*\n  start on spare: 'worker' open spare/);
+});
+
+test('full hosts return a stable, advisory provisioning command, never run it', async () => {
+  const d = fresh(), marker = path.join(d.state, 'must-not-exist');
+  const command = [process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '')`, '{workId}'];
+  configure(d, { hosts: [extraHost(d)], provision: provisioner({ command }) });
+  fs.writeFileSync(path.join(d.state, 'spare.json'), JSON.stringify({ at: ago(1), available: false }));
+  blockCloud(d);
+  const requests = await Promise.all(Array.from({ length: 8 }, () => place(d, { workId: 'ticket one' }, fullHosts)));
+  for (const r of requests) {
+    assert.equal(r.place, 'provision');
+    assert.equal(r.workId, 'ticket one');
+    assert.deepEqual(r.provision, { command: command.map((v) => v === '{workId}' ? 'ticket one' : v) });
+    assert.deepEqual(r, requests[0]);
+    assert.equal(r.start, undefined);
+  }
+  assert.equal(fs.existsSync(marker), false, 'placement must never execute the suggested command');
+  assert.match(renderPlace(requests[0]), /not run.*\n.*work ID: ticket one/);
+  assert.match(renderPlace(requests[0]), /same machine.*same work ID/);
+  assert.equal(fs.readdirSync(d.state).some((n) => /\.lock$|reservation/.test(n)), false);
+});
+
+test('waiting explains the missing capacity option, work ID or local support', async () => {
+  const d = fresh();
+  configure(d, { hosts: [] });
+  blockCloud(d);
+  const noProvision = await place(d, {}, fullHosts);
+  assert.deepEqual([noProvision.place, noProvision.reason, noProvision.capacityReason],
+    ['wait', 'no-eligible-host', 'provisioning-unconfigured']);
+  assert.match(noProvision.why, /no provisioning command.*place.json/);
+  configure(d, { provision: provisioner() });
+  const noId = await place(d, {}, fullHosts);
+  assert.deepEqual([noId.place, noId.capacityReason], ['wait', 'work-id-required']);
+  assert.match(renderPlace(noId), /--work-id.*reuse/i);
+  const local = await place(d, { local: true, workId: 'task-1' }, fullHosts);
+  assert.deepEqual([local.place, local.capacityReason], ['wait', 'local-capacity-unconfigured']);
+  assert.match(local.why, /local tools or state/);
+  configure(d, { provision: provisioner({ local: true }) });
+  assert.equal((await place(d, { local: true, workId: 'task-1' }, fullHosts)).place, 'provision');
+  assert.equal((await place(d, { miniOnly: true, workId: 'task-1' }, fullHosts)).place, 'wait');
+});
+
+test('unavailable configured billing still checks owner hosts before offering new capacity', async () => {
+  const d = fresh();
+  configure(d, { billing: { example: { includedCents: 1000 } }, hosts: [extraHost(d)], provision: provisioner() });
+  const r = await place(d, { repo: 'example/project', workId: 'task-1' }, { ...fullHosts, usage: async () => null });
+  assert.equal(r.place, 'host');
+  assert.equal(r.host, 'spare');
+  assert.match(r.cloud.note, /reserveCents/);
+});
+
+test('configured host order, local eligibility and freshness are explicit without a host count limit', async () => {
+  const d = fresh();
+  const hosts = Array.from({ length: 80 }, (_, i) => extraHost(d, `spare-${i}`));
+  for (const h of hosts.slice(0, -1)) fs.writeFileSync(h.heartbeat, JSON.stringify({ at: ago(1), available: false }));
+  configure(d, { hosts });
+  blockCloud(d);
+  assert.equal((await place(d, {}, fullHosts)).host, 'spare-79');
+  assert.equal((await place(d, { local: true }, fullHosts)).place, 'wait');
+  hosts[79].local = true;
+  configure(d, { hosts });
+  assert.equal((await place(d, { local: true }, fullHosts)).host, 'spare-79');
+  for (const snapshot of [
+    { at: ago(3), available: true }, { at: ago(-1), available: true }, { available: true },
+    { at: ago(1), available: 'true' }, { at: ago(1), available: true, error: 'private details' },
+    null, '{',
+  ]) {
+    fs.writeFileSync(hosts[79].heartbeat, typeof snapshot === 'string' ? snapshot : JSON.stringify(snapshot));
+    const r = await place(d, {}, fullHosts);
+    assert.equal(r.place, 'wait', JSON.stringify(snapshot));
+    assert.doesNotMatch(JSON.stringify(r), /private details/);
+  }
+  fs.unlinkSync(hosts[79].heartbeat);
+  assert.equal((await place(d, {}, fullHosts)).place, 'wait');
+  fs.writeFileSync(hosts[79].heartbeat, JSON.stringify({ at: ago(2), available: true }));
+  assert.equal((await place(d, {}, fullHosts)).host, 'spare-79', 'the freshness boundary is inclusive');
+  fs.writeFileSync(hosts[0].heartbeat, JSON.stringify({ at: ago(1), available: true }));
+  assert.equal((await place(d, {}, fullHosts)).host, 'spare-0', 'configuration order breaks ties');
+  assert.equal((await place(d, {}, { ...fullHosts, mini: () => ({ open: true, why: 'room' }) })).place, 'mini');
+  assert.equal((await place(d, {}, { ...fullHosts, laptop: async () => beat() })).place, 'laptop');
+});
+
+test('invalid capacity config fails explicitly and mini-only bypasses extra hosts', async () => {
+  const d = fresh();
+  const h = extraHost(d);
+  for (const cfg of [
+    [], false, '', 42,
+    { hosts: {} }, { hosts: [null] }, { hosts: [h, h] }, { hosts: [{ ...h, id: '' }] },
+    { hosts: [{ ...h, heartbeat: 1 }] }, { hosts: [{ ...h, start: [] }] },
+    { hosts: [{ ...h, local: 'true' }] }, { provision: null }, { provision: provisioner({ idempotent: false }) },
+    { provision: provisioner({ command: ['ensure', '--id={workId}'] }) },
+    { provision: provisioner({ command: ['{workId}'] }) },
+    { provision: provisioner({ command: ['ensure', 1, '{workId}'] }) },
+  ]) {
+    configure(d, cfg);
+    await assert.rejects(place(d, { local: true }, fullHosts), { code: 'place-config' }, JSON.stringify(cfg));
+  }
+  assert.equal((await place(d, { miniOnly: true }, fullHosts)).place, 'wait');
+  configure(d, {});
+  for (const workId of ['', ' ', 'id\nnext', 42]) {
+    await assert.rejects(place(d, { workId }, fullHosts), { code: 'place-work-id' });
+  }
+});
+
+test('printed commands quote executable names and preserve literal shell-sensitive work IDs', async () => {
+  const d = fresh(), workId = "task 'one'; $(not-a-shell) <id>";
+  configure(d, { provision: provisioner({ command: ['if', '{workId}'], local: true }) });
+  const r = await place(d, { local: true, workId }, fullHosts);
+  const command = renderPlace(r).split('\n').find((l) => l.startsWith('  provision (POSIX shell): ')).slice('  provision (POSIX shell): '.length);
+  assert.ok(command.startsWith("'if' "), command);
+  if (process.platform !== 'win32') {
+    const bin = path.join(d.state, 'bin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'if'), '#!/bin/sh\nprintf "%s" "$1"\n', { mode: 0o755 });
+    const called = spawnSync('/bin/sh', ['-c', command], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` } });
+    assert.equal(called.status, 0, called.stderr);
+    assert.equal(called.stdout, workId);
+  }
+});
+
+test('concurrent requests and externally repeated fake provisioning reuse one fake machine per work ID', async () => {
+  const d = fresh(), machines = path.join(d.state, 'machines');
+  fs.mkdirSync(machines);
+  const script = path.join(d.state, 'fake-provisioner.mjs');
+  fs.writeFileSync(script, `import fs from 'node:fs'; import path from 'node:path';
+    const [dir, id] = process.argv.slice(2);
+    const machine = path.join(dir, encodeURIComponent(id));
+    fs.mkdirSync(machine, { recursive: true });
+    console.log(JSON.stringify({ machine }));`);
+  configure(d, { provision: provisioner({ command: [process.execPath, script, machines, '{workId}'] }) });
+  blockCloud(d);
+  const workId = "task 'one'; $(not-a-shell)";
+  const results = await Promise.all(Array.from({ length: 4 }, () => place(d, { workId }, fullHosts)));
+  assert.equal(fs.readdirSync(machines).length, 0);
+  const run = ([program, ...args]) => new Promise((resolve, reject) => execFile(program, args, (err, stdout) => err ? reject(err) : resolve(JSON.parse(stdout))));
+  const made = await Promise.all(results.map((r) => run(r.provision.command)));
+  assert.ok(made.every((v) => v.machine === made[0].machine));
+  assert.deepEqual(fs.readdirSync(machines), [encodeURIComponent(workId)]);
+  const other = await place(d, { workId: 'task-two' }, fullHosts);
+  assert.notDeepEqual(other.provision.command, results[0].provision.command);
+  await run(other.provision.command);
+  assert.equal(fs.readdirSync(machines).length, 2);
+});
+
+test('capacity help, text, JSON, failures and concurrent CLI requests agree without executing commands', async () => {
+  const home = tmp('place-capacity-cli-'), d = { state: stateDir(home) };
+  fs.mkdirSync(d.state, { recursive: true });
+  const bin = path.resolve(import.meta.dirname, '../bin/shepherd.mjs');
+  const config = path.join(d.state, 'place.json'), marker = path.join(d.state, 'must-not-run');
+  const command = [process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '')`, '{workId}'];
+  const env = { ...process.env, HOME: home, USERPROFILE: home, SHEPHERD_PLACE_CONFIG: config };
+  const run = (...args) => spawnSync(process.execPath, [bin, ...args], { env, encoding: 'utf8' });
+  const ask = (...args) => run('place', '--local', ...args);
+  const host = extraHost(d, 'spare', { local: true, start: command });
+  fs.writeFileSync(host.heartbeat, JSON.stringify({ at: new Date().toISOString(), available: true }));
+  configure(d, { hosts: [host], provision: provisioner({ command, local: true }) });
+  const offered = ask('--json');
+  assert.equal(offered.status, 0, offered.stderr);
+  assert.equal(JSON.parse(offered.stdout).host, 'spare');
+  assert.match(ask().stdout, /start on spare/);
+  assert.equal(fs.existsSync(marker), false, 'host start is advisory too');
+  fs.writeFileSync(host.heartbeat, JSON.stringify({ at: new Date().toISOString(), available: false }));
+  const workId = "work 'one'; $notShell";
+  const cliAsk = () => new Promise((resolve, reject) => execFile(process.execPath,
+    [bin, 'place', '--local', '--work-id', workId, '--json'], { env }, (err, stdout) => err ? reject(err) : resolve(JSON.parse(stdout))));
+  const concurrent = await Promise.all(Array.from({ length: 4 }, cliAsk));
+  assert.ok(concurrent.every((r) => r.place === 'provision' && r.workId === workId));
+  assert.ok(concurrent.every((r) => JSON.stringify(r.provision) === JSON.stringify(concurrent[0].provision)));
+  assert.deepEqual(concurrent[0].provision.command, [...command.slice(0, -1), workId]);
+  const text = ask('--work-id', workId);
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(text.stdout, /^provision: .*not run/);
+  assert.match(text.stdout, /Placement ran nothing/);
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal(ask().status, 3, 'missing work ID waits, not a misleading success');
+  assert.equal(JSON.parse(ask('--json').stdout).capacityReason, 'work-id-required');
+  configure(d, { hosts: [host] });
+  assert.equal(JSON.parse(ask('--json').stdout).capacityReason, 'provisioning-unconfigured');
+  const help = run('place', '--help'), jsonHelp = run('help', 'place', '--json');
+  assert.equal(help.status, 0, help.stderr);
+  assert.equal(jsonHelp.status, 0, jsonHelp.stderr);
+  for (const output of [help.stdout, jsonHelp.stdout]) {
+    assert.match(output, /work-id/);
+    assert.match(output, /idempotent/);
+    assert.match(output, /heartbeat/);
+    assert.match(output, /provision/);
+  }
+  JSON.parse(jsonHelp.stdout);
+  assert.equal(run('place', 'report', '--work-id', 'task').status, 2);
+  const invalidId = ask('--work-id', '', '--json');
+  assert.equal(invalidId.status, 1, invalidId.stderr);
+  assert.match(invalidId.stderr, /place-work-id.*Fix:/);
+  configure(d, { provision: provisioner({ idempotent: false }) });
+  const invalid = ask('--json');
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /place-config.*idempotent.*Fix:/);
+  fs.writeFileSync(config, '{');
+  const malformed = ask();
+  assert.equal(malformed.status, 1);
+  assert.match(malformed.stderr, /place-config.*valid JSON/);
+});
 
 test('cloud first, then only eligible hosts, with no laptop option for mini-only work', () => {
   const mini = { open: true, why: 'within limits' };
@@ -41,11 +265,11 @@ test('cloud first, then only eligible hosts, with no laptop option for mini-only
   assert.equal(decide({ cloud: open, miniOnly: true, laptop: alive, mini }).fallback, undefined);
 });
 
-test('the laptop needs an affirmative, fresh health report and disk space, not just a live hub', () => {
+test('the laptop needs fresh capacity and disk space, not just a live hub', () => {
   assert.deepEqual([alive.alive, alive.eligible], [true, true]);
   assert.equal(laptopState(beat({ disk: { free_gb: 275 } }), NOW).eligible, true);
   for (const over of [
-    { healthy: false }, { healthy: undefined }, { healthy: 'true' }, { disk: undefined }, { disk: { free_gb: '275' } },
+    { disk: undefined }, { disk: { free_gb: '275' } },
     { disk: { free_bytes: 13 * GiB, free_gb: 275 } }, { disk: { free_bytes: null, free_gb: 275 } },
     { disk: { free_gb: 21 } }, { disk: { free_bytes: -1 } },
   ]) {
@@ -64,21 +288,56 @@ test('the laptop needs an affirmative, fresh health report and disk space, not j
 });
 
 test('a fresh heartbeat cannot override stale, incomplete or adverse capacity or listing evidence', () => {
-  const capacity = { at: ago(1), hold: false, pressure: 1, swapout_per_s: 0, load1: 2, load5: 2, cores: 12 };
-  assert.equal(laptopState(beat({ admission: capacity }), NOW).eligible, true);
+  const sample = capacity({ hold: false });
+  assert.equal(laptopState(beat({ admission: sample }), NOW).eligible, true);
   for (const over of [
     { exit: 75 }, { healthy: false },
     { at: ago(3) }, { at: ago(-1) }, { at: undefined }, { hold: true, why: ['private details'] }, { hold: 'false' }, { error: 'private details' },
     { pressure: 2 }, { load5: 25 }, { cores: null }, { swapout_per_s: 101 }, { swapout_per_s: null }, { swapInsPerSec: 1000 },
     { load1: undefined, load5: 18, swapInsPerSec: 200 },
   ]) {
-    const r = laptopState(beat({ admission: { ...capacity, ...over } }), NOW);
+    const r = laptopState(beat({ admission: { ...sample, ...over } }), NOW);
     assert.deepEqual([r.alive, r.eligible], [true, false], JSON.stringify(over));
     assert.doesNotMatch(JSON.stringify(r), /private details/);
   }
-  for (const over of [{ list: 'unavailable' }, { list: 'completed' }, { ...capacity, pressure: 4 }, { admit: { ...capacity, ok: false } }]) {
+  for (const over of [{ list: 'unavailable' }, { list: 'completed' }, { ...sample, pressure: 4 }, { admit: { ...sample, ok: false } }]) {
     assert.equal(laptopState(beat(over), NOW).eligible, false, JSON.stringify(over));
   }
+});
+
+test('laptop placement uses independent capacity rather than general health', async () => {
+  const d = fresh();
+  record(d, listed());
+  const ask = (laptop, miniFree = lowBytes) => place(d, { local: true }, probes(d, laptop, miniFree));
+  const room = beat({ healthy: false, windows: ['waiting'], disk: { free_bytes: 152 * GiB } });
+  assert.equal((await ask(room)).place, 'laptop');
+  assert.equal((await ask(room, 20 * GiB)).fallback, 'laptop');
+  assert.equal(laptopState(beat({ healthy: undefined }), NOW).eligible, true);
+  for (const [admission, reason] of [
+    [undefined, /no fresh capacity reading/],
+    [capacity({ at: ago(3) }), /no fresh capacity reading/],
+    [capacity({ at: undefined }), /no fresh capacity reading/],
+    [capacity({ at: new Date(NOW + 1).toISOString() }), /no fresh capacity reading/],
+    [capacity({ load1: 119 }), /load 119/],
+    [capacity({ pressure: 2 }), /memory pressure/],
+    [capacity({ swapout_per_s: 101 }), /swap/],
+    [capacity({ hold: true }), /hold/],
+    [capacity({ exit: 75 }), /health check/],
+    [capacity({ cores: undefined }), /core count/],
+    [capacity({ load1: undefined, load5: undefined }), /load is unknown/],
+    [capacity({ pressure: undefined }), /memory pressure is unknown/],
+    [capacity({ swapout_per_s: undefined }), /swap rate is unknown/],
+  ]) {
+    const result = await ask(beat({ healthy: false, admission }));
+    assert.equal(result.place, 'wait');
+    assert.match(result.laptop.why, reason);
+    assert.match(renderPlace(result), reason);
+  }
+  assert.match(laptopState(beat({ admission: undefined, admit: true, ...capacity() }), NOW).why, /no fresh capacity reading/);
+  assert.match(laptopState(beat({ admit: capacity({ at: ago(3) }) }), NOW).why, /no fresh capacity reading/);
+  assert.equal(laptopState(beat({ admission: capacity({ at: ago(2), load1: 35.99, load5: 24, swapout_per_s: 100 }) }), NOW).eligible, true);
+  assert.match(laptopState(beat({ admission: capacity({ load1: 36 }) }), NOW).why, /load 36/);
+  assert.match(laptopState(beat({ admission: capacity({ load5: 24.01 }) }), NOW).why, /load 24.01/);
 });
 
 test('a connected laptop needs a current disk reading for both primary and fallback placement', async () => {
@@ -684,7 +943,7 @@ test('shepherd place records spent compute from the app\'s own history, end to e
 test('with cloud closed for spent compute, only a local host that qualifies and has room is chosen, or the lane waits', async () => {
   const now = Date.parse('2026-12-20T15:00:00Z');
   const spentIn = () => { const d = withHome(now); coordinator(d.copilotHome, 'coord', { starts: [{ call: 'c13', asked: now - 3 * MIN, end: failed('Usage blocked: the budget for this account has been reached', now - 2 * MIN) }] }); return d; };
-  const goodBeat = { ...beat(), at: new Date(now - MIN).toISOString() };
+  const goodBeat = { ...beat(), at: new Date(now - MIN).toISOString(), admission: capacity({ at: new Date(now - MIN).toISOString() }) };
   const staleBeat = { ...beat(), at: new Date(now - 30 * MIN).toISOString() };
   const askWith = (d, { room, laptop }) => place(d, { repo: 'example/project' }, { ...liveProbes(d, () => room), laptop: async () => laptop });
   const roomy = spentIn(); healthy(roomy);
@@ -693,7 +952,7 @@ test('with cloud closed for spent compute, only a local host that qualifies and 
   const full = spentIn(); healthy(full);
   const laptop = await askWith(full, { room: 10 * GiB, laptop: goodBeat });
   assert.deepEqual([laptop.place, laptop.cloud.reason, laptop.start.route], ['laptop', 'spent', 'hub']);
-  assert.match(laptop.why, /; mini unavailable: less than 20 GiB of disk space is free on the working volume; laptop: healthy heartbeat 1 min old$/);
+  assert.match(laptop.why, /; mini unavailable: less than 20 GiB of disk space is free on the working volume; laptop: capacity confirmed; heartbeat 1 min old$/);
   const offline = spentIn(); healthy(offline);
   const wait = await askWith(offline, { room: 10 * GiB, laptop: staleBeat });
   assert.deepEqual([wait.place, wait.reason, wait.cloud.reason], ['wait', 'no-eligible-host', 'spent']);
@@ -734,24 +993,27 @@ test('no cloud starts are read for --local or --mini-only', async () => {
   for (const opts of [{ local: true }, { miniOnly: true }]) assert.equal((await place(d, opts, localProbes)).place, 'mini');
 });
 
-function billingFixture(d, { amount = 7, repos = [[{ name: 'free', private: false }], [{ name: 'paid', private: true }]], broken = false } = {}) {
+function billingFixture(d, { amount = 7, publicAmount = 0, privateAmount = 1.5, repos = [[{ name: 'free', private: false }], [{ name: 'paid', private: true }]], includedCents = 1000, reserveCents = 150, broken = false, failAt, date = '2001-09-08T00:00:00Z' } = {}) {
   const file = path.join(d.state, 'fake-gh');
-  const row = (product, grossAmount, repositoryName) => ({ product, grossAmount, netAmount: 0, repositoryName, organizationName: 'Example', date: '2001-09-08T00:00:00Z' });
-  const usage = [{ usageItems: [row('sandbox', amount), row('actions', 500, 'free')] },
-    { usageItems: [row('Actions', 1.50, 'example/paid'), row('packages', 100, 'paid')] }];
+  const row = (product, grossAmount, repositoryName) => ({ product, grossAmount, netAmount: 0, repositoryName, organizationName: 'Example', date });
+  const usage = [{ usageItems: [row('sandbox', amount), row('actions', publicAmount, 'free')] },
+    { usageItems: [row('Actions', privateAmount, 'example/paid'), row('packages', 100, 'paid')] }];
+  const billEndpoint = `organizations/example/settings/billing/usage?year=${new Date(date).getUTCFullYear()}&month=${new Date(date).getUTCMonth() + 1}`;
   fs.writeFileSync(file, `#!/bin/sh
 echo called >> "${d.state}/requests"
 case "$*" in
-  "api --paginate --slurp organizations/example/settings/billing/usage?year=2001&month=9") ${broken ? 'echo "private error" >&2; exit 1' : `echo '${JSON.stringify(usage)}'`} ;;
+  "api --paginate --slurp ${billEndpoint}") echo billing >> "${d.state}/requests"; ${broken ? 'echo "private error" >&2; exit 1' : failAt ? `if [ "$(grep -c '^billing$' "${d.state}/requests")" -ge ${failAt} ]; then echo "private error" >&2; exit 1; fi; echo '${JSON.stringify(usage)}'` : `echo '${JSON.stringify(usage)}'`} ;;
   "api --paginate --slurp orgs/example/repos?type=all&per_page=100") echo '${JSON.stringify(repos)}' ;;
   *) exit 2 ;;
 esac
 `, { mode: 0o755 });
-  fs.writeFileSync(path.join(d.state, 'place.json'), JSON.stringify({ billing: { Example: { includedCents: 1000, reserveCents: 150, gh: file } } }));
+  fs.writeFileSync(path.join(d.state, 'place.json'), JSON.stringify({ billing: { Example: { includedCents, reserveCents, gh: file } } }));
 }
 
-test('placement uses monthly sandbox and private Actions gross charges before recommending cloud', async () => {
+test('placement uses monthly sandbox and listed Actions gross charges before recommending cloud', async () => {
   const d = withHome();
+  let now = NOW;
+  d.now = () => now;
   billingFixture(d, { amount: 6.99 });
   assert.equal((await ask(d, { repo: 'another/project' })).place, 'cloud');
   await ask(d, { local: true });
@@ -760,29 +1022,109 @@ test('placement uses monthly sandbox and private Actions gross charges before re
   const below = await ask(d);
   assert.equal(below.place, 'cloud');
   assert.deepEqual(below.cloud.usage, [{ owner: 'example', status: 'below', usedCents: 849, stopCents: 850 }]);
+  now += 5 * 60000 + 1;
   billingFixture(d, { amount: 7.01 });
   const over = await ask(d, { repo: null });
   assert.deepEqual([over.place, over.cloud.owner, over.cloud.reason, over.cloud.until], ['mini', 'example', 'spent', Date.parse('2001-10-01T00:00:00Z')]);
   assert.match(over.why, /usage.*reserve.*2001-10-01/);
   assert.deepEqual(over.cloud.usage, [{ owner: 'example', status: 'reached', usedCents: 851, stopCents: 850 }]);
   assert.equal((await ask(d, { repo: 'another/project' })).place, 'cloud');
+  now += 5 * 60000 + 1;
   billingFixture(d, { broken: true });
   assert.equal((await ask(d)).place, 'mini', 'an unavailable reading does not erase the block');
   assert.equal(cloudState(d, 'example/project', over.cloud.until).blocked, false);
   clearCloud(d, { owner: 'example' });
+  now += 5 * 60000 + 1;
   billingFixture(d, { amount: 6.5 });
   assert.equal((await ask(d)).place, 'cloud');
+  now += 5 * 60000 + 1;
   billingFixture(d);
   assert.equal((await ask(d)).cloud.usage[0].status, 'reached', 'the exact threshold counts');
   assert.equal(cloudBlocks(d).length, 1);
   assert.deepEqual(leaks(d, over, 'example/paid', 'private error', 'grossAmount'), []);
 });
 
-test('unreadable usage and missing repository visibility are reported without exposing the bill', async () => {
+test('three quick placement asks reuse one bill instead of hitting a refused third read', async () => {
+  const d = withHome();
+  let now = NOW;
+  d.now = () => now;
+  billingFixture(d, { amount: 6.99, failAt: 3 });
+  const first = await ask(d);
+  now += 10_000;
+  const second = await ask(d);
+  now += 10_000;
+  const third = await ask(d);
+  assert.deepEqual([first.place, second.place, third.place], ['cloud', 'cloud', 'cloud']);
+  assert.deepEqual([first.cloud.usage, second.cloud.usage, third.cloud.usage],
+    Array(3).fill([{ owner: 'example', status: 'below', usedCents: 849, stopCents: 850 }]));
+  assert.equal(fs.readFileSync(path.join(d.state, 'requests'), 'utf8').split('\n').filter((line) => line === 'billing').length, 1);
+});
+
+test('opening an owner invalidates a cached spent bill so a changed allowance can be read immediately', async () => {
+  const d = withHome();
+  billingFixture(d, { amount: 7.01 });
+  assert.equal((await ask(d)).cloud.reason, 'spent');
+  clearCloud(d, { owner: 'example' });
+  billingFixture(d, { amount: 6.5 });
+  const reopened = await ask(d);
+  assert.equal(reopened.place, 'cloud');
+  assert.deepEqual(reopened.cloud.usage, [{ owner: 'example', status: 'below', usedCents: 800, stopCents: 850 }]);
+});
+
+test('a failed first bill after rollover is not cached or recorded as spent, and a good reading restores cloud', async () => {
+  const d = withHome(Date.parse('2001-09-30T23:59:00Z'));
+  let now = d.now();
+  d.now = () => now;
+  billingFixture(d, { amount: 6.99, date: '2001-09-30T00:00:00Z' });
+  assert.equal((await ask(d)).place, 'cloud');
+  now = Date.parse('2001-10-01T00:00:00Z');
+  billingFixture(d, { broken: true, date: '2001-10-01T00:00:00Z' });
+  const failed = await ask(d);
+  assert.notEqual(failed.place, 'cloud');
+  assert.deepEqual(failed.cloud.usage, [{ owner: 'example', status: 'unavailable' }]);
+  assert.match(failed.why, /could not read monthly usage for example/);
+  assert.equal(failed.cloud.blocked, false);
+  assert.equal(cloudBlocks(d).length, 0);
+  billingFixture(d, { amount: 6.99, date: '2001-10-01T00:00:00Z' });
+  const recovered = await ask(d);
+  assert.equal(recovered.place, 'cloud');
+  assert.deepEqual(recovered.cloud.usage, [{ owner: 'example', status: 'below', usedCents: 849, stopCents: 850 }]);
+});
+
+test('billed Actions from a currently public repository count toward below, spent, and exact-stop decisions', async () => {
+  const setup = ({ includedCents, reserveCents, publicAmount }) => {
+    const d = withHome();
+    billingFixture(d, { amount: 228.61, publicAmount, privateAmount: 0, includedCents, reserveCents });
+    return d;
+  };
+  const below = await ask(setup({ includedCents: 33000, reserveCents: 3000, publicAmount: 67.95 }));
+  assert.equal(below.place, 'cloud');
+  assert.deepEqual(below.cloud.usage, [{ owner: 'example', status: 'below', usedCents: 29656, stopCents: 30000 }]);
+
+  const spentHome = setup({ includedCents: 30000, reserveCents: 3000, publicAmount: 67.95 });
+  const spent = await ask(spentHome);
+  assert.notEqual(spent.place, 'cloud');
+  assert.deepEqual(spent.cloud.usage, [{ owner: 'example', status: 'reached', usedCents: 29656, stopCents: 27000 }]);
+  assert.equal(spent.cloud.reason, 'spent');
+  assert.match(spent.why, /usage.*reserve/);
+  const cached = await ask(spentHome);
+  assert.notEqual(cached.place, 'cloud');
+  assert.equal(cached.cloud.reason, 'spent');
+  assert.equal(cached.cloud.usage[0].status, 'reached');
+
+  const boundaryHome = withHome();
+  billingFixture(boundaryHome, { amount: 228.61, publicAmount: 41.39, privateAmount: 0, includedCents: 30000, reserveCents: 3000 });
+  const boundary = await ask(boundaryHome);
+  assert.notEqual(boundary.place, 'cloud');
+  assert.deepEqual(boundary.cloud.usage, [{ owner: 'example', status: 'reached', usedCents: 27000, stopCents: 27000 }]);
+});
+
+test('unreadable usage and missing repository listings are reported without exposing the bill', async () => {
   for (const options of [{ broken: true }, { repos: [[]] }, { amount: 'bad' }, { repos: [{ error: 'private error' }] }]) {
     const d = withHome();
     billingFixture(d, options);
     const r = await ask(d);
+    assert.notEqual(r.place, 'cloud', 'unreadable configured billing must not recommend cloud');
     assert.deepEqual(r.cloud.usage, [{ owner: 'example', status: 'unavailable' }]);
     assert.match(renderPlace(r), /could not read.*usage.*example/);
     assert.deepEqual(leaks(d, r, 'private error', 'example/paid', 'grossAmount'), []);
@@ -792,10 +1134,10 @@ test('unreadable usage and missing repository visibility are reported without ex
   fs.writeFileSync(path.join(d.state, 'place.json'), JSON.stringify({ billing: { example: { includedCents: 1000 } } }));
   assert.match(renderPlace(await ask(d)), /reserveCents/);
   fs.writeFileSync(path.join(d.state, 'place.json'), '{"billing":');
-  assert.match(renderPlace(await ask(d)), /could not read.*place.json/);
+  await assert.rejects(ask(d), { code: 'place-config' });
 });
 
-test('known charges can close cloud even when private Actions usage is incomplete', async () => {
+test('known charges can close cloud even when Actions usage is incomplete', async () => {
   const d = withHome();
   billingFixture(d, { amount: 8.5, repos: [[]] });
   const r = await ask(d);
@@ -817,7 +1159,10 @@ test('a late bill cannot undo an explicit reopening or impose the previous month
       if (!crossing) clearCloud(d, { owner: 'example' });
       return { usedCents: 900, complete: true };
     } });
-    assert.equal(r.place, 'cloud');
+    if (crossing) {
+      assert.notEqual(r.place, 'cloud');
+      assert.deepEqual(r.cloud.usage, [{ owner: 'example', status: 'unavailable' }], 'an old-month bill cannot clear the current-month gate');
+    } else assert.equal(r.place, 'cloud', 'an explicit reopening during the read wins');
     assert.equal(cloudBlocks(d).length, 0);
   }
 });

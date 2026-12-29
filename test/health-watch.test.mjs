@@ -201,6 +201,34 @@ test('a session busy with no step for 90 minutes is stuck; after the six hours t
   }
 });
 
+test('while the app is away no session is asked again or called broken; when it is back, each still gets its second message', async () => {
+  const w = world();
+  const since = Date.now() - 30 * MIN;
+  let app;
+  try {
+    writeHistory(w.home, A, [ev('user.message', {}, since + MIN)]);
+    writeHistory(w.home, B, [ev('user.message', {}, since + MIN)]);
+    writeRoster(w, { at: new Date(since).toISOString(), why: null, since: new Date(since).toISOString(), resumed: [A, B], results: [] });
+    const d = watchDeps(w, [A, B].map((id) => ({ id, title: id, running: 0, interrupted: 0, loc: 'local' })));
+    await pass({ t: { deliver: 3000 } }, d);
+    const st = d.readState();
+    st.roster.sessions[B].resent = new Date(Date.now() - 11 * MIN).toISOString(); // asked again before the app went away
+    d.writeState(st);
+    const away = await pass({ t: { deliver: 3000 } }, d);
+    assert.deepEqual(Object.values(away.roster.sessions).map((s) => [s.status, s.problem]), [['pending', 'the app is not running'], ['pending', 'the app is not running']]);
+    assert.equal(away.roster.sessions[A].resent, undefined);
+    assert.deepEqual(w.told, []);
+    app = await startFakeApp(w.home);
+    const back = await pass({ t: { deliver: 3000 } }, d);
+    assert.deepEqual(app.received.map((m) => m.session_id), [A]);
+    assert.equal(back.roster.sessions[B].status, 'asked-again');
+    assert.deepEqual(w.told, []);
+  } finally {
+    await app?.close();
+    w.cleanup();
+  }
+});
+
 test('a session that is gone from the app is dropped from the roster without a message', async () => {
   const w = world();
   try {

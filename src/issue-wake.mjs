@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { parseArgs } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { checkpoint, historyMatches, observeDelivery } from './delivery.mjs';
 import { promptHash } from './history.mjs';
 import { drainsDir, ownedLock, readJson } from './store.mjs';
@@ -56,29 +56,21 @@ function pollArguments(args, dir) {
   } catch { return { reason: 'issue-poll-arguments: the poll options are invalid' }; }
 }
 
-// Desk identifies the whole pending batch but prints only the first 20 titles, each on one line.
 const issueId = (repo, events) => createHash('sha1').update(JSON.stringify([repo, events])).digest('hex').slice(0, 16);
-
-function issueMessage(prefix, events) {
-  const shown = events.slice(0, 20).map(({ number, title, why }) => {
-    const flat = title.replace(/\s+/gu, ' ').trim();
-    return `#${number} ${flat.length > 120 ? `${flat.slice(0, 119)}…` : flat}${why ? ` (${why})` : ''}`;
-  });
-  const more = events.length > shown.length ? `, and ${events.length - shown.length} more` : '';
-  return `${prefix} ${shown.join(', ')}${more}. Drain them.`;
-}
-
+const fullId = (value) => typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
 // A rejection explains why an interrupted session stayed stopped. Only a verified batch gets
-// a check (and a reservation), even if Desk appends a hand-off warning to its original prompt.
+// a check (and a reservation). The wording is Desk's to change, so nothing here reads it.
 export function issueWakeCheck(runner, wake, remote) {
   const { id, repo, session, events, done, replaces, message } = wake;
-  if (!replaces?.startsWith('New or changed issues in ') && !message.startsWith('New or changed issues in ')) return null;
+  // Named offers also identify themselves by their events or batch ID. Owner alerts have an alert- ID and no events.
+  const named = isIssuePoll(runner.command) && (events || [id, done?.[6]].some((v) => typeof v === 'string' && /^[a-f0-9]{16}$/.test(v)));
+  if (!named && !replaces?.startsWith('New or changed issues in ') && !message.startsWith('New or changed issues in ')) return null;
   if (wake.role) return { reason: 'issue-role: the wake names a role instead of a direct drain' };
   if (wake.name) return { reason: 'issue-schedule: the wake names a schedule' };
   if (wake.manifest) return { reason: 'issue-manifest: the wake carries a schedule manifest' };
   if (!done) return { reason: 'issue-ack-missing: the wake has no acknowledgement callback' };
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return { reason: 'issue-repo: the repository name is invalid' };
-  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(session)) return { reason: 'issue-session: the wake needs a full session ID' };
+  if (!fullId(session)) return { reason: 'issue-session: the wake needs a full session ID' };
   if (typeof id !== 'string') return { reason: 'issue-id: the batch ID must be text' };
   if (!id) return { reason: 'issue-id-empty: the batch ID is empty' };
   if (!Array.isArray(events)) return { reason: 'issue-events: the wake has no issue list' };
@@ -88,7 +80,6 @@ export function issueWakeCheck(runner, wake, remote) {
     if (event.number <= 0) return { reason: 'issue-number-range: an issue number is not positive' };
     if (typeof event.title !== 'string') return { reason: 'issue-title: an issue title is not text' };
   }
-  if (replaces !== `New or changed issues in ${repo}:`) return { reason: 'issue-prefix: the replacement prefix does not match the repository' };
   if (id !== issueId(repo, events)) {
     return { reason: 'issue-digest: the batch ID does not match the issues' };
   }
@@ -109,9 +100,16 @@ export function issueWakeCheck(runner, wake, remote) {
   if (args[7] !== files.config) return { reason: 'issue-ack-config: the callback uses a different drain configuration' };
   if (args[9] !== files.state) return { reason: 'issue-ack-state: the callback uses a different drain state file' };
 
-  const original = message === issueMessage(replaces, events);
+  // Desk keeps the original drain in config across handoffs. Bind the serving route before
+  // listing, then check it against the current state at every write and acknowledgement. A hand-off matters only while Desk still configures the session it left.
+  const saved = readJson(files.state, null)?.[repo]?.successor;
+  const from = readJson(files.config, null)?.drains?.find?.((drain) => drain?.repo === repo)?.session;
+  const successor = saved?.to === session && saved.from === from ? saved : null;
   function current(row, redirected = false, requested = session) {
-    if (!original) return 'issue-message: the prompt differs from the original issue batch';
+    const states = readJson(files.state, null);
+    if (!states) return 'issue-state-unavailable: the drain state is unreadable';
+    const state = states[repo];
+    if (!state) return 'issue-state-missing: the repository has no drain state';
     if (row.remote !== false) return 'issue-row-remote: the drain session is not local';
     if (!redirected && !rowMatchesId(row, session, { exactOnly: true })) return 'issue-alias-changed: the configured ID no longer names the drain session';
     const routing = remote?.refresh?.() ?? remote;
@@ -128,23 +126,28 @@ export function issueWakeCheck(runner, wake, remote) {
     if (matches.length > 1) return 'issue-drain-duplicate: the repository has multiple configured drains';
     if (typeof matches[0].session !== 'string') return 'issue-drain-invalid: the configured drain has no session ID';
     const configured = matches[0].session.trim();
-    if (session !== configured) return 'issue-drain-changed: the wake does not name the configured drain';
-    const states = readJson(files.state, null);
-    if (!states) return 'issue-state-unavailable: the drain state is unreadable';
-    const state = states[repo];
-    if (!state) return 'issue-state-missing: the repository has no drain state';
-    if (state.successor?.from === configured) return 'issue-successor-from: the configured drain has a successor';
-    if (state.successor?.to === session) return 'issue-successor-to: the wake names a successor';
     if (state.targetGone?.candidate) return 'issue-target-gone: Desk is checking a missing drain target';
-    if (JSON.stringify(state.pending) !== JSON.stringify(events)) return 'issue-pending-changed: the pending issues no longer match the wake';
+    if (session !== configured) {
+      if (!successor || !isDeepStrictEqual(state.successor, successor) || successor.from !== matches[0].session
+        || !fullId(successor.from) || !fullId(successor.predecessor) || (successor.unconfirmed !== undefined && !fullId(successor.unconfirmed))) {
+        return 'issue-drain-changed: the wake does not name the configured drain or its serving successor';
+      }
+      if (state.targetGone || state.recoverAt || matches[0].pickupJournal) return 'issue-drain-held: Desk has not confirmed the serving successor';
+      if (redirected || row.id !== session || requested !== session) return 'issue-session-changed: the successor must be the exact destination';
+      for (const prior of [successor.from, successor.predecessor, successor.unconfirmed]) {
+        if (!prior) continue;
+        if (rowMatchesId(row, prior, { exactOnly: true })) return 'issue-identity-shared: the successor also names a predecessor';
+        if (routing?.config?.sessions.has(prior.toLowerCase())) return 'issue-route-remote: a predecessor routes to another host';
+      }
+      if (row.archived || row.state !== (row.isRunning ? 'working' : 'idle')) return 'issue-stopped: the serving successor is not ready';
+    } else if (state.successor?.from === configured) return 'issue-successor-from: the configured drain has a successor';
     return null;
   }
   function check(row) {
-    if (row.isRunning) return 'issue-running: the drain session started running';
-    if (row.state !== 'idle') return 'issue-not-idle: the drain session is no longer idle';
+    if (!row.isRunning && row.state !== 'idle') return 'issue-not-idle: the drain session is no longer idle';
     return current(row);
   }
-  return { check, current };
+  return { check, current, successor };
 }
 
 const digest = (value) => promptHash(JSON.stringify(value));
@@ -172,7 +175,7 @@ function verifiedData(raw) {
 
 // Keep ownership through the callback. A crashed owner leaves its exact request, never a lease
 // that expires into permission to send. Plain session IDs and damaged files remain reservations.
-export function reserveIssueBatch(stateDir, runner, wake, issue, app, now) {
+export function reserveIssueBatch(stateDir, wake, issue, app, now) {
   let marker, file, raw, record, since, original;
   const close = () => {
     if (!marker) return;
@@ -187,8 +190,6 @@ export function reserveIssueBatch(stateDir, runner, wake, issue, app, now) {
     if (!file) return null;
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     marker = ownedLock(`${file}.lock`, 'issue');
-    const binding = digest([app.copilotHome, runner.command, runner.delivery, runner.fallback, runner.fallbackRole,
-      wake.id, wake.repo, wake.session, wake.events, wake.message, wake.replaces, wake.done, wake.fallback, wake.fallbackRole]);
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
     if (stat) {
       since = stat.mtimeMs;
@@ -197,7 +198,7 @@ export function reserveIssueBatch(stateDir, runner, wake, issue, app, now) {
       const data = verifiedData(raw);
       if (!data) throw new Error();
       since = data.since;
-      if (!issue?.check || data.binding !== binding || data.trusted !== true || !['unknown', 'not_sent'].includes(data.phase)
+      if (!issue?.check || data.trusted !== true || !['unknown', 'not_sent'].includes(data.phase)
         || ![1, 2].includes(data.attempt) || !data.check?.request_id || !data.check.session_id || !data.check.hash) throw new Error();
       record = data;
     }
@@ -223,16 +224,22 @@ export function reserveIssueBatch(stateDir, runner, wake, issue, app, now) {
         return false;
       }
     };
-    const trustedRoute = (target, primary) => !!target.row
-      && !issue.current(target.row, !!primary || !!target.from, target.targetKind === 'session' ? target.target : undefined)
-      && (!primary?.row || !issue.current(primary.row, !!primary.from));
+    const routeProblem = (target, primary) => {
+      if (!target.row) return 'issue-identity-missing: the destination has no session entry';
+      return issue.current(target.row, !!primary || !!target.from, target.targetKind === 'session' ? target.target : undefined)
+        ?? (primary?.row ? issue.current(primary.row, !!primary.from) : null);
+    };
     return {
       close, current, since, prior: record,
       get retry() { return record?.previous; },
       get fallback() { return record.fallback; },
       get trusted() { return record.trusted; },
-      matches: (target, primary) => target.ok && target.row && record.destination === destination(target, primary)
-        && record.check.session_id === target.session && trustedRoute(target, primary),
+      mismatch(target, primary) {
+        if (!target.ok || !target.row || record.destination !== destination(target, primary) || record.check.session_id !== target.session) {
+          return 'issue-destination-changed: the destination no longer matches the saved issue claim';
+        }
+        return routeProblem(target, primary);
+      },
       async retryClear() {
         const observation = await observeDelivery(app, { ...record.previous, marked: false });
         return !contradicts(observation.receipt_state);
@@ -252,13 +259,13 @@ export function reserveIssueBatch(stateDir, runner, wake, issue, app, now) {
       },
       begin(target, message, primary) {
         if (record && (record.phase !== 'not_sent' || record.attempt !== 1)) return null;
-        const trusted = trustedRoute(target, primary);
+        const trusted = !routeProblem(target, primary);
         if ((record || primary) && !trusted) return null;
         original = record;
         const requestId = randomUUID();
         const check = { session_id: target.session, request_id: requestId, hash: promptHash(message),
           cursor: checkpoint(app, target.session), sent_at: new Date(app.now()).toISOString() };
-        return save({ binding, since: since ?? now, attempt: record ? 2 : 1, phase: 'unknown', check, previous: record?.check, fallback: !!primary,
+        return save({ since: since ?? now, attempt: record ? 2 : 1, phase: 'unknown', check, previous: record?.check, fallback: !!primary,
           destination: destination(target, primary), trusted }) ? requestId : null;
       },
       finish(sent, refused) {

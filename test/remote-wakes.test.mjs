@@ -45,7 +45,12 @@ async function withMacs(fn, { reply = null, hosts = null } = {}) {
   const farHome = path.join(root, 'far');
   const appHome = path.join(farHome, '.copilot');
   const base = copilotReplies({ workspaces: [lane('w-far', FAR)] });
-  const app = await startFakeApp(appHome, { turns: true, reply: (m) => (m.type === 'send_message' ? reply?.(m, appHome) ?? null : base(m)) });
+  const queue = [];
+  const app = await startFakeApp(appHome, { turns: true, reply: (m) => {
+    if (m.type === 'send_message') return reply?.(m, appHome) ?? null;
+    if (m.type === 'get_session_queue') return [{ type: 'session_queue', request_id: m.request_id, session_id: m.session_id, data: { items: queue } }];
+    return base(m);
+  } });
   const history = historyFile(appHome, FAR);
   fs.mkdirSync(path.dirname(history), { recursive: true });
   fs.writeFileSync(history, `${[event('user.message', { content: 'Carry on.' }, Date.now() - 120_000), event('assistant.message', { content: 'Done.' }, Date.now() - 110_000), event('assistant.turn_end', {}, Date.now() - 100_000)].join('\n')}\n`);
@@ -56,7 +61,7 @@ async function withMacs(fn, { reply = null, hosts = null } = {}) {
   const remoteFile = path.join(root, 'remote.json');
   fs.writeFileSync(remoteFile, JSON.stringify({ sessions: { [FAR]: { host: 'laptop' }, [GONE]: { host: 'laptop' } }, hosts: hosts ?? { laptop: { node: process.execPath, shepherd: BIN } } }));
   const w = {
-    root, state, farHome, appHome, app, history, setHost,
+    root, state, farHome, appHome, app, history, setHost, queue,
     reports: [],
     localSends: [],
     reportOk: true,
@@ -416,7 +421,7 @@ test('a fresh landing and exact schedule receipt settle only the original across
   assert.deepEqual(remoteWakeLines(w.records(), Date.now()), []);
   assert.equal(w.decisions.filter((d) => d.decision === 'delivered').length, 1);
   assert.equal(w.reports.length, 1);
-  assert.equal(w.calls.filter((c) => !c.check).length, 1);
+  assert.deepEqual(w.calls.map((c) => c.check), [false, false, false, true, true], 'asked again while it was pending, never after it landed');
   assert.ok(w.calls.every((c) => c.record.wakeId === w.records()[0].wakeId));
 });
 
@@ -659,7 +664,7 @@ test('another runner revokes outstanding schedule authority without taking owner
     assert.ok(slot.conflict);
     assert.equal(slot.scheduleSettlement, undefined);
     assert.equal(w.reports.length, stage === 'answer' ? 0 : 1);
-    assert.equal(w.calls.filter((c) => !c.check).length, 1);
+    assert.equal(w.calls.filter((c) => !c.check).length, 2, 'the conflicting offer is never sent');
   }
 });
 
@@ -1134,7 +1139,7 @@ test('only the same current schedule can overlap a receipt without withdrawing i
     await w.go([schedule('b')]);
     assert.equal(w.records()[0].phase, identical ? 'acked' : 'landed');
     assert.deepEqual(w.reports, [schedule('a').done]);
-    assert.equal(w.calls.filter((c) => !c.check).length, 1);
+    assert.equal(w.calls.filter((c) => !c.check).length, 2, 'nothing is asked again once it landed');
   }
 });
 
@@ -1696,7 +1701,7 @@ test('a failed poll can find a lost delivery but cannot authorize its callback',
   });
 });
 
-test('an unreachable host holds the wake; reconnecting only checks for the original marker', async () => {
+test('an unreachable host holds the wake; it arrives once the host is back', async () => {
   await withMacs(async (w) => {
     const first = wake('3333333333333333');
     w.setHost('down');
@@ -1709,15 +1714,13 @@ test('an unreachable host holds the wake; reconnecting only checks for the origi
     const [line] = remoteWakeLines(w.records(), Date.now());
     assert.match(line, /on laptop: held since just now \(ssh could not reach laptop.*\); nothing is acked until laptop shows it in that session's log; on laptop, shepherd messages b1000000-/);
     w.setHost('up');
+    await w.go([]);
+    assert.equal(w.sends().length, 0, 'nobody offers it now, so it is only looked for');
     await w.go([first]);
-    assert.equal(w.sends().length, 0);
-    assert.deepEqual(w.reports, []);
-    const [record] = w.records();
-    fs.appendFileSync(w.history, `${event('user.message', { content: markedText(first.message, record.wakeId) })}\n`);
-    await w.go([first]);
-    assert.ok(w.calls().slice(1).every((call) => call.command.includes("'--check'")));
-    assert.equal(w.sends().length, 0);
+    assert.equal(w.sends().length, 1);
     assert.deepEqual(w.reports, [first.done]);
+    await w.go([first]);
+    assert.equal(w.sends().length, 1);
     assert.deepEqual(remoteWakeLines(w.records(), Date.now()), []);
   });
 });
@@ -1801,18 +1804,17 @@ test('a later occurrence with the same text is a new wake: it is delivered and a
   });
 });
 
-test('a queued-only send and a journal with no event never ack, never send twice, and do not block a later occurrence', async () => {
+test('a queued-only send and a journal with no event never ack, are not sent again at once, and do not block a later occurrence', async () => {
   let queued = 0;
   await withMacs(async (w) => {
     const first = wake('7777777777777777');
     const s1 = await w.go([first]);
     assert.deepEqual(w.reports, [], 'queued is not landed');
-    assert.match(s1.lastError, /the app took it \(session_message_queued\) but it is not in the session's log yet; held, never sent twice/);
+    assert.match(s1.lastError, /the app took it \(session_message_queued\) but it is not in the session's log yet; if it doesn't arrive, it goes again in 5 minutes/);
     const s2 = await w.go([first]);
-    assert.equal(w.sends().length, 1, 'a journal says it was dispatched: never again');
-    assert.ok(w.calls()[1].command.includes("'--check'"), 'the first answer already confirmed dispatch');
+    assert.equal(w.sends().length, 1, 'it was sent moments ago');
     assert.deepEqual(w.reports, [], 'a cached outcome is no proof');
-    assert.match(s2.lastError, /dispatched before but is not in the session's log; held, never sent twice/);
+    assert.match(s2.lastError, /dispatched before but is not in the session's log; it goes again 5 minutes after the last send/);
     // A text-only match (same words, no id, or another id) earns no credit.
     fs.appendFileSync(w.history, `${event('user.message', { content: first.message })}\n${event('user.message', { content: markedText(first.message, idOf('ffffffffffffffff', first.message)) })}\n`);
     await w.go([first]);
@@ -1849,7 +1851,33 @@ for (const phase of ['pending', 'landed', 'acked']) {
   });
 }
 
-test('a journal seen on a later check prevents resending even after the journal disappears', async () => {
+for (const [name, arrange, sent, arrived] of [
+  ['the app lost it', () => {}, 2, true],
+  ['the app still has it queued', (w, text) => { w.queue.push({ id: 'q', kind: 'message', source: 'user', text }); }, 1, false],
+  ['it arrived after all', (w, text) => fs.appendFileSync(w.history, `${event('user.message', { content: text })}\n`), 1, true],
+  ['somebody stopped the session', (w) => fs.appendFileSync(w.history, `${event('abort', { reason: 'user_abort' })}\n`), 1, false],
+]) test(`a wake whose first send never showed up is tried again after 5 minutes: ${name}`, async () => {
+  let lost = true;
+  await withMacs(async (w) => {
+    const first = wake('lost-send');
+    await w.go([first]);
+    lost = false;
+    assert.equal(w.sends().length, 1);
+    const [{ wakeId: id }] = w.records();
+    const journal = path.join(deliveriesDir(stateDir(w.farHome)), `${id}.json`);
+    const old = new Date(Date.now() - 6 * 60000);
+    fs.utimesSync(journal, old, old);
+    arrange(w, markedText(first.message, id));
+    await w.go([first]);
+    assert.equal(w.sends().length, sent);
+    assert.ok(w.sends().every((m) => JSON.stringify(m).includes(id)), 'every copy carries the same ID');
+    assert.deepEqual(w.reports, arrived ? [first.done] : []);
+    await w.go([first]);
+    assert.equal(w.sends().length, sent);
+  }, { reply: (m) => (lost ? [{ type: 'session_message_queued', session_id: m.session_id, request_id: m.request_id, message_id: 'm-q' }] : null) });
+});
+
+test('a recent journal on the far Mac holds back another send, and a late arrival is reported only for a current offer', async () => {
   await withMacs(async (w) => {
     const first = wake('journal-only');
     w.setHost('down');
@@ -1862,13 +1890,11 @@ test('a journal seen on a later check prevents resending even after the journal 
     w.setHost('up');
     await w.go([]);
     assert.doesNotMatch(JSON.stringify(w.records()), /far side only/);
-    fs.renameSync(journal, `${journal}.old`);
     await w.go([first]);
     const held = await w.go([first]);
     assert.equal(w.sends().length, 0);
     assert.deepEqual(w.reports, []);
-    assert.match(held.lastError, /held.*earlier dispatch/);
-    assert.ok(w.calls().slice(1).every((c) => c.command.includes("'--check'")));
+    assert.match(held.lastError, /goes again 5 minutes after/);
     fs.appendFileSync(w.history, `${event('user.message', { content: markedText(first.message, id) })}\n`);
     await w.go([]);
     assert.deepEqual(w.reports, [], 'no current offer authorizes a late receipt');
@@ -1951,7 +1977,7 @@ test('a refused offer without done can use the callback of an identical duplicat
   });
 });
 
-test('SSH loss followed by an absent check never authorizes another send or a refusal report', async () => {
+test('after SSH loss a check never reports a refusal; the next offer gets the real answer', async () => {
   await withMacs(async (w) => {
     const gone = wake('9999999999999999', 'For a missing session.', { session: GONE });
     w.setHost('down');
@@ -1960,12 +1986,10 @@ test('SSH loss followed by an absent check never authorizes another send or a re
     await w.go([]);
     assert.deepEqual(w.reports, [], 'neither a connection failure nor an absent check proves refusal');
     const state = await w.go([gone]);
-    assert.match(state.lastError, /held/);
-    await w.go([]);
-    assert.deepEqual(w.reports, []);
-    assert.equal(w.records()[0].phase, 'pending');
-    assert.equal(w.calls().length, 4);
-    assert.ok(w.calls().slice(1).every((call) => call.command.includes("'--check'")));
+    assert.match(state.lastError, /not a live session/);
+    assert.equal(w.reports.length, 1);
+    assert.ok(w.reports[0].includes('--error'));
+    assert.deepEqual(w.records(), []);
     assert.equal(w.sends().length, 0);
   });
 });

@@ -1,6 +1,6 @@
 // The resident read path. Every new connection to the app's socket makes the app call GitHub's REST API for its account
 // bootstrap, so a caller that polls `sessions`, `session` or `messages` every few seconds costs real quota. The resident
-// `watch --every` instead holds ONE app connection and answers those three reads over a small local Unix socket; the CLI
+// `watch --every` instead shares one app connection for reads over a small local Unix socket; the CLI
 // tries that socket first and reads directly (a new connection) only when nothing is serving.
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -8,8 +8,9 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { APP_DOWN, ShepherdError } from './error.mjs';
-import { exchange as direct, ListingSocket, socketUrl } from './socket.mjs';
+import { beforeWrite, ListingSocket, readinessCheck, socketUrl } from './socket.mjs';
 import { hasMessageFallback, runOperation } from './operate.mjs';
+import { RESUME_T } from './resume.mjs';
 import { deps } from './sessions.mjs';
 
 export const SERVED_VERBS = ['sessions', 'session', 'messages', 'catch-up-ready'];
@@ -25,16 +26,23 @@ export function servePath(copilotHome) {
 // These requests can get answers without an ID even when we supplied one.
 const untagged = (m) => !m.request_id || [
   'list_workspaces', 'list_general_chat_sessions', 'list_models', 'set_session_model',
-  'list_repositories', 'list_projects', 'rename_session', 'set_session_mode', 'archive_session',
+  'list_repositories', 'list_projects', 'rename_session', 'archive_session',
 ].includes(m.type);
 
-// The watch owns one connection. Only exchanges that may receive untagged answers queue behind one another.
+// Closing cancels a send. Creates can fail without an ID, and a guarded write can
+// need a fresh sidebar listing in beforeSend. A mode change can wait minutes for an
+// idle session to start. Keep each such write alone until it settles.
+const needsOwnSocket = (m, beforeSend) => m.type === 'send_message' || m.type === 'set_session_mode' || m.type.startsWith('create_')
+  || (beforeSend && untagged(m) && !m.type.startsWith('list_'));
+
+// Only exchanges that may receive untagged answers queue behind one another on the read socket.
 export function heldExchange(copilotHome) {
   let current = null;
   let retryAt = 0, pause = 100, retry;
-  const stopped = new AbortController();
+  let stopped = false;
   const queue = new Set();
   const connections = new Set();
+  const idleWrites = new Set();
   const unavailable = () => ({ type: 'socket_error', message: `the app is not serving. Fix: ${APP_DOWN}.` });
   const backoff = () => {
     retryAt = performance.now() + pause;
@@ -42,6 +50,7 @@ export function heldExchange(copilotHome) {
   };
   const drop = (connection) => {
     if (!connections.delete(connection)) return;
+    idleWrites.delete(connection);
     if (current === connection) {
       current = null;
       backoff();
@@ -50,11 +59,11 @@ export function heldExchange(copilotHome) {
     connection.socket.close();
     for (const job of connection.jobs) job.finish(unavailable());
   };
-  const open = (url) => {
+  const open = (url, isolated = false) => {
     const socket = new ListingSocket(url);
     const connection = { url, socket, jobs: new Set(), opened: false, hello: false };
     connections.add(connection);
-    connection.timer = setTimeout(() => drop(connection), CONNECT_MS);
+    if (!isolated) connection.timer = setTimeout(() => drop(connection), CONNECT_MS);
     socket.addEventListener('open', () => {
       clearTimeout(connection.timer);
       connection.opened = true;
@@ -66,6 +75,10 @@ export function heldExchange(copilotHome) {
       if (!frame?.type) return;
       if (frame.type === 'socket_error' && !frame.request_id) return drop(connection);
       if (frame.type === 'server_hello') connection.hello = true;
+      if (connection.check?.answer(frame)) {
+        answered(connection);
+        return;
+      }
       for (const job of connection.jobs) {
         if (!job.sent) continue;
         if (frame.request_id ? !job.ids.has(frame.request_id) : !job.untagged) continue;
@@ -76,9 +89,67 @@ export function heldExchange(copilotHome) {
     socket.addEventListener('close', () => drop(connection));
     return connection;
   };
+  function takeWriter(needsUntagged) {
+    const url = socketUrl(copilotHome);
+    for (const connection of idleWrites) {
+      if (connection.url !== url) { drop(connection); continue; }
+      // A late chat notification from a create could otherwise confirm an unrelated archive.
+      if (needsUntagged && connection.used) continue;
+      idleWrites.delete(connection);
+      return connection;
+    }
+    return open(url, true);
+  }
+  function releaseWriter(connection, job, last) {
+    // A mode result names its session, so it settles the request even without an ID.
+    const confirmed = job.single && (last?.type === 'session_mode_result' || last?.request_id && job.ids.has(last.request_id)
+      && (job.sending ? /^session_message_(sent|queued)$/.test(last.type) : /^(session|workspace|repository)_created$/.test(last.type)));
+    // A burst of parallel resumes should leave at most one warm socket per resume slot.
+    if ((!confirmed && !job.denied) || stopped || !connections.has(connection) || idleWrites.size >= RESUME_T.concurrency) {
+      drop(connection);
+      return;
+    }
+    if (confirmed) connection.used = true;
+    idleWrites.add(connection);
+  }
+  function answered(connection) {
+    clearTimeout(connection.timer);
+    connection.check = null;
+    if (connection === current) pause = 100;
+  }
+  function retire(connection, failed) {
+    if (current === connection) {
+      current = null;
+      if (failed) backoff();
+    }
+    if (!connection.jobs.size) drop(connection);
+  }
+  function releaseReader(connection, job, last, got) {
+    if (job.exclusive) connection.exclusive = null;
+    if (current !== connection) {
+      if (!connection.jobs.size) drop(connection);
+      return;
+    }
+    const unanswered = job.sent && !last && job.expectsReply;
+    // A runtime may not answer even when the app is fine. Its late reply has its own
+    // ID. A partial response already proves the socket works; otherwise check the app.
+    if (unanswered && job.probe && connection.hello) {
+      if (!got.length && !connection.check) {
+        // Don't queue other requests behind this check. Their own answers prove liveness too.
+        connection.check = readinessCheck(true);
+        connection.timer = setTimeout(() => retire(connection, true), connection.check.waitMs);
+        try { connection.socket.send(JSON.stringify(connection.check.message)); } catch { retire(connection, true); }
+      }
+      return;
+    }
+    // An incomplete untagged exchange can still answer the next caller. A single
+    // tagged refusal, unlike one half of a listing, leaves no reply outstanding.
+    const incomplete = job.exclusive && last?.type === 'error' && (!last.request_id || !job.single);
+    if (unanswered || incomplete || (!connection.opened && !connection.jobs.size)) retire(connection, !incomplete);
+  }
   function next() {
     clearTimeout(retry);
-    if (!queue.size || stopped.signal.aborted) return;
+    if (!queue.size || stopped) return;
     const delay = retryAt - performance.now();
     if (delay > 0) { retry = setTimeout(next, delay); return; }
     try {
@@ -105,16 +176,12 @@ export function heldExchange(copilotHome) {
   }
   function exchange(messages, options = {}) {
     const { done, waitMs = 10000, keep = () => true, beforeSend, deadline = Infinity } = options;
-    const exclusive = messages.some(untagged);
-    // Closing cancels a send. Creates can fail without an ID, and a guarded write can
-    // need a fresh sidebar listing in beforeSend. Give those writes their own socket.
-    if (messages.some((m) => m.type === 'send_message' || m.type.startsWith('create_')
-      || (beforeSend && untagged(m) && !m.type.startsWith('list_')))) {
-      return direct(copilotHome, messages, { ...options, deadline: Math.min(deadline, performance.now() + waitMs), signal: stopped.signal });
-    }
+    const isolated = messages.some((m) => needsOwnSocket(m, beforeSend));
+    const exclusive = !isolated && messages.some(untagged);
+    const sending = messages.some((m) => m.type === 'send_message');
     return new Promise((resolve, reject) => {
-      if (stopped.signal.aborted) return resolve([unavailable()]);
-      if (performance.now() >= deadline || waitMs <= 0) return resolve([]);
+      if (stopped) return resolve(beforeWrite([unavailable()]));
+      if (performance.now() >= deadline || waitMs <= 0) return resolve(beforeWrite([]));
       const got = [];
       // A queued listing has its own response budget. An absolute deadline also bounds its wait in line.
       const queued = exclusive && current?.exclusive;
@@ -122,7 +189,10 @@ export function heldExchange(copilotHome) {
       let timer = Number.isFinite(end) ? setTimeout(finish, end - performance.now()) : null;
       let over = false;
       const job = {
-        exclusive, untagged: exclusive || !messages.length, ids: new Set(messages.map((m) => m.request_id)),
+        exclusive, sending, single: messages.length === 1,
+        untagged: isolated || exclusive || !messages.length, ids: new Set(messages.map((m) => m.request_id)),
+        expectsReply: messages.length > 0 || !!done,
+        probe: !exclusive && messages.length > 0 && messages.every((m) => m.type === 'probe_session_liveness' || m.type === 'get_session_queue'),
         start(connection) {
           if (queued) {
             clearTimeout(timer);
@@ -139,9 +209,18 @@ export function heldExchange(copilotHome) {
             if (performance.now() >= end) return finish();
             if (beforeSend) {
               const allowed = beforeSend();
-              if (!(allowed?.then ? await allowed : allowed)) return finish();
+              if (!(allowed?.then ? await allowed : allowed)) {
+                job.denied = true;
+                return finish();
+              }
             }
-            if (over || performance.now() >= end) return finish();
+            if (over) return;
+            if (isolated && beforeSend) {
+              let url;
+              try { url = socketUrl(copilotHome); } catch { return finish(unavailable()); }
+              if (url !== job.connection.url) return finish(unavailable());
+            }
+            if (performance.now() >= end) return finish();
             job.sent = true;
             for (const m of messages) job.connection.socket.send(JSON.stringify(m));
           } catch (error) { finish(null, error); }
@@ -149,12 +228,12 @@ export function heldExchange(copilotHome) {
         receive(frame) {
           try {
             if (performance.now() >= end) return finish();
+            // A second send to the same session cannot take the first one's late receipt.
+            if (sending && job.connection.used && !frame.request_id) return;
             if (!keep(frame)) return;
+            if (messages.length && job.connection === current && frame.type !== 'server_hello') answered(job.connection);
             got.push(frame);
-            if (done?.(frame, got)) {
-              if (messages.length && job.connection === current) pause = 100;
-              finish(frame);
-            }
+            if (done?.(frame, got)) finish(frame);
           } catch (error) { finish(null, error); }
         },
         finish,
@@ -165,22 +244,23 @@ export function heldExchange(copilotHome) {
         clearTimeout(timer);
         queue.delete(job);
         const connection = job.connection;
-        if (last?.type === 'socket_error' && got.at(-1) !== last) got.push(last);
+        if (last?.type === 'socket_error' && got.at(-1) !== last) {
+          got.push(sending && job.sent ? { type: 'socket_error', message: 'the app closed the socket before confirming the request; delivery may have started' } : last);
+        }
         if (connection) {
           connection.jobs.delete(job);
-          if (job.exclusive) connection.exclusive = null;
-          // A late untagged reply must never answer a later request. Let other callers finish
-          // on the old connection, but don't put new work on a socket that stopped answering.
-          const unanswered = job.sent && !last && (messages.length > 0 || !!done);
-          if (current === connection && (unanswered || (exclusive && last?.type === 'error') || (!connection.opened && !connection.jobs.size))) {
-            current = null;
-            if (unanswered || !connection.opened) backoff();
-          }
-          if (connection !== current && !connection.jobs.size) drop(connection);
+          if (isolated) releaseWriter(connection, job, last);
+          else releaseReader(connection, job, last, got);
         }
         if (error) reject(error);
-        else resolve(got);
+        else resolve(job.sent ? got : beforeWrite(got));
         queueMicrotask(next);
+      }
+      if (isolated) {
+        let connection;
+        try { connection = takeWriter(messages.some(untagged)); } catch { return finish(unavailable()); }
+        job.start(connection);
+        return;
       }
       queue.add(job);
       next();
@@ -189,7 +269,7 @@ export function heldExchange(copilotHome) {
   exchange.supportsBeforeSend = true;
   exchange.greeted = () => current?.hello;
   exchange.close = () => {
-    stopped.abort();
+    stopped = true;
     clearTimeout(retry);
     for (const job of queue) job.finish(unavailable());
     for (const connection of connections) drop(connection);

@@ -77,6 +77,7 @@ const sshEnv = { SSH_CONNECTION: '192.0.2.1 12345 192.0.2.2 22' };
 test('toolArgs reads flags into the tool argument names, and kickoff flags into kickoff', () => {
   const p = toolArgs('send', { id: IDLE, message: 'hi', delivery: 'enqueue' });
   assert.deepEqual(p, { session_id: IDLE, message: 'hi', delivery_mode: 'enqueue' });
+  assert.equal(toolArgs('send', { id: IDLE, named: true }).named, true);
   const c = toolArgs('create', { project: 'Shepherd', prompt: 'go', mode: 'plan', branch: 'feature-x', 'context-tier': 'long_context' });
   assert.deepEqual(c, { project_id: 'Shepherd', branch_name: 'feature-x', kickoff: { prompt: 'go', mode: 'plan', context_tier: 'long_context' } });
   assert.equal(toolArgs('plan', { id: IDLE, approved: 'false' }).approved, false);
@@ -86,14 +87,30 @@ test('toolArgs reads one JSON object from --input, and a flag wins over the inpu
   const input = JSON.stringify({ session_id: IDLE, message: 'from input', delivery_mode: 'immediate' });
   assert.deepEqual(toolArgs('send', { input, delivery: 'enqueue' }), { session_id: IDLE, message: 'from input', delivery_mode: 'enqueue' });
   assert.deepEqual(toolArgs('send', { input: JSON.stringify({ session_id: IDLE, message: 'm', delivery: 'enqueue', 'as-user': true }) }), { session_id: IDLE, message: 'm', delivery_mode: 'enqueue', as_user: true }, 'a flag\'s own name is taken for its key');
+  assert.equal(toolArgs('send', { input: JSON.stringify({ named: true }) }).named, true);
   const c = toolArgs('create', { input: JSON.stringify({ project_id: 'Shepherd', kickoff: { prompt: 'go', permission_mode: 'manual' } }) });
   assert.deepEqual(c, { project_id: 'Shepherd', kickoff: { prompt: 'go', permission_mode: 'manual' } });
+});
+
+test('send --named delivers retained work to the listed working predecessor', async () => {
+  await withApp(async ({ appHome, home, app, state }) => {
+    fs.writeFileSync(path.join(state, 'lineage.json'), JSON.stringify({ sessions: { [IDLE]: { predecessor: WORKING, marker: 'structured', at: new Date().toISOString() } } }));
+    const args = ['send', WORKING, '--message', 'Answer to your retained work', '--json', '--copilot-home', appHome];
+    const ordinary = await cli(args, { home });
+    assert.equal(ordinary.status, 0, ordinary.stderr);
+    assert.equal(json(ordinary).session_id, IDLE);
+    assert.match(json(ordinary).note, /--named/);
+    const named = await cli([...args, '--named'], { home });
+    assert.equal(named.status, 0, named.stderr);
+    assert.equal(json(named).session_id, WORKING);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').at(-1).session_id, WORKING);
+  });
 });
 
 test('toolArgs refuses what it cannot read, with the verb\'s help as the fix', () => {
   const bad = (verb, input, problem) => assert.throws(() => toolArgs(verb, input), (e) => e.exit === 2 && e.shape.problem === problem && e.shape.fix === `shepherd ${verb} --help`);
   bad('send', { id: IDLE, delivery: 'sometimes' }, '--delivery takes immediate|enqueue');
-  bad('send', { input: JSON.stringify({ bogus: 1 }) }, 'unknown input key "bogus" for send; it takes session_id, message, delivery_mode, timeout_ms, idempotency_key, via, as_user, wait');
+  bad('send', { input: JSON.stringify({ bogus: 1 }) }, 'unknown input key "bogus" for send; it takes session_id, message, delivery_mode, timeout_ms, idempotency_key, via, as_user, named, wait');
   bad('send', { input: JSON.stringify({ delivery: 'enqueue', delivery_mode: 'immediate' }) }, '"delivery" and "delivery_mode" are the same input; give one');
   bad('send', { input: '[1]' }, '--input needs one JSON object on stdin');
   bad('messages', { id: IDLE, 'request-id': 'check', sent: 'source' }, '--request-id checks one delivery; omit --count and --sent');

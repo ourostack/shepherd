@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ShepherdError, SidebarTimeout } from './error.mjs';
+import { cliProblem, cliSessionId, leaveMail, mailText } from './cli-mail.mjs';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
 import { cloudSendProblem } from './cloud-followup.mjs';
 import { canSendNow, checkDelivery, checkpoint, dispatchIds, observeDelivery, saveCheck, stillIdle } from './delivery.mjs';
@@ -25,6 +26,8 @@ const REQUEST_WAIT_MS = 30000;
 const CREATE_WAIT_MS = 300000;
 // A repeated create has one question to answer before it can finish. On a busy Mac the app can take longer than a read allows.
 const RECOVER_WAIT_MS = 120000;
+// Setting the mode of a session that has gone idle makes the app start it again before it answers.
+const MODE_WAIT_MS = CREATE_WAIT_MS;
 const ARCHIVE_WAIT_MS = 60000;
 const ANSWER_WAIT_MS = 15000;
 // With --wait and no --timeout, how long the session has to answer once the app has taken the message.
@@ -194,7 +197,7 @@ export function followSession(d, listed, value, { archived = [], write = true } 
       successions = allSuccessions(d, liveIds, { write });
     } catch {
       if (archivedHit.status === 'hit') {
-        throw knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) });
+        throw Object.assign(knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) }), { inApp: true });
       }
       throw error;
     }
@@ -213,7 +216,7 @@ export function followSession(d, listed, value, { archived = [], write = true } 
       }
     }
     if (archivedHit.status === 'hit') {
-      throw knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) });
+      throw Object.assign(knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) }), { inApp: true });
     }
     throw error;
   }
@@ -399,11 +402,11 @@ export async function resolveListed(d, value, { live: listed, archived }, follow
           throw new ShepherdError({ code: 'ambiguous-session', problem: `'${raw}' matches ${followedHits.length} sessions`, fix: 'give more of the id, from shepherd sessions' });
         }
       }
-      if (dbMatches.length === 1) throw knownSessionError(raw, dbMatches[0]);
+      if (dbMatches.length === 1) throw Object.assign(knownSessionError(raw, dbMatches[0]), { inApp: true });
       throw new ShepherdError({ code: 'ambiguous-session', problem: `'${raw}' matches ${dbMatches.length} sessions`, fix: 'give more of the id, from shepherd sessions' });
     }
     if (archivedHit.status === 'hit') {
-      throw knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) });
+      throw Object.assign(knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) }), { inApp: true });
     }
     throw error;
   }
@@ -791,7 +794,7 @@ function sendReceipt(d, args, mode) {
     throw new ShepherdError({ code: 'bad-idempotency-key', problem: 'the idempotency key is empty or not text', fix: 'pass --idempotency-key <key> or omit it for a new send' });
   }
   const file = path.join(d.state, 'send-receipts', `${digest(args.idempotency_key)}.json`);
-  const fingerprint = digest([d.copilotHome, args.session_id, args.message, mode, args.as_user === true]);
+  const fingerprint = digest([d.copilotHome, args.session_id, args.message, mode, args.as_user === true, ...(args.named === true ? ['named'] : [])]);
   const failure = (delivery_state, error) => ({ result: { ok: false, status: 'failed', session_id: args.session_id, delivery_state, error } });
   const read = () => {
     let saved;
@@ -808,6 +811,48 @@ function sendReceipt(d, args, mode) {
   const reserve = (result) => reserveJson(file, { fingerprint, result });
   const save = (result, cursor, check) => writeJson(file, { fingerprint, result, cursor, check }, { strict: true });
   return { read, reserve, save, cancel: () => fs.unlinkSync(file) };
+}
+
+// Keep advice for this caller out of saved receipts. A --via handoff can have a null source.
+function withSenderNote(out, sender, args, forwarded) {
+  if (out.delivery_state !== 'accepted' || sender || args.as_user === true || forwarded !== undefined) return out;
+  if (process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY) {
+    return { ...out, sender_note: "The recipient will see you as an unknown agent. For your next message, run this on the source machine: shepherd send <id> --via <ssh-host> --message '<new message>' --why '<reason>' --json" };
+  }
+  return { ...out, sender_note: LOCAL_SENDER_NOTE };
+}
+
+// A command-line session, which the app does not list: its own hook hands the message over (cli-mail.mjs).
+async function sendToCli(d, args, { id, message, wait, forwarded, receipt, finish }) {
+  const refused = (error) => ({ ok: false, status: 'failed', delivery_state: 'not_sent', session_id: id, error: `not sent: ${error}` });
+  const problem = await cliProblem(d, id);
+  if (problem) return refused(problem);
+  if (wait) return refused(`session ${id} is running on the command line, and --wait works only for the app's sessions. Send without --wait, then run the next command it returns to see whether the message was read`);
+  const runtime = args.as_user === true || forwarded !== undefined ? null : await callingRuntime(d, undefined, args);
+  const sender = forwarded ?? callingSession(d, runtime, args);
+  const ref = randomUUID();
+  const { text, over } = mailText(labelled(message, args.as_user === true, args.as_user === true ? RELAYED_LABEL : agentLabel(sender)), ref);
+  if (over) return refused(`the message is ${over} bytes too long. A command-line session takes 10,240 bytes with Shepherd's label, and Copilot cuts off the rest. Put it in a file that session can open and send the path`);
+  const sent_at = new Date(d.now()).toISOString();
+  const hash = promptHash(text);
+  const result = { ok: true, status: 'queued', delivery_state: 'accepted', session_id: id, request_id: ref, sent_at, ...(sender ? { sender, prompt_sha256: hash } : {}) };
+  const check = { session_id: id, request_id: ref, status: 'queued', delivery_state: 'accepted', sent_at, hash, cli: true, cursor: checkpoint(d, id) };
+  try { receipt?.reserve({ ...result, ok: false, status: 'failed', delivery_state: 'unknown', error: `delivery is unknown: Shepherd stopped while leaving the message. Run shepherd messages ${id} --request-id ${ref}` }); }
+  catch (error) {
+    const concurrent = error.code === 'EEXIST' ? receipt.read() : null;
+    if (concurrent) return finish(concurrent, forwarded ?? runtime);
+    return refused(`could not save the receipt (${error.code ?? error.message})`);
+  }
+  try {
+    saveCheck(d, check);
+    leaveMail(d, { id, ref, text });
+  } catch (error) {
+    receipt?.cancel();
+    return refused(`could not leave the message in Shepherd's state folder (${error.code ?? error.message})`);
+  }
+  try { receipt?.save(result, undefined, check); }
+  catch (error) { result.receipt_error = `Could not save the receipt (${error.code ?? error.message}). Do not resend.`; }
+  return withSenderNote(await finish({ result, check }), sender, args, forwarded);
 }
 
 export async function send(d, args) {
@@ -858,16 +903,27 @@ export async function send(d, args) {
   let found;
   try { found = await resolved(d, args.session_id); }
   catch (error) {
+    let cli = error?.code === 'no-session' && !error.inApp ? cliSessionId(d, args.session_id) : null;
+    // With no list from the app, a session is a command-line one when the app's database answers and does not know it. With no
+    // database, only one that can read a message now is, so the app's own reason is not replaced by a guess.
+    if (error?.code === 'sidebar-unlisted') {
+      cli = cliSessionId(d, args.session_id);
+      const known = cli && await lookupSessionIds(d, cli, { exactOnly: true, strict: true })
+        .then((ids) => ids.length > 0, async (e) => e.code !== 'no-database' || await cliProblem(d, cli) !== null);
+      if (known) cli = null;
+    }
+    if (cli) return sendToCli(d, args, { id: cli, message, wait, forwarded, receipt, finish });
     if (!(error instanceof ShepherdError) || error.code !== 'sidebar-unlisted') throw error;
     const reason = error instanceof SidebarTimeout ? `${error.problem}. It is safe to retry this send.` : error.message;
     return { ok: false, status: 'failed', delivery_state: 'not_sent', session_id: args.session_id, error: `not sent: ${error.code}: ${reason}` };
   }
   let row = found.row;
   let via = followed(found);
-  // The agent's own message goes to whoever holds the job now, so the busy check and the reply wait follow the hand-off too.
-  const heir = args.as_user !== true && found.listed ? followChain(row.id, found.listed, allSuccessions(d)) : null;
+  // An agent message normally follows the hand-off; --named leaves a listed predecessor's retained work there.
+  const heir = args.as_user !== true && args.named !== true && found.listed ? followChain(row.id, found.listed, allSuccessions(d)) : null;
   if (heir) {
     via = followed({ ...heir, from: found.from ?? row.id });
+    if (!found.from) via.note += '; for a new message about work the listed predecessor kept, use --named (do not resend this message blindly)';
     row = heir.row;
   }
   const original = via.followed_from && found.listed?.find((r) => r.id === via.followed_from);
@@ -957,14 +1013,7 @@ export async function send(d, args) {
     try { saveCheck(d, check); }
     catch (error) { result.receipt_error = `Could not save the delivery check (${error.code ?? 'storage unavailable'}). Do not resend.`; }
   }
-  // Keep advice for this caller out of saved receipts. A --via handoff can have a null source.
-  const forCaller = (out) => {
-    if (out.delivery_state !== 'accepted' || sender || args.as_user === true || forwarded !== undefined) return out;
-    if (process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY) {
-      return { ...out, sender_note: "The recipient will see you as an unknown agent. For your next message, run this on the source machine: shepherd send <id> --via <ssh-host> --message '<new message>' --why '<reason>' --json" };
-    }
-    return { ...out, sender_note: LOCAL_SENDER_NOTE };
-  };
+  const forCaller = (out) => withSenderNote(out, sender, args, forwarded);
   if (receipt && requestId) {
     try { receipt.save(result, cursor, check); }
     catch (error) { return forCaller({ ...result, ok: false, error: `delivery is ${result.delivery_state}; could not save the receipt (${error.message}). Run shepherd messages ${row.id} to look for it. Not finding it there does not make sending again safe` }); }
@@ -1379,7 +1428,7 @@ function createReceipt(d, args, key) {
     kickoffStage = `kickoff-${n}`;
     previous = read(kickoffStage);
   }
-  return { read, claim, kickoffStage, previous };
+  return { read, claim, kickoffStage, previous, current: () => createReceipt(d, args, key).previous };
 }
 
 // Whether this key's receipts still name the session it made.
@@ -1428,7 +1477,10 @@ function sessionEvidence(w) {
     ...[w.sessionAliases, s?.sessionAliases, s?.aliases].filter(Array.isArray).flat()].filter(str);
   const nested = s?.copilotSessionId ?? s?.sessionId;
   if (nested && s?.id && s.id !== nested) related.push(s.id);
-  const id = s?.copilotSessionId ?? current.find((v) => !related.includes(v));
+  // The app also lists a workspace's current session among its aliases. It is still the session when no other current ID is named.
+  const project = [w.id, w.projectSessionId, s?.projectSessionId];
+  const only = new Set(current).size === 1 && !project.includes(current[0]) ? current[0] : undefined;
+  const id = s?.copilotSessionId ?? current.find((v) => !related.includes(v)) ?? only;
   const disagrees = (value) => value !== id && !related.includes(value);
   const conflict = current.length > 0 && ((s !== undefined && !isRecord(s)) || !str(id) || !SESSION_ID.test(id)
     || current.some(disagrees) || (s?.id != null && disagrees(s.id)));
@@ -1536,7 +1588,7 @@ export async function create(d, args, first = null) {
   // Every caller of this stops before the kickoff is reserved, so the first message was not sent.
   const unknown = (reason, candidate) => {
     // An overlapping call may have reached the kickoff while this one waited for the app.
-    const done = receipt && createReceipt(d, args, args.idempotency_key).previous;
+    const done = receipt?.current();
     if (done) return { ...done, reused: true };
     const canFind = knownWorkspace || recoverableBranch(request);
     let key, warning;
@@ -1583,7 +1635,15 @@ export async function create(d, args, first = null) {
         error: `Creation request not sent (${reply.error}). After fixing the error, ${retry}` });
     }
     if (reply.frame?.request_id === requestId && /^(error|session_creation_failed|workspace_creation_failed)$/.test(reply.frame.type)) {
-      return finish({ ok: false, created: false, ...request.registration, error: reply.error });
+      const refused = { ok: false, created: false, ...request.registration, error: reply.error };
+      if (!receipt) return refused;
+      // Refusal and kickoff compete for the same durable decision, even across processes.
+      while (true) {
+        const latest = createReceipt(d, args, args.idempotency_key);
+        const existing = latest.previous ?? latest.claim(latest.kickoffStage, refused);
+        if (!existing) return reused ? { ...refused, reused: true } : refused;
+        if (existing.delivery_state !== 'not_sent') return { ...(receipt.current() ?? existing), reused: true };
+      }
     }
     return unknown(reply.error ?? 'the app did not confirm the requested session');
   };
@@ -1616,6 +1676,8 @@ export async function create(d, args, first = null) {
     if (!made.ok) return failed(made, request.request_id);
     workspace = made.frame.workspace;
   }
+  const completed = receipt?.current();
+  if (completed) return { ...completed, reused: true };
   if (!session) {
     let id, cwd;
     if (!chat) {
@@ -1645,6 +1707,8 @@ export async function create(d, args, first = null) {
         ...(chat ? compact({ cwd: os.homedir(), session_type: 'general_chat', permission_mode: str(kickoff.permission_mode) })
           : { workspace_id: knownWorkspace, cwd, permission_mode: permissionMode }),
       }, 'session_created', chat ? REQUEST_WAIT_MS : CREATE_WAIT_MS, () => {
+        const completed = receipt?.current();
+        if (completed) return completed;
         if (chat) return receipt?.claim('request', request);
         open = { workspace_id: knownWorkspace, request_id };
         return receipt?.claim('open', open);
@@ -1675,13 +1739,21 @@ async function finishCreate(d, args, session, registration, receipt, first) {
   if (name) setup.push(['name', 'rename_session', 'session_title_updated', 'title', name]);
   if (mode && (receipt || mode !== 'interactive')) setup.push(['mode', 'set_session_mode', 'session_mode_result', 'mode', mode]);
   for (const [step, type, confirmation, field, value] of setup) {
+    let completed = receipt?.current();
+    if (completed) return { ...completed, reused: true };
     if (receipt?.read(step)?.session_id === id) continue;
-    const answer = await ask(d, { type, session_id: id, [field]: value }, (reply, requestId) => {
+    const checking = receipt ? { exchange: (frames, options) => guardedExchange(d, frames, options, () => {
+      completed = receipt.current();
+      return !completed;
+    }) } : d;
+    const answer = await ask(checking, { type, session_id: id, [field]: value }, (reply, requestId) => {
       if (reply.type !== confirmation || reply.session_id !== id || (reply.request_id && reply.request_id !== requestId)) return 'ignore';
       if (reply.error || reply.ok === false || reply.success === false) return 'fail';
       return reply[field] === value || (step === 'mode' && reply.mode === undefined) ? 'ok' : 'fail';
-    }, REQUEST_WAIT_MS);
+    }, step === 'mode' ? MODE_WAIT_MS : REQUEST_WAIT_MS);
     if (!receipt) continue;
+    completed ??= receipt.current();
+    if (completed) return { ...completed, reused: true };
     if (!answer.ok) {
       const reason = answer.error === confirmation ? `unexpected ${step} reply` : answer.error;
       return {
@@ -1696,7 +1768,7 @@ async function finishCreate(d, args, session, registration, receipt, first) {
     const text = first ? prompt : labelled(prompt, args.as_user === true);
     let concurrent, refused, reserved = false;
     const claim = () => {
-      concurrent = receipt.claim(receipt.kickoffStage, { ...result, ok: false, delivery_state: 'unknown', error: `Kickoff delivery is unknown. Run shepherd messages ${id} to look for it. Not finding it there does not make sending again safe; do not create another session` });
+      concurrent = receipt.current() ?? receipt.claim(receipt.kickoffStage, { ...result, ok: false, delivery_state: 'unknown', error: `Kickoff delivery is unknown. Run shepherd messages ${id} to look for it. Not finding it there does not make sending again safe; do not create another session` });
       reserved = !concurrent;
       return reserved;
     };

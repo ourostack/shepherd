@@ -2064,6 +2064,10 @@ test('explicit AX booleans preserve the actual wait mode and never attribute own
         assert.equal((await runOperation('messages', { session_id: WORKING, sent: 'literal' }, d)).evidence, 'unverifiable');
       }
     }
+    const command = `shepherd send ${IDLE} --message Brief --named --why handoff`;
+    fs.writeFileSync(file, entry('tool.execution_start', { toolCallId: 'literal', toolName: 'bash', arguments: { command } }));
+    assert.equal((await send(d, { session_id: IDLE, message: 'Brief', named: true })).sender?.session_id, WORKING);
+    assert.equal((await send(d, { session_id: IDLE, message: 'Brief' })).sender, undefined);
   });
 });
 
@@ -2172,8 +2176,50 @@ test('a message to a handed-off session goes to its newest live successor', asyn
     fs.writeFileSync(path.join(state, 'lineage.json'), JSON.stringify({ sessions: { [NEWER]: { predecessor: OLD, marker: 'structured', at: new Date().toISOString() } } }));
     const r = await send(d, { session_id: OLD, message: 'hello' });
     assert.deepEqual([r.ok, r.session_id, r.followed_from, r.next], [true, NEWER, OLD, `shepherd messages ${NEWER}`]);
-    assert.match(r.note, /successor/);
+    assert.match(r.note, /successor.*--named.*do not resend/i);
     assert.equal(app.received.find((m) => m.type === 'send_message').session_id, NEWER);
+  });
+});
+
+test('a named message reaches a listed predecessor still working on retained work', async () => {
+  const working = lane('w-old', OLD, { session: { sessionId: OLD, isRunning: true, updatedAt: new Date().toISOString(), executionLocation: 'local' } });
+  await withCopilot({ workspaces: [working, lane('w-new', NEWER)] }, async ({ d, app, state }) => {
+    fs.mkdirSync(state, { recursive: true });
+    fs.writeFileSync(path.join(state, 'lineage.json'), JSON.stringify({ sessions: { [NEWER]: { predecessor: OLD, marker: 'structured', at: new Date().toISOString() } } }));
+    const r = await send(d, { session_id: OLD, message: 'Answer to the work you kept', named: true });
+    assert.deepEqual([r.ok, r.session_id, r.followed_from, r.next], [true, OLD, undefined, `shepherd messages ${OLD}`]);
+    const sent = app.received.find((m) => m.type === 'send_message');
+    assert.equal(sent.session_id, OLD);
+    assert.match(sent.prompt, /Answer to the work you kept/);
+    assert.match(sent.prompt, /unknown agent.*not the owner/);
+  });
+});
+
+test('a named send is forwarded to the remote Shepherd', async () => {
+  await withCopilot({}, async ({ d }) => {
+    await withCopilot({ workspaces: [lane('w-old', OLD), lane('w-new', NEWER)] }, async ({ d: remote, app, state }) => {
+      fs.mkdirSync(state, { recursive: true });
+      fs.writeFileSync(path.join(state, 'lineage.json'), JSON.stringify({ sessions: { [NEWER]: { predecessor: OLD, marker: 'structured', at: new Date().toISOString() } } }));
+      d.ssh = async (_host, input) => {
+        assert.equal(JSON.parse(input).handoff.request.named, true);
+        const result = await send(remote, toolArgs('send', { input }));
+        return { exit: 0, output: JSON.stringify(result) };
+      };
+      const result = await send(d, { session_id: OLD, message: 'Answer', named: true, via: 'target.invalid' });
+      assert.equal(result.session_id, OLD);
+      assert.equal(app.received.find((m) => m.type === 'send_message').session_id, OLD);
+    });
+  });
+});
+
+test('an older remote Shepherd refusing named input is never mistaken for delivery', async () => {
+  await withCopilot({}, async ({ d }) => {
+    d.ssh = async () => ({ exit: 2, output: JSON.stringify({ error: { exit: 2, code: 'bad-input', thing: 'send', problem: 'unknown input key "named" for send' } }) });
+    const result = await send(d, { session_id: OLD, message: 'Answer', named: true, via: 'target.invalid' });
+    assert.equal(result.ok, false);
+    assert.equal(result.delivery_state, 'unknown');
+    assert.match(result.error, /unknown input key "named"/);
+    assert.match(result.error, /Do not resend/);
   });
 });
 
@@ -2346,7 +2392,7 @@ test('overlapping retries and lost acknowledgements never dispatch twice or clai
       assert.equal(r.request_id, sent[0].request_id);
       assert.match(r.error, /shepherd messages/);
     }
-    for (const change of [{ message: 'Different' }, { session_id: WORKING }, { as_user: true }, { delivery_mode: 'enqueue' }]) {
+    for (const change of [{ message: 'Different' }, { session_id: WORKING }, { as_user: true }, { named: true }, { delivery_mode: 'enqueue' }]) {
       const conflict = await send(d, { ...input, ...change });
       assert.equal(conflict.delivery_state, 'not_sent');
       assert.match(conflict.error, /new key/);
@@ -2427,6 +2473,30 @@ test('late recovery refuses conflicting or shared session IDs but accepts explic
     assert.deepEqual(app.received.filter((m) => m.session_id).map((m) => [m.type, m.session_id]), [
       ['rename_session', WORKSPACE_SESSION], ['set_session_mode', WORKSPACE_SESSION], ['send_message', WORKSPACE_SESSION],
     ]);
+    assert.equal(app.received.filter((m) => m.type === 'create_session').length, 1);
+  });
+});
+
+test('late recovery accepts a current session the app also lists as an alias, unless it is a project ID or another current ID differs', async () => {
+  const workspaces = [];
+  await withCopilot({ projects: [{ id: 'p1' }], workspaces, reply(m) {
+    if (m.type === 'create_session') return [{ type: 'socket_error' }];
+  } }, async ({ d, app }) => {
+    const args = { project_id: 'p1', name: 'Review', kickoff: { prompt: 'Go' }, idempotency_key: 'aliased' };
+    const target = lane((await create(d, args)).workspace_id, WORKSPACE_SESSION, { sessionAliases: [WORKSPACE_SESSION] });
+    for (const row of [
+      { ...target, projectSessionId: WORKSPACE_SESSION },
+      { ...target, activeSessionId: IDLE, sessionAliases: [WORKSPACE_SESSION, IDLE] },
+    ]) {
+      workspaces.splice(0, workspaces.length, row);
+      const held = await create(d, args);
+      assert.equal(held.created, 'unknown');
+      assert.match(held.error, /conflicting session ids/);
+    }
+    workspaces.splice(0, workspaces.length, target);
+    const recovered = await create(d, args);
+    assert.equal(recovered.delivery_state, 'accepted', recovered.error);
+    assert.equal(recovered.session_id, WORKSPACE_SESSION);
     assert.equal(app.received.filter((m) => m.type === 'create_session').length, 1);
   });
 });
@@ -2620,6 +2690,116 @@ test('only the refusal of this create is definitive, and a keyed retry returns i
   });
 });
 
+for (const waiting of ['list_workspaces', 'rename_session', 'set_session_mode', 'send_message']) test(`a terminal refusal races a keyed retry waiting for ${waiting}`, async () => {
+  const opening = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  await withCopilot({ projects: [{ id: 'p1' }], reply(m) {
+    if (m.type === 'create_session') {
+      opening.resolve(m);
+      return [];
+    }
+    if (m.type === waiting) {
+      pending.resolve(m);
+      return [];
+    }
+    if (m.type === 'list_workspaces') return [{ type: 'workspace_list', workspaces: [lane('w-new', WORKSPACE_SESSION)] }];
+  } }, async ({ d, app }) => {
+    const args = { project_id: 'p1', name: 'Review', idempotency_key: 'refusal-race', kickoff: { prompt: 'Go' } };
+    const original = create(d, args);
+    const request = await opening.promise;
+    const retry = create(d, args);
+    const paused = await pending.promise;
+    app.push({ type: 'session_creation_failed', request_id: request.request_id, message: 'refused' });
+    const first = await original;
+    const answers = {
+      list_workspaces: { type: 'workspace_list', workspaces: [lane(request.workspace_id, WORKSPACE_SESSION)] },
+      rename_session: { type: 'session_title_updated', session_id: WORKSPACE_SESSION, title: args.name },
+      set_session_mode: { type: 'session_mode_result', session_id: WORKSPACE_SESSION },
+      send_message: { type: 'session_message_sent', session_id: WORKSPACE_SESSION },
+    };
+    app.push({ ...answers[waiting], request_id: paused.request_id });
+    const second = await retry;
+    assert.deepEqual(await create(d, args), second);
+    if (waiting === 'send_message') {
+      assert.deepEqual([first.session_id, first.delivery_state, second.delivery_state], [WORKSPACE_SESSION, 'unknown', 'accepted']);
+      assert.match(first.error, /delivery is unknown/i);
+    } else {
+      assert.deepEqual(first, { ok: false, created: false, error: 'refused' });
+      assert.deepEqual(second, { ...first, reused: true });
+    }
+    assert.equal(app.received.at(-1).type, waiting);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, waiting === 'send_message' ? 1 : 0);
+  });
+});
+
+test('a workspace refusal before the session socket opens prevents the session request', async () => {
+  const workspace = Promise.withResolvers();
+  const opening = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const workspaces = [];
+  await withCopilot({ projects: [{ id: 'p1' }], workspaces, reply(m) {
+    if (m.type === 'create_worktree_workspace') {
+      workspace.resolve(m);
+      return [];
+    }
+  } }, async ({ d, app }) => {
+    const args = { project_id: 'p1', idempotency_key: 'refused-workspace', kickoff: { prompt: 'Go' } };
+    const original = create(d, args);
+    const request = await workspace.promise;
+    workspaces.push({ id: 'late', projectId: 'p1', workspaceType: 'worktree', branch: request.branch_name, displayPath: '/work/late', session: null });
+    const exchange = async (frames, opts) => {
+      if (frames[0].type === 'create_session') {
+        opening.resolve();
+        await release.promise;
+      }
+      return d.exchange(frames, opts);
+    };
+    exchange.supportsBeforeSend = true;
+    const retry = create({ ...d, exchange }, args);
+    await opening.promise;
+    app.push({ type: 'workspace_creation_failed', request_id: request.request_id, message: 'refused' });
+    const refused = await original;
+    release.resolve();
+    assert.deepEqual(refused, { ok: false, created: false, error: 'refused' });
+    assert.deepEqual(await retry, { ...refused, reused: true });
+    assert.deepEqual(app.received.map((m) => m.type), ['list_repositories', 'create_worktree_workspace', 'list_workspaces']);
+  });
+});
+
+for (const waiting of ['rename_session', 'set_session_mode', 'send_message']) test(`a refusal before the ${waiting} socket opens prevents the write`, async () => {
+  const opening = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  await withCopilot({ projects: [{ id: 'p1' }], reply(m) {
+    if (m.type === 'create_session') {
+      opening.resolve(m);
+      return [];
+    }
+    if (m.type === 'list_workspaces') return [{ type: 'workspace_list', workspaces: [lane('w-new', WORKSPACE_SESSION)] }];
+  } }, async ({ d, app }) => {
+    const args = { project_id: 'p1', name: 'Review', idempotency_key: 'socket-refusal', kickoff: { prompt: 'Go' } };
+    const original = create(d, args);
+    const request = await opening.promise;
+    const exchange = async (frames, opts) => {
+      if (frames[0].type === waiting) {
+        pending.resolve();
+        await release.promise;
+      }
+      return d.exchange(frames, opts);
+    };
+    exchange.supportsBeforeSend = true;
+    const retry = create({ ...d, exchange }, args);
+    await pending.promise;
+    app.push({ type: 'session_creation_failed', request_id: request.request_id, message: 'refused' });
+    const refused = await original;
+    release.resolve();
+    assert.deepEqual(refused, { ok: false, created: false, error: 'refused' });
+    assert.deepEqual(await retry, { ...refused, reused: true });
+    assert.equal(app.received.some((m) => m.type === waiting), false);
+    assert.equal(app.received.some((m) => m.type === 'send_message'), false);
+  });
+});
+
 test('repeats of one create name the session that still needs its first message, then send it once', async () => {
   const workspaces = [];
   let list;
@@ -2778,6 +2958,17 @@ test('keyed create stops at refused or unconfirmed setup and retries only unfini
     assert.deepEqual(await create(d, args), result);
     assert.equal(app.received.filter((m) => m.type === 'rename_session').length, 4, 'confirmed rename survives later mode failures');
     assert.equal(app.received.filter((m) => m.type === 'set_session_mode').length, 4);
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('a create still sends its first message when the app must start an idle session again before setting its mode', async () => {
+  const COLD_START_MS = 214000;
+  await withCopilot({ projects: [{ id: 'p1' }] }, async ({ d, app }) => {
+    const { exchange } = d;
+    d.exchange = async (frames, opts) => (frames[0].type === 'set_session_mode' && opts.waitMs < COLD_START_MS ? [] : exchange(frames, opts));
+    const result = await create(d, { project_id: 'p1', idempotency_key: 'cold', kickoff: { prompt: 'Go' } });
+    assert.equal(result.delivery_state, 'accepted', result.error);
     assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
   });
 });

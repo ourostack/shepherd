@@ -1,15 +1,22 @@
 name: See released fixes working
-# After a release, one open issue lists the fixes in it, for an agent who made none of them to try. A run of its own, so it
+# After a version tag, one open issue lists the fixes in it, for an agent who made none of them to try. A run of its own, so it
 # can't hold up a release. The tool and its tests: ourostack/.github's tools/see-it-working.
 on:
-  release:
-    types: [published]
+  # ci makes the tag with the workflow's own token, which starts nothing on push, so this starts after ci.
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 permissions: {}
 jobs:
   list:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     permissions:
       contents: read
       issues: write
       pull-requests: read
     uses: ourostack/.github/.github/workflows/see-it-working-reusable.yml@main
+    with:
+      from: 2026-12-25T22:00Z
+      ships: "tags:v bin/ src/ lib/ package.json package-lock.json"
