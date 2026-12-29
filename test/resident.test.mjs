@@ -79,6 +79,10 @@ test('the size watch runs with no config file, and says once every half hour tha
   try {
     const names = watchDuties({ copilotHome: dir }).map((d) => d.name);
     assert.ok(names.includes('size watch') && !names.includes('retire'), names.join(', '));
+    assert.equal(names.includes('job watch'), false, 'retired waiting-job notices never run');
+    for (const name of ['health watch', 'responsiveness', 'wake runners', 'stuck resume', 'quota balancer', 'inbox', 'morning sign-ins']) {
+      assert.ok(names.includes(name), `${name} remains a resident duty`);
+    }
     const ran = [];
     const logged = [];
     let t = 0;

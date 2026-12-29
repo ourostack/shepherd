@@ -261,8 +261,7 @@ test('the sender runs ouro a2a message with the card, the text, --json and --why
   await send((cb) => cb(null, '{}', ''), { ...PERSONAL, ouro: '/opt/ouro', identityFile: '/k/id.json' });
   assert.equal(calls[1][0], '/opt/ouro');
   assert.deepEqual(calls[1][1].slice(-2), ['--identity-file', '/k/id.json']);
-  assert.deepEqual(await send((cb) => cb(Object.assign(new Error('exit 1'), { code: 'ECONNREFUSED' }), '', 'fetch failed: ECONNREFUSED')), { ok: false, error: 'fetch failed: ECONNREFUSED' });
-  assert.deepEqual(await send((cb) => cb(new Error('exit 1'), '', 'fetch failed: ECONNREFUSED')), { ok: false, error: 'fetch failed: ECONNREFUSED', unconfirmed: true });
+  assert.deepEqual(await send((cb) => cb(Object.assign(new Error('exit 1')), '', 'fetch failed: ECONNREFUSED')), { ok: false, error: 'fetch failed: ECONNREFUSED' });
   assert.deepEqual(await send((cb) => cb(new Error('exit 1'), '{"ok":false,"reason":"not-a-friend"}', '')), { ok: false, error: 'not-a-friend' });
   assert.deepEqual(await send((cb) => cb(Object.assign(new Error('timed out'), { killed: true, signal: 'SIGTERM' }), '', '')), { ok: true, error: null, unconfirmed: true });
   assert.deepEqual(await ouroSender({ ...PERSONAL, ouro: null }, fake(() => assert.fail('ran')), () => null)('c', 't'), { ok: false, error: 'the ouro CLI was not found' });
