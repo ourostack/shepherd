@@ -116,9 +116,11 @@ function groupJson(cli: Cli, group: string) {
 
 /**
  * The overview: what the tool is, the commands under "Only you see these" and "Other people see these", the words only
- * the person acts on, the footer. A tool defined with `command` shows its one command's usage and summary in place of
- * the command list; a tool with a default command lists the default's usage, arguments and flags under its heading.
+ * the person acts on, the footer. A heading with no commands under it is left out. A tool defined with `command` shows
+ * its one command's usage and summary in place of the command list; a tool with a default command lists the default's
+ * usage, arguments and flags under its heading.
  *
+ * @claim "A heading with no commands under it is left out" registry/ouro/ax/help.test.mts verify:testExists(registry/ouro/ax/help.test.mts::an overview heading with no commands under it is left out)
  * @claim "the words only the person acts on" registry/ouro/ax/help.test.mts verify:testExists(registry/ouro/ax/help.test.mts::person-only words are listed in the overview and in help --json, with the reason and how the person does it)
  * @claim "shows its one command's usage and summary" registry/ouro/ax/help.test.mts verify:testExists(registry/ouro/ax/help.test.mts::a one-command tool's overview and command help name the tool and its usage, never a command word)
  * @claim "lists the default's usage, arguments and flags" registry/ouro/ax/help.test.mts verify:testExists(registry/ouro/ax/help.test.mts::a default command is listed in the overview under its own heading, with its arguments and flags, and never as a command word)
@@ -142,7 +144,10 @@ function renderOverview(cli: Cli, options: OverviewOptions = {}): string {
   const switches = needing.length ? [...wrap(`Needs a switch only the person turns on: ${needing.map((s) => `${s.name} (${s.commands.join(", ")})`).join("; ")}. Refused while it is off.`, 0, 0, width), ""] : [];
   const kinds = Object.entries(cli.agents);
   const agents = kinds.length ? [...wrap(`Agents: ${kinds.map(([name, kind]) => `${name} ${agentKindWords(kind)}`).join("; ")}.`, 0, 0, width), ""] : [];
-  return [...cli.about, "", cli.headings.private, ...defaultUnder("private"), ...mine.flatMap(line), "", `${cli.headings.others}${options.othersNote ?? ""}`, ...defaultUnder("others"), ...theirs.flatMap(line), "", ...agents, ...switches, ...person, ...footer, ""].join("\n");
+  const section = (heading: string, lines: string[]) => (lines.length ? [heading, ...lines, ""] : []);
+  const privateLines = section(cli.headings.private, [...defaultUnder("private"), ...mine.flatMap(line)]);
+  const othersLines = section(`${cli.headings.others}${options.othersNote ?? ""}`, [...defaultUnder("others"), ...theirs.flatMap(line)]);
+  return [...cli.about, "", ...privateLines, ...othersLines, ...agents, ...switches, ...person, ...footer, ""].join("\n");
 }
 
 /** The default command's part of the overview: its usage and summary, then its arguments and flags with what they do. */
