@@ -52,14 +52,31 @@ test('the installed hook tells a session of a block written while it runs, once,
   quiet();
   assert.deepEqual(hook('userPromptSubmitted', { prompt: 'Go on' }), {});
   assert.match(hook('postToolUse').additionalContext, /Hello/);
-  // Told again after six hours, and for a newer block.
+  // Told again after six hours and when the closure changes, but not when the file is only written again.
   const told = path.join(d.state, 'cloud-shown', ID);
   const old = new Date(Date.now() - 7 * 3600000);
   fs.utimesSync(blocks, new Date(old - 3600000), new Date(old - 3600000));
+  fs.writeFileSync(told, JSON.stringify({ ...JSON.parse(fs.readFileSync(told, 'utf8')), at: old.getTime() }));
   fs.utimesSync(told, old, old);
   assert.match(hook('userPromptSubmitted', { prompt: 'And now' }).additionalContext, /cloud is closed/i);
   fs.utimesSync(blocks, new Date(Date.now() + 1000), new Date(Date.now() + 1000));
+  quiet();
+  fs.writeFileSync(blocks, JSON.stringify([{ owner: 'example', reason: 'spent', until: Date.now() + 2 * 86400000 }]));
   assert.match(hook('postToolUse', { toolName: 'bash' }, 1).additionalContext, /cloud is closed/i);
+  fs.writeFileSync(blocks, '[]');
+  assert.match(hook('postToolUse', { toolName: 'bash' }, 1).additionalContext, /closure.*is over.*shepherd place/i);
+  quiet();
+}));
+
+test('one tool call can bring both its mail and the cloud line, and a missing release leaves the answer alone', () => withCli(async ({ d, hook }) => {
+  const blocks = path.join(d.state, 'cloud-blocks.json');
+  fs.writeFileSync(blocks, JSON.stringify([{ owner: 'example', reason: 'spent', until: Date.now() + 86400000 }]));
+  await send(d, { session_id: ID, message: 'Hello' });
+  assert.match(hook('postToolUse', { toolName: 'bash' }, 0).additionalContext, /Hello/);
+  assert.match(hook('postToolUse', { toolName: 'bash' }, 1).additionalContext, /cloud is closed/i);
+  fs.writeFileSync(path.join(d.state, 'cli-mail', 'cloud-hook.mjs'), "await import('./gone.mjs');\n");
+  fs.rmSync(path.join(d.state, 'cloud-shown'), { recursive: true });
+  assert.deepEqual(hook('postToolUse', { toolName: 'bash' }, 1), {});
 }));
 
 test('send leaves a message a running command-line session reads after its tool call, and says when it was read', () => withCli(async ({ d, app, log, hook, state }) => {

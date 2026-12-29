@@ -28,10 +28,12 @@ function world(t, blocks = [SPENT]) {
 test('get_session on a finished cloud worker names its branch, and no other session gets that line', async (t) => {
   const { d, block, log } = world(t);
   const worker = { id: 'session', projectSessionId: 'project-session', workspaceId: 'workspace', kind: 'workspace', isRunning: false, state: 'idle', projectRepo: 'example/project', branch: 'test-branch' };
-  const get = (row = worker, deps = d) => cloudHook(deps, 'postToolUse', { toolName: 'get_session', toolArgs: { project_session_id: 'project-session' } }, { list: async () => [row] });
+  const get = (row = worker, deps = d) => cloudHook(deps, 'postToolUse', { sessionId: 'coordinator', toolName: 'get_session', toolArgs: { project_session_id: 'project-session' } }, { list: async () => [row] });
+  // The caller has already read the general line, so any line here is the worker's.
+  await cloudHook(d, 'userPromptSubmitted', { sessionId: 'coordinator', prompt: 'Go' });
   const out = await get();
   assert.deepEqual(Object.keys(out), ['additionalContext']);
-  assert.match(out.additionalContext, /closed until 2030-01-02 00:00 UTC.*finished.*bill.*test-branch.*local worker/i);
+  assert.match(out.additionalContext, /closed until 2030-01-02 00:00 UTC.*isn't running.*bill.*test-branch.*local worker/i);
   // Every look says it, not only the first.
   assert.deepEqual(await get(), out);
   assert.deepEqual(await get({ ...worker, isRunning: true }), {});
@@ -39,8 +41,10 @@ test('get_session on a finished cloud worker names its branch, and no other sess
   assert.deepEqual(await get(worker, { ...d, sql: async () => [{ id: 'session', env: 'ssh' }] }), {});
   assert.deepEqual(await get(worker, { ...d, sql: async () => [{ id: 'session', env: null }] }), {});
   assert.deepEqual(await get({ ...worker, projectRepo: 'other/project' }), {});
+  // Without a cloud worker in the database, the app isn't asked.
+  assert.deepEqual(await cloudHook({ ...d, sql: async () => [{ id: 'session', env: null }] }, 'postToolUse', { sessionId: 'coordinator', toolName: 'app-get_session', toolArgs: { project_session_id: 'project-session' } }, { list: async () => assert.fail('listed') }), {});
   assert.equal(log(), '');
-  assert.deepEqual(await get({ ...worker, remote: true }, { ...d, sql: async () => [{ id: 'session', env: null }] }), {});
+  assert.deepEqual(await get({ ...worker, remote: true }, { ...d, sql: async () => [{ id: 'session', env: null, location: '{"kind":"remote"}' }] }), {});
   assert.match(log(), /location unavailable/);
   assert.deepEqual(await get(worker, { ...d, sql: async () => { throw new Error('database locked'); } }), {});
   assert.match(log(), /database locked/);
@@ -49,21 +53,29 @@ test('get_session on a finished cloud worker names its branch, and no other sess
   assert.match(log(), /not a list/);
 });
 
-test('any session is told once of a spent block, and not of one that is over or was only refused', async (t) => {
-  const { d, block } = world(t, [{ reason: 'spent', until: Date.now() - 1 }, { reason: 'refused', until: NOW + 86400000 }]);
-  // The marker's time is the real clock's.
-  d.now = () => Date.now();
-  const later = { ...SPENT, until: Date.now() + 86400000 };
-  const prompt = (sessionId, more) => cloudHook(d, 'userPromptSubmitted', { sessionId, prompt: 'Check get_session', ...more });
-  assert.deepEqual(await prompt('one'), {});
-  await new Promise((r) => setTimeout(r, 20));
-  block([later, { repo: 'other/project', reason: 'spent', until: later.until }]);
-  assert.deepEqual(await prompt('one', { agentId: 'helper' }), {});
-  await new Promise((r) => setTimeout(r, 20));
-  assert.match((await prompt('one')).additionalContext, /example's repositories until .*; other\/project until .*local session/);
-  assert.deepEqual(await prompt('one'), {});
-  assert.match((await prompt('two')).additionalContext, /cloud is closed/i);
-  assert.deepEqual(await prompt('../escape'), {});
+test('any session is told of a spent block, and of its end only if it was told', async (t) => {
+  const { d, block } = world(t, [{ reason: 'spent', until: NOW - 1 }, { reason: 'refused', until: NOW + 86400000 }]);
+  let now = NOW;
+  d.now = () => now;
+  const line = async (sessionId, more) => (await cloudHook(d, 'userPromptSubmitted', { sessionId, prompt: 'Check get_session', ...more })).additionalContext;
+  assert.equal(await line('one'), undefined);
+  const refused = { repo: 'x/y', reason: 'refused', until: NOW + 1 };
+  const both = [SPENT, { repo: 'other/project', reason: 'spent', until: SPENT.until }];
+  block(both);
+  assert.match(await line('one'), /example's repositories until .*; other\/project until .*local session/);
+  assert.equal(await line('one'), undefined);
+  // A helper runs under its own session id, and may be the one that would start the cloud session.
+  assert.match(await line('helper', { agentId: 'helper' }), /cloud is closed/i);
+  // Another kind of block, a new order or a list that can't be read changes nothing it was told.
+  for (const same of [[refused, ...both].reverse(), '{']) { block(same); assert.equal(await line('one'), undefined); }
+  block(both);
+  now += 6 * 3600000;
+  assert.match(await line('one'), /cloud is closed/i);
+  now = SPENT.until;
+  assert.match(await line('one'), /closure you were told about is over/i);
+  assert.equal(await line('one'), undefined);
+  assert.equal(await line('two'), undefined);
+  assert.equal(await line('../escape'), undefined);
 });
 
 test('installed post-tool hook reads a fake app and its database', async (t) => {

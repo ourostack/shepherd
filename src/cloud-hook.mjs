@@ -17,35 +17,45 @@ function log(d, problem) {
   try { fs.appendFileSync(path.join(d.state, 'cloud-hook.log'), `${new Date(d.now()).toISOString()} ${problem}\n`); } catch { /* best effort */ }
 }
 
-// The line for every agent, at its first prompt or tool call after a block is written and again every few hours. The marker
-// is written whatever the answer, so the shell starts Node once and not at every call.
+function told(marker) {
+  try { return { at: 0, said: '', ...JSON.parse(fs.readFileSync(marker, 'utf8')) }; } catch { return { at: 0, said: '' }; }
+}
+
+// The line for every agent, at its first prompt or tool call after the closure changes and again after a few hours. The marker
+// keeps what was said and is rewritten whatever the answer, so the shell starts Node once and not at every call.
 function general(d, call, blocks) {
-  if (call.agentId || !/^[a-z0-9-]+$/i.test(call.sessionId ?? '')) return {};
+  if (!/^[a-z0-9-]+$/i.test(call.sessionId ?? '')) return {};
   const marker = path.join(d.state, SHOWN, call.sessionId);
-  const shown = fs.statSync(marker, { throwIfNoEntry: false })?.mtimeMs;
-  if (shown > fs.statSync(path.join(d.state, BLOCKS)).mtimeMs && d.now() - shown < AGAIN_MINUTES * 60000) return {};
+  const last = told(marker);
+  // A list that can't be read says nothing about whether cloud is open.
+  const said = blocks ? blocks.map((b) => `${scope(b)} until ${day(b.until)}`).sort().join('; ') : last.said;
+  const again = said !== last.said || (blocks && said && d.now() - last.at >= AGAIN_MINUTES * 60000);
   fs.mkdirSync(path.dirname(marker), { recursive: true });
-  fs.writeFileSync(marker, '');
-  if (!blocks.length) return {};
-  return { additionalContext: `Cloud is closed because its included compute is spent: ${blocks.map((b) => `${scope(b)} until ${day(b.until)}`).join('; ')}. Until then, creating a cloud session or messaging a finished one runs it on the account owner's bill. Give that work to a local session, on the same branch if there is one. A cloud session still running can finish and push.` };
+  fs.writeFileSync(marker, JSON.stringify({ at: again ? d.now() : last.at, said }));
+  if (!again) return {};
+  if (!said) return { additionalContext: 'The cloud closure you were told about is over. `shepherd place` says where work can go now.' };
+  return { additionalContext: `Cloud is closed because its included compute is spent: ${said}. Until then, creating a cloud session or messaging a finished one runs it on the account owner's bill. Give that work to a local session, on the same branch if there is one. A cloud session still running can finish and push.` };
 }
 
 async function finishedWorker(d, call, blocks, list) {
   let args = call.toolArgs;
   if (typeof args === 'string') try { args = JSON.parse(args); } catch { return {}; }
   const id = args?.project_session_id;
-  if (typeof id !== 'string' || !id || !blocks.length) return {};
+  if (typeof id !== 'string' || !id || !blocks?.length) return {};
+  // Listing sessions asks the app, so the database first says whether any could be a cloud worker.
+  const workers = await d.sql(SESSIONS);
+  if (!workers.some((w) => w.env === 'managed-sandbox' || (!w.env && (w.host || /remote/.test(w.location))))) return {};
   const matches = (await list(d)).filter((r) => rowIds(r).includes(id));
   if (matches.length !== 1) throw new Error('session not found');
   const [row] = matches;
   if (row.kind !== 'workspace' || row.isRunning || row.state === 'working') return {};
-  const worker = (await d.sql(SESSIONS)).find((w) => w.id === row.id || (w.workspaceId && w.workspaceId === row.workspaceId));
+  const worker = workers.find((w) => w.id === row.id || (w.workspaceId && w.workspaceId === row.workspaceId));
   if (!worker || (!worker.env && row.remote)) throw new Error('location unavailable');
   if (worker.env !== 'managed-sandbox') return {};
   const block = blocks.filter((b) => holds(b, row.projectRepo ?? worker.repo)).sort((a, b) => b.until - a.until)[0];
   if (!block) return {};
   const branch = row.branch || worker.branch;
-  return { additionalContext: `Cloud is closed until ${day(block.until)}. This cloud worker has finished, and a message wakes it on the account owner's bill. ${branch ? `Its branch is ${branch}: carry on there with a local worker.` : 'Carry on with a local worker.'}` };
+  return { additionalContext: `Cloud is closed until ${day(block.until)}. This cloud worker isn't running, and a message wakes it on the account owner's bill. ${branch ? `Its branch is ${branch}: carry on there with a local worker.` : 'Carry on with a local worker.'}` };
 }
 
 export async function cloudHook(d, event, call, { list = rows } = {}) {
@@ -54,7 +64,7 @@ export async function cloudHook(d, event, call, { list = rows } = {}) {
     if (error.code !== 'ENOENT') log(d, `could not read the cloud block: ${error.code}`);
     return {};
   }
-  let blocks = [];
+  let blocks = null;
   try {
     blocks = JSON.parse(raw).filter((b) => b && b.reason === 'spent' && Number.isFinite(b.until) && b.until > d.now());
   } catch { log(d, 'could not read the cloud block: it is not a list'); }
@@ -72,6 +82,8 @@ export async function cloudHook(d, event, call, { list = rows } = {}) {
 
 export async function runCloudHook([copilotHome, state, event]) {
   let out = {};
-  try { out = await cloudHook(deps({ copilotHome, state }), event, JSON.parse(fs.readFileSync(0, 'utf8'))); } catch { /* leave the answer as it was */ }
+  try { out = await cloudHook(deps({ copilotHome, state }), event, JSON.parse(fs.readFileSync(0, 'utf8'))); } catch (error) {
+    log({ state, now: Date.now }, `could not run: ${error.message}`);
+  }
   fs.writeSync(1, JSON.stringify(out));
 }
