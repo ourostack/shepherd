@@ -196,6 +196,7 @@ try {
       let requests = [];
       let conditional = false;
       let quotaOnSubject = false;
+      let quotaPage;
       const api = {
         rate: { remaining: 5000, reset: (start + 3600000) / 1000 },
         async json(url) {
@@ -212,6 +213,7 @@ try {
           const page = Number(parsed.searchParams.get('page') ?? 1);
           const etag = init.headers?.['if-none-match'];
           requests.push({ kind: 'listing', page, conditional: !!etag, since: parsed.searchParams.get('since') });
+          if (page === quotaPage) { api.rate.remaining = 499; quotaPage = undefined; }
           if (conditional && etag) return new Response(null, { status: 304, headers: { 'x-poll-interval': '60' } });
           const since = parsed.searchParams.get('since');
           const listed = since ? items.filter(n => n.updated_at >= since) : items;
@@ -231,6 +233,7 @@ try {
         clear: () => { requests = []; },
         conditional: () => { conditional = true; },
         quotaOnSubject: () => { quotaOnSubject = true; },
+        quotaOnPage: page => { quotaPage = page; },
         async poll() { return pollInbox({ state, now: () => now }, acct, { api, apply: true }); },
         due() {
           const saved = JSON.parse(fs.readFileSync(path.join(state, 'inbox.json'), 'utf8'));
@@ -308,6 +311,12 @@ try {
     await bulk.poll();
     assert.equal(bulk.calls().some(x => x.kind === 'bulk'), false);
     record('inbox-incomplete-bulk-safety', { bulkRequests: 0 });
+    const listingQuota = fixture(Array.from({ length: 550 }, (_, i) => notification(i + 1, 'ci_activity')));
+    listingQuota.quotaOnPage(3);
+    await listingQuota.poll();
+    assert.equal(listingQuota.calls().some(x => x.kind === 'done' || x.kind === 'bulk'), false);
+    assert.equal((await listingQuota.poll()).skipped, true);
+    record('inbox-mid-listing-quota', { pagesBeforePause: listingQuota.calls().filter(x => x.kind === 'listing').length, markedUnreadWork: false, skippedBeforeReset: true });
     const mismatch = fixture([notification(1)]);
     mismatch.api.json = async () => ({ login: 'different-owner' });
     await assert.rejects(mismatch.poll(), error => error.code === 'inbox-account');
