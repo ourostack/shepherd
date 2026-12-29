@@ -16,7 +16,7 @@ export function cloudBlocks(d, now = d.now()) {
 export const FOLLOW_UP = 'Messaging a finished cloud session restarts its box and costs money. Give the follow-up to a local worker on the same branch. A worker still running can finish and push.';
 
 // A remote workspace can also be an SSH host. Only a managed sandbox is a cloud box.
-const SESSIONS = `SELECT s.id, w.id AS workspaceId, coalesce(w.name, s.title) AS name, w.branch,
+export const SESSIONS = `SELECT s.id, w.id AS workspaceId, coalesce(w.name, s.title) AS name, w.branch,
   p.github_owner || '/' || p.github_repo AS repo, w.coordinating_creator_session_id AS coordinatingCreatorSessionId,
   s.execution_location AS location, w.host_id AS host, json_extract(re.kind_json, '$.envKind') AS env
 FROM sessions s LEFT JOIN workspaces w ON w.session_id = s.id

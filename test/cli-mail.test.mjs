@@ -30,9 +30,9 @@ async function withCli(fn, { startedAfterHook = 5000 } = {}) {
   const log = (type, data, more = {}) => fs.appendFileSync(history, `${JSON.stringify({ type, data, timestamp: new Date().toISOString(), ...more })}\n`);
   log('session.start', { sessionId: ID });
   installCliHook(d, { node: process.execPath, now: installed });
-  const hook = (event, call = {}) => {
+  const hook = (event, call = {}, index = 0) => {
     const { hooks } = JSON.parse(fs.readFileSync(path.join(home, 'hooks', 'shepherd.json'), 'utf8'));
-    return JSON.parse(execFileSync('/bin/sh', ['-c', hooks[event][0].bash], { input: JSON.stringify({ sessionId: ID, ...call }), encoding: 'utf8' }));
+    return JSON.parse(execFileSync('/bin/sh', ['-c', hooks[event][index].bash], { input: JSON.stringify({ sessionId: ID, ...call }), encoding: 'utf8' }));
   };
   const state = async (ref) => (await runOperation('messages', { session_id: ID, request_id: ref }, d)).receipt_state;
   try { return await fn({ d, app, log, hook, state, processes }); } finally {
@@ -40,6 +40,14 @@ async function withCli(fn, { startedAfterHook = 5000 } = {}) {
     fs.rmSync(base, { recursive: true, force: true });
   }
 }
+
+test('the installed hook shows a spent block at session start without taking mail or blocking', () => withCli(async ({ d, hook }) => {
+  fs.writeFileSync(path.join(d.state, 'cloud-blocks.json'), JSON.stringify([{ owner: 'example', reason: 'spent', until: Date.now() + 86400000 }]));
+  await send(d, { session_id: ID, message: 'Hello' });
+  assert.match(hook('sessionStart').additionalContext, /cloud is closed.*local worker/i);
+  assert.deepEqual(hook('postToolUse', { toolName: 'unrelated' }, 1), {});
+  assert.match(hook('postToolUse').additionalContext, /Hello/);
+}));
 
 test('send leaves a message a running command-line session reads after its tool call, and says when it was read', () => withCli(async ({ d, app, log, hook, state }) => {
   const sent = await send(d, { session_id: ID.slice(0, 8), message: 'The plan changed' });

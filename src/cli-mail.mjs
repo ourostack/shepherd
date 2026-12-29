@@ -25,7 +25,9 @@ function hookText(d, node) {
   const dir = root(d);
   const command = (event) => ({ type: 'command', timeoutSec: 60,
     bash: `call=$(cat); for f in ${quote(path.join(dir, 'waiting'))}/*.json; do [ -e "$f" ] || break; id=\${f##*/}; id=\${id%%.*}; case "$call" in *"$id"*) printf %s "$call" | ${quote(node)} ${quote(path.join(dir, 'hook.mjs'))} ${quote(dir)} ${event}; exit;; esac; done; echo '{}'` });
-  return `${JSON.stringify({ version: 1, hooks: { postToolUse: [command('postToolUse')], agentStop: [command('agentStop')] } }, null, 2)}\n`;
+  const cloud = (event) => ({ type: 'command', timeoutSec: 60,
+    bash: `call=$(cat); ${event === 'postToolUse' ? `case "$call" in *get_session*) ;; *) echo '{}'; exit;; esac; ` : ''}printf %s "$call" | ${quote(node)} ${quote(fileURLToPath(new URL('./cloud-hook.mjs', import.meta.url)))} ${quote(d.copilotHome)} ${quote(d.state)} ${event}` });
+  return `${JSON.stringify({ version: 1, hooks: { sessionStart: [cloud('sessionStart')], postToolUse: [command('postToolUse'), cloud('postToolUse')], agentStop: [command('agentStop')] } }, null, 2)}\n`;
 }
 
 function put(file, text) {
