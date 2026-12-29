@@ -30,9 +30,9 @@ async function withCli(fn, { startedAfterHook = 5000 } = {}) {
   const log = (type, data, more = {}) => fs.appendFileSync(history, `${JSON.stringify({ type, data, timestamp: new Date().toISOString(), ...more })}\n`);
   log('session.start', { sessionId: ID });
   installCliHook(d, { node: process.execPath, now: installed });
-  const hook = (event, call = {}) => {
+  const hook = (event, call = {}, index = 0) => {
     const { hooks } = JSON.parse(fs.readFileSync(path.join(home, 'hooks', 'shepherd.json'), 'utf8'));
-    return JSON.parse(execFileSync('/bin/sh', ['-c', hooks[event][0].bash], { input: JSON.stringify({ sessionId: ID, ...call }), encoding: 'utf8' }));
+    return JSON.parse(execFileSync('/bin/sh', ['-c', hooks[event][index].bash], { input: JSON.stringify({ sessionId: ID, ...call }), encoding: 'utf8' }));
   };
   const state = async (ref) => (await runOperation('messages', { session_id: ID, request_id: ref }, d)).receipt_state;
   try { return await fn({ d, app, log, hook, state, processes }); } finally {
@@ -40,6 +40,48 @@ async function withCli(fn, { startedAfterHook = 5000 } = {}) {
     fs.rmSync(base, { recursive: true, force: true });
   }
 }
+
+test('the installed hook tells a session of a block written while it runs, once, and leaves its mail alone', () => withCli(async ({ d, hook }) => {
+  const blocks = path.join(d.state, 'cloud-blocks.json');
+  const quiet = () => assert.deepEqual(hook('postToolUse', { toolName: 'bash' }, 1), {});
+  assert.deepEqual(hook('userPromptSubmitted', { prompt: 'Go' }), {});
+  quiet();
+  fs.writeFileSync(blocks, JSON.stringify([{ owner: 'example', reason: 'spent', until: Date.now() + 86400000 }]));
+  await send(d, { session_id: ID, message: 'Hello' });
+  assert.match(hook('postToolUse', { toolName: 'bash' }, 1).additionalContext, /cloud is closed.*example's repositories.*local session/i);
+  quiet();
+  assert.deepEqual(hook('userPromptSubmitted', { prompt: 'Go on' }), {});
+  assert.match(hook('postToolUse').additionalContext, /Hello/);
+  // A look at a session says nothing new, so it doesn't put off the reminder.
+  const file = path.join(d.state, 'cloud-shown', ID), before = fs.statSync(file).mtimeMs;
+  assert.deepEqual(hook('postToolUse', { toolName: 'get_session' }, 1), {});
+  assert.equal(fs.statSync(file).mtimeMs, before);
+  // Told again after six hours and when the closure changes, but not when the file is only written again.
+  const told = path.join(d.state, 'cloud-shown', ID);
+  const old = new Date(Date.now() - 7 * 3600000);
+  fs.utimesSync(blocks, new Date(old - 3600000), new Date(old - 3600000));
+  fs.writeFileSync(told, JSON.stringify({ ...JSON.parse(fs.readFileSync(told, 'utf8')), at: old.getTime() }));
+  fs.utimesSync(told, old, old);
+  assert.match(hook('userPromptSubmitted', { prompt: 'And now' }).additionalContext, /cloud is closed/i);
+  fs.utimesSync(blocks, new Date(Date.now() + 1000), new Date(Date.now() + 1000));
+  quiet();
+  fs.writeFileSync(blocks, JSON.stringify([{ owner: 'example', reason: 'spent', until: Date.now() + 2 * 86400000 }]));
+  assert.match(hook('postToolUse', { toolName: 'bash' }, 1).additionalContext, /cloud is closed/i);
+  fs.writeFileSync(blocks, '[]');
+  assert.match(hook('postToolUse', { toolName: 'bash' }, 1).additionalContext, /closure.*is over.*shepherd place/i);
+  quiet();
+}));
+
+test('one tool call can bring both its mail and the cloud line, and a missing release leaves the answer alone', () => withCli(async ({ d, hook }) => {
+  const blocks = path.join(d.state, 'cloud-blocks.json');
+  fs.writeFileSync(blocks, JSON.stringify([{ owner: 'example', reason: 'spent', until: Date.now() + 86400000 }]));
+  await send(d, { session_id: ID, message: 'Hello' });
+  assert.match(hook('postToolUse', { toolName: 'bash' }, 0).additionalContext, /Hello/);
+  assert.match(hook('postToolUse', { toolName: 'bash' }, 1).additionalContext, /cloud is closed/i);
+  fs.writeFileSync(path.join(d.state, 'cli-mail', 'cloud-hook.mjs'), "await import('./gone.mjs');\n");
+  fs.rmSync(path.join(d.state, 'cloud-shown'), { recursive: true });
+  assert.deepEqual(hook('postToolUse', { toolName: 'bash' }, 1), {});
+}));
 
 test('send leaves a message a running command-line session reads after its tool call, and says when it was read', () => withCli(async ({ d, app, log, hook, state }) => {
   const sent = await send(d, { session_id: ID.slice(0, 8), message: 'The plan changed' });

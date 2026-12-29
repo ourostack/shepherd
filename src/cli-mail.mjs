@@ -4,6 +4,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { BLOCKS } from './cloud-followup.mjs';
+import { AGAIN_MINUTES, SHOWN } from './cloud-hook.mjs';
 import { ShepherdError } from './error.mjs';
 import { readFrom, TAIL_BYTES } from './history.mjs';
 import { stableNode } from './install.mjs';
@@ -25,7 +27,11 @@ function hookText(d, node) {
   const dir = root(d);
   const command = (event) => ({ type: 'command', timeoutSec: 60,
     bash: `call=$(cat); for f in ${quote(path.join(dir, 'waiting'))}/*.json; do [ -e "$f" ] || break; id=\${f##*/}; id=\${id%%.*}; case "$call" in *"$id"*) printf %s "$call" | ${quote(node)} ${quote(path.join(dir, 'hook.mjs'))} ${quote(dir)} ${event}; exit;; esac; done; echo '{}'` });
-  return `${JSON.stringify({ version: 1, hooks: { postToolUse: [command('postToolUse')], agentStop: [command('agentStop')] } }, null, 2)}\n`;
+  // Node starts only when there is a block this session wasn't told of lately. The call names its session first.
+  const blocks = quote(path.join(d.state, BLOCKS));
+  const cloud = (event) => ({ type: 'command', timeoutSec: 60,
+    bash: `call=$(cat); if [ -e ${blocks} ]; then id=\${call#*'"sessionId":"'}; id=\${id%%'"'*}; case "$call" in *get_session*) told= ;; *) told=$(find ${quote(path.join(d.state, SHOWN))}/"$id" -newer ${blocks} -mmin -${AGAIN_MINUTES} 2>/dev/null) ;; esac; if [ -z "$told" ]; then printf %s "$call" | ${quote(node)} ${quote(path.join(dir, 'cloud-hook.mjs'))} ${quote(d.copilotHome)} ${quote(d.state)} ${event} 2>/dev/null && exit; fi; fi; echo '{}'` });
+  return `${JSON.stringify({ version: 1, hooks: { userPromptSubmitted: [cloud('userPromptSubmitted')], postToolUse: [command('postToolUse'), cloud('postToolUse')], agentStop: [command('agentStop')] } }, null, 2)}\n`;
 }
 
 function put(file, text) {
@@ -43,6 +49,8 @@ export function installCliHook(d, { node = stableNode(process.execPath), now = d
   for (const box of BOXES) fs.mkdirSync(path.join(dir, box), { recursive: true, mode: 0o700 });
   const had = fs.existsSync(hookFile(d));
   put(path.join(dir, 'hook.mjs'), fs.readFileSync(fileURLToPath(new URL('./cli-hook.mjs', import.meta.url)), 'utf8'));
+  // A release's folder goes when a newer one is kept, and a session keeps the hook it started with, so it calls this one file.
+  put(path.join(dir, 'cloud-hook.mjs'), `import { runCloudHook } from ${JSON.stringify(new URL('./cloud-hook.mjs', import.meta.url).href)};\nawait runCloudHook(process.argv.slice(2));\n`);
   put(hookFile(d), hookText(d, node));
   const since = path.join(dir, 'since.json');
   if (!had || !Number.isFinite(readJson(since, {}).at)) writeJson(since, { at: now }, { strict: true });
@@ -156,5 +164,7 @@ export async function tendCliMail(d) {
     // One session that cannot be checked is left for the next pass.
     if (await heldSince(d, name.split('.')[0]).catch(() => undefined) === null) move(at('waiting', name), at('unread', name));
   }
+  const told = path.join(d.state, SHOWN);
+  for (const id of fs.existsSync(told) ? fs.readdirSync(told) : []) if (age(path.join(told, id)) > KEEP_MS) fs.rmSync(path.join(told, id), { force: true });
   for (const box of ['given', 'unread']) for (const name of names(at(box))) if (age(at(box, name)) > KEEP_MS) fs.rmSync(at(box, name), { force: true });
 }
