@@ -27,7 +27,6 @@ import { readReadings } from './responsiveness.mjs';
 import { latestAppMemory, renderAppMemory } from './app-memory.mjs';
 import { sidebarUnsupported, unsupportedLine } from './sidebar.mjs';
 import { stuckLeft } from './stuck-resume.mjs';
-import { jobStatus, renderJobs } from './job-watch.mjs';
 
 export { findOuro };
 
@@ -249,35 +248,31 @@ export function healthDeps({ home = os.homedir(), copilotHome, base = deps({ cop
 export const WHY = 'Shepherd\'s health watch reports a resumed session that stayed broken';
 
 const run = (file, argv, env) => new Promise((res) => {
-  execFile(file, argv, { timeout: 60000, maxBuffer: 16 << 20, env }, (err, stdout, stderr) => res({
-    code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout: String(stdout || ''), stderr: String(stderr || ''),
-    notSent: ['ENOENT', 'EACCES', 'E2BIG'].includes(err?.code),
-  }));
+  execFile(file, argv, { timeout: 60000, maxBuffer: 16 << 20, env }, (err, stdout, stderr) => res({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout: String(stdout || ''), stderr: String(stderr || '') }));
 });
 
 // One message to the agent, which tells the person. With a personal agent in signin.json (`personal.card`) it goes there
 // with `ouro a2a message`, which crosses machines; otherwise to `agent` on this Mac with `ouro msg`. Every attempt is
 // appended to told.log in the state folder. Never throws.
-export function tellAgent({ state, home = os.homedir(), agent = process.env.SHEPHERD_AGENT || 'ouroboros', env = process.env, personal = signinConfig(signinFile(env, home)).personal, runPersonal } = {}) {
+export function tellAgent({ state, home = os.homedir(), agent = process.env.SHEPHERD_AGENT || 'ouroboros', env = process.env, personal = signinConfig(signinFile(env, home)).personal } = {}) {
   return async (text, why = WHY) => {
-    let r = { code: 1, stderr: 'the ouro CLI was not found', notSent: true };
+    let r = { code: 1, stderr: 'the ouro CLI was not found' };
     try {
       if (personal) {
-        const sendA2a = ouroSender(personal, runPersonal, () => personal.ouro ?? findOuro(home, env), why);
+        const sendA2a = ouroSender(personal, undefined, () => personal.ouro ?? findOuro(home, env), why);
         const s = await sendA2a(personal.card, text);
-        r = { code: s.ok ? 0 : 1, unconfirmed: s.unconfirmed, stderr: s.error, notSent: !s.ok && !s.unconfirmed };
+        r = s.ok ? { code: 0 } : { code: 1, stderr: s.error };
       } else {
         const ouro = findOuro(home, env);
         if (ouro) r = await run(ouro, ['msg', '--to', agent, '--why', why, text], env);
       }
     } catch (e) { r = { code: 1, stderr: e.message }; }
     const error = r.code === 0 ? null : String(r.stderr).trim().slice(0, 200);
-    const delivery = r.notSent ? { notSent: true } : r.unconfirmed || r.code !== 0 ? { unconfirmed: true } : {};
     try {
       fs.mkdirSync(state, { recursive: true });
-      fs.appendFileSync(path.join(state, 'told.log'), `${JSON.stringify({ at: new Date().toISOString(), ok: r.code === 0, text, ...delivery, ...(error ? { error } : {}) })}\n`);
+      fs.appendFileSync(path.join(state, 'told.log'), `${JSON.stringify({ at: new Date().toISOString(), ok: r.code === 0, text, ...(error ? { error } : {}) })}\n`);
     } catch { /* the log is a courtesy */ }
-    return { ok: r.code === 0, error, ...delivery };
+    return { ok: r.code === 0, error };
   };
 }
 
@@ -297,9 +292,7 @@ export function readWatch(state = stateDir(), { now = Date.now(), signinCfg } = 
   const models = readJson(path.join(state, 'model-fallback.json'));
   const sidebar = sidebarUnsupported({ state });
   const stuck = stuckLeft(state, now);
-  const jobs = jobStatus(state, now);
   return { watch: w.roster || null, last_pass: w.last_pass || null, ...latestAppMemory(readReadings({ state }, now)), ...(signin ? { signin } : {}),
-    ...(jobs ? { jobs } : {}),
     ...(models?.failures?.length || models?.deferred?.length || models?.error ? { models } : {}), ...(sidebar ? { sidebar: { unsupported: sidebar } } : {}), ...(stuck ? { stuck } : {}) };
 }
 
@@ -319,7 +312,6 @@ export function renderWatch(r, now = Date.now()) {
     L.push(`health watch: ${Object.keys(w.sessions).length} session(s) resumed after ${w.why} at ${hhmm(w.since)}: ${c.ok} healthy, ${c.pending} waiting, ${c['asked-again']} asked again, ${c.broken} BROKEN${c.gone ? `, ${c.gone} gone` : ''}; ${over ? 'the six hours ended ' : 'following until '}${hhmm(Date.parse(w.until))}`);
     for (const [id, s] of Object.entries(w.sessions)) if (s.status !== 'ok' && s.status !== 'gone') L.push(`  ${s.status} ${short(id)} ${s.title || ''}${s.problem ? `: ${s.problem}` : ''}`);
   }
-  if (r.jobs) L.push(renderJobs(r.jobs));
   if (r.stuck) {
     L.push(`stuck resume: ${r.stuck.sessions.length} session(s) STILL STOPPED with work waiting, as of ${hhmm(Date.parse(r.stuck.checked))}`);
     for (const s of r.stuck.sessions) L.push(`  ${short(s.id)} ${s.name}: ${s.why}\n    fix: ${s.fix}`);
