@@ -710,6 +710,7 @@ const leaks = (d, r, ...words) => {
 };
 // The real shape of a provisioning failure: a 500 from the billing step, which says nothing about spent compute.
 const PROVISIONING_500 = "Couldn't provision a GitHub Sandbox for the cloud session: Could not complete the Sandbox billing request: github API request failed (500): sandbox provisioning failed";
+const USED_MINUTES = 'All 500 included compute minutes are used up';
 
 test('a failed cloud start is judged by its words: spent compute, another refusal, or only a failure of a named kind', () => {
   const judge = (text) => judgeStart({ at: NOW - 5 * MIN, done: { at: NOW - 4 * MIN, failed: true, text } });
@@ -728,6 +729,15 @@ test('a failed cloud start is judged by its words: spent compute, another refusa
     ['500 server error', 'a server error'],
     ['HTTP 429', 'a rate or model limit'],
     ['500 included minutes', 'an error Shepherd does not recognise'],
+    ['500 included compute minutes', 'an error Shepherd does not recognise'],
+    ['500 included compute minutes; repository disk quota exceeded', 'an error Shepherd does not recognise'],
+    ['500 included compute minutes are not used up', 'an error Shepherd does not recognise'],
+    ['Not all 500 included compute minutes are used up', 'an error Shepherd does not recognise'],
+    ['30 of 500 included compute minutes are used up', 'an error Shepherd does not recognise'],
+    [`HTTP 429: ${USED_MINUTES}`, 'a rate or model limit'],
+    [`HTTP 503: ${USED_MINUTES}`, 'a server error'],
+    [`ECONNRESET: ${USED_MINUTES}`, 'a network error'],
+    [`Cancelled: ${USED_MINUTES}`, 'a cancellation'],
     ['502 Bad Gateway: could not check whether the sandbox usage budget was exceeded', 'a server error'],
     ['connect ECONNRESET', 'a network error'],
     ['premium request quota exceeded', 'a rate or model limit'],
@@ -744,7 +754,10 @@ test('a failed cloud start is judged by its words: spent compute, another refusa
 
 test('a refused cloud start closes cloud for the owner it bills, with nobody recording it, and says why without its words', async () => {
   const d = withHome();
-  coordinator(d.copilotHome, 'coord', { starts: [{ call: 'c1', asked: NOW - 6 * MIN, end: failed('403 Forbidden: cloud sandboxes are not enabled for this repository', NOW - 5 * MIN) }] });
+  coordinator(d.copilotHome, 'coord', { starts: [
+    { call: 'c1', asked: NOW - 6 * MIN, end: failed('403 Forbidden: cloud sandboxes are not enabled for this repository', NOW - 5 * MIN) },
+    { call: 'later', asked: NOW - 3 * MIN, end: answered(NOW - MIN) },
+  ] });
   const r = await ask(d);
   assert.equal(r.place, 'mini');
   assert.deepEqual([r.cloud.reason, r.cloud.owner, r.cloud.minutesLeft], ['refused', 'example', 55]);
@@ -754,6 +767,18 @@ test('a refused cloud start closes cloud for the owner it bills, with nobody rec
   assert.equal((await ask(d, { repo: null })).place, 'mini', 'a lane that names no repository may be one of theirs');
   assert.equal((await ask({ ...d, now: () => NOW + 56 * MIN })).place, 'cloud', 'the block ends 60 minutes after the refusal');
   assert.equal(fs.readFileSync(path.join(d.state, 'cloud-blocks.json'), 'utf8').match(/"start"/g).length, 1, 'judged once, recorded once');
+});
+
+test('used-up included compute minutes close only the billed owner until the UTC reset', async () => {
+  const now = Date.parse('2026-12-28T12:00:00Z');
+  const reset = Date.parse('2027-01-01T00:00:00Z');
+  const d = withHome(now);
+  coordinator(d.copilotHome, 'coord', { starts: [{ call: 'minutes', asked: now - 2 * MIN, end: failed(USED_MINUTES, now - MIN) }] });
+  const r = await ask(d, { repo: 'example/another' });
+  assert.deepEqual([r.place, r.cloud.owner, r.cloud.reason, r.cloud.until], ['mini', 'example', 'spent', reset]);
+  assert.deepEqual(leaks(d, r, 'All 500', 'compute minutes', 'used up'), []);
+  assert.equal((await ask(d, { repo: 'other/project' })).place, 'cloud');
+  assert.equal((await ask({ ...d, now: () => reset })).place, 'cloud');
 });
 
 test('spent compute closes cloud until the allowance resets on the 1st (UTC), or until cloud-open after the budget changes', async () => {
