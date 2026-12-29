@@ -68,7 +68,7 @@ To update an existing clone:
 git -C ~/.local/share/shepherd pull --ff-only && node ~/.local/share/shepherd/bin/shepherd.mjs install --cli
 ```
 
-`install --cli` writes an executable `shepherd` shim pinned to the Node 22.18+ binary that installed it, defaults to `~/.local/bin` (`--bin-dir <dir>` overrides it), accepts `--dry-run` and `--json`, refuses to overwrite an unrelated file at the target path, and prints the `export PATH=...` line if `<bin-dir>` is not on `PATH`. Verify the install with `shepherd place` (answers `cloud`, `mini`, `laptop` or `wait`).
+`install --cli` writes an executable `shepherd` shim pinned to the Node 22.18+ binary that installed it, defaults to `~/.local/bin` (`--bin-dir <dir>` overrides it), accepts `--dry-run` and `--json`, refuses to overwrite an unrelated file at the target path, and prints the `export PATH=...` line if `<bin-dir>` is not on `PATH`. Verify the install with `shepherd place` (answers `cloud`, `mini`, `laptop`, an owner-configured `host` or `provision` option, or `wait`).
 
 ### Releasing a change
 
@@ -79,7 +79,7 @@ Older PRs with matching version edits can still merge. Those edits reserve no nu
 ## CLI
 
 ```sh
-shepherd place [--repo <owner/name>] [--local]   # cloud, mini, laptop or wait (exit 3)
+shepherd place [--repo <owner/name>] [--local] [--work-id <stable-id>] # recommend capacity; wait exits 3
 shepherd status                                  # one line per local session
 shepherd status --json                           # the same as data
 shepherd restore-history <id>                    # put back an archived session's compressed history
@@ -449,7 +449,31 @@ The GitHub Copilot app holds every session in a repository project at "Ask every
 
 ## Where a lane runs
 
-`shepherd place [--repo <owner/name>] [--local] [--mini-only]` recommends where to start a new lane. It answers `cloud` without checking either host when cloud is available and the work needs nothing local. With `--local` or a recorded cloud block, it prefers the mini (this Mac), then the laptop. `--mini-only` allows only the mini. If no allowed host qualifies, the command answers `wait` and exits 3. `--json` gives `place: "wait"`, `reason: "no-eligible-host"` and a human explanation in `why`. Retry with the same flags after the next health check. Placement never starts or stops a lane.
+`shepherd place [--repo <owner/name>] [--local] [--mini-only] [--work-id <stable-id>]` recommends where to start a new lane. It answers `cloud` without checking hosts when cloud is available and the work needs nothing local. With `--local`, a recorded cloud block or unavailable configured billing, it prefers the mini (this Mac), then the laptop, then configured hosts in order. `--mini-only` allows only the mini and never reads extra hosts or offers provisioning. With no capacity configuration, the existing answers are unchanged. Placement never starts or stops a lane, provisions a machine, executes a suggested command, or reserves room.
+
+Owners can add any number of hosts to `~/.config/shepherd/place.json` (`SHEPHERD_PLACE_CONFIG` overrides it; the state-folder copy remains the fallback):
+
+```json
+{
+  "hosts": [
+    {
+      "id": "spare",
+      "heartbeat": "/absolute/path/to/capacity.json",
+      "start": ["worker", "open", "spare"]
+    }
+  ],
+  "provision": {
+    "command": ["capacity", "ensure", "--work-id", "{workId}"],
+    "idempotent": true
+  }
+}
+```
+
+These are owner-provided programs, not built-in integrations. Each host's owner-written capacity file contains `{ "at": "<ISO sample time>", "available": true }`; the owner decides what room means, including the tools and storage that host needs. Missing, invalid, future or over-two-minute-old snapshots rule it out; `available: false` means no room. A collection `error` also rules it out. IDs must be unique; `heartbeat` must be an absolute path. `start` is a nonempty program-and-arguments array. An eligible host returns `place: "host"`, `host: "<id>"`, and `start: { route: "command", command: [...] }`. Checked hosts appear in `hosts` with `eligible` and `why`. With `--local`, a host or provisioner must explicitly declare `"local": true`, asserting access to the required local tools or state. This never overrides `--mini-only`.
+
+If all allowed hosts are unavailable, `provision` offers capacity only when `--work-id` is supplied. Choose one durable ID for the work, not a new ID per retry. The command must contain `{workId}` as a whole argument, not shell text. It returns `place: "provision"`, `workId` unchanged, and `provision: { command: [...] }` with that argument replaced; text shows a quoted POSIX command. **`idempotent: true` is the owner's contract, not an implementation by Shepherd:** the program must atomically return the same machine for the same work ID, even when called concurrently. An authorized caller runs it, handles its failure, and puts the work on the returned host. Never treat a repeated recommendation as authority to make a second machine. There is no provider, host-count limit, lock or reservation for this flow.
+
+Without an allowed provisioning command, `wait` exits 3 with `reason: "no-eligible-host"` and `why`. Capacity-configured waits also give `capacityReason`: `provisioning-unconfigured` (wait for room or have the owner configure a command), `work-id-required` (retry with the same flags and a stable `--work-id`), or `local-capacity-unconfigured` (wait for a compatible host). Other waits can be retried after the next health check. Invalid configuration fails explicitly with a repair instruction rather than appearing as available capacity. Human help and `help --json` describe the same flags, configuration and result shapes.
 
 Both hosts need at least 20 GiB free to leave room for a checkout and build output. Run `shepherd place` from the intended working volume. `--repo` selects a cloud block, not a directory. Missing, invalid or stale evidence rules a host out.
 
@@ -460,7 +484,7 @@ To use a laptop, point `~/.config/shepherd/place.json` (`SHEPHERD_PLACE_CONFIG` 
 
 Before it answers, `place` reads the cloud starts in this Mac's session histories, so nobody has to remember to record a refusal. It skips this check for `--local` and `--mini-only`. It reads each `create_session` call with `execution_location: "cloud"` and how it ended, from histories changed in the last 3 hours (the newest 60, the last 1 MB of each). Each start that has ended is judged once. A start that failed for spent compute closes cloud until the included compute resets at 00:00 UTC on the 1st of next month, or until `cloud-open`. Spent compute means the failure says a budget, a spending limit, included, compute or sandbox usage, or the payment method was reached, exhausted, used up or blocked. A bare quota, billing or budget word isn't enough. Any other refusal (a 403, a 402 or a denial) closes cloud for 60 minutes. A rate or model limit, a server error (5xx), a network error, a cancellation or an error Shepherd doesn't recognise is not a refusal. Cloud stays open, and the answer says the last start failed and how. A start that never answers is not judged. A status number counts only where it reads as one (`HTTP 500`, `status 503`, `(500)`, `502 Bad Gateway`), so a refusal that mentions 500 included minutes is still read for what it says.
 
-A block covers the repositories of the owner that pays for the box: the owner of the project the call names (from the app's database), or else the owner of the asking session's repository. When neither is known, it covers every repository. A lane with no `--repo` is held by every owner's block. `place` says why cloud is closed and until when, from the reason and the time alone: the failure's own words are never kept or shown. With cloud closed, `place` checks the local hosts as it does for `--local`, and answers `wait` when none qualifies.
+A block covers the repositories of the owner that pays for the box: the owner of the project the call names (from the app's database), or else the owner of the asking session's repository. When neither is known, it covers every repository. A lane with no `--repo` is held by every owner's block. `place` says why cloud is closed and until when, from the reason and the time alone: the failure's own words are never kept or shown. With cloud closed, `place` checks the mini, laptop and configured hosts; if none qualifies, it offers configured provisioning for the work ID or explains why it must wait. Unlike `--local`, a cloud block does not require local tools or state.
 
 To close cloud before included compute runs out, set `billing` in `place.json` to `{ "<organization>": { "includedCents": <monthly allowance in US cents>, "reserveCents": <amount to leave unused> } }`. Set both to positive whole numbers, with the reserve smaller than the allowance. Leave room for delayed bills and running boxes. No allowance or reserve is assumed. Each organization can also name its `gh` executable. Without `billing`, Shepherd makes no billing requests.
 

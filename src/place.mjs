@@ -20,7 +20,7 @@ export const LIMITS = {
 // Cloud starts are read from histories changed in the last lookback (newest first, at most `files`, the last `tailBytes`
 // of each); a judged start is remembered for `keepHours`.
 export const CLOUD_START = { lookbackMinutes: 180, files: 60, tailBytes: 1024 * 1024, keepHours: 24 };
-export const PLACES = ['cloud', 'mini', 'laptop', 'wait'];
+export const PLACES = ['cloud', 'mini', 'laptop', 'host', 'provision', 'wait'];
 const STARTS = 'cloud-starts.json';
 const BILLING_CACHE = 'cloud-usage.json';
 const BILLING_CACHE_MS = 5 * 60000;
@@ -55,7 +55,7 @@ const at = (d, name) => path.join(d.state, name);
 function placeConfig(d) {
   for (const file of [placeConfigFile(), at(d, CONFIG)]) {
     try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (error) {
-      if (error.code !== 'ENOENT') return { billing: null };
+      if (error.code !== 'ENOENT') throw new ShepherdError({ code: 'place-config', problem: 'could not read place.json', fix: 'have the owner check that place.json is readable and valid JSON, then retry shepherd place' });
     }
   }
   return {};
@@ -66,6 +66,51 @@ const nonNegMins = (ms) => Math.max(0, mins(ms));
 const nonnegative = (v) => Number.isFinite(v) && v >= 0;
 const isRecord = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const utc = (ms) => `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+const commandLine = (words) => words.map((word, i) => i > 0 && /^[A-Za-z0-9_./:@,=+-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`).join(' ');
+
+const printable = (v) => typeof v === 'string' && v.trim().length > 0 && !/[\u0000-\u001f\u007f-\u009f]/.test(v);
+const argv = (v) => Array.isArray(v) && v.length > 0 && v.every((word) => typeof word === 'string' && !/[\u0000-\u001f\u007f-\u009f]/.test(word)) && printable(v[0]);
+function capacityConfig(d) {
+  const cfg = placeConfig(d) ?? {};
+  const invalid = (field, expected) => { throw new ShepherdError({ code: 'place-config', problem: `${field} in place.json ${expected}`, fix: 'have the owner correct place.json, then retry shepherd place' }); };
+  if (!isRecord(cfg)) invalid('the configuration', 'must be an object');
+  if (cfg.hosts !== undefined) {
+    if (!Array.isArray(cfg.hosts)) invalid('hosts', 'must be an array');
+    const ids = new Set();
+    for (const [i, h] of cfg.hosts.entries()) {
+      if (!isRecord(h) || !printable(h.id) || ids.has(h.id)) invalid(`hosts[${i}].id`, 'must be a unique, nonempty printable ID');
+      ids.add(h.id);
+      if (!printable(h.heartbeat) || !path.isAbsolute(h.heartbeat)) invalid(`hosts[${i}].heartbeat`, 'must be an absolute path to a capacity snapshot');
+      if (!argv(h.start)) invalid(`hosts[${i}].start`, 'must be a program and string arguments');
+      if (h.local !== undefined && typeof h.local !== 'boolean') invalid(`hosts[${i}].local`, 'must be true or false');
+    }
+  }
+  if (cfg.provision !== undefined) {
+    const p = cfg.provision;
+    if (!isRecord(p) || !argv(p.command) || !p.command.slice(1).includes('{workId}')
+      || p.command.some((v) => v.includes('{workId}') && v !== '{workId}') || p.command[0] === '{workId}') {
+      invalid('provision.command', 'must be a program and string arguments, including {workId} as a whole argument');
+    }
+    if (p.idempotent !== true) invalid('provision.idempotent', 'must be true: the owner must ensure concurrent calls with the same work ID return the same machine');
+    if (p.local !== undefined && typeof p.local !== 'boolean') invalid('provision.local', 'must be true or false');
+  }
+  return { hosts: cfg.hosts, provision: cfg.provision };
+}
+
+function configuredHosts(config, now, local) {
+  return config.map((h) => {
+    const state = (eligible, why) => ({ id: h.id, local: h.local === true, eligible, why });
+    if (local && h.local !== true) return state(false, 'this host is not configured for local tools or state');
+    let beat;
+    try { beat = JSON.parse(fs.readFileSync(h.heartbeat, 'utf8')); } catch {
+      return state(false, 'could not read capacity snapshot; have the owner refresh it');
+    }
+    if (!isRecord(beat) || typeof beat.available !== 'boolean' || beat.error) return state(false, 'invalid capacity snapshot; have the owner refresh it');
+    const at = timestamp(beat.at);
+    if (!Number.isFinite(at) || at > now || now - at > LIMITS.readingMs) return state(false, 'no fresh capacity snapshot; have the owner refresh it');
+    return state(beat.available, beat.available ? `owner reports room; capacity reading ${nonNegMins(now - at)} min old` : 'owner reports no room');
+  });
+}
 
 // The included compute resets at the start of the billing cycle, 00:00 UTC on the 1st of each month for metered products.
 export const nextReset = (ms) => { const t = new Date(ms); return Date.UTC(t.getUTCFullYear(), t.getUTCMonth() + 1, 1); };
@@ -513,7 +558,7 @@ export function renderPlacementStatus({ mini, laptop }) {
   return `placement: ${hosts.join('; ')}`;
 }
 
-export function decide({ local = false, miniOnly = false, mini, laptop, cloud, cloudUnavailable }) {
+export function decide({ local = false, miniOnly = false, mini, laptop, cloud, cloudUnavailable, hosts = [], provision, workId, configured = false }) {
   if (!miniOnly && !local && !cloud.blocked && !cloudUnavailable) return { place: 'cloud', why: 'it needs nothing local, and cloud is the default' };
   const need = miniOnly ? 'it needs state only the mini has' : local ? 'it needs local tools' : cloud.why ?? cloudUnavailable ?? `cloud is blocked for ${cloud.minutesLeft} more min (403)`;
   const canUseLaptop = !miniOnly && laptop?.alive === true && laptop.eligible === true;
@@ -525,6 +570,22 @@ export function decide({ local = false, miniOnly = false, mini, laptop, cloud, c
   const why = reasons.join('; ');
   if (mini?.open === true) return { place: 'mini', why, ...(canUseLaptop ? { fallback: 'laptop' } : {}) };
   if (canUseLaptop) return { place: 'laptop', why };
+  if (!miniOnly) {
+    const host = hosts.find((h) => h.eligible === true && (!local || h.local === true));
+    const hostWhy = [why, ...hosts.map((h) => hostLabel(h.id, h.eligible, h.why))].join('; ');
+    if (host) return { place: 'host', host: host.id, why: hostWhy };
+    if (provision && (!local || provision.local === true) && workId !== undefined) {
+      return { place: 'provision', why: `${hostWhy}; no eligible host; an owner-configured command can make room (not run)`, workId,
+        provision: { command: provision.command.map((v) => v === '{workId}' ? workId : v) } };
+    }
+    if (configured) {
+      const capacityReason = !provision ? 'provisioning-unconfigured' : local && provision.local !== true ? 'local-capacity-unconfigured' : 'work-id-required';
+      const missing = !provision ? 'no provisioning command is configured in place.json; wait for room or have the owner configure provision'
+        : local && provision.local !== true ? 'provisioning is not configured for local tools or state; wait for a compatible host'
+          : 'provisioning needs --work-id <stable-work-id>; reuse the same ID for this work';
+      return { place: 'wait', reason: 'no-eligible-host', capacityReason, why: `${hostWhy}; ${missing}` };
+    }
+  }
   return { place: 'wait', reason: 'no-eligible-host', why };
 }
 
@@ -622,7 +683,9 @@ export function placementStatus(d) {
   return readHosts(d, liveProbes(d), !laptopConfig(d)?.gist);
 }
 
-export async function place(d, { repo = null, local = false, miniOnly = false } = {}, probes = liveProbes(d)) {
+export async function place(d, { repo = null, local = false, miniOnly = false, workId } = {}, probes = liveProbes(d)) {
+  if (workId !== undefined && !printable(workId)) throw new ShepherdError({ code: 'place-work-id', problem: 'the work ID must be a nonempty printable string', fix: 'retry shepherd place --work-id <stable-work-id> with the same flags and reuse that ID for this work' });
+  const config = miniOnly ? {} : capacityConfig(d);
   // The cloud starts are recorded first, so a refusal since the last answer closes cloud in this one.
   const cloudCapable = !local && !miniOnly;
   const { note } = cloudCapable && probes.starts ? noteCloudStarts(d, await probes.starts(), d.now()) : { note: null };
@@ -630,7 +693,7 @@ export async function place(d, { repo = null, local = false, miniOnly = false } 
   const notice = cloudCapable && await notifySpent(d);
   let cloud = cloudState(d, repo);
   let hosts = {};
-  if (miniOnly || local || cloud.blocked) {
+  if (miniOnly || local || cloud.blocked || usage.unavailable) {
     hosts = await readHosts(d, probes, miniOnly);
     if (!local && !miniOnly) cloud = cloudState(d, repo);
   }
@@ -639,9 +702,12 @@ export async function place(d, { repo = null, local = false, miniOnly = false } 
   const notes = [!cloud.blocked && note, usage.note, spent && FOLLOW_UP, notice].filter(Boolean);
   if (notes.length) cloud.note = notes.join('; ');
   const { mini, laptop = { alive: false, eligible: false, why: 'not checked' } } = hosts;
-  const answer = decide({ local, miniOnly, mini, laptop, cloud, cloudUnavailable: usage.unavailable ? usage.note : null });
-  const start = answer.place === 'laptop' || answer.fallback ? { start: laptopStart(d) } : {};
-  const result = { ...answer, repo, local, miniOnly, mini, laptop, cloud, ...start };
+  const extra = config.hosts && (miniOnly || local || cloud.blocked || usage.unavailable) ? configuredHosts(config.hosts, d.now(), local) : undefined;
+  const answer = decide({ local, miniOnly, mini, laptop, cloud, cloudUnavailable: usage.unavailable ? usage.note : null, hosts: extra,
+    provision: config.provision, workId, configured: config.hosts !== undefined || config.provision !== undefined });
+  const start = answer.place === 'host' ? { start: { route: 'command', command: config.hosts.find((h) => h.id === answer.host).start } }
+    : answer.place === 'laptop' || answer.fallback ? { start: laptopStart(d) } : {};
+  const result = { ...answer, repo, local, miniOnly, mini, laptop, cloud, ...start, ...(extra ? { hosts: extra } : {}) };
   try {
     fs.mkdirSync(d.state, { recursive: true });
     fs.appendFileSync(at(d, LOG), `${JSON.stringify({ at: d.now(), repo, local, miniOnly, place: answer.place, reason: answer.reason, why: answer.why })}\n`);
@@ -697,8 +763,10 @@ export async function report(d, { days = 7 } = {}) {
 
 export function renderPlace(r) {
   const result = `${r.place}: ${r.why}${r.cloud?.note ? `\n  ${r.cloud.note}` : ''}`;
-  if (r.place === 'wait') return `${result}\n  Try shepherd place again with the same flags after the next health check.`;
+  if (r.place === 'wait') return `${result}\n  ${r.capacityReason === 'work-id-required' ? 'Run shepherd place again with the same flags and --work-id <stable-work-id>; reuse it for this work.' : 'Try shepherd place again with the same flags after the next health check.'}`;
+  if (r.place === 'provision') return `${result}\n  work ID: ${r.workId}\n  provision (POSIX shell): ${commandLine(r.provision.command)}\n  The owner must ensure this returns the same machine for the same work ID, including concurrent calls. Placement ran nothing; run it only when authorized, then put this work on the returned host.`;
   if (!r.start) return result;
+  if (r.place === 'host') return `${result}\n  start on ${r.host}: ${commandLine(r.start.command)}\n  Recommendation only; no capacity is reserved and no command was run.`;
   return `${result}${r.fallback ? '; fallback: laptop' : ''}\n  laptop start: ${r.start.command}${r.start.hub ? ` (hub device ${r.start.hub})` : ''}`;
 }
 
