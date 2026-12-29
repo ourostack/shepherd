@@ -25,11 +25,11 @@ function thread({ reason, type = 'PullRequest', author = user(ME), closedBy, com
 // page's threads, and a matching If-None-Match answers 304. Its Last-Modified is the request's own time, as GitHub's was on a
 // busy account. A thread marked done leaves the inbox.
 function fakeGithub(threads, { login = ME, date = 'Wed, 18 Nov 2026 08:30:00 GMT' } = {}) {
-  const calls = { done: [], list: [] };
+  const calls = { done: [], list: [], json: [] };
   const api = {
     calls,
     date,
-    async json(url) { return Object.assign({ '/user': { login } }, ...threads.map((t) => t.objects))[url] ?? null; },
+    async json(url) { calls.json.push(url); return Object.assign({ '/user': { login } }, ...threads.map((t) => t.objects))[url] ?? null; },
     async request(url, init = {}) {
       const u = new URL(url, 'https://api.github.com');
       const since = u.searchParams.get('since') ?? undefined;
@@ -322,13 +322,14 @@ test('a since listing\'s first poll of a new day keeps the last full listing\'s 
   assert.equal(counts.days['2026-11-19'].markedDone, 1);
 });
 
-test('an inbox past MAX_PAGES is listed in full each time, unconditionally, and clears no repository in one call', async () => {
+test('a resumed full listing clears no repository in one call, even on its final page', async () => {
   const d = deps0(Date.parse('2026-11-18T08:30:00Z'));
   // The runs on the first page; a person's thread in the same repository past the tenth.
   const ts = [1, 2, 3].map(() => thread({ reason: 'ci_activity', type: 'CheckSuite', repo: 'o/clean' }));
   ts.push(...Array.from({ length: 500 }, () => thread({ reason: 'mention', author: user('someone') })));
   const person = thread({ reason: 'mention', author: user('someone'), repo: 'o/clean' });
   ts.push(person);
+  ts.push(...[1, 2, 3].map(() => thread({ reason: 'ci_activity', type: 'CheckSuite', repo: 'o/tail' })));
   const api = fakeGithub(ts);
   const reads = [];
   api.readRepo = async (repo) => { reads.push(repo); return true; };
@@ -337,10 +338,213 @@ test('an inbox past MAX_PAGES is listed in full each time, unconditionally, and 
   assert.deepEqual(reads, [], 'a cut listing doesn\'t show every thread of a repository');
   assert.equal(api.calls.done.length, 3, 'its runs are marked done one by one');
   d.now = () => Date.parse('2026-11-18T08:31:30Z');
-  await pollInbox(d, cfg, { api });
+  const second = await pollInbox(d, cfg, { api });
+  assert.ok(second.kept.some((n) => n.id === person.n.id), 'the next ordinary poll reaches the last page');
+  assert.deepEqual(reads, [], 'a resumed listing is not a whole snapshot either');
+  assert.equal(api.calls.done.length, 6, 'the tail repository is also cleared one thread at a time');
   assert.equal(api.calls.list.at(-1).since, undefined);
   assert.equal(api.calls.list.filter((c) => c.page === 1).at(-1).etag, undefined, 'unconditionally: a 304 on page 1 says nothing of page 11');
   assert.ok(ts.includes(person));
+});
+
+const syntheticCfg = { account: 'inbox-owner', bots: [], keepLabels: ['ready', 'done'] };
+const savedInbox = (d) => JSON.parse(fs.readFileSync(path.join(d.state, 'inbox.json'), 'utf8'));
+function nextPoll(d, api) {
+  const now = savedInbox(d).nextAt;
+  d.now = () => now;
+  api.date = new Date(now).toUTCString();
+}
+
+test('a stable eleven-page inbox reaches page eleven on the next due poll, then returns to one conditional request', async () => {
+  const d = deps0();
+  const ts = Array.from({ length: 550 }, () => thread({ reason: 'assign', author: user('reader') }));
+  const api = fakeGithub(ts, { login: syntheticCfg.account });
+  await pollInbox(d, syntheticCfg, { api });
+  assert.deepEqual(api.calls.list.map((c) => c.page), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.equal((await pollInbox(d, syntheticCfg, { api })).skipped, true);
+  const before = api.calls.list.length;
+  nextPoll(d, api);
+  const second = await pollInbox(d, syntheticCfg, { api });
+  assert.ok(api.calls.list.slice(before).some((c) => c.page === 11));
+  assert.ok(second.kept.some((n) => n.id === ts[549].n.id));
+  assert.equal(Object.keys(savedInbox(d).kept).length, 550);
+  assert.equal(savedInbox(d).scan, undefined);
+  nextPoll(d, api);
+  await pollInbox(d, syntheticCfg, { api }); // Establish the since URL's validator.
+  nextPoll(d, api);
+  const lists = api.calls.list.length;
+  const reads = api.calls.json.length;
+  assert.equal((await pollInbox(d, syntheticCfg, { api })).notModified, true);
+  assert.equal(api.calls.list.length - lists, 1);
+  assert.ok(api.calls.list.at(-1).etag);
+  assert.equal(api.calls.json.length, reads, 'cached login and no thread lookups');
+});
+
+test('catch-up finds new and changed head entries and old entries shifted behind a vanished overlap', async () => {
+  const d = deps0();
+  const ts = Array.from({ length: 550 }, () => thread({ reason: 'subscribed', author: user('reader') }));
+  const tail = ts.slice(500);
+  const changed = ts[200];
+  const api = fakeGithub(ts, { login: syntheticCfg.account });
+  const reads = [];
+  api.readRepo = async (repo) => { reads.push(repo); return true; };
+  await pollInbox(d, syntheticCfg, { api });
+  // Both the overlap page and a large earlier prefix disappear between ordinary polls.
+  ts.splice(450, 50);
+  ts.splice(0, 140);
+  ts.splice(ts.indexOf(changed), 1);
+  changed.n.updated_at = '2026-11-18T08:30:30Z';
+  changed.objects[changed.n.subject.url].user = user(syntheticCfg.account);
+  const fresh = thread({ reason: 'subscribed', author: user(syntheticCfg.account) });
+  fresh.n.updated_at = '2026-11-18T08:30:45Z';
+  ts.unshift(fresh, changed);
+  const visited = new Set();
+  let caughtUp = false;
+  for (let poll = 0; poll < 8; poll++) {
+    nextPoll(d, api);
+    const before = api.calls.list.length;
+    const result = await pollInbox(d, syntheticCfg, { api });
+    assert.ok(api.calls.list.length - before <= 10, 'the page budget is unchanged');
+    for (const n of result.kept ?? []) visited.add(n.id);
+    if (result.notModified) { caughtUp = true; break; }
+  }
+  assert.equal(caughtUp, true);
+  assert.ok(tail.every((t) => visited.has(t.n.id)), 'no old, unchanged thread fell through an offset gap');
+  assert.deepEqual(new Set(api.calls.done), new Set([fresh.n.id, changed.n.id]));
+  assert.deepEqual(reads, []);
+  assert.equal(api.calls.json.filter((u) => u === '/user').length, 1);
+});
+
+test('a failed later page resumes unconditionally, and a plan neither consumes nor changes the saved continuation', async () => {
+  const d = deps0();
+  const ts = Array.from({ length: 550 }, () => thread({ reason: 'assign', author: user('reader') }));
+  const api = fakeGithub(ts, { login: syntheticCfg.account });
+  const request = api.request;
+  let fail = true;
+  api.request = async (url, init) => {
+    const response = await request(url, init);
+    if (fail && new URL(url, 'https://api.github.com').searchParams.get('page') === '4') {
+      fail = false;
+      return { ...response, ok: false, status: 503 };
+    }
+    return response;
+  };
+  assert.equal((await pollInbox(d, syntheticCfg, { api })).listed, 150);
+  nextPoll(d, api);
+  const before = fs.readFileSync(path.join(d.state, 'inbox.json'), 'utf8');
+  const plan = await pollInbox(d, syntheticCfg, { api, apply: false });
+  assert.equal(plan.listed, 500, 'a plan starts from the head, not the saved page');
+  assert.equal(fs.readFileSync(path.join(d.state, 'inbox.json'), 'utf8'), before);
+  const start = api.calls.list.length;
+  const resumed = await pollInbox(d, syntheticCfg, { api });
+  assert.ok(resumed.kept.some((n) => n.id === ts[549].n.id));
+  assert.equal(api.calls.list[start].page, 3);
+  assert.equal(api.calls.list[start].etag, undefined);
+  assert.equal(savedInbox(d).scan, undefined);
+  assert.equal(Object.keys(savedInbox(d).kept).length, 550);
+});
+
+test('a refused continuation preserves its cursor and respects the polling interval and quota reset', async () => {
+  for (const exhausted of [false, true]) {
+    const d = deps0();
+    const ts = Array.from({ length: 550 }, () => thread({ reason: 'assign' }));
+    const api = fakeGithub(ts, { login: syntheticCfg.account });
+    await pollInbox(d, syntheticCfg, { api });
+    nextPoll(d, api);
+    const before = savedInbox(d);
+    const now = d.now();
+    const reset = now + 3600000;
+    let requests = 0;
+    api.request = async () => {
+      requests++;
+      if (exhausted) api.rate = { remaining: 0, reset: reset / 1000 };
+      return { status: 403, ok: false, headers: { get: (name) => name === 'x-poll-interval' ? '120' : null } };
+    };
+    await assert.rejects(pollInbox(d, syntheticCfg, { api }), /GitHub answered 403/);
+    const after = savedInbox(d);
+    assert.deepEqual(after.scan, before.scan);
+    assert.deepEqual(after.kept, before.kept);
+    assert.equal(after.nextAt, exhausted ? reset : now + 120000);
+    d.now = () => now + 1000;
+    assert.equal((await pollInbox(d, syntheticCfg, { api })).skipped, true);
+    assert.equal(requests, 1);
+  }
+});
+
+test('a rewind reaching the head recounts only the surviving unread notifications', async () => {
+  const d = deps0();
+  const ts = Array.from({ length: 550 }, () => thread({ reason: 'assign' }));
+  const api = fakeGithub(ts, { login: syntheticCfg.account });
+  await pollInbox(d, syntheticCfg, { api });
+  ts.splice(0, 500);
+  nextPoll(d, api);
+  await pollInbox(d, syntheticCfg, { api });
+  assert.equal(savedInbox(d).scan, undefined);
+  assert.deepEqual(new Set(Object.keys(savedInbox(d).kept)), new Set(ts.map((t) => `${t.n.id}:${t.n.updated_at}`)));
+  const counts = JSON.parse(fs.readFileSync(path.join(d.state, 'inbox-counts.json'), 'utf8'));
+  assert.equal(counts.days['2026-11-18'].keptNow, 50);
+});
+
+test('pending pages remain isolated between accounts across due polls', async () => {
+  const d = deps0();
+  const other = { ...syntheticCfg, account: 'another-owner' };
+  const a = Array.from({ length: 550 }, () => thread({ reason: 'assign' }));
+  const b = [thread({ reason: 'assign' })];
+  const apis = {
+    [syntheticCfg.account]: fakeGithub(a, { login: syntheticCfg.account }),
+    [other.account]: fakeGithub(b, { login: other.account }),
+  };
+  const config = { accounts: [syntheticCfg, other] };
+  await pollInboxes(d, config, { apis });
+  const stateA = { ...d, state: path.join(d.state, 'inbox', syntheticCfg.account) };
+  const stateB = { ...d, state: path.join(d.state, 'inbox', other.account) };
+  assert.ok(savedInbox(stateA).scan);
+  assert.equal(savedInbox(stateB).scan, undefined);
+  const now = savedInbox(stateA).nextAt;
+  d.now = () => now;
+  const results = await pollInboxes(d, config, { apis });
+  assert.ok(results[0].kept.some((n) => n.id === a[549].n.id));
+  assert.equal(results[1].listed, 0);
+  assert.ok(apis[other.account].calls.list.every((c) => c.page === 1));
+  assert.equal(Object.keys(savedInbox(stateB).kept).length, 1);
+});
+
+test('a quota stop preserves prior unchanged decisions and leaves the rest unread in full and since scans', async () => {
+  for (const full of [false, true]) {
+    const d = deps0();
+    const prior = thread({ reason: 'subscribed', author: user('reader') });
+    prior.n.updated_at = '2026-11-18T08:29:00Z';
+    const ts = [prior];
+    const api = fakeGithub(ts, { login: syntheticCfg.account });
+    await pollInbox(d, syntheticCfg, { api });
+    const key = `${prior.n.id}:${prior.n.updated_at}`;
+    const decision = savedInbox(d).kept[key];
+    const first = thread({ reason: 'subscribed', author: user(syntheticCfg.account) });
+    const pending = thread({ reason: 'subscribed', author: user(syntheticCfg.account) });
+    first.n.updated_at = pending.n.updated_at = '2026-11-18T08:30:30Z';
+    ts.unshift(first, pending);
+    const done = api.done;
+    api.done = async (id) => {
+      api.rate = { remaining: 499, reset: Date.parse('2026-11-18T09:10:00Z') / 1000 };
+      return done(id);
+    };
+    d.now = () => Date.parse(full ? '2026-11-18T09:01:00Z' : '2026-11-18T08:31:00Z');
+    api.date = new Date(d.now()).toUTCString();
+    const result = await pollInbox(d, syntheticCfg, { api });
+    assert.equal(result.full, full);
+    assert.deepEqual(api.calls.done, [first.n.id]);
+    assert.deepEqual(savedInbox(d).kept[key], decision);
+    assert.ok(ts.includes(pending));
+    assert.ok(ts.includes(prior));
+    assert.equal(savedInbox(d).nextAt, Date.parse('2026-11-18T09:10:00Z'));
+    assert.equal((await pollInbox(d, syntheticCfg, { api })).skipped, true);
+    api.rate = null;
+    api.done = done;
+    nextPoll(d, api);
+    await pollInbox(d, syntheticCfg, { api });
+    assert.deepEqual(api.calls.done, [first.n.id, pending.n.id]);
+    assert.deepEqual(savedInbox(d).kept[key], decision);
+  }
 });
 
 test('state from before since listings (a Last-Modified, verdicts with no repository) starts with a full listing', async () => {
