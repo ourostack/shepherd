@@ -92,6 +92,41 @@ function watchDeps(w, rows) {
 
 const writeRoster = (w, o) => { fs.mkdirSync(w.state, { recursive: true }); fs.writeFileSync(path.join(w.state, 'resume-last.json'), JSON.stringify(o)); };
 
+test('watch status leaves retired waiting-job evidence alone and keeps health and stuck diagnostics', () => {
+  const w = world();
+  const now = Date.parse('2026-12-29T08:00:00Z');
+  try {
+    const d = watchDeps(w, []);
+    d.writeState({ roster: { since: now - MIN, until: new Date(now + 6 * 3600000).toISOString(), why: 'restart', sessions: {
+      [A]: { title: 'resumed work', status: 'pending', problem: 'has not yet taken a turn' },
+    } } });
+    const file = path.join(w.state, 'job-watch.json');
+    const saved = JSON.stringify({ checked: new Date(now).toISOString(), sessions: [
+      { id: 'retired-job', source: 'cli', state: 'needs review', waits: [] },
+    ], told: {} });
+    fs.writeFileSync(file, saved);
+    const modified = fs.statSync(file).mtimeMs;
+    fs.writeFileSync(path.join(w.state, 'stuck-resume.json'), JSON.stringify({
+      checked: new Date(now).toISOString(),
+      left: [{ id: B, name: 'stopped work', why: 'no reply', since: new Date(now - MIN).toISOString() }],
+    }));
+
+    const status = watchStatus(w.state, { now });
+    assert.equal(Object.hasOwn(status, 'jobs'), false);
+    assert.equal(status.counts.pending, 1);
+    const text = renderWatch(status, now);
+    assert.match(text, /health watch: 1 session\(s\) resumed after restart/);
+    assert.match(text, /pending aaaaaaaa resumed work: has not yet taken a turn/);
+    assert.match(text, /stuck resume: 1 session\(s\) STILL STOPPED/);
+    assert.match(text, /bbbbbbbb stopped work: no reply/);
+    assert.doesNotMatch(text, /job watch:|retired-job/);
+    assert.equal(fs.readFileSync(file, 'utf8'), saved);
+    assert.equal(fs.statSync(file).mtimeMs, modified);
+  } finally {
+    w.cleanup();
+  }
+});
+
 test('a live watcher clears a stale broken report without a resend or notice', async () => {
   const w = world();
   try {
