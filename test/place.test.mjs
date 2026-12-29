@@ -19,7 +19,8 @@ const lowBytes = 553708 * 1024;
 const ago = (min) => new Date(NOW - min * 60000).toISOString();
 const tmp = (n) => fs.mkdtempSync(path.join(os.tmpdir(), n));
 const fresh = () => ({ state: tmp('place-'), now: () => NOW });
-const beat = (over = {}) => ({ at: ago(1), interval_sec: 600, hub: { connected: true }, healthy: true, disk: { free_bytes: 256 * GiB, free_gb: 275 }, ...over });
+const capacity = (over = {}) => ({ at: ago(1), load1: 2, load5: 2, cores: 12, pressure: 1, swapout_per_s: 0, ...over });
+const beat = (over = {}) => ({ at: ago(1), interval_sec: 600, hub: { connected: true }, healthy: true, disk: { free_bytes: 256 * GiB, free_gb: 275 }, admission: capacity(), ...over });
 const reading = (over = {}) => ({ at: NOW, load1: 4, cores: 18, pressure: 1, swapPct: 96, swapInsPerSec: 0, ...over });
 const listed = (over = {}) => reading({ list: 'completed', listMs: 30, ...over });
 const record = (d, ...rows) => fs.writeFileSync(path.join(d.state, 'responsiveness.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
@@ -41,11 +42,11 @@ test('cloud first, then only eligible hosts, with no laptop option for mini-only
   assert.equal(decide({ cloud: open, miniOnly: true, laptop: alive, mini }).fallback, undefined);
 });
 
-test('the laptop needs an affirmative, fresh health report and disk space, not just a live hub', () => {
+test('the laptop needs fresh capacity and disk space, not just a live hub', () => {
   assert.deepEqual([alive.alive, alive.eligible], [true, true]);
   assert.equal(laptopState(beat({ disk: { free_gb: 275 } }), NOW).eligible, true);
   for (const over of [
-    { healthy: false }, { healthy: undefined }, { healthy: 'true' }, { disk: undefined }, { disk: { free_gb: '275' } },
+    { disk: undefined }, { disk: { free_gb: '275' } },
     { disk: { free_bytes: 13 * GiB, free_gb: 275 } }, { disk: { free_bytes: null, free_gb: 275 } },
     { disk: { free_gb: 21 } }, { disk: { free_bytes: -1 } },
   ]) {
@@ -64,21 +65,56 @@ test('the laptop needs an affirmative, fresh health report and disk space, not j
 });
 
 test('a fresh heartbeat cannot override stale, incomplete or adverse capacity or listing evidence', () => {
-  const capacity = { at: ago(1), hold: false, pressure: 1, swapout_per_s: 0, load1: 2, load5: 2, cores: 12 };
-  assert.equal(laptopState(beat({ admission: capacity }), NOW).eligible, true);
+  const sample = capacity({ hold: false });
+  assert.equal(laptopState(beat({ admission: sample }), NOW).eligible, true);
   for (const over of [
     { exit: 75 }, { healthy: false },
     { at: ago(3) }, { at: ago(-1) }, { at: undefined }, { hold: true, why: ['private details'] }, { hold: 'false' }, { error: 'private details' },
     { pressure: 2 }, { load5: 25 }, { cores: null }, { swapout_per_s: 101 }, { swapout_per_s: null }, { swapInsPerSec: 1000 },
     { load1: undefined, load5: 18, swapInsPerSec: 200 },
   ]) {
-    const r = laptopState(beat({ admission: { ...capacity, ...over } }), NOW);
+    const r = laptopState(beat({ admission: { ...sample, ...over } }), NOW);
     assert.deepEqual([r.alive, r.eligible], [true, false], JSON.stringify(over));
     assert.doesNotMatch(JSON.stringify(r), /private details/);
   }
-  for (const over of [{ list: 'unavailable' }, { list: 'completed' }, { ...capacity, pressure: 4 }, { admit: { ...capacity, ok: false } }]) {
+  for (const over of [{ list: 'unavailable' }, { list: 'completed' }, { ...sample, pressure: 4 }, { admit: { ...sample, ok: false } }]) {
     assert.equal(laptopState(beat(over), NOW).eligible, false, JSON.stringify(over));
   }
+});
+
+test('laptop placement uses independent capacity rather than general health', async () => {
+  const d = fresh();
+  record(d, listed());
+  const ask = (laptop, miniFree = lowBytes) => place(d, { local: true }, probes(d, laptop, miniFree));
+  const room = beat({ healthy: false, windows: ['waiting'], disk: { free_bytes: 152 * GiB } });
+  assert.equal((await ask(room)).place, 'laptop');
+  assert.equal((await ask(room, 20 * GiB)).fallback, 'laptop');
+  assert.equal(laptopState(beat({ healthy: undefined }), NOW).eligible, true);
+  for (const [admission, reason] of [
+    [undefined, /no fresh capacity reading/],
+    [capacity({ at: ago(3) }), /no fresh capacity reading/],
+    [capacity({ at: undefined }), /no fresh capacity reading/],
+    [capacity({ at: new Date(NOW + 1).toISOString() }), /no fresh capacity reading/],
+    [capacity({ load1: 119 }), /load 119/],
+    [capacity({ pressure: 2 }), /memory pressure/],
+    [capacity({ swapout_per_s: 101 }), /swap/],
+    [capacity({ hold: true }), /hold/],
+    [capacity({ exit: 75 }), /health check/],
+    [capacity({ cores: undefined }), /core count/],
+    [capacity({ load1: undefined, load5: undefined }), /load is unknown/],
+    [capacity({ pressure: undefined }), /memory pressure is unknown/],
+    [capacity({ swapout_per_s: undefined }), /swap rate is unknown/],
+  ]) {
+    const result = await ask(beat({ healthy: false, admission }));
+    assert.equal(result.place, 'wait');
+    assert.match(result.laptop.why, reason);
+    assert.match(renderPlace(result), reason);
+  }
+  assert.match(laptopState(beat({ admission: undefined, admit: true, ...capacity() }), NOW).why, /no fresh capacity reading/);
+  assert.match(laptopState(beat({ admit: capacity({ at: ago(3) }) }), NOW).why, /no fresh capacity reading/);
+  assert.equal(laptopState(beat({ admission: capacity({ at: ago(2), load1: 35.99, load5: 24, swapout_per_s: 100 }) }), NOW).eligible, true);
+  assert.match(laptopState(beat({ admission: capacity({ load1: 36 }) }), NOW).why, /load 36/);
+  assert.match(laptopState(beat({ admission: capacity({ load5: 24.01 }) }), NOW).why, /load 24.01/);
 });
 
 test('a connected laptop needs a current disk reading for both primary and fallback placement', async () => {
@@ -684,7 +720,7 @@ test('shepherd place records spent compute from the app\'s own history, end to e
 test('with cloud closed for spent compute, only a local host that qualifies and has room is chosen, or the lane waits', async () => {
   const now = Date.parse('2026-12-20T15:00:00Z');
   const spentIn = () => { const d = withHome(now); coordinator(d.copilotHome, 'coord', { starts: [{ call: 'c13', asked: now - 3 * MIN, end: failed('Usage blocked: the budget for this account has been reached', now - 2 * MIN) }] }); return d; };
-  const goodBeat = { ...beat(), at: new Date(now - MIN).toISOString() };
+  const goodBeat = { ...beat(), at: new Date(now - MIN).toISOString(), admission: capacity({ at: new Date(now - MIN).toISOString() }) };
   const staleBeat = { ...beat(), at: new Date(now - 30 * MIN).toISOString() };
   const askWith = (d, { room, laptop }) => place(d, { repo: 'example/project' }, { ...liveProbes(d, () => room), laptop: async () => laptop });
   const roomy = spentIn(); healthy(roomy);
@@ -693,7 +729,7 @@ test('with cloud closed for spent compute, only a local host that qualifies and 
   const full = spentIn(); healthy(full);
   const laptop = await askWith(full, { room: 10 * GiB, laptop: goodBeat });
   assert.deepEqual([laptop.place, laptop.cloud.reason, laptop.start.route], ['laptop', 'spent', 'hub']);
-  assert.match(laptop.why, /; mini unavailable: less than 20 GiB of disk space is free on the working volume; laptop: healthy heartbeat 1 min old$/);
+  assert.match(laptop.why, /; mini unavailable: less than 20 GiB of disk space is free on the working volume; laptop: capacity confirmed; heartbeat 1 min old$/);
   const offline = spentIn(); healthy(offline);
   const wait = await askWith(offline, { room: 10 * GiB, laptop: staleBeat });
   assert.deepEqual([wait.place, wait.reason, wait.cloud.reason], ['wait', 'no-eligible-host', 'spent']);

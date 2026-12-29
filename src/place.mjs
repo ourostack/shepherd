@@ -373,7 +373,8 @@ const measured = (...values) => values.some(nonnegative) && values.every((v) => 
 function overloadIssue({ load1, load5, cores, pressure, swapInsPerSec: ins, swapout_per_s: outs }) {
   const hasCores = Number.isSafeInteger(cores) && cores > 0;
   const perCore = (load) => hasCores && nonnegative(load) ? load / cores : null;
-  if (perCore(load1) >= LIMITS.load1PerCore || perCore(load5) > LIMITS.load5PerCore) return 'load per core is too high';
+  if (perCore(load1) >= LIMITS.load1PerCore) return `load ${load1} (1 min) is too high for ${cores} cores`;
+  if (perCore(load5) > LIMITS.load5PerCore) return `load ${load5} (5 min) is too high for ${cores} cores`;
   if (pressure === 2) return 'memory pressure warning';
   if (pressure === 4) return 'memory pressure is critical';
   if (nonnegative(outs) && outs > LIMITS.swapOutsPerSec) return 'the swap-out rate is too high';
@@ -460,27 +461,28 @@ function laptopDiskIssue(disk, now, maxAgeMs) {
   return diskIssue(bytes);
 }
 
-// The normal heartbeat reports overall health. If it also carries capacity data, that evidence must
-// stand on its own: a new heartbeat cannot refresh an older collection.
+// Capacity must have its own timestamp: a new heartbeat cannot refresh an older collection.
 function laptopIssue(beat, now) {
-  if (beat.healthy !== true) return beat.healthy === false ? 'the heartbeat reports unhealthy' : 'the heartbeat does not confirm health';
+  let capacity = false;
   for (const r of [beat, beat.admission, beat.admit === true ? undefined : beat.admit]) {
     if (r === undefined) continue;
     if (!r || typeof r !== 'object' || r.error) return 'the health check failed';
     if (r !== beat && (('exit' in r && r.exit !== 0) || ('healthy' in r && r.healthy !== true))) return 'the laptop health check did not pass';
-    if (('hold' in r && r.hold !== false) || ('ok' in r && r.ok !== true) || r.admit === false) return 'the health check did not pass';
+    if (('hold' in r && r.hold !== false) || ('ok' in r && r.ok !== true) || r.admit === false) return 'the admission check reports a hold';
     const at = timestamp(r.at);
     const { load1, load5, cores, pressure = r.memory_pressure, swapInsPerSec = r.swap_ins_per_s, swapout_per_s = r.swapoutPerSec } = r;
     if (r !== beat || [load1, load5, pressure, swapInsPerSec, swapout_per_s].some((v) => v !== undefined)) {
       if (!Number.isFinite(at) || at > now || now - at > LIMITS.readingMs) return 'no fresh capacity reading';
       const issue = capacityIssue({ load1, load5, cores, pressure, swapInsPerSec, swapout_per_s });
       if (issue) return issue;
+      if (r !== beat) capacity = true;
     }
     if (hasListing(r)) {
       const issue = listingIssue({ at, list: r.list, listMs: r.listMs }, now);
       if (issue) return issue;
     }
   }
+  if (!capacity) return 'no fresh capacity reading';
 }
 
 export function laptopState(beat, now) {
@@ -500,7 +502,7 @@ export function laptopState(beat, now) {
     return { ...offline(why), ageMin };
   }
   const issue = disk || laptopIssue(beat, now);
-  return { alive: true, eligible: !issue, why: issue || `healthy heartbeat ${ageMin} min old`, ageMin };
+  return { alive: true, eligible: !issue, why: issue || `capacity confirmed; heartbeat ${ageMin} min old`, ageMin };
 }
 
 const hostLabel = (name, available, why) => `${name}${available ? '' : ' unavailable'}: ${why || 'health unknown'}`;
