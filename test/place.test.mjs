@@ -2,7 +2,7 @@
 import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,6 +29,229 @@ const alive = laptopState(beat(), NOW);
 const silent = laptopState(null, NOW);
 const open = { blocked: false };
 const blocked = { blocked: true, minutesLeft: 30 };
+
+const configure = (d, cfg) => fs.writeFileSync(path.join(d.state, 'place.json'), JSON.stringify(cfg));
+const extraHost = (d, id = 'spare', over = {}) => {
+  const heartbeat = path.join(d.state, `${id}.json`);
+  fs.writeFileSync(heartbeat, JSON.stringify({ at: ago(1), available: true }));
+  return { id, heartbeat, start: ['worker', 'open', id], ...over };
+};
+const fullHosts = { mini: () => ({ open: false, why: 'no room' }), laptop: async () => null };
+const provisioner = (over = {}) => ({ command: ['capacity', 'ensure', '--work-id', '{workId}'], idempotent: true, ...over });
+
+test('a configured host with room is offered by the existing placement request', async () => {
+  const d = fresh();
+  configure(d, { hosts: [extraHost(d)] });
+  const r = await place(d, {}, { ...fullHosts, starts: () => [] });
+  assert.equal(r.place, 'cloud', 'the unblocked cloud default is unchanged');
+  blockCloud(d);
+  const offered = await place(d, {}, fullHosts);
+  assert.equal(offered.place, 'host');
+  assert.equal(offered.host, 'spare');
+  assert.deepEqual(offered.start, { route: 'command', command: ['worker', 'open', 'spare'] });
+  assert.deepEqual(offered.hosts, [{ id: 'spare', local: false, eligible: true, why: 'owner reports room; capacity reading 1 min old' }]);
+  assert.match(renderPlace(offered), /host: .*spare.*\n  start on spare: 'worker' open spare/);
+});
+
+test('full hosts return a stable, advisory provisioning command, never run it', async () => {
+  const d = fresh(), marker = path.join(d.state, 'must-not-exist');
+  const command = [process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '')`, '{workId}'];
+  configure(d, { hosts: [extraHost(d)], provision: provisioner({ command }) });
+  fs.writeFileSync(path.join(d.state, 'spare.json'), JSON.stringify({ at: ago(1), available: false }));
+  blockCloud(d);
+  const requests = await Promise.all(Array.from({ length: 8 }, () => place(d, { workId: 'ticket one' }, fullHosts)));
+  for (const r of requests) {
+    assert.equal(r.place, 'provision');
+    assert.equal(r.workId, 'ticket one');
+    assert.deepEqual(r.provision, { command: command.map((v) => v === '{workId}' ? 'ticket one' : v) });
+    assert.deepEqual(r, requests[0]);
+    assert.equal(r.start, undefined);
+  }
+  assert.equal(fs.existsSync(marker), false, 'placement must never execute the suggested command');
+  assert.match(renderPlace(requests[0]), /not run.*\n.*work ID: ticket one/);
+  assert.match(renderPlace(requests[0]), /same machine.*same work ID/);
+  assert.equal(fs.readdirSync(d.state).some((n) => /\.lock$|reservation/.test(n)), false);
+});
+
+test('waiting explains the missing capacity option, work ID or local support', async () => {
+  const d = fresh();
+  configure(d, { hosts: [] });
+  blockCloud(d);
+  const noProvision = await place(d, {}, fullHosts);
+  assert.deepEqual([noProvision.place, noProvision.reason, noProvision.capacityReason],
+    ['wait', 'no-eligible-host', 'provisioning-unconfigured']);
+  assert.match(noProvision.why, /no provisioning command.*place.json/);
+  configure(d, { provision: provisioner() });
+  const noId = await place(d, {}, fullHosts);
+  assert.deepEqual([noId.place, noId.capacityReason], ['wait', 'work-id-required']);
+  assert.match(renderPlace(noId), /--work-id.*reuse/i);
+  const local = await place(d, { local: true, workId: 'task-1' }, fullHosts);
+  assert.deepEqual([local.place, local.capacityReason], ['wait', 'local-capacity-unconfigured']);
+  assert.match(local.why, /local tools or state/);
+  configure(d, { provision: provisioner({ local: true }) });
+  assert.equal((await place(d, { local: true, workId: 'task-1' }, fullHosts)).place, 'provision');
+  assert.equal((await place(d, { miniOnly: true, workId: 'task-1' }, fullHosts)).place, 'wait');
+});
+
+test('unavailable configured billing still checks owner hosts before offering new capacity', async () => {
+  const d = fresh();
+  configure(d, { billing: { example: { includedCents: 1000 } }, hosts: [extraHost(d)], provision: provisioner() });
+  const r = await place(d, { repo: 'example/project', workId: 'task-1' }, { ...fullHosts, usage: async () => null });
+  assert.equal(r.place, 'host');
+  assert.equal(r.host, 'spare');
+  assert.match(r.cloud.note, /reserveCents/);
+});
+
+test('configured host order, local eligibility and freshness are explicit without a host count limit', async () => {
+  const d = fresh();
+  const hosts = Array.from({ length: 80 }, (_, i) => extraHost(d, `spare-${i}`));
+  for (const h of hosts.slice(0, -1)) fs.writeFileSync(h.heartbeat, JSON.stringify({ at: ago(1), available: false }));
+  configure(d, { hosts });
+  blockCloud(d);
+  assert.equal((await place(d, {}, fullHosts)).host, 'spare-79');
+  assert.equal((await place(d, { local: true }, fullHosts)).place, 'wait');
+  hosts[79].local = true;
+  configure(d, { hosts });
+  assert.equal((await place(d, { local: true }, fullHosts)).host, 'spare-79');
+  for (const snapshot of [
+    { at: ago(3), available: true }, { at: ago(-1), available: true }, { available: true },
+    { at: ago(1), available: 'true' }, { at: ago(1), available: true, error: 'private details' },
+    null, '{',
+  ]) {
+    fs.writeFileSync(hosts[79].heartbeat, typeof snapshot === 'string' ? snapshot : JSON.stringify(snapshot));
+    const r = await place(d, {}, fullHosts);
+    assert.equal(r.place, 'wait', JSON.stringify(snapshot));
+    assert.doesNotMatch(JSON.stringify(r), /private details/);
+  }
+  fs.unlinkSync(hosts[79].heartbeat);
+  assert.equal((await place(d, {}, fullHosts)).place, 'wait');
+  fs.writeFileSync(hosts[79].heartbeat, JSON.stringify({ at: ago(2), available: true }));
+  assert.equal((await place(d, {}, fullHosts)).host, 'spare-79', 'the freshness boundary is inclusive');
+  fs.writeFileSync(hosts[0].heartbeat, JSON.stringify({ at: ago(1), available: true }));
+  assert.equal((await place(d, {}, fullHosts)).host, 'spare-0', 'configuration order breaks ties');
+  assert.equal((await place(d, {}, { ...fullHosts, mini: () => ({ open: true, why: 'room' }) })).place, 'mini');
+  assert.equal((await place(d, {}, { ...fullHosts, laptop: async () => beat() })).place, 'laptop');
+});
+
+test('invalid capacity config fails explicitly and mini-only bypasses extra hosts', async () => {
+  const d = fresh();
+  const h = extraHost(d);
+  for (const cfg of [
+    [], false, '', 42,
+    { hosts: {} }, { hosts: [null] }, { hosts: [h, h] }, { hosts: [{ ...h, id: '' }] },
+    { hosts: [{ ...h, heartbeat: 1 }] }, { hosts: [{ ...h, start: [] }] },
+    { hosts: [{ ...h, local: 'true' }] }, { provision: null }, { provision: provisioner({ idempotent: false }) },
+    { provision: provisioner({ command: ['ensure', '--id={workId}'] }) },
+    { provision: provisioner({ command: ['{workId}'] }) },
+    { provision: provisioner({ command: ['ensure', 1, '{workId}'] }) },
+  ]) {
+    configure(d, cfg);
+    await assert.rejects(place(d, { local: true }, fullHosts), { code: 'place-config' }, JSON.stringify(cfg));
+  }
+  assert.equal((await place(d, { miniOnly: true }, fullHosts)).place, 'wait');
+  configure(d, {});
+  for (const workId of ['', ' ', 'id\nnext', 42]) {
+    await assert.rejects(place(d, { workId }, fullHosts), { code: 'place-work-id' });
+  }
+});
+
+test('printed commands quote executable names and preserve literal shell-sensitive work IDs', async () => {
+  const d = fresh(), workId = "task 'one'; $(not-a-shell) <id>";
+  configure(d, { provision: provisioner({ command: ['if', '{workId}'], local: true }) });
+  const r = await place(d, { local: true, workId }, fullHosts);
+  const command = renderPlace(r).split('\n').find((l) => l.startsWith('  provision (POSIX shell): ')).slice('  provision (POSIX shell): '.length);
+  assert.ok(command.startsWith("'if' "), command);
+  if (process.platform !== 'win32') {
+    const bin = path.join(d.state, 'bin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'if'), '#!/bin/sh\nprintf "%s" "$1"\n', { mode: 0o755 });
+    const called = spawnSync('/bin/sh', ['-c', command], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` } });
+    assert.equal(called.status, 0, called.stderr);
+    assert.equal(called.stdout, workId);
+  }
+});
+
+test('concurrent requests and externally repeated fake provisioning reuse one fake machine per work ID', async () => {
+  const d = fresh(), machines = path.join(d.state, 'machines');
+  fs.mkdirSync(machines);
+  const script = path.join(d.state, 'fake-provisioner.mjs');
+  fs.writeFileSync(script, `import fs from 'node:fs'; import path from 'node:path';
+    const [dir, id] = process.argv.slice(2);
+    const machine = path.join(dir, encodeURIComponent(id));
+    fs.mkdirSync(machine, { recursive: true });
+    console.log(JSON.stringify({ machine }));`);
+  configure(d, { provision: provisioner({ command: [process.execPath, script, machines, '{workId}'] }) });
+  blockCloud(d);
+  const workId = "task 'one'; $(not-a-shell)";
+  const results = await Promise.all(Array.from({ length: 4 }, () => place(d, { workId }, fullHosts)));
+  assert.equal(fs.readdirSync(machines).length, 0);
+  const run = ([program, ...args]) => new Promise((resolve, reject) => execFile(program, args, (err, stdout) => err ? reject(err) : resolve(JSON.parse(stdout))));
+  const made = await Promise.all(results.map((r) => run(r.provision.command)));
+  assert.ok(made.every((v) => v.machine === made[0].machine));
+  assert.deepEqual(fs.readdirSync(machines), [encodeURIComponent(workId)]);
+  const other = await place(d, { workId: 'task-two' }, fullHosts);
+  assert.notDeepEqual(other.provision.command, results[0].provision.command);
+  await run(other.provision.command);
+  assert.equal(fs.readdirSync(machines).length, 2);
+});
+
+test('capacity help, text, JSON, failures and concurrent CLI requests agree without executing commands', async () => {
+  const home = tmp('place-capacity-cli-'), d = { state: stateDir(home) };
+  fs.mkdirSync(d.state, { recursive: true });
+  const bin = path.resolve(import.meta.dirname, '../bin/shepherd.mjs');
+  const config = path.join(d.state, 'place.json'), marker = path.join(d.state, 'must-not-run');
+  const command = [process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '')`, '{workId}'];
+  const env = { ...process.env, HOME: home, USERPROFILE: home, SHEPHERD_PLACE_CONFIG: config };
+  const run = (...args) => spawnSync(process.execPath, [bin, ...args], { env, encoding: 'utf8' });
+  const ask = (...args) => run('place', '--local', ...args);
+  const host = extraHost(d, 'spare', { local: true, start: command });
+  fs.writeFileSync(host.heartbeat, JSON.stringify({ at: new Date().toISOString(), available: true }));
+  configure(d, { hosts: [host], provision: provisioner({ command, local: true }) });
+  const offered = ask('--json');
+  assert.equal(offered.status, 0, offered.stderr);
+  assert.equal(JSON.parse(offered.stdout).host, 'spare');
+  assert.match(ask().stdout, /start on spare/);
+  assert.equal(fs.existsSync(marker), false, 'host start is advisory too');
+  fs.writeFileSync(host.heartbeat, JSON.stringify({ at: new Date().toISOString(), available: false }));
+  const workId = "work 'one'; $notShell";
+  const cliAsk = () => new Promise((resolve, reject) => execFile(process.execPath,
+    [bin, 'place', '--local', '--work-id', workId, '--json'], { env }, (err, stdout) => err ? reject(err) : resolve(JSON.parse(stdout))));
+  const concurrent = await Promise.all(Array.from({ length: 4 }, cliAsk));
+  assert.ok(concurrent.every((r) => r.place === 'provision' && r.workId === workId));
+  assert.ok(concurrent.every((r) => JSON.stringify(r.provision) === JSON.stringify(concurrent[0].provision)));
+  assert.deepEqual(concurrent[0].provision.command, [...command.slice(0, -1), workId]);
+  const text = ask('--work-id', workId);
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(text.stdout, /^provision: .*not run/);
+  assert.match(text.stdout, /Placement ran nothing/);
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal(ask().status, 3, 'missing work ID waits, not a misleading success');
+  assert.equal(JSON.parse(ask('--json').stdout).capacityReason, 'work-id-required');
+  configure(d, { hosts: [host] });
+  assert.equal(JSON.parse(ask('--json').stdout).capacityReason, 'provisioning-unconfigured');
+  const help = run('place', '--help'), jsonHelp = run('help', 'place', '--json');
+  assert.equal(help.status, 0, help.stderr);
+  assert.equal(jsonHelp.status, 0, jsonHelp.stderr);
+  for (const output of [help.stdout, jsonHelp.stdout]) {
+    assert.match(output, /work-id/);
+    assert.match(output, /idempotent/);
+    assert.match(output, /heartbeat/);
+    assert.match(output, /provision/);
+  }
+  JSON.parse(jsonHelp.stdout);
+  assert.equal(run('place', 'report', '--work-id', 'task').status, 2);
+  const invalidId = ask('--work-id', '', '--json');
+  assert.equal(invalidId.status, 1, invalidId.stderr);
+  assert.match(invalidId.stderr, /place-work-id.*Fix:/);
+  configure(d, { provision: provisioner({ idempotent: false }) });
+  const invalid = ask('--json');
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /place-config.*idempotent.*Fix:/);
+  fs.writeFileSync(config, '{');
+  const malformed = ask();
+  assert.equal(malformed.status, 1);
+  assert.match(malformed.stderr, /place-config.*valid JSON/);
+});
 
 test('cloud first, then only eligible hosts, with no laptop option for mini-only work', () => {
   const mini = { open: true, why: 'within limits' };
@@ -911,7 +1134,7 @@ test('unreadable usage and missing repository listings are reported without expo
   fs.writeFileSync(path.join(d.state, 'place.json'), JSON.stringify({ billing: { example: { includedCents: 1000 } } }));
   assert.match(renderPlace(await ask(d)), /reserveCents/);
   fs.writeFileSync(path.join(d.state, 'place.json'), '{"billing":');
-  assert.match(renderPlace(await ask(d)), /could not read.*place.json/);
+  await assert.rejects(ask(d), { code: 'place-config' });
 });
 
 test('known charges can close cloud even when Actions usage is incomplete', async () => {

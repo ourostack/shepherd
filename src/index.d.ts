@@ -736,6 +736,10 @@ export const PLACE_LIMITS: {
 export interface MiniState { open: boolean; why: string }
 /** A connected laptop can still be ineligible for a new lane. */
 export interface LaptopState { alive: boolean; eligible: boolean; why: string; ageMin?: number }
+/** Owner-reported capacity from an absolute-path JSON snapshot, fresh within two minutes. Not a reservation. */
+export interface PlacementHostState { id: string; local: boolean; eligible: boolean; why: string }
+/** Owner guarantees atomic reuse of one machine per work ID, including concurrent invocations. Never run by placement. */
+export interface PlacementProvisionConfig { command: string[]; idempotent: true; local?: boolean }
 /** Why cloud is closed: by hand, a start it refused, or spent included compute (until the 1st, UTC). */
 export type CloudBlockReason = 'manual' | 'refused' | 'spent';
 /** A cloud block: repo null and no owner holds every repository; owner holds that owner's repositories (and lanes that name none). */
@@ -746,16 +750,18 @@ export interface CloudState { blocked: boolean; until?: number; minutesLeft?: nu
 export type PlaceDecision =
   | { place: 'cloud' | 'laptop'; why: string; reason?: never; fallback?: never }
   | { place: 'mini'; why: string; reason?: never; fallback?: 'laptop' }
-  | { place: 'wait'; why: string; reason: 'no-eligible-host'; fallback?: never };
-export type PlaceResult = PlaceDecision & { repo: string | null; local: boolean; miniOnly: boolean; mini?: MiniState; laptop: LaptopState; cloud: CloudState; start?: { route: string; hub: string | null; command: string } };
+  | { place: 'host'; host: string; why: string; reason?: never; fallback?: never }
+  | { place: 'provision'; workId: string; provision: { command: string[] }; why: string; reason?: never; fallback?: never }
+  | { place: 'wait'; why: string; reason: 'no-eligible-host'; capacityReason?: 'provisioning-unconfigured' | 'work-id-required' | 'local-capacity-unconfigured'; fallback?: never };
+export type PlaceResult = PlaceDecision & { repo: string | null; local: boolean; miniOnly: boolean; mini?: MiniState; laptop: LaptopState; cloud: CloudState; hosts?: PlacementHostState[]; start?: { route: 'hub'; hub: string | null; command: string } | { route: 'command'; command: string[] } };
 export function laptopState(beat: Record<string, any> | null | undefined, now: number): LaptopState;
-export function decidePlace(input: { local?: boolean; miniOnly?: boolean; mini?: MiniState; laptop?: LaptopState; cloud: CloudState }): PlaceDecision;
+export function decidePlace(input: { local?: boolean; miniOnly?: boolean; mini?: MiniState; laptop?: LaptopState; cloud: CloudState; cloudUnavailable?: string | null; hosts?: PlacementHostState[]; provision?: PlacementProvisionConfig; workId?: string; configured?: boolean }): PlaceDecision;
 export function cloudBlocks(deps: Pick<Deps, 'state' | 'now'>, now?: number): CloudBlock[];
 export type CloudScope = { repo?: string | null; owner?: never } | { repo?: null; owner: string };
 export function blockCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: CloudScope & { minutes?: number; spent?: boolean }): CloudBlock & { kept?: true; effective?: CloudBlock };
 export function clearCloud(deps: Pick<Deps, 'state' | 'now'>, opts?: CloudScope): CloudBlock[];
 /** Before it answers, records a block for each cloud start (`probes.starts`, by default the app's create_session calls in this Mac's recent histories) that was refused or found the included compute spent. A start that never answers is not judged. Starts are read only for a lane that may go to the cloud. */
-export function place(deps: Pick<Deps, 'state' | 'now'> & Partial<Pick<Deps, 'copilotHome' | 'sql' | 'exchange'>>, opts?: { repo?: string | null; local?: boolean; miniOnly?: boolean }, probes?: { mini?: () => MiniState | Promise<MiniState>; laptop?: () => Promise<Record<string, any> | null>; starts?: () => Promise<Record<string, any>[]> | Record<string, any>[]; usage?: (owner: string, now: number, gh?: string) => Promise<{ usedCents: number; complete: boolean } | null> }): Promise<PlaceResult>;
+export function place(deps: Pick<Deps, 'state' | 'now'> & Partial<Pick<Deps, 'copilotHome' | 'sql' | 'exchange'>>, opts?: { repo?: string | null; local?: boolean; miniOnly?: boolean; workId?: string }, probes?: { mini?: () => MiniState | Promise<MiniState>; laptop?: () => Promise<Record<string, any> | null>; starts?: () => Promise<Record<string, any>[]> | Record<string, any>[]; usage?: (owner: string, now: number, gh?: string) => Promise<{ usedCents: number; complete: boolean } | null> }): Promise<PlaceResult>;
 export function placeReport(deps: Pick<Deps, 'sql' | 'historyPath' | 'state' | 'now'>, opts?: { days?: number }): Promise<Record<string, any>>;
 
 export type HostReleaseState = 'released' | 'incomplete' | 'unknown';
