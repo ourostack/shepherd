@@ -220,24 +220,55 @@ function appendLog(d, row) {
   } catch { /* the log is best effort */ }
 }
 
-// All unread notifications, or only those updated since `after` (an ISO time), following pages; or { notModified: true } when
-// the first page's ETag is still `etag`. `cut` is true when the pages ran past MAX_PAGES or one failed. `at` is the listing's own time on
-// GitHub (its Date), else ours.
-async function listNotifications(api, etag, after, now) {
-  const first = await api.request(`/notifications?per_page=50${after ? `&since=${encodeURIComponent(after)}` : ''}`, etag ? { headers: { 'if-none-match': etag } } : {});
-  const pollSeconds = Number(first.headers.get('x-poll-interval')) || MIN_POLL_SECONDS;
-  if (first.status === 304) return { notModified: true, pollSeconds };
-  if (!first.ok) throw new ShepherdError({ code: 'inbox-read', problem: `GitHub answered ${first.status} reading notifications`, fix: first.status === 401 || first.status === 403 ? 'give the token the notifications scope' : 'run shepherd inbox again shortly' });
-  let items = await first.json();
-  let next = /<([^>]+)>;\s*rel="next"/.exec(first.headers.get('link') ?? '')?.[1];
-  for (let page = 1; next && page < MAX_PAGES; page++) {
-    const r = await api.request(next);
-    if (!r.ok) break;
-    items = items.concat(await r.json());
-    next = /<([^>]+)>;\s*rel="next"/.exec(r.headers.get('link') ?? '')?.[1];
+const notificationKey = (n) => `${n.id}:${n.updated_at}`;
+
+// Resume with an overlapping page, not an offset alone: removals ahead of it can shift unseen threads to earlier pages.
+// If the overlap vanished, walk back until it is found (or page one), then forward again, within the same request budget.
+async function listNotifications(api, etag, after, now, scan) {
+  const root = `/notifications?per_page=50${after ? `&since=${encodeURIComponent(after)}` : ''}`;
+  let url = scan?.resume ?? root;
+  let boundary = scan?.boundary ?? [];
+  const seen = new Set(scan?.seen ?? []);
+  const items = new Map();
+  let at = scan?.at;
+  let validator = scan?.etag;
+  let pollSeconds = MIN_POLL_SECONDS;
+  let resume;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const r = await api.request(url, page === 0 && etag && !scan ? { headers: { 'if-none-match': etag } } : {});
+    pollSeconds = Math.max(pollSeconds, Number(r.headers.get('x-poll-interval')) || MIN_POLL_SECONDS);
+    if (r.status === 304 && !scan && page === 0) return { notModified: true, pollSeconds };
+    if (!r.ok) {
+      if (page === 0) return { error: new ShepherdError({ code: 'inbox-read', problem: `GitHub answered ${r.status} reading notifications`, fix: r.status === 401 || r.status === 403 ? 'give the token the notifications scope' : 'run shepherd inbox again shortly' }), pollSeconds };
+      break;
+    }
+    at ??= Date.parse(r.headers.get('date') ?? '') || now;
+    if (!scan && page === 0) validator = r.headers.get('etag') ?? undefined;
+    const batch = await r.json();
+    const current = new URL(url, API);
+    const number = Number(current.searchParams.get('page') ?? 1);
+    if (boundary.length && number === 1) seen.clear();
+    for (const n of batch) { items.set(String(n.id), n); seen.add(notificationKey(n)); }
+    if (boundary.length && !batch.some((n) => boundary.includes(notificationKey(n))) && number > 1) {
+      current.searchParams.set('page', number - 1);
+      resume = { resume: current.href, boundary };
+    } else {
+      boundary = [];
+      const next = /<([^>]+)>;\s*rel="next"/.exec(r.headers.get('link') ?? '')?.[1];
+      resume = next ? { resume: url, boundary: batch.map(notificationKey) } : undefined;
+      if (!next) break;
+      if (page + 1 < MAX_PAGES && !(api.rate && api.rate.remaining < QUOTA_FLOOR)) { url = next; continue; }
+    }
+    if (api.rate && api.rate.remaining < QUOTA_FLOOR) break;
+    url = resume.resume;
   }
-  const at = Date.parse(first.headers.get('date') ?? '') || now;
-  return { notModified: false, items, pollSeconds, etag: first.headers.get('etag') ?? undefined, cut: !!next, at };
+  const metadata = { after, at, etag: validator, seen: [...seen] };
+  return {
+    notModified: false, items: [...items.values()], pollSeconds, etag: validator, cut: !!resume, at,
+    scan: resume ? { ...metadata, ...resume } : undefined,
+    retry: { ...metadata, resume: scan?.resume ?? root, boundary: scan?.boundary ?? [] },
+    seen,
+  };
 }
 
 // One poll. apply: false judges and changes nothing (no state, no log). Resolves to { skipped } (not due), { notModified },
@@ -252,24 +283,30 @@ export async function pollInbox(d, cfg, { apply = true, api, force = false } = {
   const me = trusted ? { login: state.login } : await api.json('/user');
   if (!me?.login) throw new ShepherdError({ code: 'inbox-token', problem: `the token for ${cfg.account} could not read its own account`, fix: 'give the token the notifications scope' });
   if (lower(me.login) !== lower(cfg.account)) throw new ShepherdError({ code: 'inbox-account', problem: `the token is ${me.login}'s, not ${cfg.account}'s`, fix: `use ${cfg.account}'s token: only that inbox is read` });
-  // In full on the first poll, every FULL_EVERY_MS, in a plan or a forced poll, and after a pass that stopped short; else since the last.
+  // Finish a bounded scan before starting a refresh. Plans and forced polls still start with a fresh full listing.
+  const scan = apply && !force ? state.scan : undefined;
+  // In full on the first poll, every FULL_EVERY_MS, in a plan or a forced poll; else since the last.
   // An ETag is sent only to the URL it came from (`etagFor`: 'full', or the since time), and never to the 30-minute refresh, which reads.
-  const refresh = !!state.sinceAt && !!state.fullAt && now - state.fullAt >= FULL_EVERY_MS;
-  const full = !apply || force || !state.sinceAt || !state.fullAt || refresh;
-  const url = full ? 'full' : state.sinceAt;
-  const listed = await listNotifications(api, apply && !force && !refresh && state.etagFor === url ? state.etag : undefined, full ? undefined : state.sinceAt, now);
+  const refresh = !scan && !!state.sinceAt && !!state.fullAt && now - state.fullAt >= FULL_EVERY_MS;
+  const full = scan ? scan.full : !apply || force || !state.sinceAt || !state.fullAt || refresh;
+  const after = scan ? scan.after : full ? undefined : state.sinceAt;
+  const url = after ?? 'full';
+  const listed = await listNotifications(api, apply && !force && !refresh && state.etagFor === url ? state.etag : undefined, after, now, scan);
   const login = { login: me.login, loginAt: trusted ? state.loginAt : now };
   let nextAt = now + Math.max(MIN_POLL_SECONDS, listed.pollSeconds) * 1000;
   nextAt = afterFloor(api, nextAt);
+  if (listed.error) {
+    if (apply) writeJson(stateFile(d), { ...state, ...login, nextAt, pollSeconds: listed.pollSeconds });
+    throw listed.error;
+  }
   if (listed.notModified) {
     if (apply) writeJson(stateFile(d), { ...state, ...login, nextAt, pollSeconds: listed.pollSeconds });
     return { notModified: true, nextAt };
   }
   const keep = readKeep(d, cfg);
   const cache = state.kept ?? {};
-  // A since listing holds only what changed: the threads kept before stay kept, and their verdicts with them, unless listed again.
-  const listedIds = new Set(listed.items.map((n) => String(n.id)));
-  const nextCache = full ? {} : Object.fromEntries(Object.entries(cache).filter(([k]) => !listedIds.has(k.split(':')[0])));
+  // Replace a decision only when its thread is processed, not merely listed: quota stops leave earlier decisions intact.
+  const nextCache = { ...cache };
   const done = [];
   const kept = [];
   let paused = false;
@@ -277,7 +314,7 @@ export async function pollInbox(d, cfg, { apply = true, api, force = false } = {
   // Only from a whole full listing, which shows every unread thread (a since or cut one doesn't), and only up to that repository's own
   // newest thread: the call marks read everything in it up to then.
   const bulk = new Set();
-  if (apply && api.readRepo && full && !listed.cut) {
+  if (apply && api.readRepo && full && !scan && !listed.cut && !(api.rate && api.rate.remaining < QUOTA_FLOOR)) {
     const byRepo = new Map();
     for (const n of listed.items) { const k = n.repository?.full_name; if (k) byRepo.set(k, [...(byRepo.get(k) ?? []), n]); }
     for (const [repo, items] of byRepo) {
@@ -288,7 +325,8 @@ export async function pollInbox(d, cfg, { apply = true, api, force = false } = {
   for (const n of listed.items) {
     // Under the floor mid-pass: leave the rest unread for the next poll rather than spend what the others need.
     if (api.rate && api.rate.remaining < QUOTA_FLOOR) { paused = true; break; }
-    const key = `${n.id}:${n.updated_at}`;
+    const key = notificationKey(n);
+    for (const k of Object.keys(nextCache)) if (k.split(':')[0] === String(n.id)) delete nextCache[k];
     const row = { id: n.id, repo: n.repository?.full_name, title: n.subject?.title, reason: n.reason, type: n.subject?.type };
     let verdict = cache[key];
     if (!verdict || verdict.rule === 'unknown') {
@@ -311,12 +349,15 @@ export async function pollInbox(d, cfg, { apply = true, api, force = false } = {
   }
   if (apply) {
     nextAt = afterFloor(api, nextAt);
-    // A pass that stopped short (the quota floor, a page that failed, or past MAX_PAGES) left threads unread that neither a since
-    // listing nor a 304 would show: the next lists in full, unconditionally. `since` moves only with a full listing, so the since
-    // listing's URL, and its ETag, hold until then.
-    const next = paused || listed.cut ? {} : { etag: listed.etag, etagFor: url, sinceAt: full ? new Date(listed.at - SINCE_OVERLAP_MS).toISOString() : state.sinceAt, fullAt: full ? now : state.fullAt };
-    writeJson(stateFile(d), { ...login, nextAt, pollSeconds: listed.pollSeconds, kept: nextCache, ...next });
-    recordCounts(d, now, done, full ? kept : null);
+    const incomplete = paused || listed.cut;
+    const continuation = paused ? listed.retry : listed.scan;
+    if (full && !incomplete) for (const k of Object.keys(nextCache)) if (!listed.seen.has(k)) delete nextCache[k];
+    // The watermark is the scan's starting time, so new or updated head entries are caught after a resumed scan finishes.
+    const next = incomplete
+      ? { scan: { ...continuation, full } }
+      : { etag: listed.etag, etagFor: url, sinceAt: full ? new Date(listed.at - SINCE_OVERLAP_MS).toISOString() : state.sinceAt, fullAt: full ? now : state.fullAt };
+    writeJson(stateFile(d), { ...login, nextAt, pollSeconds: listed.pollSeconds, kept: nextCache, sinceAt: state.sinceAt, fullAt: state.fullAt, ...next });
+    recordCounts(d, now, done, full && !incomplete ? Object.keys(nextCache) : null);
   }
   return { account: cfg.account, listed: listed.items.length, full, done, kept };
 }
