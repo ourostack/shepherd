@@ -3110,6 +3110,9 @@ test('a keyed kickoff stays unknown with incomplete, stale, conflicting or queue
     writeHistory(home, CHAT_SESSION, [start]);
     fs.appendFileSync(file, `${JSON.stringify({ type: 'session.shutdown', timestamp: new Date(stop.at).toISOString(), agentId: 'child' })}\n`);
     await check('only a child stopped');
+    writeHistory(home, CHAT_SESSION, [start, stop]);
+    fs.appendFileSync(file, `${JSON.stringify({ type: 'session.resume', timestamp: new Date(claim + 2000).toISOString(), agentId: null })}\n`);
+    await check('a malformed resume is not a child event');
     for (const type of ['assistant.turn_start', 'tool.execution_start', 'permission.requested']) {
       writeHistory(home, CHAT_SESSION, [start, stop, { type, at: claim + 2000 }]);
       await check(type);
@@ -3229,12 +3232,22 @@ test('a keyed kickoff rechecks ownership and the queue, including changes during
     lost = false;
     d.now = () => claim + 3000;
     writeHistory(home, WORKSPACE_SESSION, [{ type: 'session.start', data: { sessionId: WORKSPACE_SESSION }, at: claim - 1 }, { type: 'session.shutdown', at: claim + 1000 }]);
-    for (listing of [{ truncated: true }, { success: false }, { partial: true }, { workspaces: [...workspaces, lane('other', WORKSPACE_SESSION)] }, 'queue']) {
+    for (listing of [{ truncated: true }, { success: false }, { partial: true }, { workspaces: [...workspaces, lane('other', WORKSPACE_SESSION)] },
+      { workspaces: [...workspaces, lane('other', IDLE, { copilotSessionId: WORKSPACE_SESSION })] },
+      { workspaces: [...workspaces, lane('other', IDLE, { aliases: [WORKSPACE_SESSION] })] }, 'queue']) {
       assert.equal((await create(d, args)).delivery_state, 'unknown', JSON.stringify(listing));
     }
     assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
     queued = false;
     listing = {};
+    const exchange = (frames, opts) => {
+      if (frames[0].type === 'send_message') queued = true;
+      return d.exchange(frames, opts);
+    };
+    exchange.supportsBeforeSend = true;
+    assert.equal((await create({ ...d, exchange }, args)).delivery_state, 'unknown', 'queued while the socket opened');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+    queued = false;
     assert.equal((await create(d, args)).delivery_state, 'accepted');
     assert.equal(app.received.filter((m) => m.type === 'send_message').length, 2);
   });
