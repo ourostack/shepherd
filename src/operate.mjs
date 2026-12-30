@@ -1396,27 +1396,31 @@ function kickoffEvidence(d, id, { at, cursor }) {
     if (!Number.isFinite(at) || at <= 0 || cursor === null || (cursor?.identity && cursor.identity !== historyIdentity(before))
       || fs.existsSync(`${d.historyPath(id)}.gz`)) return false;
     const decoder = new TextDecoder('utf-8', { fatal: true });
-    let offset = 0, stopped = false;
+    let offset = 0, stopped = false, valid = true;
     const now = d.now();
     for (const line of kickoffLines(log.fd, before.size)) {
       const start = offset;
       offset += line.length + 1;
-      const event = JSON.parse(decoder.decode(line));
+      // A bad event rules out a retry, but a subsequent message still counts.
+      let event;
+      try { event = JSON.parse(decoder.decode(line)); }
+      catch { valid = false; continue; }
+      if (event?.type === 'user.message') return { message: true };
+      if (!valid || !isRecord(event)) { valid = false; continue; }
       const { type, data, timestamp, agentId } = event;
       const time = typeof timestamp === 'string' ? Date.parse(timestamp) : NaN;
       if (!str(type)?.trim() || !Number.isFinite(time) || time > now ||
-        [event.sessionId, event.session_id, data?.sessionId, data?.session_id].some((owner) => owner != null && owner !== id)) return false;
-      if (!start && (agentId !== undefined || type !== 'session.start' || data?.sessionId !== id)) return false;
-      if (type === 'user.message') return { message: true };
+        [event.sessionId, event.session_id, data?.sessionId, data?.session_id].some((owner) => owner != null && owner !== id)) valid = false;
+      if (!start && (agentId !== undefined || type !== 'session.start' || data?.sessionId !== id)) valid = false;
       if (agentId !== undefined) {
-        if (!str(agentId)?.trim() || !agentId.isWellFormed() || agentId.includes('\uFFFD')) return false;
+        if (!str(agentId)?.trim() || !agentId.isWellFormed() || agentId.includes('\uFFFD')) valid = false;
         continue;
       }
-      if (start && type === 'session.start') return false;
+      if (start && type === 'session.start') valid = false;
       stopped = type === 'session.shutdown' && time > at && start >= (cursor?.offset ?? 0);
     }
     const stamp = kickoffStamp(before);
-    return stopped && log.matches() && stamp === kickoffStamp(fs.fstatSync(log.fd)) && { stamp };
+    return valid && stopped && log.matches() && stamp === kickoffStamp(fs.fstatSync(log.fd)) && { stamp };
   } catch (error) {
     d.log?.(`could not verify kickoff history (${error.code ?? 'incomplete history'})`);
     return false;
@@ -1617,12 +1621,12 @@ async function lateWorkspace(d, request, workspaceId) {
   const others = new Set();
   let unreadable = false;
   for (const row of listed.frame.workspaces) {
-    if (!isRecord(row) || (row.session != null && !isRecord(row.session))) { unreadable = true; continue; }
-    const ids = suppliedIds(row), nested = suppliedIds(row.session ?? {});
-    if (!ids || !nested) { unreadable = true; continue; }
+    if (!isRecord(row)) { unreadable = true; continue; }
+    const outer = suppliedIds(row), nested = suppliedIds(row.session ?? {});
+    if (!outer.valid || !nested.valid || (row.session != null && !isRecord(row.session))) unreadable = true;
     if (row === workspace) continue;
     if (row.id === workspace.id) return { problem: `the app lists more than one entry for workspace ${workspace.id}` };
-    for (const id of [...ids, ...nested]) others.add(id.toLowerCase());
+    for (const id of [...outer.ids, ...nested.ids]) others.add(id.toLowerCase());
   }
   if (evidence.id && others.has(evidence.id.toLowerCase())) return { problem: 'another workspace reports the same session id' };
   const candidate = SESSION_ID.test(evidence.id ?? '') && matchesCreate(workspace, request, true) ? evidence.id : undefined;

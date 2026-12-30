@@ -64,15 +64,15 @@ export function suppliedIds(item) {
   const ids = [];
   for (const k of scalars) {
     if (item[k] == null) continue;
-    if (!isId(item[k])) return null;
     ids.push(item[k]);
   }
+  let valid = true;
   for (const k of lists) {
     if (item[k] == null) continue;
-    if (!Array.isArray(item[k]) || !item[k].every(isId)) return null;
-    ids.push(...item[k]);
+    if (!Array.isArray(item[k])) valid = false;
+    else ids.push(...item[k]);
   }
-  return ids;
+  return { ids: ids.filter(isId), valid: valid && ids.every(isId) };
 }
 const archiveMark = (x) => !!(x.archivedAt || x.archived || x.isArchived);
 // A plain listing can omit fields. The display defaults for an unknown host, archive or running state aren't proof.
@@ -107,8 +107,8 @@ function listingFacts(workspaces, chats, { drain = false, retry = false, priorCh
       if (session != null && !isRecord(session)) return invalid('issue-list-session: the app listed a malformed session');
       const levels = isRecord(session) ? [item, session] : [item];
       const supplied = levels.map(suppliedIds);
-      if (supplied.includes(null)) return invalid('issue-list-id: the app listed an invalid session ID or alias');
-      const ids = [...new Set(supplied.flat())];
+      if (supplied.some((entry) => !entry.valid)) return invalid('issue-list-id: the app listed an invalid session ID or alias');
+      const ids = [...new Set(supplied.flatMap((entry) => entry.ids))];
       // A direct wake needs one unambiguous destination, not a caller's lock inventory.
       // Keep every alias, including those retained by a workspace with no current session.
       for (const id of new Set(ids.map((s) => s.toLowerCase()))) {
