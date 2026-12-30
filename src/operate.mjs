@@ -9,11 +9,12 @@ import { ShepherdError, SidebarTimeout } from './error.mjs';
 import { cliProblem, cliSessionId, leaveMail, mailText } from './cli-mail.mjs';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
 import { cloudSendProblem } from './cloud-followup.mjs';
-import { canSendNow, checkDelivery, checkpoint, dispatchIds, observeDelivery, saveCheck, stillIdle } from './delivery.mjs';
+import { canSendNow, checkDelivery, checkpoint, dispatchIds, observeDelivery, saveCheck, sessionActivity, stillIdle } from './delivery.mjs';
 import { allSuccessions, claimants, liveRivalClaimants, liveSuccessorOf, mergeSuccessions, refreshSuccessions, succeedsAny } from './handoff.mjs';
 import { messagesIn, promptHash, readFrom, readTail, readTailFrom, TAIL_BYTES } from './history.mjs';
 import { restoreHistory } from './compress.mjs';
 import { prepareSend } from './model-fallback.mjs';
+import { kickoffLines, kickoffStamp } from './retire-inventory.mjs';
 import { landedGate } from './landed.mjs';
 import { SEND_WAIT_MS, addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, removeProbe, writeJson } from './store.mjs';
 import { archive } from './socket.mjs';
@@ -518,7 +519,11 @@ function messageWindow(d, id, count, fd) {
 // Pin both identities before the listing. An append is fine, a new session directory or log is not.
 function localHistory(d, value) {
   const id = str(value)?.trim().toLowerCase();
-  if (!FULL_SESSION_ID.test(id) || typeof d.historyPath !== 'function') return null;
+  return FULL_SESSION_ID.test(id) ? openSessionLog(d, id) : null;
+}
+
+function openSessionLog(d, id) {
+  if (!SESSION_ID.test(id) || typeof d.historyPath !== 'function') return null;
   const file = d.historyPath(id);
   const dir = path.dirname(file);
   let directory, fd;
@@ -1381,6 +1386,40 @@ function createOptions(d, args, kickoff) {
   };
 }
 
+// A tail can hide the first message. Only a complete, stable log belonging to the
+// original session can establish that it stopped without taking any message.
+function missedKickoff(d, id, { at, cursor }) {
+  const log = openSessionLog(d, id);
+  if (!log) return false;
+  try {
+    const before = fs.fstatSync(log.fd);
+    if (!Number.isFinite(at) || at <= 0 || cursor === null || (cursor?.identity && cursor.identity !== historyIdentity(before))
+      || fs.existsSync(`${d.historyPath(id)}.gz`)) return false;
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    let offset = 0, stopped = false;
+    const now = d.now();
+    for (const line of kickoffLines(log.fd, before.size)) {
+      const start = offset;
+      offset += line.length + 1;
+      const event = JSON.parse(decoder.decode(line));
+      const { type, data, timestamp, agentId } = event;
+      const time = typeof timestamp === 'string' ? Date.parse(timestamp) : NaN;
+      if (!str(type)?.trim() || type === 'user.message' || !Number.isFinite(time) || time > now ||
+        [event.sessionId, event.session_id, data?.sessionId, data?.session_id].some((owner) => owner != null && owner !== id)) return false;
+      if (!start && (agentId !== undefined || type !== 'session.start' || data?.sessionId !== id)) return false;
+      if (agentId !== undefined) continue;
+      if (start && type === 'session.start') return false;
+      if (type === 'session.resume') stopped = false;
+      if (type === 'session.shutdown') stopped = time > at && start >= (cursor?.offset ?? 0);
+    }
+    const stamp = kickoffStamp(before);
+    return stopped && log.matches() && stamp === kickoffStamp(fs.fstatSync(log.fd)) && stamp;
+  } catch (error) {
+    d.log?.(`could not verify kickoff history (${error.code ?? 'incomplete history'})`);
+    return false;
+  } finally { log.close(); }
+}
+
 // Each irreversible step has a separate exclusive claim. A late reply or overlapping retry cannot
 // overwrite a later step. Bind the inputs without storing the brief or caller's key.
 function createReceipt(d, args, key) {
@@ -1397,7 +1436,7 @@ function createReceipt(d, args, key) {
   try { home = fs.realpathSync.native(d.copilotHome); }
   catch (error) { throw failure(error); }
   const fingerprint = digest([home, relative ? process.cwd() : null, ordered(inputs), ordered(kickoff ?? {})]);
-  function read(stage) {
+  function read(stage, includeDispatch = false) {
     let record;
     try {
       record = JSON.parse(fs.readFileSync(file(stage), 'utf8'));
@@ -1407,7 +1446,9 @@ function createReceipt(d, args, key) {
       throw failure(error);
     }
     if (record.fingerprint !== fingerprint) throw new ShepherdError({ code: 'create-key-conflict', problem: 'this key belongs to a different create request', fix: 'repeat the original inputs and app home, or use a new key for a new session' });
-    return record.data;
+    if (includeDispatch || !record.data.dispatch) return record.data;
+    const { dispatch, ...result } = record.data;
+    return result;
   }
   function claim(stage, data) {
     try { reserveJson(file(stage), { fingerprint, data, check: digest([fingerprint, stage, data]) }); }
@@ -1422,13 +1463,31 @@ function createReceipt(d, args, key) {
   }
   // Racing callers compete for the same decision. Only a later call, seeing proof
   // that nothing was sent, can start the next attempt.
-  let kickoffStage = 'kickoff';
-  let previous = read('result') ?? read(kickoffStage);
-  for (let n = 1; previous?.delivery_state === 'not_sent'; n++) {
-    kickoffStage = `kickoff-${n}`;
+  let kickoffStage, recovery;
+  let previous = read('result');
+  for (let n = 0; !previous; n++) {
+    kickoffStage = n ? `kickoff-${n}` : 'kickoff';
     previous = read(kickoffStage);
+    if (!previous) break;
+    if (previous.delivery_state === 'unknown') {
+      recovery = { stage: kickoffStage, original: previous };
+      if (read(`${kickoffStage}-missed`)?.delivery_state !== 'not_sent') break;
+    } else if (previous.delivery_state !== 'not_sent') break;
+    previous = null;
   }
-  return { read, claim, kickoffStage, previous, current: () => createReceipt(d, args, key).previous };
+  function attempt(stage) {
+    const { dispatch } = read(stage, true);
+    // Older immutable reservations have only their original write time.
+    if (!dispatch) return { at: fs.statSync(file(stage)).mtimeMs };
+    if (!read(`${stage}-ended`)) {
+      // The first caller may still receive an acknowledgement. A crashed
+      // writer cannot leave an end marker, so only a missing process counts.
+      try { process.kill(dispatch.pid, 0); return null; }
+      catch (error) { if (error.code !== 'ESRCH') return null; }
+    }
+    return dispatch;
+  }
+  return { read, claim, kickoffStage, previous, recovery, attempt, current: () => createReceipt(d, args, key).previous };
 }
 
 // Whether this key's receipts still name the session it made.
@@ -1556,7 +1615,27 @@ export async function create(d, args, first = null) {
   const chat = args.session_kind === 'chat' || (!project && args.session_kind === undefined);
   if (chat && args.add === true) throw badRepository('a standalone chat cannot add a repository');
   if (!chat && !project) throw new ShepherdError({ code: 'no-project', problem: 'a session needs a project (its id or name; shepherd sessions shows project_id on its sessions)', fix: 'pass --project <id or name>, or --session-kind chat for a standalone chat' });
-  const receipt = args.idempotency_key === undefined ? null : createReceipt(d, args, args.idempotency_key);
+  let receipt = args.idempotency_key === undefined ? null : createReceipt(d, args, args.idempotency_key);
+  let retry;
+  if (receipt?.recovery && (!receipt.previous || receipt.previous.delivery_state === 'unknown')) {
+    const { original, stage } = receipt.recovery;
+    const session = receipt.read('session');
+    const id = original.session_id;
+    const attempt = receipt.attempt(stage);
+    const held = () => ({ ...(receipt.current() ?? original), reused: true });
+    if (first || !attempt || original.created !== true || !str(id) || session?.session_id !== id ||
+      session.workspace_id !== original.workspace_id || !receipt.read('request')) return held();
+    const stamp = missedKickoff(d, id, attempt);
+    if (!stamp) return held();
+    const { items } = await sessionActivity(d, id, REQUEST_WAIT_MS);
+    if (items?.length !== 0 || stamp !== missedKickoff(d, id, attempt)) return held();
+    // Keep the reservation immutable. Each shutdown can release only its
+    // own attempt; all contenders then compete for the same next stage.
+    receipt.claim(`${stage}-missed`, { delivery_state: 'not_sent', session_id: id });
+    receipt = createReceipt(d, args, args.idempotency_key);
+    if (receipt.recovery?.stage !== stage) return held();
+    retry = { attempt, original, stamp };
+  }
   if (receipt?.previous) return { ...receipt.previous, reused: true };
   let session = receipt?.read('session');
   let open = receipt?.read('open');
@@ -1653,6 +1732,7 @@ export async function create(d, args, first = null) {
   if (dispatched && !chat) {
     recovered = await lateWorkspace(d, request, knownWorkspace);
     workspace = recovered?.workspace;
+    if (retry && (workspace?.isRunning || workspace?.session?.isRunning)) return { ...(receipt.current() ?? retry.original), reused: true };
     if (session && (!workspace || !matchesCreate(workspace, request, true) || workspace.id !== session.workspace_id || recovered.evidence.id !== session.session_id)) {
       const blocked = { ok: false, created: true, ...request.registration, ...session, error: `The app did not confirm which workspace owns session ${session.session_id}${recovered?.problem ? ` (${recovered.problem})` : ''}.${kickoff.prompt ? ' It still needs its first message, which was not sent.' : ''} Check shepherd sessions before retrying with the same --idempotency-key; do not create another session` };
       return kickoff.prompt ? finish({ ...blocked, delivery_state: 'not_sent' }) : { ...blocked, reused: true };
@@ -1722,11 +1802,11 @@ export async function create(d, args, first = null) {
     session = compact({ session_id: id, workspace_id: knownWorkspace });
     if (receipt?.claim('session', session)) return create(d, args, first);
   }
-  const result = await finishCreate(d, args, session, request.registration, receipt, first);
+  const result = await finishCreate(d, args, session, request.registration, receipt, first, retry);
   return finish(result);
 }
 
-async function finishCreate(d, args, session, registration, receipt, first) {
+async function finishCreate(d, args, session, registration, receipt, first, retry) {
   const { session_id: id } = session;
   const name = str(args.name);
   const prompt = str(args.kickoff?.prompt);
@@ -1768,7 +1848,11 @@ async function finishCreate(d, args, session, registration, receipt, first) {
     const text = first ? prompt : labelled(prompt, args.as_user === true);
     let concurrent, refused, reserved = false;
     const claim = () => {
-      concurrent = receipt.current() ?? receipt.claim(receipt.kickoffStage, { ...result, ok: false, delivery_state: 'unknown', error: `Kickoff delivery is unknown. Run shepherd messages ${id} to look for it. Not finding it there does not make sending again safe; do not create another session` });
+      concurrent = receipt.current();
+      if (!concurrent && retry && retry.stamp !== missedKickoff(d, id, retry.attempt)) concurrent = retry.original;
+      concurrent ??= receipt.claim(receipt.kickoffStage, { ...result, ok: false, delivery_state: 'unknown',
+        dispatch: { at: d.now(), pid: process.pid, cursor: checkpoint(d, id) },
+        error: `Kickoff delivery is unknown. Run shepherd messages ${id} to look for it. Repeat shepherd create with the same inputs and --idempotency-key to check again. Do not send separately or create another session` });
       reserved = !concurrent;
       return reserved;
     };
@@ -1788,11 +1872,13 @@ async function finishCreate(d, args, session, registration, receipt, first) {
       sent = { ok: false, delivery_state: 'unknown', error: `kickoff failed (${error.code ?? error.message}); dispatch could not be confirmed` };
     }
     if (concurrent) return { ...(receipt.read('result') ?? concurrent), reused: true };
+    if (reserved && sent.delivery_state === 'unknown') receipt.claim(`${receipt.kickoffStage}-ended`, { session_id: id });
     if (receipt && !reserved && sent.delivery_state !== 'not_sent') {
       sent = { ok: false, delivery_state: 'not_sent', error: refused ?? sent.frame?.message ?? 'the app socket did not open' };
     }
   }
   let next = `Run shepherd messages ${id} to look for the kickoff; do not create another session`;
+  if (receipt && sent?.delivery_state === 'unknown') next = 'Repeat shepherd create with the same inputs and --idempotency-key to check again. Do not send separately or create another session';
   if (sent?.delivery_state === 'not_sent') {
     next = receipt ? 'After fixing the error, repeat shepherd create with the same inputs and the same --idempotency-key; do not create another session'
       : `Run shepherd send ${id} --message <text> --why <reason> after fixing the reported error; do not create another session`;
