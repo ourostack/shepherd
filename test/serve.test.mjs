@@ -85,7 +85,53 @@ async function withHeld(t, reply, options = {}) {
 }
 
 const question = (held, id, options) => held([{ type: 'get_session_queue', request_id: id, session_id: id }], {
-  keep: (f) => f.type === 'session_queue', done: () => true, waitMs: 1500, ...options,
+  keep: (f) => ['session_queue', 'command_result'].includes(f.type), done: () => true, waitMs: 1500, ...options,
+});
+
+test('session activity accepts only complete correlated queues without steering', async () => {
+  for (const type of ['command_result', 'session_queue']) {
+    const good = (m) => ({ type, request_id: m.request_id, session_id: m.session_id,
+      data: { items: [], in_flight_steering_count: 0, steering_messages: [] } });
+    const bad = [
+      ['missing reply', () => null],
+      ['wrong request', (r) => ({ ...r, request_id: 'other' })],
+      ['wrong session', (r) => ({ ...r, session_id: 'other' })],
+      ['wrong data session', (r) => ({ ...r, data: { ...r.data, session_id: 'other' } })],
+      ['wrong command request', (r, live) => ({ ...r, request_id: live.request_id })],
+      ['unattached', (r) => ({ ...r, type: 'session_not_attached' })],
+      ['unknown type', (r) => ({ ...r, type: 'unrelated_result' })],
+      ['missing items', (r) => ({ ...r, data: {} })],
+      ['malformed items', (r) => ({ ...r, data: { items: {} } })],
+      ['malformed item', (r) => ({ ...r, data: { items: [{}] } })],
+      ['steering count', (r) => ({ ...r, data: { ...r.data, in_flight_steering_count: 1 } })],
+      ['negative count', (r) => ({ ...r, data: { ...r.data, in_flight_steering_count: -1 } })],
+      ['fractional count', (r) => ({ ...r, data: { ...r.data, in_flight_steering_count: 0.5 } })],
+      ['string count', (r) => ({ ...r, data: { ...r.data, in_flight_steering_count: '0' } })],
+      ['null count', (r) => ({ ...r, data: { ...r.data, in_flight_steering_count: null } })],
+      ['steering message', (r) => ({ ...r, data: { ...r.data, steering_messages: [{}] } })],
+      ['malformed steering', (r) => ({ ...r, data: { ...r.data, steering_messages: {} } })],
+      ['null steering', (r) => ({ ...r, data: { ...r.data, steering_messages: null } })],
+    ];
+    for (const [field, value] of [['error', 'failed'], ['error_code', 'failed'], ['ok', false], ['success', false],
+      ['partial', true], ['truncated', true], ['has_more', true], ['next_cursor', 'more']]) {
+      bad.push([`envelope ${field}`, (r) => ({ ...r, [field]: value })],
+        [`data ${field}`, (r) => ({ ...r, data: { ...r.data, [field]: value } })]);
+    }
+    for (const [name, change] of bad) {
+      const result = await sessionActivity({ exchange: async ([queue, live]) => [
+        change(good(queue), live),
+        { type: 'session_liveness_result', request_id: live.request_id, session_id: live.session_id, status: 'responsive', is_running: false },
+      ].filter(Boolean) }, LANE, 250, true);
+      assert.equal(result.items, undefined, `${type}: ${name}`);
+    }
+    for (const data of [{ items: [] }, { items: [], in_flight_steering_count: 0, steering_messages: [] },
+      { items: [{ kind: 'message', text: 'Queued work' }] },
+      { items: [{ kind: 'message', text: 'Queued work' }], in_flight_steering_count: 1 },
+      { items: [{ kind: 'message', text: 'Queued work' }], steering_messages: [{ text: 'Continue' }] }]) {
+      const result = await sessionActivity({ exchange: async ([queue]) => [{ ...good(queue), data }] }, LANE, 250);
+      assert.deepEqual(result.items, data.items, type);
+    }
+  }
 });
 
 test('concurrent questions get only their own answers, even out of order on the first connection', async (t) => {
@@ -100,6 +146,25 @@ test('concurrent questions get only their own answers, even out of order on the 
   for (let i = 2; i < 20; i++) assert.equal((await question(held, String(i)))[0].session_id, String(i));
   assert.equal(app.received.length, 20);
   assert.equal(app.connections, 1);
+});
+
+test('concurrent session activity checks correlate out-of-order queue and runtime replies', async (t) => {
+  for (const type of ['command_result', 'session_queue']) {
+    await t.test(type, async (t) => {
+      const pending = [];
+      const { held } = await withHeld(t, (m) => {
+        pending.push(m.type === 'get_session_queue'
+          ? { type, request_id: m.request_id, session_id: m.session_id,
+            data: { items: [{ kind: 'message', text: m.session_id }], in_flight_steering_count: 0, steering_messages: [] } }
+          : { type: 'session_liveness_result', request_id: m.request_id, session_id: m.session_id,
+            status: 'responsive', is_running: m.session_id === 'second' });
+        return pending.length === 4 ? [{ type, request_id: 'unrelated', data: { items: [] } }, ...pending.reverse()] : [];
+      });
+      const results = await Promise.all(['first', 'second'].map((id) => sessionActivity({ exchange: held }, id, 1500, true)));
+      assert.deepEqual(results.map((r) => r.items), [[{ kind: 'message', text: 'first' }], [{ kind: 'message', text: 'second' }]]);
+      assert.deepEqual(results.map((r) => r.idle), [true, false]);
+    });
+  }
 });
 
 test('a held socket checks for a fresh answer after hello and replaces a silent peer', async (t) => {

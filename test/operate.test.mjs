@@ -3053,6 +3053,53 @@ test('formatForApp wraps paths and commands in code and escapes a stray tilde', 
   assert.equal(formatForApp('```\n~/a\n```'), '```\n~/a\n```');
 });
 
+test('enqueue goes first only with a complete empty queue and no steering in either reply shape', async (t) => {
+  for (const type of ['command_result', 'session_queue']) {
+    await t.test(type, async () => {
+      let data = { items: [] };
+      await withCopilot({ workspaces: sidebar(), reply: (m) => {
+        const ids = { request_id: m.request_id, session_id: m.session_id };
+        if (m.type === 'probe_session_liveness') return [{ ...ids, type: 'session_liveness_result', status: 'responsive', is_running: false }];
+        if (m.type === 'get_session_queue') return [{ ...ids, type, data }];
+      } }, async ({ d, home, app }) => {
+        fs.appendFileSync(writeHistory(home, IDLE, []), turn('previous', 'Done'));
+        for (const [queue, expected] of [
+          [{ items: [] }, 'immediate'],
+          [{ items: [], in_flight_steering_count: 0, steering_messages: [] }, 'immediate'],
+          [{ items: [], in_flight_steering_count: 1, steering_messages: [] }, 'enqueue'],
+          [{ items: [], in_flight_steering_count: 0, steering_messages: [{ text: 'Continue' }] }, 'enqueue'],
+          [{ items: [{ kind: 'message', text: 'Earlier work' }] }, 'enqueue'],
+        ]) {
+          data = queue;
+          await send(d, { session_id: IDLE, message: 'Another job', delivery_mode: 'enqueue', as_user: true });
+          assert.equal(app.received.filter((m) => m.type === 'send_message').at(-1).delivery_mode, expected);
+        }
+      });
+    });
+  }
+});
+
+test('a queued delivery remains observable while unrelated steering is active', async (t) => {
+  for (const type of ['command_result', 'session_queue']) {
+    await t.test(type, async () => {
+      const items = [];
+      let steering = { in_flight_steering_count: 1, steering_messages: [] };
+      await withCopilot({ workspaces: sidebar(), reply: (m) => {
+        if (m.type === 'get_session_queue') return [{ type, request_id: m.request_id, session_id: m.session_id, data: { items, ...steering } }];
+        if (m.type === 'send_message') items.push({ kind: 'message', text: m.prompt, request_id: m.request_id });
+      } }, async ({ d, home }) => {
+        writeHistory(home, IDLE, []);
+        const sent = await send(d, { session_id: IDLE, message: 'Queued job', delivery_mode: 'enqueue' });
+        assert.equal(sent.receipt_state, 'queued');
+        steering = { in_flight_steering_count: 0, steering_messages: [{ text: 'Continue other work' }] };
+        const checked = await runOperation('messages', { session_id: IDLE, request_id: sent.request_id }, d);
+        assert.equal(checked.receipt_state, 'queued');
+        assert.equal(checked.ahead, 0);
+      });
+    });
+  }
+});
+
 test('enqueue keeps its place when a finished turn is not enough evidence to go first', async () => {
   const closed = turn('previous', 'Done');
   const cases = [

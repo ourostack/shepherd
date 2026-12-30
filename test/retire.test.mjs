@@ -13,6 +13,7 @@ import { activityReply, nativeRetirementDb, retirementDb } from './fake-retire.m
 import { startFakeApp } from './fake-app.mjs';
 import { deps } from '../src/sessions.mjs';
 import { TAIL_BYTES } from '../src/history.mjs';
+import { readOversize } from '../src/size-watch.mjs';
 
 const P = 'aaaaaaaa-0000-4000-8000-000000000001';
 const S = 'bbbbbbbb-0000-4000-8000-000000000002';
@@ -2513,6 +2514,63 @@ test('legacy claims resolve archived predecessors recorded only as lineage value
       assert.equal(result.retire[0].what, ambiguous ? 'hold' : 'archive');
     }
     assert.deepEqual(app.archived, ambiguous ? [] : ['workspace']);
+  }
+});
+
+test('a running session over 300 MB receives one handover ask through the verified fake socket', async (t) => {
+  for (const type of ['command_result', 'session_queue']) {
+    await t.test(type, async (t) => {
+      const { home, db, d } = inventory(t);
+      db.prepare('UPDATE sessions SET is_running = 1 WHERE id = ?').run(P);
+      const tail = fs.readFileSync(d.historyPath(P), 'utf8');
+      sparseHistory(home, P, 301 * 1024 * 1024, `\n${tail}`);
+      const app = await startFakeApp(home, { turns: true, drop: [P], reply: (m) => {
+        if (m.type === 'get_session_queue') return [{ type, request_id: m.request_id,
+          data: { items: [], in_flight_steering_count: 0, steering_messages: [] } }];
+        return m.type === 'send_message' ? null : activityReply(m, { is_running: true });
+      } });
+      t.after(() => app.close());
+      // Sends use the fake app's default acknowledgement and synthetic history write.
+      d.exchange = deps({ copilotHome: home }).exchange;
+      const first = await watchRetire(d, { apply: true });
+      assert.deepEqual(first.errors, []);
+      assert.deepEqual(first.size.map((e) => [e.what, e.id, e.done]), [['soft-ask', P, true]]);
+      const [ask] = app.received.filter((m) => m.type === 'send_message');
+      assert.equal(ask.session_id, P);
+      assert.match(ask.prompt, /301 MB/);
+      assert.ok(d.history(P).lines.some((line) => line.includes(JSON.stringify(ask.prompt))));
+      assert.equal(readOversize(d)[P].softNudgedAt, new Date(NOW).toISOString());
+      assert.deepEqual((await watchRetire(d, { apply: true })).size, []);
+      assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+      assert.ok(app.received.some((m) => m.type === 'get_session_queue' && m.session_id === P));
+      assert.ok(app.received.some((m) => m.type === 'probe_session_liveness' && m.session_id === P));
+      assert.ok(app.received.every((m) => !m.type.startsWith('archive_')));
+    });
+  }
+});
+
+test('steering, concurrent activity and failed sends do not record a 300 MB handover ask', async (t) => {
+  for (const scenario of ['steering count', 'steering message', 'runtime changed', 'inventory changed', 'send failed']) {
+    await t.test(scenario, async (t) => {
+      const { home, db, d, frames } = inventory(t, { reply: (m, db) => {
+        if (m.type === 'get_session_queue') {
+          if (scenario === 'inventory changed') db.prepare('UPDATE sessions SET was_interrupted = 1 WHERE id = ?').run(P);
+          return [{ type: 'command_result', request_id: m.request_id, session_id: m.session_id,
+            data: { items: [], in_flight_steering_count: scenario === 'steering count' ? 1 : 0,
+              steering_messages: scenario === 'steering message' ? [{ text: 'Continue work' }] : [] } }];
+        }
+        if (m.type === 'send_message') return [{ type: 'error', request_id: m.request_id, message: 'send refused' }];
+        return activityReply(m, { is_running: true, awaiting_user_input: scenario === 'runtime changed' });
+      } });
+      db.prepare('UPDATE sessions SET is_running = 1 WHERE id = ?').run(P);
+      sparseHistory(home, P, 301 * 1024 * 1024, '\n');
+      const result = await watchRetire(d, { apply: true });
+      assert.deepEqual(result.errors, []);
+      assert.deepEqual(result.size, []);
+      assert.equal(readOversize(d)[P]?.softNudgedAt, undefined);
+      assert.equal(frames.filter((m) => m.type === 'send_message').length, scenario === 'send failed' ? 1 : 0);
+      assert.ok(frames.every((m) => !m.type.startsWith('archive_')));
+    });
   }
 });
 
