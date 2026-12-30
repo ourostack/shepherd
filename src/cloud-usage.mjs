@@ -1,9 +1,10 @@
 import { execFileGroup } from './group-exec.mjs';
 
 // gh returns one value per page. Never count partial stdout or assume an unlisted repository is accounted for.
-function pages(gh, endpoint) {
+function pages(gh, endpoint, timeout = 15000) {
   return new Promise((resolve) => {
-    execFileGroup(gh, ['api', '--paginate', '--slurp', endpoint], { timeout: 15000, maxBuffer: 32 << 20 }, (err, out) => {
+    execFileGroup(gh, ['api', '--paginate', '--slurp', endpoint], { timeout, maxBuffer: 32 << 20 }, (err, out) => {
+      if (err?.killed && err.code === null) return resolve({ timedOut: true });
       if (err) return resolve(null);
       try { resolve(JSON.parse(out)); } catch { resolve(null); }
     });
@@ -72,7 +73,8 @@ function actionsGross(owner, actions, listed, audit, monthStart) {
 export async function monthlyUsage(owner, now, gh = 'gh', readPages = pages) {
   const date = new Date(now);
   const month = date.toISOString().slice(0, 7);
-  const bill = await readPages(gh, `organizations/${owner}/settings/billing/usage?year=${date.getUTCFullYear()}&month=${date.getUTCMonth() + 1}`);
+  const bill = await readPages(gh, `organizations/${owner}/settings/billing/usage?year=${date.getUTCFullYear()}&month=${date.getUTCMonth() + 1}`, 60000);
+  if (bill?.timedOut) return { timedOut: 'billing usage' };
   if (!Array.isArray(bill) || !bill.length) return null;
   let total = 0;
   const actions = new Map();
@@ -103,6 +105,7 @@ export async function monthlyUsage(owner, now, gh = 'gh', readPages = pages) {
   }
   if (actions.size) {
     const repos = await readPages(gh, `orgs/${owner}/repos?type=all&per_page=100`);
+    if (repos?.timedOut) return { timedOut: 'repository list' };
     if (!Array.isArray(repos) || !repos.length || !repos.every(Array.isArray)) return null;
     const listed = new Map();
     for (const repo of repos.flat()) {
@@ -111,6 +114,7 @@ export async function monthlyUsage(owner, now, gh = 'gh', readPages = pages) {
     }
     const phrase = encodeURIComponent(`action:repo created:>=${month}-01`);
     const audit = await readPages(gh, `orgs/${owner}/audit-log?include=web&per_page=100&phrase=${phrase}`);
+    if (audit?.timedOut) return { timedOut: 'repository visibility history' };
     const result = actionsGross(owner, actions, listed, audit, Date.parse(`${month}-01T00:00:00Z`));
     if (result.uncertain) return result;
     total += result.total;

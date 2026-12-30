@@ -778,7 +778,9 @@ async function checkUsage(d, repo, read) {
         readState.note = `monthly usage for ${owner} is uncertain: ${bill.uncertain}; have the owner verify history and that the configured gh can read the organization's audit log, then retry shepherd place`;
       } else {
         usage.push({ owner, status: 'unavailable' });
-        readState.note = `could not read monthly usage for ${owner}; check gh access to billing and private repositories, then retry shepherd place`;
+        readState.note = bill?.timedOut
+          ? `monthly usage for ${owner} is unavailable: reading ${bill.timedOut} timed out; retry shepherd place`
+          : `could not read monthly usage for ${owner}; check gh access to billing and private repositories, then retry shepherd place`;
       }
       readState.wait = true;
       finishUsageRead(d, owner, readId);
