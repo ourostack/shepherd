@@ -70,8 +70,13 @@ export async function sessionActivity(d, id, waitMs, checkRuntime = false) {
   }
   const valid = (r) => !r.error && !r.error_code && r.ok !== false && r.success !== false && !r.partial && !r.truncated && !r.has_more && !r.next_cursor;
   const [queue, live] = frames.map((f) => replies.find((r) => mine(r) && r.request_id === f.request_id && valid(r) && (!r.data || valid(r.data))));
-  const items = queue?.type === 'session_queue'
-    && Array.isArray(queue.data?.items) && queue.data.items.every((item) => typeof item?.kind === 'string') ? queue.data.items : undefined;
+  const data = queue?.data;
+  const steeringValid = (data?.in_flight_steering_count === undefined || (Number.isSafeInteger(data.in_flight_steering_count) && data.in_flight_steering_count >= 0))
+    && (data?.steering_messages === undefined || Array.isArray(data.steering_messages));
+  // Steering cannot prove an empty queue, but must not hide an already queued delivery.
+  const items = ['session_queue', 'command_result'].includes(queue?.type)
+    && steeringValid && Array.isArray(data?.items) && data.items.every((item) => typeof item?.kind === 'string')
+    && (data.items.length > 0 || (!data.in_flight_steering_count && !data.steering_messages?.length)) ? data.items : undefined;
   const idle = live?.type === 'session_liveness_result' && live.status === 'responsive' && live.is_running === false;
   return { items, idle, live };
 }

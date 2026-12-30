@@ -41,7 +41,8 @@ export function retirementDb(t, file = ':memory:') {
 
 export function activityReply(m, live = {}) {
   const ids = { request_id: m.request_id, session_id: m.session_id };
-  if (m.type === 'get_session_queue') return [{ ...ids, type: 'session_queue', data: { items: [] } }];
+  if (m.type === 'get_session_queue') return [{ ...ids, type: 'command_result',
+    data: { items: [], in_flight_steering_count: 0, steering_messages: [] } }];
   if (m.type === 'probe_session_liveness') return [{ ...ids, type: 'session_liveness_result', status: 'responsive', is_running: false, ...live }];
   return [];
 }

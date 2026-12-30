@@ -48,7 +48,8 @@ async function withMacs(fn, { reply = null, hosts = null } = {}) {
   const queue = [];
   const app = await startFakeApp(appHome, { turns: true, reply: (m) => {
     if (m.type === 'send_message') return reply?.(m, appHome) ?? null;
-    if (m.type === 'get_session_queue') return [{ type: 'session_queue', request_id: m.request_id, session_id: m.session_id, data: { items: queue } }];
+    if (m.type === 'get_session_queue') return [{ type: 'command_result', request_id: m.request_id, session_id: m.session_id,
+      data: { items: queue, in_flight_steering_count: 0, steering_messages: [] } }];
     return base(m);
   } });
   const history = historyFile(appHome, FAR);
@@ -1875,6 +1876,42 @@ for (const [name, arrange, sent, arrived] of [
     await w.go([first]);
     assert.equal(w.sends().length, sent);
   }, { reply: (m) => (lost ? [{ type: 'session_message_queued', session_id: m.session_id, request_id: m.request_id, message_id: 'm-q' }] : null) });
+});
+
+test('a wake already queued with concurrent steering is not dispatched again', async (t) => {
+  for (const type of ['command_result', 'session_queue']) {
+    for (const steering of [{ in_flight_steering_count: 1, steering_messages: [] },
+      { in_flight_steering_count: 0, steering_messages: [{ text: 'Continue other work' }] }]) {
+      await t.test(`${type}: ${steering.in_flight_steering_count ? 'count' : 'message'}`, async (t) => {
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wake-queue-'));
+        const state = path.join(home, 'state');
+        const message = 'Scheduled job';
+        const occurrence = 'queue-proof';
+        const digest = payloadDigest(message);
+        const id = wakeId(occurrence, FAR, digest);
+        const base = copilotReplies({ workspaces: [lane('w-far', FAR)] });
+        const app = await startFakeApp(home, { turns: true, reply: (m) => m.type === 'get_session_queue'
+          ? [{ type, request_id: m.request_id, session_id: m.session_id,
+            data: { items: [{ kind: 'message', text: markedText(message, id) }], ...steering } }]
+          : m.type === 'send_message' ? null : base(m) });
+        t.after(() => app.close());
+        const history = historyFile(home, FAR);
+        fs.mkdirSync(path.dirname(history), { recursive: true });
+        fs.writeFileSync(history, `${event('assistant.turn_end')}\n`);
+        const journal = path.join(deliveriesDir(state), `${id}.json`);
+        fs.mkdirSync(path.dirname(journal), { recursive: true });
+        fs.writeFileSync(journal, JSON.stringify({ phase: 'dispatching' }));
+        const old = new Date(Date.now() - 6 * 60000);
+        fs.utimesSync(journal, old, old);
+        const result = await shepherd.deliverWake(shepherd.deps({ copilotHome: home, state }), {
+          session_id: FAR, occurrence, message, payload_digest: digest, wake_id: id, delivery_mode: 'enqueue',
+        });
+        assert.equal(result.state, 'uncertain');
+        assert.match(result.error, /the app still has it queued/);
+        assert.equal(app.received.filter((m) => m.type === 'send_message').length, 0);
+      });
+    }
+  }
 });
 
 test('a recent journal on the far Mac holds back another send, and a late arrival is reported only for a current offer', async () => {
