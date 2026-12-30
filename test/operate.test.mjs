@@ -2845,6 +2845,13 @@ test('repeats of one create name the session that still needs its first message,
       assert.equal(r.candidate_session_id, named.some(([x]) => x === reply) ? WORKSPACE_SESSION : undefined);
       if (r.candidate_session_id) assert.match(r.error, new RegExp(`Session ${WORKSPACE_SESSION} .*still needs its first message`));
     }
+    // The fake socket only frames short replies. Supply this large listing directly.
+    const aliases = Array(200_000).fill(null);
+    for (const id of [WORKSPACE_SESSION, IDLE]) {
+      const large = await create({ ...d, exchange: async () => [{ type: 'workspace_list', workspaces: [target, lane('other', id, { aliases })] }] }, args);
+      assert.equal(large.created, 'unknown');
+      assert.equal(large.candidate_session_id, id === WORKSPACE_SESSION ? undefined : WORKSPACE_SESSION);
+    }
     list = () => [];
     d.sql = async (query) => (query.includes(workspace_id) && query.includes('FROM workspaces w') ? [{ project_session_id: workspace_id, session_id: WORKSPACE_SESSION, archived: 0 }] : []);
     assert.equal((await create(d, args)).candidate_session_id, WORKSPACE_SESSION, "the app's records name it when the app cannot list");
@@ -3172,6 +3179,8 @@ test('a legacy keyed kickoff uses the reservation write time, not session creati
     assert.equal(pending.delivery_state, 'unknown', 'an old sender can still be waiting for its reply');
     assert.match(pending.error, /shepherd messages .*same inputs and --idempotency-key.*not send separately/i);
     d.now = () => claim + 11 * 60_000;
+    writeHistory(home, CHAT_SESSION, [{ ...start, data: { sessionId: IDLE } }, { type: 'user.message', data: { sessionId: IDLE, content: 'Unrelated' }, at: claim + 1000 }]);
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
     writeHistory(home, CHAT_SESSION, [start, { type: 'session.shutdown', at: claim - 1000 }]);
     assert.equal((await create(d, args)).delivery_state, 'unknown');
     writeHistory(home, CHAT_SESSION, [start, { type: 'session.shutdown', at: claim + 1000 }]);
