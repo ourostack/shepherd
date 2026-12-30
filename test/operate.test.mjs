@@ -2827,6 +2827,7 @@ test('repeats of one create name the session that still needs its first message,
     const rival = lane('other', IDLE, { sessionAliases: [WORKSPACE_SESSION] });
     const unnamed = [
       [answer([target, rival]), /another workspace reports the same session id/],
+      [answer([target, lane('other', WORKSPACE_SESSION, { aliases: [null] })]), /another workspace reports the same session id/],
       [answer([target, null, rival], { partial: true }), /another workspace reports the same session id/],
       [answer([target, null, { ...target }], { partial: true }), /lists 2 entries for workspace/],
       [answer([{ ...target, archived: true }], { partial: true }), /list is incomplete/],
@@ -3125,6 +3126,26 @@ test('a keyed kickoff stays unknown with incomplete, stale, conflicting or queue
     queue = { items: [] };
     writeHistory(home, CHAT_SESSION, [start, message, stop]);
     await check('a user message preceded shutdown');
+  });
+});
+
+test('a keyed kickoff remembers a message after a malformed resume even if the log is shortened', async () => {
+  await withCopilot({ reply(m) {
+    if (m.type === 'send_message') return [{ type: 'socket_error' }];
+  } }, async ({ d, app, home }) => {
+    const args = { idempotency_key: 'shortened', kickoff: { prompt: 'Go' } };
+    const claim = Date.now();
+    d.now = () => claim;
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    d.now = () => claim + 4000;
+    const events = [{ type: 'session.start', data: { sessionId: CHAT_SESSION }, at: claim - 1 }, { type: 'session.shutdown', at: claim + 1000 }];
+    const file = writeHistory(home, CHAT_SESSION, events);
+    fs.appendFileSync(file, `${JSON.stringify({ type: 'session.resume', timestamp: new Date(claim + 2000).toISOString(), agentId: null })}\n`);
+    fs.appendFileSync(file, `${JSON.stringify({ type: 'user.message', timestamp: new Date(claim + 3000).toISOString(), data: { content: 'Go' } })}\n`);
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    writeHistory(home, CHAT_SESSION, events);
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
   });
 });
 

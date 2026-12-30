@@ -18,7 +18,7 @@ jobs:
         with:
           node-version: 22
       - name: Exercise the branch with generated events and a fake socket
-        run: node --test --test-name-pattern='keyed kickoff' test/operate.test.mjs
+        run: node --test --test-name-pattern='keyed kickoff|repeats of one create' test/operate.test.mjs
       - name: Exercise the latest tag with the same fixtures
         if: always()
         run: |
@@ -37,5 +37,5 @@ jobs:
             grep -F "actual: 'unknown'" "$RUNNER_TEMP/before.log"
             grep -F '# fail 1' "$RUNNER_TEMP/before.log"
           else
-            node --test --test-name-pattern='keyed kickoff' test/operate.test.mjs
+            node --test --test-name-pattern='keyed kickoff|repeats of one create' test/operate.test.mjs
           fi
