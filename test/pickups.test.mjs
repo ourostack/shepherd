@@ -61,7 +61,8 @@ async function world(fn, { workspace = {}, drains = [{ repo: REPO, pickupJournal
   if (require_model) fs.writeFileSync(w.createConfigFile, JSON.stringify({ require_model }));
   let clock = Date.now();
   const start = clock;
-  w.d = { ...deps({ copilotHome: home, state: path.join(root, 'state') }), createConfigFile: w.createConfigFile, sendWaitMs: 400, now: () => clock, sql: async () => [] };
+  // Real milliseconds for the pretend app to answer over its real socket, however busy the machine.
+  w.d = { ...deps({ copilotHome: home, state: path.join(root, 'state') }), createConfigFile: w.createConfigFile, sendWaitMs: 5000, now: () => clock, sql: async () => [] };
   w.runner = { name: 'pickups', command: [process.execPath, launcher, 'poll', '--pickup-receipts', '--config', config, '--state', state], everySeconds: 300, delivery: 'immediate', pickups: {}, ...over };
   const run = async (argv) => {
     const kind = argv[2] === 'ack' ? 'ack' : argv.includes('--resume') ? 'resume' : 'poll';

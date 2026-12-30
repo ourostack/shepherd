@@ -3610,15 +3610,16 @@ test('new work at socket open keeps enqueue, and the reported state follows the 
 });
 
 test('a late enqueue acknowledgement does not reset --wait or trigger another send after the deadline', async () => {
+  // The clock is pretend but the socket is real, and it gets what is left of the deadline: keep that to seconds.
   let now = Date.now();
   const started = now;
   await withCopilot({ workspaces: sidebar(), reply: (m) => {
     if (m.type === 'probe_session_liveness') {
-      now += 40;
+      now += 4000;
       return [{ type: 'session_liveness_result', status: 'responsive', is_running: false, request_id: m.request_id }];
     }
     if (m.type === 'send_message') {
-      now += 60;
+      now += 6000;
       return [{ type: 'session_message_queued', request_id: m.request_id, message_id: 'queued-at-boundary' }];
     }
   } }, async ({ d, home, app }) => {
@@ -3626,13 +3627,13 @@ test('a late enqueue acknowledgement does not reset --wait or trigger another se
     d.sleep = async (ms) => { now += ms; };
     const file = writeHistory(home, IDLE, []);
     fs.appendFileSync(file, turn('previous', 'Done'));
-    const args = { session_id: IDLE, message: 'Another', delivery_mode: 'enqueue', wait: true, timeout_ms: 100, idempotency_key: 'deadline' };
+    const args = { session_id: IDLE, message: 'Another', delivery_mode: 'enqueue', wait: true, timeout_ms: 10_000, idempotency_key: 'deadline' };
     const result = await send(d, args);
     assert.equal(result.reply_state, 'timed_out');
     assert.equal(result.status, 'queued');
     assert.equal(result.receipt_state, 'unavailable');
-    assert.equal(result.sent_at, new Date(started + 40).toISOString());
-    assert.equal(now, started + 100);
+    assert.equal(result.sent_at, new Date(started + 4000).toISOString());
+    assert.equal(now, started + 10_000);
     const wire = app.received.find((m) => m.type === 'send_message');
     assert.equal(wire.delivery_mode, 'immediate');
     fs.appendFileSync(file, entry('user.message', { content: wire.prompt, interactionId: 'later' }, now + 1) + turn('later', 'Late', { at: now + 10 }));
