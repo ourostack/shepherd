@@ -178,6 +178,9 @@ export function loopState(lines) {
   return { working, why };
 }
 
+// A sync wait can end because time ran out or a new message arrived.
+const RUNNING_SHELL = /(?:^|\n)<command with shellId:\s*([^\s>"\\]+) (?:moved to background for a new user message\. It )?is still running\b/g;
+
 // Keep shell commands local to the watch, out of public loop summaries.
 export function loopDetails(lines) {
   let last = null, lastMsg = null, running = 0, finished = false;
@@ -198,7 +201,7 @@ export function loopDetails(lines) {
       const terminal = /(?:^|\n)<shellId: ([^\s>"\\]+) completed with exit code -?\d+>\s*$/.exec(out)?.[1];
       // A terminal receipt wins over similar text printed by the command.
       const overrun = !terminal && s?.toolName === 'bash' && (s.arguments?.mode == null || s.arguments.mode === 'sync')
-        ? [...out.matchAll(/(?:^|\n)<command with shellId:\s*([^\s>"\\]+) is still running\b/g)].at(-1)?.[1] : null;
+        ? [...out.matchAll(RUNNING_SHELL)].at(-1)?.[1] : null;
       if (s?.toolName === 'bash' && (s.arguments?.mode === 'async' || overrun)) {
         const id = overrun || (out.match(/shellId:\s*([^\s>"\\]+)/) || [])[1] || s.arguments?.shellId;
         if (id && (overrun || !/completed with exit code|has completed/i.test(out))) shells.set(String(id), {
