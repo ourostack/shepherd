@@ -1404,14 +1404,18 @@ function kickoffEvidence(d, id, { at, cursor }) {
       // A bad event rules out a retry, but a subsequent message still counts.
       let event;
       try { event = JSON.parse(decoder.decode(line)); }
-      catch { valid = false; continue; }
-      if (event?.type === 'user.message') return { message: true };
-      if (!valid || !isRecord(event)) { valid = false; continue; }
+      catch { event = null; }
+      if (!start && (event?.type !== 'session.start' || event.agentId !== undefined || event.data?.sessionId !== id)) return false;
+      if (!isRecord(event)) { valid = false; continue; }
       const { type, data, timestamp, agentId } = event;
+      if ([event.sessionId, event.session_id, data?.sessionId, data?.session_id].some((owner) => owner != null && owner !== id)) {
+        if (type === 'session.start' || type === 'session.resume') return false;
+        valid = false;
+        continue;
+      }
+      if (type === 'user.message') return { message: true };
       const time = typeof timestamp === 'string' ? Date.parse(timestamp) : NaN;
-      if (!str(type)?.trim() || !Number.isFinite(time) || time > now ||
-        [event.sessionId, event.session_id, data?.sessionId, data?.session_id].some((owner) => owner != null && owner !== id)) valid = false;
-      if (!start && (agentId !== undefined || type !== 'session.start' || data?.sessionId !== id)) valid = false;
+      if (!str(type)?.trim() || !Number.isFinite(time) || time > now) valid = false;
       if (agentId !== undefined) {
         if (!str(agentId)?.trim() || !agentId.isWellFormed() || agentId.includes('\uFFFD')) valid = false;
         continue;

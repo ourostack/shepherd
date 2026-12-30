@@ -70,7 +70,7 @@ export function suppliedIds(item) {
   for (const k of lists) {
     if (item[k] == null) continue;
     if (!Array.isArray(item[k])) valid = false;
-    else ids.push(...item[k]);
+    else for (const id of item[k]) ids.push(id);
   }
   return { ids: ids.filter(isId), valid: valid && ids.every(isId) };
 }
