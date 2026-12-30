@@ -1469,29 +1469,44 @@ test('an incomplete bill does not record spending even when known charges reach 
 });
 
 test('place CLI reads paginated fake gh responses and describes its billing statuses in help', () => {
-  const home = tmp('place-billing-cli-'), d = { state: stateDir(home) };
+  const home = tmp('place-billing-cli-'), d = { state: stateDir(home), now: () => Date.now() };
   fs.mkdirSync(d.state, { recursive: true });
   const preload = path.join(home, 'fake-gh.cjs');
   // Node also launches the CLI; only its child invocation of the gh "api" subcommand is the stand-in.
   fs.writeFileSync(preload, `
     const path = require('node:path');
+    const kind = process.env.FAKE_BILL;
+    if (kind.endsWith('-timeout')) {
+      const schedule = global.setTimeout;
+      // Exercise the real child timeout without waiting a minute for every failure case.
+      global.setTimeout = (fn, ms, ...args) => schedule(fn, ms === 15000 || ms === 60000 ? 500 : ms, ...args);
+    }
     if (path.basename(process.argv[1] || '') === 'api') {
       const [paginate, slurp, endpoint] = process.argv.slice(2);
       if (paginate !== '--paginate' || slurp !== '--slurp') process.exit(2);
-      const kind = process.env.FAKE_BILL;
       const date = new Date().toISOString().slice(0, 10);
       const send = (payload) => require('node:fs').writeSync(1, JSON.stringify(payload));
       const row = (product, grossAmount, repositoryName) => ({
         date, organizationName: 'example', product, grossAmount, netAmount: 0, repositoryName
       });
+      const stall = () => {
+        // Even complete-looking partial stdout must not become a spending reading.
+        send([{ usageItems: [row('sandbox', 1000)] }]);
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200);
+        process.exit(0);
+      };
       if (endpoint.startsWith('organizations/example/settings/billing/usage?')) {
         if (kind === 'unavailable') process.exit(1);
+        if (kind === 'billing-timeout') stall();
+        if (kind === 'slow') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 16000);
         send([{ usageItems: [row('sandbox', kind === 'reached' ? 270 : 200.73)] },
           { usageItems: [row('actions', 158782.23, 'free'), row('actions', 28.19, 'paid')] }]);
       } else if (endpoint === 'orgs/example/repos?type=all&per_page=100') {
+        if (kind === 'repos-timeout') stall();
         send([[{ id: 1, name: 'free', visibility: 'public' }], [{ id: 2, name: 'paid', visibility: 'private' }]]);
       } else if (endpoint.startsWith('orgs/example/audit-log?include=web&per_page=100&phrase=')) {
         if (kind === 'uncertain') process.exit(1);
+        if (kind === 'audit-timeout') stall();
         send([[]]);
       } else { process.exit(2); }
       process.exit(0);
@@ -1506,15 +1521,28 @@ test('place CLI reads paginated fake gh responses and describes its billing stat
   } });
   const help = run('unused', 'help', 'place', '--json');
   assert.equal(help.status, 0, help.stderr);
-  for (const [status, code] of [['unavailable', 3], ['uncertain', 3], ['below', 0], ['reached', 3]]) {
+  for (const [kind, status, code] of [
+    ['unavailable', 'unavailable', 3], ['uncertain', 'uncertain', 3],
+    ['billing-timeout', 'unavailable', 3], ['repos-timeout', 'unavailable', 3], ['audit-timeout', 'unavailable', 3],
+    ['slow', 'below', 0], ['below', 'below', 0], ['reached', 'reached', 3],
+  ]) {
     assert.match(help.stdout, new RegExp(status));
     const cache = path.join(d.state, 'cloud-usage.json');
     fs.rmSync(cache, { force: true });
-    const result = run(status, 'place', '--repo', 'example/project', '--json');
+    const result = run(kind, 'place', '--repo', 'example/project', '--json');
     assert.equal(result.status, code, result.stderr || result.stdout);
     const placement = JSON.parse(result.stdout);
     assert.equal(placement.cloud.usage[0].status, status);
     if (status === 'below') assert.equal(placement.cloud.usage[0].usedCents, 22892);
+    if (kind === 'unavailable') assert.match(placement.why, /check gh access/);
+    if (kind.endsWith('-timeout')) {
+      const stage = { 'billing-timeout': 'billing usage', 'repos-timeout': 'repository list', 'audit-timeout': 'repository visibility history' }[kind];
+      assert.equal(placement.place, 'wait');
+      assert.match(placement.why, new RegExp('reading ' + stage + ' timed out; retry shepherd place'));
+      assert.doesNotMatch(placement.why, /check gh access|uncertain/);
+      assert.equal(fs.existsSync(cache), false);
+      assert.deepEqual(cloudBlocks(d), []);
+    }
     if (status === 'uncertain') assert.match(placement.why, /configured gh can read.*audit log.*retry shepherd place/);
     if (status === 'uncertain' || status === 'unavailable') assert.equal(placement.cloud.blocked, false);
   }
