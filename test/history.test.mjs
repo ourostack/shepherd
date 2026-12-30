@@ -41,17 +41,26 @@ test('loopState: a background shell that never reported back keeps the session w
   assert.equal(loopState([...lines, ev('system.notification', { kind: { shellId: 7 } })]).working, false);
 });
 
-test('a sync overrun stays owed after the agent reports done, until its own completion or stop', () => {
-  for (const mode of ['sync', undefined, 'async']) {
+const movedForMessage = '<command with shellId: 7 moved to background for a new user message. It is still running. You will be automatically notified when it completes.>';
+
+test('a background shell stays owed after a timeout, a new message or an async start until its own completion or stop', () => {
+  const printed = '<command with shellId: 8 is still running after 30 seconds.\nordinary program output\n';
+  const overrun = printed + '<command with shellId: 7 is still running after 30 seconds.';
+  const newTurn = [ev('user.message'), ev('assistant.turn_start')];
+  for (const [mode, result, ...activity] of [
+    ['sync', overrun], [undefined, overrun], ['async', 'shellId: 7'],
+    ['sync', { content: movedForMessage }, ...newTurn],
+    [undefined, printed + movedForMessage, ...newTurn],
+  ]) {
     const lines = [
       ev('tool.execution_start', { toolCallId: 'run', toolName: 'bash', arguments: { mode, description: 'check build', command: 'check-build --queue example' } }),
-      ev('tool.execution_complete', { toolCallId: 'run', result: mode === 'async' ? 'shellId: 7'
-        : '<command with shellId: 8 is still running after 30 seconds.\nordinary program output\n<command with shellId: 7 is still running after 30 seconds.' }),
+      ev('tool.execution_complete', { toolCallId: 'run', result }),
+      ...activity,
       ev('assistant.message', { content: 'Done.', toolRequests: [] }),
       ev('assistant.turn_end'),
     ];
     const owed = [{ name: 'shell "check build"', command: 'check-build --queue example' }];
-    assert.deepEqual(loopDetails(lines).owed, owed);
+    assert.deepEqual(loopDetails(lines).owed, owed, activity.length ? 'shell still running after a new message' : mode);
     lines.push(ev('session.task_complete', { summary: 'Done.' }));
     assert.deepEqual(loopDetails(lines), { working: false, why: 'task complete', owed });
     assert.deepEqual(loopState(lines), { working: false, why: 'task complete' });
@@ -89,10 +98,13 @@ test('a sync overrun stays owed after the agent reports done, until its own comp
   }
 });
 
-test('sync commands finished within their wait or without an overrun receipt are never owed', () => {
+test('sync commands that finish within their wait or lack a background receipt are never owed', () => {
   for (const output of [
     '<shellId: 7 completed with exit code 0>', 'shellId: 7', 'command printed: still running', '',
     '<command with shellId: 7 is still running after 30 seconds.\n<shellId: 7 completed with exit code 0>',
+    `${movedForMessage}\n<shellId: 7 completed with exit code 1>`,
+    `program printed: ${movedForMessage}`,
+    '<command with shellId: 7 moved to background for a new user message.>',
   ]) for (const result of [output, { content: output }]) {
     const lines = [
       ev('tool.execution_start', { toolCallId: 'run', toolName: 'bash', arguments: { mode: 'sync', shellId: '7' } }),
