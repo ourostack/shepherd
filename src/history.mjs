@@ -202,7 +202,7 @@ export function loopDetails(lines) {
       if (s?.toolName === 'bash' && (s.arguments?.mode === 'async' || overrun)) {
         const id = overrun || (out.match(/shellId:\s*([^\s>"\\]+)/) || [])[1] || s.arguments?.shellId;
         if (id && (overrun || !/completed with exit code|has completed/i.test(out))) shells.set(String(id), {
-          name: `shell "${s.arguments.description || 'shell'}"`, command: s.arguments.command,
+          name: `shell "${s.arguments?.description || 'shell'}"`, command: s.arguments?.command,
         });
         if (overrun) overruns.add(String(id));
       }

@@ -105,6 +105,14 @@ test('sync commands finished within their wait or without an overrun receipt are
   }
 });
 
+test('an overrun with missing argument metadata remains listed', () => {
+  assert.deepEqual(loopDetails([
+    ev('tool.execution_start', { toolCallId: 'run', toolName: 'bash' }),
+    ev('tool.execution_complete', { toolCallId: 'run', result: '<command with shellId: 7 is still running after 30 seconds.' }),
+    ev('session.task_complete'),
+  ]).owed, [{ name: 'shell "shell"', command: undefined }], 'an overrun receipt still counts when argument metadata is absent');
+});
+
 test('lastReply: ready, defer (with its lanes), and only a line of its own counts', () => {
   const t0 = 1_000_000;
   const msg = (text, at) => ev('assistant.message', { content: text }, at);
