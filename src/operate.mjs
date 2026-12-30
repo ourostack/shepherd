@@ -21,7 +21,7 @@ import { archive } from './socket.mjs';
 import { formatForApp } from './format.mjs';
 import { execFileGroup as execFile } from './group-exec.mjs';
 import { SLOW_SEND_MS, agentLabel, callingRuntime, callingSession, forwardedSession, recordedSend, replayConflict, sendVia, slowSendNotice } from './sender.mjs';
-import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsForWakes, rowsWithArchivedMeta, STATUS_TAIL_BYTES, tailFacts } from './rows.mjs';
+import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsForWakes, rowsWithArchivedMeta, STATUS_TAIL_BYTES, tailFacts, usableList } from './rows.mjs';
 
 const REQUEST_WAIT_MS = 30000;
 const CREATE_WAIT_MS = 300000;
@@ -1388,7 +1388,7 @@ function createOptions(d, args, kickoff) {
 
 // A tail can hide the first message. Only a complete, stable log belonging to the
 // original session can establish that it stopped without taking any message.
-function missedKickoff(d, id, { at, cursor }) {
+function kickoffEvidence(d, id, { at, cursor }) {
   const log = openSessionLog(d, id);
   if (!log) return false;
   try {
@@ -1404,21 +1404,24 @@ function missedKickoff(d, id, { at, cursor }) {
       const event = JSON.parse(decoder.decode(line));
       const { type, data, timestamp, agentId } = event;
       const time = typeof timestamp === 'string' ? Date.parse(timestamp) : NaN;
-      if (!str(type)?.trim() || type === 'user.message' || !Number.isFinite(time) || time > now ||
+      if (type === 'user.message') return { message: true };
+      if (!str(type)?.trim() || !Number.isFinite(time) || time > now ||
         [event.sessionId, event.session_id, data?.sessionId, data?.session_id].some((owner) => owner != null && owner !== id)) return false;
       if (!start && (agentId !== undefined || type !== 'session.start' || data?.sessionId !== id)) return false;
       if (agentId !== undefined) continue;
       if (start && type === 'session.start') return false;
-      if (type === 'session.resume') stopped = false;
-      if (type === 'session.shutdown') stopped = time > at && start >= (cursor?.offset ?? 0);
+      stopped = type === 'session.shutdown' && time > at && start >= (cursor?.offset ?? 0);
     }
     const stamp = kickoffStamp(before);
-    return stopped && log.matches() && stamp === kickoffStamp(fs.fstatSync(log.fd)) && stamp;
+    return stopped && log.matches() && stamp === kickoffStamp(fs.fstatSync(log.fd)) && { stamp };
   } catch (error) {
     d.log?.(`could not verify kickoff history (${error.code ?? 'incomplete history'})`);
     return false;
   } finally { log.close(); }
 }
+
+const CHECK_KICKOFF = 'Repeat shepherd create with the same inputs and --idempotency-key to check again. Do not send separately or create another session';
+const unknownKickoff = (id) => `Kickoff delivery is unknown. Run shepherd messages ${id} to look for it. ${CHECK_KICKOFF}`;
 
 // Each irreversible step has a separate exclusive claim. A late reply or overlapping retry cannot
 // overwrite a later step. Bind the inputs without storing the brief or caller's key.
@@ -1446,9 +1449,9 @@ function createReceipt(d, args, key) {
       throw failure(error);
     }
     if (record.fingerprint !== fingerprint) throw new ShepherdError({ code: 'create-key-conflict', problem: 'this key belongs to a different create request', fix: 'repeat the original inputs and app home, or use a new key for a new session' });
-    if (includeDispatch || !record.data.dispatch) return record.data;
+    if (includeDispatch || record.data.delivery_state !== 'unknown') return record.data;
     const { dispatch, ...result } = record.data;
-    return result;
+    return { ...result, error: unknownKickoff(result.session_id) };
   }
   function claim(stage, data) {
     try { reserveJson(file(stage), { fingerprint, data, check: digest([fingerprint, stage, data]) }); }
@@ -1471,14 +1474,21 @@ function createReceipt(d, args, key) {
     if (!previous) break;
     if (previous.delivery_state === 'unknown') {
       recovery = { stage: kickoffStage, original: previous };
-      if (read(`${kickoffStage}-missed`)?.delivery_state !== 'not_sent') break;
+      if (read(`${kickoffStage}-missed`)?.delivery_state !== 'not_sent') {
+        kickoffStage = `kickoff-${n + 1}`;
+        break;
+      }
     } else if (previous.delivery_state !== 'not_sent') break;
     previous = null;
   }
   function attempt(stage) {
     const { dispatch } = read(stage, true);
-    // Older immutable reservations have only their original write time.
-    if (!dispatch) return { at: fs.statSync(file(stage)).mtimeMs };
+    // Old senders recorded no PID or completion. Their socket could still
+    // be waiting for its acknowledgement until the original timeout.
+    if (!dispatch) {
+      const at = fs.statSync(file(stage)).mtimeMs;
+      return d.now() - at >= SEND_WAIT_MS ? { at } : null;
+    }
     if (!read(`${stage}-ended`)) {
       // The first caller may still receive an acknowledgement. A crashed
       // writer cannot leave an end marker, so only a missing process counts.
@@ -1488,6 +1498,38 @@ function createReceipt(d, args, key) {
     return dispatch;
   }
   return { read, claim, kickoffStage, previous, recovery, attempt, current: () => createReceipt(d, args, key).previous };
+}
+
+// Choose the next exclusive stage before any await. A caller delayed by a
+// lookup must share that stage's decision, even when it was a refusal.
+function kickoffRetry(d, receipt) {
+  const { read, claim, kickoffStage, recovery: { stage, original } } = receipt;
+  const session = read('session');
+  const id = original.session_id;
+  const attempt = receipt.attempt(stage);
+  if (!attempt || original.created !== true || !str(id) || session?.session_id !== id ||
+    session.workspace_id !== original.workspace_id || !read('request')) return null;
+  const evidence = () => {
+    if (read('message')) return;
+    const observed = kickoffEvidence(d, id, attempt);
+    // A later truncation must never turn observed delivery into permission to send.
+    if (observed.message) claim('message', { session_id: id });
+    return observed.stamp;
+  };
+  const stamp = evidence();
+  if (!stamp) return null;
+  const current = () => {
+    const decision = read(kickoffStage);
+    return decision ? receipt.current() ?? decision : read('result');
+  };
+  const held = () => ({ ...(current() ?? original), reused: true });
+  const empty = async () => (await sessionActivity(d, id, REQUEST_WAIT_MS)).items?.length === 0;
+  const release = () => {
+    if (stamp !== evidence() || current()) return false;
+    claim(`${stage}-missed`, { delivery_state: 'not_sent', session_id: id });
+    return true;
+  };
+  return { current, held, empty, release };
 }
 
 // Whether this key's receipts still name the session it made.
@@ -1580,8 +1622,8 @@ async function lateWorkspace(d, request, workspaceId) {
   }
   if (evidence.id && others.has(evidence.id.toLowerCase())) return { problem: 'another workspace reports the same session id' };
   const candidate = SESSION_ID.test(evidence.id ?? '') && matchesCreate(workspace, request, true) ? evidence.id : undefined;
-  if (listed.frame.partial || listed.frame.has_more || listed.frame.next_cursor) return { candidate, problem: "the app's list is incomplete, so another workspace could claim the same session" };
   if (unreadable) return { candidate, problem: "the app's list has an unreadable entry, so another workspace could claim the same session" };
+  if (!usableList(listed.frame, 'workspaces') || listed.frame.hasMore || listed.frame.nextCursor) return { candidate, problem: "the app's list is incomplete, so another workspace could claim the same session" };
   return { workspace, evidence, others };
 }
 
@@ -1618,23 +1660,9 @@ export async function create(d, args, first = null) {
   let receipt = args.idempotency_key === undefined ? null : createReceipt(d, args, args.idempotency_key);
   let retry;
   if (receipt?.recovery && (!receipt.previous || receipt.previous.delivery_state === 'unknown')) {
-    const { original, stage } = receipt.recovery;
-    const session = receipt.read('session');
-    const id = original.session_id;
-    const attempt = receipt.attempt(stage);
-    const held = () => ({ ...(receipt.current() ?? original), reused: true });
-    if (first || !attempt || original.created !== true || !str(id) || session?.session_id !== id ||
-      session.workspace_id !== original.workspace_id || !receipt.read('request')) return held();
-    const stamp = missedKickoff(d, id, attempt);
-    if (!stamp) return held();
-    const { items } = await sessionActivity(d, id, REQUEST_WAIT_MS);
-    if (items?.length !== 0 || stamp !== missedKickoff(d, id, attempt)) return held();
-    // Keep the reservation immutable. Each shutdown can release only its
-    // own attempt; all contenders then compete for the same next stage.
-    receipt.claim(`${stage}-missed`, { delivery_state: 'not_sent', session_id: id });
-    receipt = createReceipt(d, args, args.idempotency_key);
-    if (receipt.recovery?.stage !== stage) return held();
-    retry = { attempt, original, stamp };
+    retry = !first && kickoffRetry(d, receipt);
+    if (!retry) return { ...(receipt.current() ?? receipt.recovery.original), reused: true };
+    receipt = { ...receipt, previous: null, current: retry.current };
   }
   if (receipt?.previous) return { ...receipt.previous, reused: true };
   let session = receipt?.read('session');
@@ -1719,6 +1747,7 @@ export async function create(d, args, first = null) {
       // Refusal and kickoff compete for the same durable decision, even across processes.
       while (true) {
         const latest = createReceipt(d, args, args.idempotency_key);
+        if (latest.recovery) return { ...(latest.previous ?? latest.recovery.original), reused: true };
         const existing = latest.previous ?? latest.claim(latest.kickoffStage, refused);
         if (!existing) return reused ? { ...refused, reused: true } : refused;
         if (existing.delivery_state !== 'not_sent') return { ...(receipt.current() ?? existing), reused: true };
@@ -1732,8 +1761,9 @@ export async function create(d, args, first = null) {
   if (dispatched && !chat) {
     recovered = await lateWorkspace(d, request, knownWorkspace);
     workspace = recovered?.workspace;
-    if (retry && (workspace?.isRunning || workspace?.session?.isRunning)) return { ...(receipt.current() ?? retry.original), reused: true };
+    if (retry && (workspace?.isRunning || workspace?.session?.isRunning)) return retry.held();
     if (session && (!workspace || !matchesCreate(workspace, request, true) || workspace.id !== session.workspace_id || recovered.evidence.id !== session.session_id)) {
+      if (retry) return retry.held();
       const blocked = { ok: false, created: true, ...request.registration, ...session, error: `The app did not confirm which workspace owns session ${session.session_id}${recovered?.problem ? ` (${recovered.problem})` : ''}.${kickoff.prompt ? ' It still needs its first message, which was not sent.' : ''} Check shepherd sessions before retrying with the same --idempotency-key; do not create another session` };
       return kickoff.prompt ? finish({ ...blocked, delivery_state: 'not_sent' }) : { ...blocked, reused: true };
     }
@@ -1803,6 +1833,7 @@ export async function create(d, args, first = null) {
     if (receipt?.claim('session', session)) return create(d, args, first);
   }
   const result = await finishCreate(d, args, session, request.registration, receipt, first, retry);
+  if (retry && !result.reused && result.delivery_state === 'not_sent' && (!await retry.empty() || !retry.release())) return retry.held();
   return finish(result);
 }
 
@@ -1849,10 +1880,10 @@ async function finishCreate(d, args, session, registration, receipt, first, retr
     let concurrent, refused, reserved = false;
     const claim = () => {
       concurrent = receipt.current();
-      if (!concurrent && retry && retry.stamp !== missedKickoff(d, id, retry.attempt)) concurrent = retry.original;
+      if (!concurrent && retry && !retry.release()) concurrent = retry.held();
       concurrent ??= receipt.claim(receipt.kickoffStage, { ...result, ok: false, delivery_state: 'unknown',
         dispatch: { at: d.now(), pid: process.pid, cursor: checkpoint(d, id) },
-        error: `Kickoff delivery is unknown. Run shepherd messages ${id} to look for it. Repeat shepherd create with the same inputs and --idempotency-key to check again. Do not send separately or create another session` });
+        error: unknownKickoff(id) });
       reserved = !concurrent;
       return reserved;
     };
@@ -1860,8 +1891,12 @@ async function finishCreate(d, args, session, registration, receipt, first, retr
       refused = await first.beforeSend(id, text);
       return refused ? false : claim();
     } : claim;
-    const sending = receipt ? { ...d, exchange(frames, options) {
+    const sending = receipt ? { ...d, async exchange(frames, options) {
       if (frames[0].type === 'send_message') {
+        if (retry && !await retry.empty()) {
+          concurrent = retry.held();
+          return [];
+        }
         return guardedExchange(d, frames, options, reserve);
       }
       return d.exchange(frames, options);
@@ -1878,7 +1913,7 @@ async function finishCreate(d, args, session, registration, receipt, first, retr
     }
   }
   let next = `Run shepherd messages ${id} to look for the kickoff; do not create another session`;
-  if (receipt && sent?.delivery_state === 'unknown') next = 'Repeat shepherd create with the same inputs and --idempotency-key to check again. Do not send separately or create another session';
+  if (receipt && sent?.delivery_state === 'unknown') next = CHECK_KICKOFF;
   if (sent?.delivery_state === 'not_sent') {
     next = receipt ? 'After fixing the error, repeat shepherd create with the same inputs and the same --idempotency-key; do not create another session'
       : `Run shepherd send ${id} --message <text> --why <reason> after fixing the reported error; do not create another session`;
