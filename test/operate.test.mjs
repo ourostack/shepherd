@@ -3045,6 +3045,35 @@ test('a socket error after the kickoff write never permits another dispatch', as
   });
 });
 
+test('a missed keyed kickoff retries once on the original session, even with concurrent callers', async () => {
+  let lost = true;
+  await withCopilot({ projects: [{ id: 'p1' }], workspaces: [lane('w-new', WORKSPACE_SESSION)], reply(m) {
+    if (m.type === 'send_message' && lost) return [];
+  } }, async ({ d, app, home }) => {
+    const args = { project_id: 'p1', name: 'Review', idempotency_key: 'missed', kickoff: { prompt: 'Read the brief' } };
+    const claim = Date.now();
+    d.now = () => claim;
+    d.sendWaitMs = 300;
+    const start = { type: 'session.start', data: { sessionId: WORKSPACE_SESSION }, at: claim - 1000 };
+    writeHistory(home, WORKSPACE_SESSION, [start]);
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    lost = false;
+    d.now = () => claim + 6000;
+    writeHistory(home, WORKSPACE_SESSION, [start, { type: 'session.mode_changed', at: claim },
+      { type: 'session.shutdown', at: claim + 1000 }, { type: 'session.resume', data: start.data, at: claim + 2000 },
+      { type: 'session.shutdown', at: claim + 3000 }]);
+    const replies = await Promise.all([create(d, args), create(d, args)]);
+    const saved = await create(d, args);
+    assert.equal(saved.delivery_state, 'accepted');
+    assert.ok(replies.some((r) => r.ok));
+    for (const r of [...replies, saved]) assert.deepEqual([r.session_id, r.workspace_id, r.reused], [WORKSPACE_SESSION, 'w-new', true]);
+    const sends = app.received.filter((m) => m.type === 'send_message');
+    assert.deepEqual(sends.map((m) => [m.session_id, m.prompt]), Array(2).fill([WORKSPACE_SESSION, sends[0].prompt]));
+    assert.deepEqual(app.received.filter((m) => m.type.startsWith('create_') || ['rename_session', 'set_session_mode'].includes(m.type)).map((m) => m.type),
+      ['create_worktree_workspace', 'create_session', 'rename_session', 'set_session_mode']);
+  });
+});
+
 test('formatForApp wraps paths and commands in code and escapes a stray tilde', () => {
   assert.equal(formatForApp('See ~/Library/Caches/x, then /usr/local/bin/node.'), 'See `~/Library/Caches/x`, then `/usr/local/bin/node`.');
   assert.equal(formatForApp('Run:\n$ npm test'), 'Run:\n`npm test`');
