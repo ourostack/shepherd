@@ -27,4 +27,15 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/release" "$tag"
           cp test/operate.test.mjs "$RUNNER_TEMP/release/test/"
           cd "$RUNNER_TEMP/release"
-          node --test --test-name-pattern='keyed kickoff' test/operate.test.mjs
+          if [[ "$tag" == v0.22.126 ]]; then
+            if node --test --test-name-pattern='a missed keyed kickoff' test/operate.test.mjs > "$RUNNER_TEMP/before.log"; then
+              echo 'Unexpected baseline pass'
+              exit 1
+            fi
+            cat "$RUNNER_TEMP/before.log"
+            grep -F "expected: 'accepted'" "$RUNNER_TEMP/before.log"
+            grep -F "actual: 'unknown'" "$RUNNER_TEMP/before.log"
+            grep -F '# fail 1' "$RUNNER_TEMP/before.log"
+          else
+            node --test --test-name-pattern='keyed kickoff' test/operate.test.mjs
+          fi
