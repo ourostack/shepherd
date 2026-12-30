@@ -3097,7 +3097,6 @@ test('a keyed kickoff stays unknown with incomplete, stale, conflicting or queue
     await check('no local log for the created session');
     for (const events of [[start], [stop], [{ ...start, data: { sessionId: IDLE } }, stop],
       [start, { ...stop, at: claim - 1 }], [start, { ...stop, at: claim }], [start, { ...stop, at: claim + 6000 }],
-      [start, message, stop], [start, stop, { ...message, at: claim + 1500 }],
       [start, stop, { type: 'session.resume', data: start.data, at: claim + 1500 }]]) {
       writeHistory(home, CHAT_SESSION, events);
       await check(JSON.stringify(events));
@@ -3111,11 +3110,18 @@ test('a keyed kickoff stays unknown with incomplete, stale, conflicting or queue
     writeHistory(home, CHAT_SESSION, [start]);
     fs.appendFileSync(file, `${JSON.stringify({ type: 'session.shutdown', timestamp: new Date(stop.at).toISOString(), agentId: 'child' })}\n`);
     await check('only a child stopped');
+    for (const type of ['assistant.turn_start', 'tool.execution_start', 'permission.requested']) {
+      writeHistory(home, CHAT_SESSION, [start, stop, { type, at: claim + 2000 }]);
+      await check(type);
+    }
     writeHistory(home, CHAT_SESSION, [start, stop]);
     for (queue of [{ items: [{ kind: 'message' }] }, { items: [], partial: true }, { items: [], in_flight_steering_count: 1 }]) {
       await check(JSON.stringify(queue));
     }
     assert.equal(app.received.filter((m) => m.type === 'get_session_queue').length, 3);
+    queue = { items: [] };
+    writeHistory(home, CHAT_SESSION, [start, message, stop]);
+    await check('a user message preceded shutdown');
   });
 });
 
@@ -3131,11 +3137,17 @@ test('a legacy keyed kickoff uses the reservation write time, not session creati
     const file = path.join(dir, fs.readdirSync(dir)[0], 'kickoff.json');
     const record = JSON.parse(fs.readFileSync(file, 'utf8'));
     delete record.data.dispatch;
+    record.data.error = `Kickoff delivery is unknown. Run shepherd messages ${CHAT_SESSION} to look for it. Not finding it there does not make sending again safe; do not create another session`;
     record.check = createHash('sha256').update(JSON.stringify([record.fingerprint, 'kickoff', record.data])).digest('hex');
     fs.writeFileSync(file, JSON.stringify(record));
     const claim = Math.ceil(fs.statSync(file).mtimeMs);
-    d.now = () => claim + 5000;
     const start = { type: 'session.start', data: { sessionId: CHAT_SESSION }, at: claim - 2000 };
+    d.now = () => claim + 5000;
+    writeHistory(home, CHAT_SESSION, [start, { type: 'session.shutdown', at: claim + 1000 }]);
+    const pending = await create(d, args);
+    assert.equal(pending.delivery_state, 'unknown', 'an old sender can still be waiting for its reply');
+    assert.match(pending.error, /shepherd messages .*same inputs and --idempotency-key.*not send separately/i);
+    d.now = () => claim + 11 * 60_000;
     writeHistory(home, CHAT_SESSION, [start, { type: 'session.shutdown', at: claim - 1000 }]);
     assert.equal((await create(d, args)).delivery_state, 'unknown');
     writeHistory(home, CHAT_SESSION, [start, { type: 'session.shutdown', at: claim + 1000 }]);
@@ -3193,8 +3205,103 @@ test('a late user message before the keyed kickoff retry reaches the socket prev
     };
     exchange.supportsBeforeSend = true;
     assert.equal((await create({ ...d, exchange }, args)).delivery_state, 'unknown');
+    writeHistory(home, WORKSPACE_SESSION, events);
     assert.equal((await create(d, args)).delivery_state, 'unknown');
     assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('a keyed kickoff rechecks ownership and the queue, including changes during workspace lookup', async () => {
+  let listing, queued = false, lost = true;
+  const workspaces = [lane('w-new', WORKSPACE_SESSION)];
+  await withCopilot({ projects: [{ id: 'p1' }], workspaces, reply(m) {
+    if (m.type === 'send_message' && lost) return [{ type: 'socket_error' }];
+    if (m.type === 'list_workspaces') {
+      if (listing === 'queue') { queued = true; return; }
+      return [{ type: 'workspace_list', workspaces, ...listing }];
+    }
+    if (m.type === 'get_session_queue' && queued) return [{ type: 'command_result', request_id: m.request_id, data: { items: [{ kind: 'message' }] } }];
+  } }, async ({ d, app, home }) => {
+    const args = { project_id: 'p1', idempotency_key: 'late-queue', kickoff: { prompt: 'Go' } };
+    const claim = Date.now();
+    d.now = () => claim;
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    lost = false;
+    d.now = () => claim + 3000;
+    writeHistory(home, WORKSPACE_SESSION, [{ type: 'session.start', data: { sessionId: WORKSPACE_SESSION }, at: claim - 1 }, { type: 'session.shutdown', at: claim + 1000 }]);
+    for (listing of [{ truncated: true }, { success: false }, { partial: true }, { workspaces: [...workspaces, lane('other', WORKSPACE_SESSION)] }, 'queue']) {
+      assert.equal((await create(d, args)).delivery_state, 'unknown', JSON.stringify(listing));
+    }
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+    queued = false;
+    listing = {};
+    assert.equal((await create(d, args)).delivery_state, 'accepted');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 2);
+  });
+});
+
+test('overlapping keyed kickoff recoveries share a preflight failure and cannot forget later delivery', async () => {
+  const checking = Promise.withResolvers(), resume = Promise.withResolvers();
+  let lost = true;
+  await withCopilot({ reply(m) {
+    if (m.type === 'send_message' && lost) return [{ type: 'socket_error' }];
+    if (m.type === 'list_models') return [{ type: 'models', request_id: m.request_id, models: ['available'] }];
+  } }, async ({ d, home, app }) => {
+    const args = { idempotency_key: 'overlap-retry', kickoff: { prompt: 'Go' } };
+    const claim = Date.now();
+    d.now = () => claim;
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    d.now = () => claim + 3000;
+    lost = false;
+    const events = [{ type: 'session.start', data: { sessionId: CHAT_SESSION }, at: claim - 1 }, { type: 'session.shutdown', at: claim + 1000 }];
+    writeHistory(home, CHAT_SESSION, events);
+    const slow = create({ ...d, exchange: async (frames, options) => {
+      if (frames[0].type === 'get_session_queue') { checking.resolve(); await resume.promise; }
+      return d.exchange(frames, options);
+    } }, args);
+    await checking.promise;
+    const unavailable = async () => [{ id: CHAT_SESSION, model: 'retired' }];
+    const failed = await create({ ...d, sql: unavailable }, args);
+    resume.resolve();
+    assert.equal(failed.delivery_state, 'not_sent');
+    assert.equal((await slow).delivery_state, 'not_sent');
+    const late = await create({ ...d, sql: async () => {
+      writeHistory(home, CHAT_SESSION, [...events, { type: 'user.message', at: claim + 2000 }]);
+      return unavailable();
+    } }, args);
+    assert.equal(late.delivery_state, 'unknown');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('a late creation refusal cannot erase a keyed kickoff while a missed attempt is being recovered', async () => {
+  const opening = Promise.withResolvers(), checking = Promise.withResolvers(), resume = Promise.withResolvers();
+  let lost = true;
+  await withCopilot({ projects: [{ id: 'p1' }], workspaces: [lane('w-new', WORKSPACE_SESSION)], reply(m) {
+    if (m.type === 'create_session') { opening.resolve(m); return []; }
+    if (m.type === 'send_message' && lost) return [{ type: 'socket_error' }];
+  } }, async ({ d, home, app }) => {
+    const args = { project_id: 'p1', idempotency_key: 'late-refusal', kickoff: { prompt: 'Go' } };
+    const claim = Date.now();
+    d.now = () => claim;
+    const original = create(d, args);
+    const request = await opening.promise;
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    d.now = () => claim + 3000;
+    lost = false;
+    writeHistory(home, WORKSPACE_SESSION, [{ type: 'session.start', data: { sessionId: WORKSPACE_SESSION }, at: claim - 1 }, { type: 'session.shutdown', at: claim + 1000 }]);
+    const retry = create({ ...d, exchange: async (frames, options) => {
+      if (frames[0].type === 'list_workspaces') { checking.resolve(); await resume.promise; }
+      return d.exchange(frames, options);
+    } }, args);
+    await checking.promise;
+    app.push({ type: 'session_creation_failed', request_id: request.request_id, message: 'refused' });
+    const refused = await original;
+    resume.resolve();
+    const recovered = await retry;
+    assert.deepEqual([refused.session_id, refused.delivery_state], [WORKSPACE_SESSION, 'unknown']);
+    assert.deepEqual([recovered.session_id, recovered.delivery_state], [WORKSPACE_SESSION, 'accepted']);
+    assert.equal(app.received.filter((m) => m.type === 'create_session').length, 1);
   });
 });
 
