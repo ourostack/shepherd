@@ -59,7 +59,7 @@ export const listedForAttribution = (listed) => LISTED.get(listed)?.attribution 
 export const listedForDrain = (listed) => LISTED.get(listed)?.drain ?? null;
 const ID_KEYS = [['id', 'copilotSessionId', 'sessionId', 'activeSessionId', 'projectSessionId'], ['sessionAliases', 'sessionIds', 'aliases']];
 const isId = (v) => typeof v === 'string' && SESSION_ID.test(v);
-function suppliedIds(item) {
+export function suppliedIds(item) {
   const [scalars, lists] = ID_KEYS;
   const ids = [];
   for (const k of scalars) {

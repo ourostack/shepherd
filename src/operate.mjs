@@ -21,7 +21,7 @@ import { archive } from './socket.mjs';
 import { formatForApp } from './format.mjs';
 import { execFileGroup as execFile } from './group-exec.mjs';
 import { SLOW_SEND_MS, agentLabel, callingRuntime, callingSession, forwardedSession, recordedSend, replayConflict, sendVia, slowSendNotice } from './sender.mjs';
-import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsForWakes, rowsWithArchivedMeta, STATUS_TAIL_BYTES, tailFacts, usableList } from './rows.mjs';
+import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsForWakes, rowsWithArchivedMeta, STATUS_TAIL_BYTES, suppliedIds, tailFacts, usableList } from './rows.mjs';
 
 const REQUEST_WAIT_MS = 30000;
 const CREATE_WAIT_MS = 300000;
@@ -1404,11 +1404,14 @@ function kickoffEvidence(d, id, { at, cursor }) {
       const event = JSON.parse(decoder.decode(line));
       const { type, data, timestamp, agentId } = event;
       const time = typeof timestamp === 'string' ? Date.parse(timestamp) : NaN;
-      if (type === 'user.message') return { message: true };
       if (!str(type)?.trim() || !Number.isFinite(time) || time > now ||
         [event.sessionId, event.session_id, data?.sessionId, data?.session_id].some((owner) => owner != null && owner !== id)) return false;
       if (!start && (agentId !== undefined || type !== 'session.start' || data?.sessionId !== id)) return false;
-      if (agentId !== undefined) continue;
+      if (type === 'user.message') return { message: true };
+      if (agentId !== undefined) {
+        if (!str(agentId)?.trim() || !agentId.isWellFormed() || agentId.includes('\uFFFD')) return false;
+        continue;
+      }
       if (start && type === 'session.start') return false;
       stopped = type === 'session.shutdown' && time > at && start >= (cursor?.offset ?? 0);
     }
@@ -1575,7 +1578,7 @@ function sessionEvidence(w) {
   const s = w.session;
   const current = [s?.copilotSessionId, s?.sessionId, w.activeSessionId, w.sessionId].filter((v) => v != null);
   const related = [w.id, w.projectSessionId, s?.projectSessionId,
-    ...[w.sessionAliases, s?.sessionAliases, s?.aliases].filter(Array.isArray).flat()].filter(str);
+    ...[w.sessionAliases, w.aliases, s?.sessionAliases, s?.aliases].filter(Array.isArray).flat()].filter(str);
   const nested = s?.copilotSessionId ?? s?.sessionId;
   if (nested && s?.id && s.id !== nested) related.push(s.id);
   // The app also lists a workspace's current session among its aliases. It is still the session when no other current ID is named.
@@ -1585,8 +1588,7 @@ function sessionEvidence(w) {
   const disagrees = (value) => value !== id && !related.includes(value);
   const conflict = current.length > 0 && ((s !== undefined && !isRecord(s)) || !str(id) || !SESSION_ID.test(id)
     || current.some(disagrees) || (s?.id != null && disagrees(s.id)));
-  const ids = [...current, ...related, s?.id, ...(Array.isArray(w.sessionIds) ? w.sessionIds : [])].filter(str);
-  return { id, conflict, ids };
+  return { id, conflict: conflict || [w.copilotSessionId, s?.activeSessionId].some((v) => v != null && disagrees(v)) };
 }
 
 // A workspace can exist before it has a session, so it is not necessarily in rows() yet. When ownership cannot be confirmed,
@@ -1615,10 +1617,12 @@ async function lateWorkspace(d, request, workspaceId) {
   const others = new Set();
   let unreadable = false;
   for (const row of listed.frame.workspaces) {
+    if (!isRecord(row) || (row.session != null && !isRecord(row.session))) { unreadable = true; continue; }
+    const ids = suppliedIds(row), nested = suppliedIds(row.session ?? {});
+    if (!ids || !nested) { unreadable = true; continue; }
     if (row === workspace) continue;
-    if (!isRecord(row)) { unreadable = true; continue; }
     if (row.id === workspace.id) return { problem: `the app lists more than one entry for workspace ${workspace.id}` };
-    for (const id of sessionEvidence(row).ids) others.add(id.toLowerCase());
+    for (const id of [...ids, ...nested]) others.add(id.toLowerCase());
   }
   if (evidence.id && others.has(evidence.id.toLowerCase())) return { problem: 'another workspace reports the same session id' };
   const candidate = SESSION_ID.test(evidence.id ?? '') && matchesCreate(workspace, request, true) ? evidence.id : undefined;
@@ -1877,7 +1881,7 @@ async function finishCreate(d, args, session, registration, receipt, first, retr
   let sent = null;
   if (prompt) {
     const text = first ? prompt : labelled(prompt, args.as_user === true);
-    let concurrent, refused, reserved = false;
+    let concurrent, refused, reserved = false, finished = false;
     const claim = () => {
       concurrent = receipt.current();
       if (!concurrent && retry && !retry.release()) concurrent = retry.held();
@@ -1887,16 +1891,18 @@ async function finishCreate(d, args, session, registration, receipt, first, retr
       reserved = !concurrent;
       return reserved;
     };
-    const reserve = first ? async () => {
-      refused = await first.beforeSend(id, text);
+    const reserve = first || retry ? async () => {
+      if (first) refused = await first.beforeSend(id, text);
+      if (retry && !await retry.empty()) {
+        concurrent = retry.held();
+        return false;
+      }
+      // The send socket may have closed while the queue check was pending.
+      if (finished) return false;
       return refused ? false : claim();
     } : claim;
-    const sending = receipt ? { ...d, async exchange(frames, options) {
+    const sending = receipt ? { ...d, exchange(frames, options) {
       if (frames[0].type === 'send_message') {
-        if (retry && !await retry.empty()) {
-          concurrent = retry.held();
-          return [];
-        }
         return guardedExchange(d, frames, options, reserve);
       }
       return d.exchange(frames, options);
@@ -1905,8 +1911,9 @@ async function finishCreate(d, args, session, registration, receipt, first, retr
     catch (error) {
       if (error.code === 'create-receipt') throw error;
       sent = { ok: false, delivery_state: 'unknown', error: `kickoff failed (${error.code ?? error.message}); dispatch could not be confirmed` };
-    }
+    } finally { finished = true; }
     if (concurrent) return { ...(receipt.read('result') ?? concurrent), reused: true };
+    if (retry && !reserved && sent.delivery_state !== 'not_sent') return retry.held();
     if (reserved && sent.delivery_state === 'unknown') receipt.claim(`${receipt.kickoffStage}-ended`, { session_id: id });
     if (receipt && !reserved && sent.delivery_state !== 'not_sent') {
       sent = { ok: false, delivery_state: 'not_sent', error: refused ?? sent.frame?.message ?? 'the app socket did not open' };
