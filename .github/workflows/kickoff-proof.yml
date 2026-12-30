@@ -1,0 +1,30 @@
+name: Compare keyed kickoffs with the published release
+on:
+  push:
+    paths: [.github/workflows/kickoff-proof.yml, src/operate.mjs, test/operate.test.mjs]
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Exercise the branch with generated events and a fake socket
+        run: node --test --test-name-pattern='keyed kickoff' test/operate.test.mjs
+      - name: Exercise the latest tag with the same fixtures
+        if: always()
+        run: |
+          tag=$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
+          echo "$tag $(git rev-parse "$tag^{commit}")"
+          git worktree add --detach "$RUNNER_TEMP/release" "$tag"
+          cp test/operate.test.mjs "$RUNNER_TEMP/release/test/"
+          cd "$RUNNER_TEMP/release"
+          node --test --test-name-pattern='keyed kickoff' test/operate.test.mjs
