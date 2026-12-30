@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { blockCloud, clearCloud, cloudBlocks, cloudStartCalls, cloudState, decide, judgeStart, laptopBeat, laptopState, liveProbes, nextReset, place, placeConfigFile, renderPlace, report } from '../src/place.mjs';
+import { monthlyUsage } from '../src/cloud-usage.mjs';
 import { stateDir } from '../src/sessions.mjs';
 import { ownedLock } from '../src/store.mjs';
 import { fakeHistoryDeps } from './fake-history.mjs';
@@ -702,7 +703,7 @@ const failed = (text, at) => ({ at, data: { success: false, error: { code: 'fail
 const answered = (at) => ({ at, data: { success: true, result: { content: "Created session 'lane' (id: c0ffee00-0000-4000-8000-000000000001) in project 'example/project'." } } });
 const withHome = (now = NOW) => { const home = tmp('place-home-'); return { state: tmp('place-state-'), copilotHome: home, now: () => now }; };
 const healthy = (d) => fs.writeFileSync(path.join(d.state, 'responsiveness.jsonl'), `${JSON.stringify(listed({ at: d.now() }))}\n`);
-const ask = (d, opts = {}) => { healthy(d); return place(d, { repo: 'example/project', ...opts }, { ...liveProbes(d, () => 256 * GiB), laptop: async () => null }); };
+const ask = (d, opts = {}) => { healthy(d); return place(d, { repo: 'example/project', ...opts }, { ...liveProbes(d, () => 256 * GiB), laptop: async () => null, ...(d.readBill && { usage: d.readBill }) }); };
 // The failure's own words never reach the answer, its log or Shepherd's records.
 const leaks = (d, r, ...words) => {
   const kept = ['cloud-blocks.json', 'cloud-starts.json', 'place-log.jsonl'].map((f) => { try { return fs.readFileSync(path.join(d.state, f), 'utf8'); } catch { return ''; } }).join('');
@@ -1018,22 +1019,35 @@ test('no cloud starts are read for --local or --mini-only', async () => {
   for (const opts of [{ local: true }, { miniOnly: true }]) assert.equal((await place(d, opts, localProbes)).place, 'mini');
 });
 
-function billingFixture(d, { amount = 7, publicAmount = 0, privateAmount = 1.5, repos = [[{ name: 'free', private: false }], [{ name: 'paid', private: true }]], includedCents = 1000, reserveCents = 150, broken = false, failAt, date = '2001-09-08T00:00:00Z' } = {}) {
-  const file = path.join(d.state, 'fake-gh');
+function billingFixture(d, { amount = 7, publicAmount = 0, privateAmount = 1.5, repos = [[{ id: 1, name: 'free', visibility: 'public' }], [{ id: 2, name: 'paid', visibility: 'private' }]], audit = [[]], actions, includedCents = 1000, reserveCents = 150, broken = false, failAt, date = '2001-09-08T00:00:00Z' } = {}) {
   const row = (product, grossAmount, repositoryName) => ({ product, grossAmount, netAmount: 0, repositoryName, organizationName: 'Example', date });
-  const usage = [{ usageItems: [row('sandbox', amount), row('actions', publicAmount, 'free')] },
+  const usage = [{ usageItems: [row('sandbox', amount), row('actions', publicAmount, 'free'), ...(actions ?? [])] },
     { usageItems: [row('Actions', privateAmount, 'example/paid'), row('packages', 100, 'paid')] }];
-  const billEndpoint = `organizations/example/settings/billing/usage?year=${new Date(date).getUTCFullYear()}&month=${new Date(date).getUTCMonth() + 1}`;
-  fs.writeFileSync(file, `#!/bin/sh
-echo called >> "${d.state}/requests"
-case "$*" in
-  "api --paginate --slurp ${billEndpoint}") echo billing >> "${d.state}/requests"; ${broken ? 'echo "private error" >&2; exit 1' : failAt ? `if [ "$(grep -c '^billing$' "${d.state}/requests")" -ge ${failAt} ]; then echo "private error" >&2; exit 1; fi; echo '${JSON.stringify(usage)}'` : `echo '${JSON.stringify(usage)}'`} ;;
-  "api --paginate --slurp orgs/example/repos?type=all&per_page=100") echo '${JSON.stringify(repos)}' ;;
-  *) exit 2 ;;
-esac
-`, { mode: 0o755 });
-  fs.writeFileSync(path.join(d.state, 'place.json'), JSON.stringify({ billing: { Example: { includedCents, reserveCents, gh: file } } }));
+  const billEndpoint = `organizations/example/settings/billing/usage?year=${date.slice(0, 4)}&month=${Number(date.slice(5, 7))}`;
+  let reads = 0;
+  d.readBill = (owner, now, gh) => monthlyUsage(owner, now, gh, async (command, endpoint) => {
+    if (command !== 'fake-gh') return null;
+    if (endpoint === billEndpoint) {
+      fs.appendFileSync(path.join(d.state, 'requests'), 'billing\n');
+      return broken || ++reads >= failAt ? null : usage;
+    }
+    if (endpoint === 'orgs/example/repos?type=all&per_page=100') return repos;
+    const url = new URL(endpoint, 'https://example.test');
+    if (url.pathname === '/orgs/example/audit-log'
+        && url.searchParams.get('phrase') === `action:repo created:>=${date.slice(0, 7)}-01`) return audit;
+    return null;
+  });
+  fs.writeFileSync(path.join(d.state, 'place.json'), JSON.stringify({ billing: { Example: { includedCents, reserveCents, gh: 'fake-gh' } } }));
 }
+
+test('all-month public Actions do not drown out small private Actions and sandbox use', async () => {
+  const d = withHome();
+  billingFixture(d, { publicAmount: 158782.23, amount: 200.73, privateAmount: 28.19, includedCents: 30000, reserveCents: 3000 });
+  const answer = await ask(d);
+  assert.deepEqual(answer.cloud.usage, [{ owner: 'example', status: 'below', usedCents: 22892, stopCents: 27000 }]);
+  assert.equal(answer.place, 'cloud');
+  assert.deepEqual(cloudBlocks(d), []);
+});
 
 test('placement uses monthly sandbox and listed Actions gross charges before recommending cloud', async () => {
   const d = withHome();
@@ -1056,7 +1070,8 @@ test('placement uses monthly sandbox and listed Actions gross charges before rec
   assert.equal((await ask(d, { repo: 'another/project' })).place, 'cloud');
   now += 5 * 60000 + 1;
   billingFixture(d, { broken: true });
-  assert.equal((await ask(d)).place, 'mini', 'an unavailable reading does not erase the block');
+  assert.equal((await ask(d)).place, 'wait', 'even with a healthy mini, an unreadable bill waits');
+  assert.equal(cloudState(d, 'example/project').blocked, true, 'an unavailable reading does not erase the block');
   assert.equal(cloudState(d, 'example/project', over.cloud.until).blocked, false);
   clearCloud(d, { owner: 'example' });
   now += 5 * 60000 + 1;
@@ -1085,6 +1100,201 @@ test('three quick placement asks reuse one bill instead of hitting a refused thi
   assert.equal(fs.readFileSync(path.join(d.state, 'requests'), 'utf8').split('\n').filter((line) => line === 'billing').length, 1);
 });
 
+test('a cached exact-stop reading cannot recommend cloud after the reserve changes', async () => {
+  const d = withHome();
+  billingFixture(d, { amount: 6.99, failAt: 2 });
+  assert.equal((await ask(d)).place, 'cloud');
+  configure(d, { billing: { example: { includedCents: 1000, reserveCents: 151, gh: 'fake-gh' } } });
+  const answer = await ask(d);
+  assert.equal(answer.place, 'mini');
+  assert.equal(answer.cloud.usage[0].status, 'reached');
+  assert.equal(cloudBlocks(d)[0]?.usage, true);
+  assert.equal(fs.readFileSync(path.join(d.state, 'requests'), 'utf8'), 'billing\n');
+});
+
+test('out-of-order bills at the same clock tick cannot undo the newer placement decision', async () => {
+  for (const [older, newer] of [[900, 800], [800, 900]]) {
+    const d = withHome();
+    configure(d, { billing: { example: { includedCents: 1000, reserveCents: 150 } } });
+    const repo = { repo: 'example/project' };
+    let release, started;
+    const waiting = new Promise((resolve) => { release = resolve; });
+    const reading = new Promise((resolve) => { started = resolve; });
+    const delayed = place(d, repo, { usage: async () => { started(); await waiting; return { usedCents: older, complete: true }; } });
+    await reading;
+    const latest = await place(d, repo, { usage: async () => ({ usedCents: newer, complete: true }) });
+    release();
+    const late = await delayed;
+    assert.deepEqual([late.place, late.cloud.blocked, late.cloud.usage], [latest.place, latest.cloud.blocked, latest.cloud.usage]);
+    assert.equal(late.cloud.usage[0].usedCents, newer);
+    assert.equal(cloudBlocks(d).length, Number(newer >= 850));
+    const cached = JSON.parse(fs.readFileSync(path.join(d.state, 'cloud-usage.json'), 'utf8'));
+    assert.equal(cached.example.usedCents, newer);
+  }
+});
+
+test('an older bill cannot record or clear spending after a newer bill fails', async () => {
+  for (const [older, failure] of [[900, null], [800, { uncertain: 'visibility history is incomplete' }]]) {
+    const d = withHome();
+    configure(d, { billing: { example: { includedCents: 1000, reserveCents: 150 } } });
+    const repo = { repo: 'example/project' };
+    const existing = { repo: null, owner: 'example', reason: 'spent', usage: true, at: NOW - 1, until: nextReset(NOW) };
+    if (older < 850) fs.writeFileSync(path.join(d.state, 'cloud-blocks.json'), JSON.stringify([existing]));
+    let release, started;
+    const waiting = new Promise((resolve) => { release = resolve; });
+    const reading = new Promise((resolve) => { started = resolve; });
+    const delayed = place(d, repo, { usage: async () => { started(); await waiting; return { usedCents: older, complete: true }; } });
+    await reading;
+    const latest = await place(d, repo, { usage: async () => failure });
+    assert.equal(latest.place, 'wait');
+    release();
+    assert.equal((await delayed).place, 'wait');
+    assert.deepEqual(cloudBlocks(d), older < 850 ? [existing] : []);
+    assert.equal(fs.existsSync(path.join(d.state, 'cloud-usage.json')), false);
+  }
+});
+
+test('an ask checking hosts uses the newer complete bill if it clears the calculated closure', async () => {
+  const d = withHome();
+  let now = NOW;
+  d.now = () => now;
+  configure(d, { billing: { example: { includedCents: 1000, reserveCents: 150 } } });
+  let release, started;
+  const waiting = new Promise((resolve) => { release = resolve; });
+  const checking = new Promise((resolve) => { started = resolve; });
+  const repo = { repo: 'example/project' };
+  const earlier = place(d, repo, { usage: async () => ({ usedCents: 900, complete: true }),
+    laptop: async () => { started(); await waiting; return null; } });
+  await checking;
+  now += 5 * MIN + 1;
+  const later = await place(d, repo, { usage: async () => ({ usedCents: 800, complete: true }) });
+  assert.equal(later.place, 'cloud');
+  release();
+  const prior = await earlier;
+  assert.deepEqual([prior.place, prior.cloud.blocked, prior.cloud.usage[0].status], ['cloud', false, 'below']);
+  assert.equal(prior.cloud.note, undefined);
+  assert.equal(cloudBlocks(d).length, 0);
+});
+
+test('an unscoped ask waits if a newer failed bill supersedes an owner already checked', async () => {
+  const d = withHome();
+  let now = NOW;
+  d.now = () => now;
+  configure(d, { billing: { example: { includedCents: 1000, reserveCents: 150 }, second: { includedCents: 1000, reserveCents: 150 } } });
+  let release, started;
+  const waiting = new Promise((resolve) => { release = resolve; });
+  const checking = new Promise((resolve) => { started = resolve; });
+  const earlier = place(d, {}, { usage: async (owner) => {
+    if (owner === 'second') { started(); await waiting; }
+    return { usedCents: 800, complete: true };
+  } });
+  await checking;
+  now += 5 * MIN + 1;
+  assert.equal((await place(d, { repo: 'example/project' }, { usage: async () => null })).place, 'wait');
+  release();
+  const prior = await earlier;
+  assert.equal(prior.place, 'wait');
+  assert.deepEqual(prior.cloud.usage[0], { owner: 'example', status: 'unavailable' });
+  assert.match(prior.why, /superseded/);
+  assert.equal(cloudBlocks(d).length, 0);
+});
+
+test('a later owner in an unscoped ask cannot undo a newer scoped allowance decision', async () => {
+  const d = withHome();
+  const first = { includedCents: 1000, reserveCents: 150 };
+  configure(d, { billing: { first, second: { includedCents: 1000, reserveCents: 50 } } });
+  let release, started;
+  const waiting = new Promise((resolve) => { release = resolve; });
+  const checking = new Promise((resolve) => { started = resolve; });
+  const earlier = place(d, {}, { usage: async (owner) => {
+    if (owner === 'first') { started(); await waiting; }
+    return { usedCents: owner === 'first' ? 800 : 900, complete: true };
+  } });
+  await checking;
+  configure(d, { billing: { first, second: { includedCents: 1000, reserveCents: 150 } } });
+  const later = await place(d, { repo: 'second/project' }, { usage: async () => ({ usedCents: 900, complete: true }) });
+  assert.equal(later.place, 'wait');
+  release();
+  const prior = await earlier;
+  assert.equal(prior.place, 'wait');
+  assert.deepEqual(prior.cloud.usage[1], { owner: 'second', status: 'reached', usedCents: 900, stopCents: 850 });
+  assert.equal(cloudBlocks(d)[0]?.owner, 'second');
+});
+
+test('a billing state write failure cannot erase an existing calculated closure', async () => {
+  const d = withHome();
+  const block = { owner: 'example', repo: null, reason: 'spent', usage: true, at: NOW - 1, until: nextReset(NOW) };
+  fs.writeFileSync(path.join(d.state, 'cloud-blocks.json'), JSON.stringify([block]));
+  fs.mkdirSync(path.join(d.state, 'cloud-usage.json'));
+  billingFixture(d, { amount: 6.99 });
+  const answer = await ask(d);
+  assert.equal(answer.place, 'wait');
+  assert.match(answer.why, /could not save monthly usage/);
+  assert.deepEqual(cloudBlocks(d), [block]);
+});
+
+test('a failed calculated block write cannot publish reached usage or replace the last committed bill', async (t) => {
+  const d = withHome();
+  configure(d, { billing: { example: { includedCents: 1000, reserveCents: 150 } } });
+  const blocks = path.join(d.state, 'cloud-blocks.json');
+  const original = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === blocks) throw new Error('injected block write failure');
+    return original(from, to);
+  });
+  let release, started;
+  const waiting = new Promise((resolve) => { release = resolve; });
+  const checking = new Promise((resolve) => { started = resolve; });
+  const repo = { repo: 'example/project' };
+  const earlier = place(d, repo, { usage: async () => { started(); await waiting; return null; } });
+  await checking;
+  const later = await place(d, repo, { usage: async () => ({ usedCents: 900, complete: true }) });
+  release();
+  for (const result of [later, await earlier]) {
+    assert.equal(result.place, 'wait');
+    assert.equal(result.cloud.usage[0].status, 'unavailable');
+  }
+  assert.deepEqual(cloudBlocks(d), []);
+
+  t.mock.restoreAll();
+  await place(d, repo, { usage: async () => ({ usedCents: 849, complete: true }) });
+  configure(d, { billing: { example: { includedCents: 1000, reserveCents: 151 } } });
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === blocks) throw new Error('injected block write failure');
+    return original(from, to);
+  });
+  const unexpectedRead = async () => { throw new Error('the cache should still be usable'); };
+  assert.equal((await place(d, repo, { usage: unexpectedRead })).place, 'wait');
+  t.mock.restoreAll();
+  const recovered = await place(d, repo, { usage: unexpectedRead });
+  assert.equal(recovered.cloud.usage[0].status, 'reached');
+  assert.equal(cloudBlocks(d)[0]?.usage, true);
+});
+
+test('a pending unscoped ask does not invalidate a committed owner cache', async () => {
+  const d = withHome();
+  const cfg = { includedCents: 1000, reserveCents: 150 };
+  configure(d, { billing: { first: cfg, second: cfg } });
+  const second = { repo: 'second/project' };
+  await place(d, second, { usage: async () => ({ usedCents: 800, complete: true }) });
+  let release, started;
+  const waiting = new Promise((resolve) => { release = resolve; });
+  const checking = new Promise((resolve) => { started = resolve; });
+  const earlier = place(d, {}, { usage: async (owner) => {
+    assert.equal(owner, 'first');
+    started();
+    await waiting;
+    return { usedCents: 800, complete: true };
+  } });
+  await checking;
+  let reads = 0;
+  const later = await place(d, second, { usage: async () => { reads++; return null; } });
+  release();
+  assert.equal((await earlier).place, 'cloud');
+  assert.equal(later.place, 'cloud');
+  assert.equal(reads, 0);
+});
+
 test('opening an owner invalidates a cached spent bill so a changed allowance can be read immediately', async () => {
   const d = withHome();
   billingFixture(d, { amount: 7.01 });
@@ -1105,7 +1315,7 @@ test('a failed first bill after rollover is not cached or recorded as spent, and
   now = Date.parse('2001-10-01T00:00:00Z');
   billingFixture(d, { broken: true, date: '2001-10-01T00:00:00Z' });
   const failed = await ask(d);
-  assert.notEqual(failed.place, 'cloud');
+  assert.equal(failed.place, 'wait');
   assert.deepEqual(failed.cloud.usage, [{ owner: 'example', status: 'unavailable' }]);
   assert.match(failed.why, /could not read monthly usage for example/);
   assert.equal(failed.cloud.blocked, false);
@@ -1116,10 +1326,35 @@ test('a failed first bill after rollover is not cached or recorded as spent, and
   assert.deepEqual(recovered.cloud.usage, [{ owner: 'example', status: 'below', usedCents: 849, stopCents: 850 }]);
 });
 
-test('billed Actions from a currently public repository count toward below, spent, and exact-stop decisions', async () => {
+test('an unscoped ask cannot carry an earlier owner’s bill across the UTC reset', async () => {
+  const d = withHome();
+  const reset = nextReset(NOW);
+  let now = reset - 1000;
+  d.now = () => now;
+  configure(d, { billing: { example: { includedCents: 1000, reserveCents: 150 }, second: { includedCents: 1000, reserveCents: 150 } } });
+  const answer = await place(d, {}, { usage: async (owner) => {
+    if (owner === 'example') return now < reset ? { usedCents: 800, complete: true } : null;
+    now = reset;
+    return { usedCents: 100, complete: true };
+  } });
+  assert.equal(answer.place, 'wait');
+  assert.match(answer.why, /billing month reset/);
+  const fresh = await place(d, {}, { usage: async () => ({ usedCents: 100, complete: true }) });
+  assert.equal(fresh.place, 'cloud');
+  assert.equal(cloudBlocks(d).length, 0);
+});
+
+const visibilityChange = (date, previous_visibility = 'private', visibility = 'public') =>
+  ({ action: 'repo.access', repo: 'example/free', repo_id: 1, created_at: Date.parse(date), previous_visibility, visibility });
+const actionsRow = (date, grossAmount) =>
+  ({ date, grossAmount, netAmount: 0, organizationName: 'example', repositoryName: 'free', product: 'actions' });
+
+test('discounted Actions count on private days even for a currently public repository', async () => {
   const setup = ({ includedCents, reserveCents, publicAmount }) => {
     const d = withHome();
-    billingFixture(d, { amount: 228.61, publicAmount, privateAmount: 0, includedCents, reserveCents });
+    billingFixture(d, { amount: 228.61, publicAmount: 158782.23, privateAmount: 0, includedCents, reserveCents,
+      actions: [actionsRow('2001-09-04T00:00:00Z', publicAmount)],
+      audit: [[visibilityChange('2001-09-05T12:00:00Z')]] });
     return d;
   };
   const below = await ask(setup({ includedCents: 33000, reserveCents: 3000, publicAmount: 67.95 }));
@@ -1137,23 +1372,80 @@ test('billed Actions from a currently public repository count toward below, spen
   assert.equal(cached.cloud.reason, 'spent');
   assert.equal(cached.cloud.usage[0].status, 'reached');
 
-  const boundaryHome = withHome();
-  billingFixture(boundaryHome, { amount: 228.61, publicAmount: 41.39, privateAmount: 0, includedCents: 30000, reserveCents: 3000 });
+  const boundaryHome = setup({ includedCents: 30000, reserveCents: 3000, publicAmount: 41.39 });
   const boundary = await ask(boundaryHome);
   assert.notEqual(boundary.place, 'cloud');
   assert.deepEqual(boundary.cloud.usage, [{ owner: 'example', status: 'reached', usedCents: 27000, stopCents: 27000 }]);
 });
 
-test('unreadable usage and missing repository listings are reported without exposing the bill', async () => {
-  for (const options of [{ broken: true }, { repos: [[]] }, { amount: 'bad' }, { repos: [{ error: 'private error' }] }]) {
+test('visibility history also excludes public days for a currently private repository', async () => {
+  const d = withHome();
+  billingFixture(d, {
+    amount: 5, publicAmount: 1, repos: [[{ id: 1, name: 'free', visibility: 'private' }, { id: 2, name: 'paid', visibility: 'private' }]],
+    actions: [actionsRow('2001-09-04T00:00:00Z', 1000), actionsRow('2001-09-05T00:00:00Z', 0.25)],
+    audit: [[visibilityChange('2001-09-05T00:00:00Z', 'public', 'private')]],
+  });
+  assert.deepEqual((await ask(d)).cloud.usage, [{ owner: 'example', status: 'below', usedCents: 775, stopCents: 850 }]);
+});
+
+test('unreconstructable visibility explains why placement waits, without a spent block', async () => {
+  const change = visibilityChange('2001-09-08T12:00:00Z');
+  for (const [audit, why] of [[null, 'could not read repository visibility history'],
+    [[[change]], 'a billed day spans a repository visibility change'],
+    [[[{ ...change, previous_visibility: undefined }]], 'repository visibility history is incomplete'],
+    [[[{ ...change, visibility: 'private' }]], 'repository visibility history is inconsistent'],
+    [[[{ action: 'repo.rename', repo: 'example/renamed', old_name: 'free', repo_id: 3 }]], 'a billed repository changed identity during the month']]) {
+    const d = withHome();
+    billingFixture(d, { amount: 100, publicAmount: 1000, audit });
+    const answer = await place(d, { repo: 'example/project' }, { usage: d.readBill });
+    assert.equal(answer.place, 'wait');
+    assert.deepEqual(answer.cloud.usage, [{ owner: 'example', status: 'uncertain', why }]);
+    assert.match(renderPlace(answer), /is uncertain.*retry shepherd place/);
+    assert.equal(cloudBlocks(d).length, 0);
+    assert.equal(fs.existsSync(path.join(d.state, 'cloud-usage.json')), false);
+  }
+});
+
+test('a reliable correction evicts a legacy gross-total cache and removes only its calculated closure', async () => {
+  for (const protectedBlock of [null, 'manual', 'manual-spent', 'refused', 'spent']) {
+    const d = withHome();
+    const at = NOW - 1000, until = nextReset(NOW);
+    const pathToBlocks = path.join(d.state, 'cloud-blocks.json');
+    const calculated = { repo: null, owner: 'example', reason: 'spent', usage: true, at, until };
+    const unrelated = { ...calculated, owner: 'another' };
+    const preserved = protectedBlock && {
+      repo: null, owner: 'example', reason: protectedBlock === 'manual-spent' ? 'spent' : protectedBlock,
+      at, until, ...(protectedBlock === 'refused' || protectedBlock === 'spent' ? { start: 'session:call' } : {}),
+    };
+    fs.writeFileSync(pathToBlocks, JSON.stringify([calculated, unrelated, ...[preserved].filter(Boolean)]));
+    fs.writeFileSync(path.join(d.state, 'cloud-usage.json'), JSON.stringify({ example: { month: '2001-09', checkedAt: at, usedCents: 200000 } }));
+
+    billingFixture(d, { publicAmount: 1000, audit: null });
+    const uncertain = await ask(d);
+    assert.equal(uncertain.cloud.usage[0].status, 'uncertain');
+    assert.ok(cloudBlocks(d).some((b) => b.usage && b.owner === 'example'), 'uncertainty leaves the existing closure in place');
+
+    billingFixture(d, { amount: 6.99, publicAmount: 1000 });
+    const corrected = await ask(d);
+    assert.equal(corrected.cloud.usage[0].status, 'below');
+    assert.equal(corrected.place, preserved ? 'mini' : 'cloud');
+    assert.deepEqual(cloudBlocks(d), [unrelated, ...[preserved].filter(Boolean)]);
+  }
+});
+
+test('unreadable usage reports wait without exposing the bill or writing spending state', async () => {
+  for (const options of [{ broken: true }, { amount: 'bad' }, { repos: [{ error: 'private error' }] },
+    { date: '2001-09-not-a-day', amount: 100 }, { actions: [actionsRow('2001-09-04junk', 100)] },
+    { actions: [actionsRow('2001-09-07T24:00:00Z', 100)] }]) {
     const d = withHome();
     billingFixture(d, options);
     const r = await ask(d);
-    assert.notEqual(r.place, 'cloud', 'unreadable configured billing must not recommend cloud');
+    assert.equal(r.place, 'wait', 'unreadable configured billing waits even with a healthy mini');
     assert.deepEqual(r.cloud.usage, [{ owner: 'example', status: 'unavailable' }]);
     assert.match(renderPlace(r), /could not read.*usage.*example/);
     assert.deepEqual(leaks(d, r, 'private error', 'example/paid', 'grossAmount'), []);
     assert.equal(cloudBlocks(d).length, 0);
+    assert.equal(fs.existsSync(path.join(d.state, 'cloud-usage.json')), false);
   }
   const d = withHome();
   fs.writeFileSync(path.join(d.state, 'place.json'), JSON.stringify({ billing: { example: { includedCents: 1000 } } }));
@@ -1162,17 +1454,70 @@ test('unreadable usage and missing repository listings are reported without expo
   await assert.rejects(ask(d), { code: 'place-config' });
 });
 
-test('known charges can close cloud even when Actions usage is incomplete', async () => {
+test('an incomplete bill does not record spending even when known charges reach the stop', async () => {
   const d = withHome();
   billingFixture(d, { amount: 8.5, repos: [[]] });
   const r = await ask(d);
-  assert.equal(r.cloud.blocked, true);
-  assert.equal(r.cloud.usage[0].status, 'unavailable');
-  assert.match(renderPlace(r), /could not read.*usage/);
+  assert.notEqual(r.place, 'cloud');
+  assert.equal(r.cloud.blocked, false);
+  assert.equal(r.cloud.usage[0].status, 'uncertain');
+  assert.match(renderPlace(r), /usage.*uncertain.*missing from the repository list/);
   const broken = await place(d, { repo: 'example/project' }, { usage: async () => { throw new Error('private details'); } });
-  assert.equal(broken.cloud.blocked, true);
+  assert.equal(broken.cloud.blocked, false);
   assert.equal(broken.cloud.usage[0].status, 'unavailable');
   assert.deepEqual(leaks(d, broken, 'private details'), []);
+});
+
+test('place CLI reads paginated fake gh responses and describes its billing statuses in help', () => {
+  const home = tmp('place-billing-cli-'), d = { state: stateDir(home) };
+  fs.mkdirSync(d.state, { recursive: true });
+  const preload = path.join(home, 'fake-gh.cjs');
+  // Node also launches the CLI; only its child invocation of the gh "api" subcommand is the stand-in.
+  fs.writeFileSync(preload, `
+    const path = require('node:path');
+    if (path.basename(process.argv[1] || '') === 'api') {
+      const [paginate, slurp, endpoint] = process.argv.slice(2);
+      if (paginate !== '--paginate' || slurp !== '--slurp') process.exit(2);
+      const kind = process.env.FAKE_BILL;
+      const date = new Date().toISOString().slice(0, 10);
+      const send = (payload) => require('node:fs').writeSync(1, JSON.stringify(payload));
+      const row = (product, grossAmount, repositoryName) => ({
+        date, organizationName: 'example', product, grossAmount, netAmount: 0, repositoryName
+      });
+      if (endpoint.startsWith('organizations/example/settings/billing/usage?')) {
+        if (kind === 'unavailable') process.exit(1);
+        send([{ usageItems: [row('sandbox', kind === 'reached' ? 270 : 200.73)] },
+          { usageItems: [row('actions', 158782.23, 'free'), row('actions', 28.19, 'paid')] }]);
+      } else if (endpoint === 'orgs/example/repos?type=all&per_page=100') {
+        send([[{ id: 1, name: 'free', visibility: 'public' }], [{ id: 2, name: 'paid', visibility: 'private' }]]);
+      } else if (endpoint.startsWith('orgs/example/audit-log?include=web&per_page=100&phrase=')) {
+        if (kind === 'uncertain') process.exit(1);
+        send([[]]);
+      } else { process.exit(2); }
+      process.exit(0);
+    }
+  `);
+  const config = path.join(d.state, 'place.json');
+  configure(d, { billing: { example: { gh: process.execPath, includedCents: 30000, reserveCents: 3000 } } });
+  const bin = path.resolve(import.meta.dirname, '../bin/shepherd.mjs');
+  const run = (kind, ...args) => spawnSync(process.execPath, [bin, ...args], { encoding: 'utf8', env: {
+    ...process.env, HOME: home, USERPROFILE: home, SHEPHERD_HOME: home, SHEPHERD_PLACE_CONFIG: config,
+    NODE_OPTIONS: [process.env.NODE_OPTIONS, `--require ${JSON.stringify(preload)}`].filter(Boolean).join(' '), FAKE_BILL: kind,
+  } });
+  const help = run('unused', 'help', 'place', '--json');
+  assert.equal(help.status, 0, help.stderr);
+  for (const [status, code] of [['unavailable', 3], ['uncertain', 3], ['below', 0], ['reached', 3]]) {
+    assert.match(help.stdout, new RegExp(status));
+    const cache = path.join(d.state, 'cloud-usage.json');
+    fs.rmSync(cache, { force: true });
+    const result = run(status, 'place', '--repo', 'example/project', '--json');
+    assert.equal(result.status, code, result.stderr || result.stdout);
+    const placement = JSON.parse(result.stdout);
+    assert.equal(placement.cloud.usage[0].status, status);
+    if (status === 'below') assert.equal(placement.cloud.usage[0].usedCents, 22892);
+    if (status === 'uncertain') assert.match(placement.why, /configured gh can read.*audit log.*retry shepherd place/);
+    if (status === 'uncertain' || status === 'unavailable') assert.equal(placement.cloud.blocked, false);
+  }
 });
 
 test('a late bill cannot undo an explicit reopening or impose the previous month’s block in the new month', async () => {
@@ -1180,14 +1525,17 @@ test('a late bill cannot undo an explicit reopening or impose the previous month
     const d = withHome();
     billingFixture(d);
     const r = await place(d, { repo: 'example/project' }, { usage: async () => {
-      d.now = () => crossing ? Date.parse('2001-10-01T00:00:00Z') : NOW + MIN;
+      if (crossing) d.now = () => Date.parse('2001-10-01T00:00:00Z');
       if (!crossing) clearCloud(d, { owner: 'example' });
       return { usedCents: 900, complete: true };
     } });
     if (crossing) {
       assert.notEqual(r.place, 'cloud');
       assert.deepEqual(r.cloud.usage, [{ owner: 'example', status: 'unavailable' }], 'an old-month bill cannot clear the current-month gate');
-    } else assert.equal(r.place, 'cloud', 'an explicit reopening during the read wins');
+    } else {
+      assert.equal(r.place, 'cloud', 'an explicit reopening during the read wins');
+      assert.equal(r.cloud.usage[0].status, 'unavailable', 'the invalidated reading is not shown as effective');
+    }
     assert.equal(cloudBlocks(d).length, 0);
   }
 });

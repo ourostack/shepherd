@@ -744,7 +744,8 @@ export interface PlacementProvisionConfig { command: string[]; idempotent: true;
 export type CloudBlockReason = 'manual' | 'refused' | 'spent';
 /** A cloud block: repo null and no owner holds every repository; owner holds that owner's repositories (and lanes that name none). */
 export interface CloudBlock { until: number; repo: string | null; owner?: string; reason?: CloudBlockReason; at?: number; start?: string; usage?: true; notified?: boolean }
-export type CloudUsage = { owner: string; status: 'below' | 'reached'; usedCents: number; stopCents: number } | { owner: string; status: 'unavailable' };
+export type CloudUsage = { owner: string; status: 'below' | 'reached'; usedCents: number; stopCents: number }
+  | { owner: string; status: 'unavailable' } | { owner: string; status: 'uncertain'; why: string };
 /** `note` reports a recent failed start, unreadable usage, or the cost of waking a finished cloud worker. */
 export interface CloudState { blocked: boolean; until?: number; minutesLeft?: number; reason?: CloudBlockReason; why?: string; at?: number; owner?: string; note?: string; usage?: CloudUsage[] }
 export type PlaceDecision =
@@ -752,7 +753,8 @@ export type PlaceDecision =
   | { place: 'mini'; why: string; reason?: never; fallback?: 'laptop' }
   | { place: 'host'; host: string; why: string; reason?: never; fallback?: never }
   | { place: 'provision'; workId: string; provision: { command: string[] }; why: string; reason?: never; fallback?: never }
-  | { place: 'wait'; why: string; reason: 'no-eligible-host'; capacityReason?: 'provisioning-unconfigured' | 'work-id-required' | 'local-capacity-unconfigured'; fallback?: never };
+  | { place: 'wait'; why: string; reason: 'no-eligible-host'; capacityReason?: 'provisioning-unconfigured' | 'work-id-required' | 'local-capacity-unconfigured'; fallback?: never }
+  | { place: 'wait'; why: string; reason: 'billing-unavailable'; capacityReason?: never; fallback?: never };
 export type PlaceResult = PlaceDecision & { repo: string | null; local: boolean; miniOnly: boolean; mini?: MiniState; laptop: LaptopState; cloud: CloudState; hosts?: PlacementHostState[]; start?: { route: 'hub'; hub: string | null; command: string } | { route: 'command'; command: string[] } };
 export function laptopState(beat: Record<string, any> | null | undefined, now: number): LaptopState;
 export function decidePlace(input: { local?: boolean; miniOnly?: boolean; mini?: MiniState; laptop?: LaptopState; cloud: CloudState; cloudUnavailable?: string | null; hosts?: PlacementHostState[]; provision?: PlacementProvisionConfig; workId?: string; configured?: boolean }): PlaceDecision;
