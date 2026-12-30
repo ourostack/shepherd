@@ -1,0 +1,41 @@
+name: Compare interrupted shell waits with the published release
+on:
+  push:
+    paths: [.github/workflows/interrupted-shell-proof.yml, src/history.mjs, test/history.test.mjs]
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Exercise the branch with generated histories
+        run: node --test --test-name-pattern='background shell|sync commands|overrun' test/history.test.mjs test/health-watch.test.mjs
+      - name: Exercise the latest published tag with the same histories
+        if: always()
+        run: |
+          tag=$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
+          echo "$tag $(git rev-parse "$tag^{commit}")"
+          git worktree add --detach "$RUNNER_TEMP/release" "$tag"
+          cp test/history.test.mjs "$RUNNER_TEMP/release/test/interrupted.test.mjs"
+          cd "$RUNNER_TEMP/release"
+          node -p 'require("./package.json").version'
+          if [[ "$tag" == v0.22.127 ]]; then
+            if node --test --test-name-pattern='background shell|sync commands|overrun' test/interrupted.test.mjs > "$RUNNER_TEMP/before.log"; then
+              echo 'Unexpected baseline pass'
+              exit 1
+            fi
+            cat "$RUNNER_TEMP/before.log"
+            grep -F 'shell still running after a new message' "$RUNNER_TEMP/before.log"
+            grep -F '# fail 1' "$RUNNER_TEMP/before.log"
+          else
+            node --test --test-name-pattern='background shell|sync commands|overrun' test/interrupted.test.mjs
+          fi
