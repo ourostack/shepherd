@@ -2827,6 +2827,7 @@ test('repeats of one create name the session that still needs its first message,
     const rival = lane('other', IDLE, { sessionAliases: [WORKSPACE_SESSION] });
     const unnamed = [
       [answer([target, rival]), /another workspace reports the same session id/],
+      [answer([target, lane('other', WORKSPACE_SESSION, { aliases: [null] })]), /another workspace reports the same session id/],
       [answer([target, null, rival], { partial: true }), /another workspace reports the same session id/],
       [answer([target, null, { ...target }], { partial: true }), /lists 2 entries for workspace/],
       [answer([{ ...target, archived: true }], { partial: true }), /list is incomplete/],
@@ -2843,6 +2844,13 @@ test('repeats of one create name the session that still needs its first message,
       assert.match(r.error, /not sent\. Repeat shepherd create with the same inputs and the same --idempotency-key; do not create another session$/);
       assert.equal(r.candidate_session_id, named.some(([x]) => x === reply) ? WORKSPACE_SESSION : undefined);
       if (r.candidate_session_id) assert.match(r.error, new RegExp(`Session ${WORKSPACE_SESSION} .*still needs its first message`));
+    }
+    // The fake socket only frames short replies. Supply this large listing directly.
+    const aliases = Array(200_000).fill(null);
+    for (const id of [WORKSPACE_SESSION, IDLE]) {
+      const large = await create({ ...d, exchange: async () => [{ type: 'workspace_list', workspaces: [target, lane('other', id, { aliases })] }] }, args);
+      assert.equal(large.created, 'unknown');
+      assert.equal(large.candidate_session_id, id === WORKSPACE_SESSION ? undefined : WORKSPACE_SESSION);
     }
     list = () => [];
     d.sql = async (query) => (query.includes(workspace_id) && query.includes('FROM workspaces w') ? [{ project_session_id: workspace_id, session_id: WORKSPACE_SESSION, archived: 0 }] : []);
@@ -3031,7 +3039,7 @@ test('a saved session can retry a provably unsent kickoff after the socket retur
   });
 });
 
-test('a socket error after the kickoff write never permits another dispatch', async () => {
+test('a socket error after the kickoff write is not proof that another dispatch is safe', async () => {
   await withCopilot({ reply(m) {
     if (m.type === 'send_message') return [{ type: 'socket_error', message: 'connection lost' }];
   } }, async ({ d, app }) => {
@@ -3042,6 +3050,301 @@ test('a socket error after the kickoff write never permits another dispatch', as
     assert.equal(retry.delivery_state, 'unknown');
     assert.equal(retry.session_id, CHAT_SESSION);
     assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('a missed keyed kickoff retries once on the original session, even with concurrent callers', async () => {
+  let lost = true;
+  await withCopilot({ projects: [{ id: 'p1' }], workspaces: [lane('w-new', WORKSPACE_SESSION)], reply(m) {
+    if (m.type === 'send_message' && lost) return [];
+  } }, async ({ d, app, home }) => {
+    const args = { project_id: 'p1', name: 'Review', idempotency_key: 'missed', kickoff: { prompt: 'Read the brief' } };
+    const claim = Date.now();
+    d.now = () => claim;
+    d.sendWaitMs = 300;
+    const start = { type: 'session.start', data: { sessionId: WORKSPACE_SESSION }, at: claim - 1000 };
+    writeHistory(home, WORKSPACE_SESSION, [start]);
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    lost = false;
+    d.now = () => claim + 6000;
+    writeHistory(home, WORKSPACE_SESSION, [start, { type: 'session.mode_changed', at: claim },
+      { type: 'session.shutdown', at: claim + 1000 }, { type: 'session.resume', data: start.data, at: claim + 2000 },
+      { type: 'session.shutdown', at: claim + 3000 }]);
+    const replies = await Promise.all([create(d, args), create(d, args)]);
+    const saved = await create(d, args);
+    assert.equal(saved.delivery_state, 'accepted');
+    assert.ok(replies.some((r) => r.ok));
+    for (const r of [...replies, saved]) assert.deepEqual([r.session_id, r.workspace_id, r.reused], [WORKSPACE_SESSION, 'w-new', true]);
+    const sends = app.received.filter((m) => m.type === 'send_message');
+    assert.deepEqual(sends.map((m) => [m.session_id, m.prompt]), Array(2).fill([WORKSPACE_SESSION, sends[0].prompt]));
+    assert.deepEqual(app.received.filter((m) => m.type.startsWith('create_') || ['rename_session', 'set_session_mode'].includes(m.type)).map((m) => m.type),
+      ['create_worktree_workspace', 'create_session', 'rename_session', 'set_session_mode']);
+  });
+});
+
+test('a keyed kickoff stays unknown with incomplete, stale, conflicting or queued evidence', async () => {
+  let queue;
+  await withCopilot({ reply(m) {
+    if (m.type === 'send_message') return [{ type: 'socket_error' }];
+    if (m.type === 'get_session_queue' && queue) return [{ type: 'command_result', request_id: m.request_id, session_id: m.session_id, data: queue }];
+  } }, async ({ d, app, home }) => {
+    const args = { idempotency_key: 'uncertain', kickoff: { prompt: 'Go' } };
+    const claim = Date.now();
+    d.now = () => claim;
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    d.now = () => claim + 5000;
+    const start = { type: 'session.start', data: { sessionId: CHAT_SESSION }, at: claim - 2000 };
+    const stop = { type: 'session.shutdown', at: claim + 1000 };
+    const message = { type: 'user.message', data: { content: 'Anything' }, at: claim + 500 };
+    const check = async (why) => {
+      const r = await create(d, args);
+      assert.deepEqual([r.delivery_state, r.session_id, r.reused], ['unknown', CHAT_SESSION, true], why);
+      assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1, why);
+    };
+    writeHistory(home, IDLE, [{ ...start, data: { sessionId: IDLE } }, stop]);
+    await check('no local log for the created session');
+    for (const events of [[start], [stop], [{ ...start, data: { sessionId: IDLE } }, stop],
+      [start, { ...stop, at: claim - 1 }], [start, { ...stop, at: claim }], [start, { ...stop, at: claim + 6000 }],
+      [start, stop, { type: 'session.resume', data: start.data, at: claim + 1500 }]]) {
+      writeHistory(home, CHAT_SESSION, events);
+      await check(JSON.stringify(events));
+    }
+    const file = writeHistory(home, CHAT_SESSION, [start, stop]);
+    for (const tail of ['{"type":"user.mes', 'broken\n', 'null\n', JSON.stringify({ type: 'user.message' })]) {
+      writeHistory(home, CHAT_SESSION, [start, stop]);
+      fs.appendFileSync(file, tail);
+      await check(tail);
+    }
+    writeHistory(home, CHAT_SESSION, [start]);
+    fs.appendFileSync(file, `${JSON.stringify({ type: 'session.shutdown', timestamp: new Date(stop.at).toISOString(), agentId: 'child' })}\n`);
+    await check('only a child stopped');
+    writeHistory(home, CHAT_SESSION, [start, stop]);
+    fs.appendFileSync(file, `${JSON.stringify({ type: 'session.resume', timestamp: new Date(claim + 2000).toISOString(), agentId: null })}\n`);
+    await check('a malformed resume is not a child event');
+    for (const type of ['assistant.turn_start', 'tool.execution_start', 'permission.requested']) {
+      writeHistory(home, CHAT_SESSION, [start, stop, { type, at: claim + 2000 }]);
+      await check(type);
+    }
+    writeHistory(home, CHAT_SESSION, [start, stop]);
+    for (queue of [{ items: [{ kind: 'message' }] }, { items: [], partial: true }, { items: [], in_flight_steering_count: 1 }]) {
+      await check(JSON.stringify(queue));
+    }
+    assert.equal(app.received.filter((m) => m.type === 'get_session_queue').length, 3);
+    queue = { items: [] };
+    writeHistory(home, CHAT_SESSION, [start, message, stop]);
+    await check('a user message preceded shutdown');
+  });
+});
+
+test('a keyed kickoff remembers a message after a malformed resume even if the log is shortened', async () => {
+  await withCopilot({ reply(m) {
+    if (m.type === 'send_message') return [{ type: 'socket_error' }];
+  } }, async ({ d, app, home }) => {
+    const args = { idempotency_key: 'shortened', kickoff: { prompt: 'Go' } };
+    const claim = Date.now();
+    d.now = () => claim;
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    d.now = () => claim + 4000;
+    const events = [{ type: 'session.start', data: { sessionId: CHAT_SESSION }, at: claim - 1 }, { type: 'session.shutdown', at: claim + 1000 }];
+    const file = writeHistory(home, CHAT_SESSION, events);
+    fs.appendFileSync(file, `${JSON.stringify({ type: 'session.resume', timestamp: new Date(claim + 2000).toISOString(), agentId: null })}\n`);
+    fs.appendFileSync(file, `${JSON.stringify({ type: 'user.message', timestamp: new Date(claim + 3000).toISOString(), data: { content: 'Go' } })}\n`);
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    writeHistory(home, CHAT_SESSION, events);
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('a legacy keyed kickoff uses the reservation write time, not session creation or the last poll', async () => {
+  let lost = true;
+  await withCopilot({ reply(m) {
+    if (m.type === 'send_message' && lost) return [{ type: 'socket_error' }];
+  } }, async ({ d, home, state, app }) => {
+    const args = { idempotency_key: 'legacy-kickoff', kickoff: { prompt: 'Go' } };
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    lost = false;
+    const dir = path.join(state, 'create-receipts');
+    const file = path.join(dir, fs.readdirSync(dir)[0], 'kickoff.json');
+    const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+    delete record.data.dispatch;
+    record.data.error = `Kickoff delivery is unknown. Run shepherd messages ${CHAT_SESSION} to look for it. Not finding it there does not make sending again safe; do not create another session`;
+    record.check = createHash('sha256').update(JSON.stringify([record.fingerprint, 'kickoff', record.data])).digest('hex');
+    fs.writeFileSync(file, JSON.stringify(record));
+    const claim = Math.ceil(fs.statSync(file).mtimeMs);
+    const start = { type: 'session.start', data: { sessionId: CHAT_SESSION }, at: claim - 2000 };
+    d.now = () => claim + 5000;
+    writeHistory(home, CHAT_SESSION, [start, { type: 'session.shutdown', at: claim + 1000 }]);
+    const pending = await create(d, args);
+    assert.equal(pending.delivery_state, 'unknown', 'an old sender can still be waiting for its reply');
+    assert.match(pending.error, /shepherd messages .*same inputs and --idempotency-key.*not send separately/i);
+    d.now = () => claim + 11 * 60_000;
+    writeHistory(home, CHAT_SESSION, [{ ...start, data: { sessionId: IDLE } }, { type: 'user.message', data: { sessionId: IDLE, content: 'Unrelated' }, at: claim + 1000 }]);
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    writeHistory(home, CHAT_SESSION, [start, { type: 'session.shutdown', at: claim - 1000 }]);
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    writeHistory(home, CHAT_SESSION, [start, { type: 'session.shutdown', at: claim + 1000 }]);
+    assert.equal((await create(d, args)).delivery_state, 'accepted');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 2);
+  });
+});
+
+test('a keyed kickoff cannot reuse a shutdown for a later attempt or race an outstanding reply', async () => {
+  const waiting = Promise.withResolvers();
+  let sends = 0;
+  await withCopilot({ reply(m) {
+    if (m.type !== 'send_message') return;
+    if (++sends === 1) { waiting.resolve(m); return []; }
+    if (sends === 2) return [{ type: 'socket_error' }];
+  } }, async ({ d, app, home }) => {
+    const args = { idempotency_key: 'second', kickoff: { prompt: 'Go' } };
+    const claim = Date.now();
+    d.now = () => claim;
+    const first = create(d, args);
+    const pending = await waiting.promise;
+    const start = { type: 'session.start', data: { sessionId: CHAT_SESSION }, at: claim - 1 };
+    const stop = { type: 'session.shutdown', at: claim + 1000 };
+    writeHistory(home, CHAT_SESSION, [start, stop]);
+    d.now = () => claim + 2000;
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    assert.equal(sends, 1);
+    app.push({ type: 'error', request_id: pending.request_id, message: 'lost' });
+    assert.equal((await first).delivery_state, 'unknown');
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    assert.equal(sends, 2);
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    assert.equal(sends, 2);
+    d.now = () => claim + 5000;
+    writeHistory(home, CHAT_SESSION, [start, stop, { type: 'session.resume', data: start.data, at: claim + 3000 }, { ...stop, at: claim + 4000 }]);
+    assert.equal((await create(d, args)).delivery_state, 'accepted');
+    assert.equal(sends, 3);
+  });
+});
+
+test('a late user message before the keyed kickoff retry reaches the socket prevents delivery', async () => {
+  await withCopilot({ projects: [{ id: 'p1' }], workspaces: [lane('w-new', WORKSPACE_SESSION)], reply(m) {
+    if (m.type === 'send_message') return [{ type: 'socket_error' }];
+  } }, async ({ d, app, home }) => {
+    const args = { project_id: 'p1', idempotency_key: 'late-message', kickoff: { prompt: 'Go' } };
+    const claim = Date.now();
+    d.now = () => claim;
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    d.now = () => claim + 3000;
+    const events = [{ type: 'session.start', data: { sessionId: WORKSPACE_SESSION }, at: claim - 1 }, { type: 'session.shutdown', at: claim + 1000 }];
+    writeHistory(home, WORKSPACE_SESSION, events);
+    const exchange = (frames, opts) => {
+      if (frames[0].type === 'send_message') writeHistory(home, WORKSPACE_SESSION, [...events, { type: 'user.message', at: claim + 2000 }]);
+      return d.exchange(frames, opts);
+    };
+    exchange.supportsBeforeSend = true;
+    assert.equal((await create({ ...d, exchange }, args)).delivery_state, 'unknown');
+    writeHistory(home, WORKSPACE_SESSION, events);
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('a keyed kickoff rechecks ownership and the queue, including changes during workspace lookup', async () => {
+  let listing, queued = false, lost = true;
+  const workspaces = [lane('w-new', WORKSPACE_SESSION)];
+  await withCopilot({ projects: [{ id: 'p1' }], workspaces, reply(m) {
+    if (m.type === 'send_message' && lost) return [{ type: 'socket_error' }];
+    if (m.type === 'list_workspaces') {
+      if (listing === 'queue') { queued = true; return; }
+      return [{ type: 'workspace_list', workspaces, ...listing }];
+    }
+    if (m.type === 'get_session_queue' && queued) return [{ type: 'command_result', request_id: m.request_id, data: { items: [{ kind: 'message' }] } }];
+  } }, async ({ d, app, home }) => {
+    const args = { project_id: 'p1', idempotency_key: 'late-queue', kickoff: { prompt: 'Go' } };
+    const claim = Date.now();
+    d.now = () => claim;
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    lost = false;
+    d.now = () => claim + 3000;
+    writeHistory(home, WORKSPACE_SESSION, [{ type: 'session.start', data: { sessionId: WORKSPACE_SESSION }, at: claim - 1 }, { type: 'session.shutdown', at: claim + 1000 }]);
+    for (listing of [{ truncated: true }, { success: false }, { partial: true }, { workspaces: [...workspaces, lane('other', WORKSPACE_SESSION)] },
+      { workspaces: [...workspaces, lane('other', IDLE, { copilotSessionId: WORKSPACE_SESSION })] },
+      { workspaces: [...workspaces, lane('other', IDLE, { aliases: [WORKSPACE_SESSION] })] }, 'queue']) {
+      assert.equal((await create(d, args)).delivery_state, 'unknown', JSON.stringify(listing));
+    }
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+    queued = false;
+    listing = {};
+    const exchange = (frames, opts) => {
+      if (frames[0].type === 'send_message') queued = true;
+      return d.exchange(frames, opts);
+    };
+    exchange.supportsBeforeSend = true;
+    assert.equal((await create({ ...d, exchange }, args)).delivery_state, 'unknown', 'queued while the socket opened');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+    queued = false;
+    assert.equal((await create(d, args)).delivery_state, 'accepted');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 2);
+  });
+});
+
+test('overlapping keyed kickoff recoveries share a preflight failure and cannot forget later delivery', async () => {
+  const checking = Promise.withResolvers(), resume = Promise.withResolvers();
+  let lost = true;
+  await withCopilot({ reply(m) {
+    if (m.type === 'send_message' && lost) return [{ type: 'socket_error' }];
+    if (m.type === 'list_models') return [{ type: 'models', request_id: m.request_id, models: ['available'] }];
+  } }, async ({ d, home, app }) => {
+    const args = { idempotency_key: 'overlap-retry', kickoff: { prompt: 'Go' } };
+    const claim = Date.now();
+    d.now = () => claim;
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    d.now = () => claim + 3000;
+    lost = false;
+    const events = [{ type: 'session.start', data: { sessionId: CHAT_SESSION }, at: claim - 1 }, { type: 'session.shutdown', at: claim + 1000 }];
+    writeHistory(home, CHAT_SESSION, events);
+    const slow = create({ ...d, exchange: async (frames, options) => {
+      if (frames[0].type === 'get_session_queue') { checking.resolve(); await resume.promise; }
+      return d.exchange(frames, options);
+    } }, args);
+    await checking.promise;
+    const unavailable = async () => [{ id: CHAT_SESSION, model: 'retired' }];
+    const failed = await create({ ...d, sql: unavailable }, args);
+    resume.resolve();
+    assert.equal(failed.delivery_state, 'not_sent');
+    assert.equal((await slow).delivery_state, 'not_sent');
+    const late = await create({ ...d, sql: async () => {
+      writeHistory(home, CHAT_SESSION, [...events, { type: 'user.message', at: claim + 2000 }]);
+      return unavailable();
+    } }, args);
+    assert.equal(late.delivery_state, 'unknown');
+    assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+  });
+});
+
+test('a late creation refusal cannot erase a keyed kickoff while a missed attempt is being recovered', async () => {
+  const opening = Promise.withResolvers(), checking = Promise.withResolvers(), resume = Promise.withResolvers();
+  let lost = true;
+  await withCopilot({ projects: [{ id: 'p1' }], workspaces: [lane('w-new', WORKSPACE_SESSION)], reply(m) {
+    if (m.type === 'create_session') { opening.resolve(m); return []; }
+    if (m.type === 'send_message' && lost) return [{ type: 'socket_error' }];
+  } }, async ({ d, home, app }) => {
+    const args = { project_id: 'p1', idempotency_key: 'late-refusal', kickoff: { prompt: 'Go' } };
+    const claim = Date.now();
+    d.now = () => claim;
+    const original = create(d, args);
+    const request = await opening.promise;
+    assert.equal((await create(d, args)).delivery_state, 'unknown');
+    d.now = () => claim + 3000;
+    lost = false;
+    writeHistory(home, WORKSPACE_SESSION, [{ type: 'session.start', data: { sessionId: WORKSPACE_SESSION }, at: claim - 1 }, { type: 'session.shutdown', at: claim + 1000 }]);
+    const retry = create({ ...d, exchange: async (frames, options) => {
+      if (frames[0].type === 'list_workspaces') { checking.resolve(); await resume.promise; }
+      return d.exchange(frames, options);
+    } }, args);
+    await checking.promise;
+    app.push({ type: 'session_creation_failed', request_id: request.request_id, message: 'refused' });
+    const refused = await original;
+    resume.resolve();
+    const recovered = await retry;
+    assert.deepEqual([refused.session_id, refused.delivery_state], [WORKSPACE_SESSION, 'unknown']);
+    assert.deepEqual([recovered.session_id, recovered.delivery_state], [WORKSPACE_SESSION, 'accepted']);
+    assert.equal(app.received.filter((m) => m.type === 'create_session').length, 1);
   });
 });
 

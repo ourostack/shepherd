@@ -406,7 +406,7 @@ export const kickoffCause = (error) => error instanceof KickoffFailure ? error.c
 
 // Unlike readFrom, never skip an oversized line or replace invalid UTF-8:
 // either could hide the first claim. Keep only one event across chunks.
-function* kickoffLines(fd, length) {
+export function* kickoffLines(fd, length) {
   let parts = [], bytes = 0;
   for (let pos = 0; pos < length;) {
     const chunk = Buffer.allocUnsafe(Math.min(16 * 1024, length - pos));
@@ -427,7 +427,7 @@ function* kickoffLines(fd, length) {
   if (bytes) throw new KickoffFailure('parse-error');
 }
 
-const kickoffStamp = (stat) => `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+export const kickoffStamp = (stat) => `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
 
 // Dispatch keeps its conservative 64 KiB window and 64 MiB pass budget.
 // A read-only preview limits the first user event, not its position in the log.
