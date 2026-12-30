@@ -64,6 +64,15 @@ test('diagnose keeps the 90-minute boundary mid-turn, even with an earlier watch
   assert.match(check(mid, live, 91).why, /no step.*91 min/);
 });
 
+test('diagnose recognizes a sync overrun without changing its mid-turn timeout', () => {
+  const events = watcher(command);
+  events[1][1].arguments.mode = 'sync';
+  events[2][1].result = '<command with shellId: 7 is still running after 30 seconds.';
+  assert.deepEqual(check(events, live), { kind: 'waiting', why: 'waiting on shell "watch build"' });
+  assert.deepEqual(check(events, dead, 1), { kind: 'stuck', why: 'waiting on shell "watch build", whose process is gone' });
+  assert.equal(check([...events, ev('assistant.turn_start')], live, 90), null);
+});
+
 test('diagnose falls back to history age for unmatchable commands, unavailable ps and background agents', () => {
   for (const [events, ps] of [
     [watcher('sleep 1'), dead], [watcher(command), null], [watcher(command), ''],

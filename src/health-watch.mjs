@@ -91,7 +91,8 @@ export function diagnose({ since, now, lines, mtime, row, working, processes = p
     return { kind: 'silent', why: row.interrupted ? `no turn since the app came back, and the app still flags it interrupted` : 'no turn since the app came back' };
   }
   if (!working) return null;
-  const wait = backgroundWait(loopDetails(lines).owed, processes);
+  const loop = loopDetails(lines);
+  const wait = loop.why.startsWith('waiting on ') ? backgroundWait(loop.owed, processes) : null;
   if (wait) return wait;
   if (mtime && now - mtime > t.stuck) return { kind: 'stuck', why: `busy, with no step in its history for ${Math.round((now - mtime) / 60000)} min` };
   return null;
