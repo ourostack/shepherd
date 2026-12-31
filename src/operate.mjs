@@ -1558,6 +1558,18 @@ function kickoffRetry(d, receipt) {
 // Whether this key's receipts still name the session it made.
 export const createdSession = (d, key) => fs.existsSync(path.join(d.state, 'create-receipts', digest(key), 'session.json'));
 
+export function createEvidence(d, args, key) {
+  const receipt = createReceipt(d, args, key);
+  let delivery = receipt.read('result');
+  if (!delivery) for (let n = 0; n < 1024; n++) {
+    const attempt = receipt.read(n ? `kickoff-${n}` : 'kickoff');
+    if (!attempt) break;
+    delivery = attempt;
+    if (n === 1023) throw new Error('the create has too many unsettled send attempts');
+  }
+  return { session: receipt.read('session'), request: receipt.read('request'), delivery };
+}
+
 // The native transport can reserve only once the socket opens. An injected
 // transport without that hook might write as soon as it receives the frames.
 function guardedExchange(d, frames, options, reserve) {
@@ -1856,6 +1868,8 @@ export async function create(d, args, first = null) {
     session = compact({ session_id: id, workspace_id: knownWorkspace });
     if (receipt?.claim('session', session)) return create(d, args, first);
   }
+  const held = first?.afterCreate && await first.afterCreate(session.session_id, session.workspace_id);
+  if (held) return finish({ ok: false, created: true, ...session, delivery_state: 'not_sent', error: held });
   const result = await finishCreate(d, args, session, request.registration, receipt, first, retry);
   if (retry && !result.reused && result.delivery_state === 'not_sent' && (!await retry.empty() || !retry.release())) return retry.held();
   return finish(result);
@@ -1911,8 +1925,13 @@ async function finishCreate(d, args, session, registration, receipt, first, retr
       reserved = !concurrent;
       return reserved;
     };
+    let frame;
     const reserve = first || retry ? async () => {
-      if (first) refused = await first.beforeSend(id, text);
+      if (first) {
+        const checked = await first.beforeSend(id, text);
+        if (checked && typeof checked === 'object' && typeof checked.prompt === 'string') frame.prompt = checked.prompt;
+        else refused = checked;
+      }
       if (retry && !await retry.empty()) {
         concurrent = retry.held();
         return false;
@@ -1923,6 +1942,7 @@ async function finishCreate(d, args, session, registration, receipt, first, retr
     } : claim;
     const sending = receipt ? { ...d, exchange(frames, options) {
       if (frames[0].type === 'send_message') {
+        frame = frames[0];
         return guardedExchange(d, frames, options, reserve);
       }
       return d.exchange(frames, options);

@@ -20,7 +20,7 @@ const HOUR = 3600_000;
 const ok = (value) => ({ ok: true, stdout: JSON.stringify(value), error: null });
 
 // Desk, the app and one runner. `desk` and `reply` change what each says. go(ms) is one pass of the watch, ms after the first.
-async function world(fn, { workspace = {}, drains = [{ repo: REPO, pickupJournal: {} }], runner: over = {}, require_model } = {}) {
+async function world(fn, { workspace = {}, drains = [{ repo: REPO, pickupJournal: {} }], runner: over = {}, require_model, recovery = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-pickups-'));
   const dir = drainsDir();
   fs.mkdirSync(dir, { recursive: true });
@@ -31,7 +31,7 @@ async function world(fn, { workspace = {}, drains = [{ repo: REPO, pickupJournal
   const workspaces = [];
   const base = copilotReplies({ workspaces, projects: [{ id: 'p1', name: 'widgets', mainRepoPath: root, githubOwner: 'example', githubRepo: 'widgets' }] });
   const w = {
-    root, config, state, launcher, workspaces, calls: [], reply: null, workspace,
+    root, config, state, launcher, workspaces, calls: [], operations: [], logs: [], reply: null, workspace,
     offer: {
       repo: REPO, number: 7, title: 'Repair a widget', updatedAt: '2026-11-16T15:58:00Z', seenAt: '2026-11-16T16:00:00.000Z', why: 'new issue',
       claimMarker: '<!-- ouro-drain-status -->\n<!-- ouro-pickup 00000000-0000-4000-8000-000000000007 claim -->',
@@ -48,9 +48,71 @@ async function world(fn, { workspace = {}, drains = [{ repo: REPO, pickupJournal
     poll: () => ok({ at: w.entry.offeredAt, wakes: [], pickups: w.entry.runnerSave === 'pending' ? [w.offer] : [], pickupState: { [REPO]: [w.entry] }, status: ['shared pickup'], errors: [], calls: 1 }),
     resume: () => ok({ at: w.entry.offeredAt, wakes: [], pickups: [], status: [], errors: [], resumed: w.offer, pickupState: { [REPO]: [w.entry] } }),
   };
+  const authority = { worker: null, successor: null, winner: null, postingRetryAt: 0 };
+  w.authority = authority;
+  w.operation = (operation, argv) => {
+    assert.deepEqual(Object.keys(operation).sort(), (operation.action === 'successor' ? ['action', 'outcome', 'pickupId', 'worker']
+      : operation.action === 'posting-refused' ? ['action', 'pickupId', 'refusedAt', 'worker'] : ['action', 'pickupId', 'worker']).sort());
+    const observer = argv[argv.indexOf('--state') + 1];
+    if (['claimed', 'answered'].includes(w.entry.status)) return ok({ errors: [], pickupOperation: { status: w.entry.status, commentId: 7 } });
+    const fail = (error) => ok({ errors: [{ error }] });
+    if (operation.action === 'posting-refused') {
+      if (authority.worker !== operation.worker) return fail('Wrong worker');
+      authority.postingRetryAt = Math.max(authority.postingRetryAt, operation.refusedAt + 15 * 60_000);
+      return ok({ errors: [], pickupOperation: { status: 'posting-paused', retryAt: new Date(authority.postingRetryAt).toISOString() } });
+    }
+    if (authority.postingRetryAt > w.d.now()) return fail('Posting paused');
+    if (operation.action === 'bind') {
+      if (w.entry.runnerSave !== 'saved' || operation.pickupId !== w.offer.pickupId
+        || (authority.worker && authority.worker !== operation.worker)) return fail('Wrong worker');
+      authority.worker = operation.worker;
+      return ok({ errors: [], pickupOperation: { status: 'worker-bound' } });
+    }
+    if (operation.action === 'successor') {
+      if (authority.successor) return observer === authority.winner
+        ? ok({ errors: [], pickupOperation: { status: 'successor-authorized', offer: authority.successor } }) : fail('Another observer won');
+      if (operation.pickupId !== ID || authority.worker !== operation.worker) return fail('Wrong worker');
+      const next = `pickup-${'b2'.repeat(32)}`;
+      const paths = ['--config', argv[argv.indexOf('--config') + 1], '--state', observer];
+      w.offer = { ...w.offer, pickupId: next, seenAt: new Date(w.d.now()).toISOString(), message: 'Checked successor work',
+        claimMarker: '<!-- ouro-drain-status -->\n<!-- ouro-pickup 00000000-0000-4000-8000-000000000008 claim -->',
+        answerMarker: '<!-- ouro-drain-status -->\n<!-- ouro-pickup 00000000-0000-4000-8000-000000000008 answer -->',
+        ack: [process.execPath, launcher, 'ack', '--repo', REPO, '--wake', next, ...paths] };
+      w.entry = { ...w.entry, offeredAt: w.offer.seenAt, runnerSave: 'pending' };
+      authority.successor = w.offer;
+      authority.winner = observer;
+      authority.worker = null;
+      return ok({ errors: [], pickupOperation: { status: 'successor-authorized', offer: w.offer } });
+    }
+    return fail('Invalid operation');
+  };
+  const resume = w.resume;
+  w.resume = () => authority.successor
+    ? ok({ errors: authority.postingRetryAt > w.d.now() ? [{ error: 'Posting paused' }] : [],
+      pickupDispatch: { offer: w.offer, message: 'Fresh dispatch work' }, pickupState: { [REPO]: [w.entry] } })
+    : resume();
+  let creating = 0;
   const app = await startFakeApp(home, { reply: (m, say) => {
     const own = w.reply?.(m, say);
     if (own) return own;
+    if (recovery && m.type === 'create_worktree_workspace') {
+      creating++;
+      return [{ type: 'workspace_created', request_id: m.request_id,
+        workspace: { id: `w-new-${creating}`, repositoryId: m.repository_id, displayPath: root } }];
+    }
+    if (recovery && m.type === 'create_session') {
+      const sessionId = creating === 1 ? WORKSPACE_SESSION : `successor-session-${creating}`;
+      workspaces.push({ id: m.workspace_id, name: 'new', workspaceType: 'worktree', repositoryId: 'p1', archivedAt: null,
+        session: { sessionId, isRunning: true, wasInterrupted: false, executionLocation: 'local' }, ...w.workspace });
+      const file = w.d.historyPath(sessionId);
+      if (!fs.existsSync(file)) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, `${JSON.stringify({ type: 'session.start', timestamp: new Date(w.d.now()).toISOString(), data: { sessionId } })}\n`);
+      }
+      return [{ type: 'session_created', request_id: m.request_id, session_id: sessionId, workspace_id: m.workspace_id }];
+    }
+    if (recovery && m.type === 'probe_session_liveness') return [{ type: 'session_liveness_result', request_id: m.request_id,
+      session_id: m.session_id, status: 'responsive', is_running: workspaces.find((item) => item.session?.sessionId === m.session_id)?.session.isRunning ?? true }];
     if (m.type === 'create_session' && !workspaces.length) {
       workspaces.push({ id: 'w-new', name: 'new', workspaceType: 'worktree', repositoryId: 'p1', session: { sessionId: WORKSPACE_SESSION, isRunning: true, executionLocation: 'local' }, ...w.workspace });
     }
@@ -63,10 +125,17 @@ async function world(fn, { workspace = {}, drains = [{ repo: REPO, pickupJournal
   const start = clock;
   // Real milliseconds for the pretend app to answer over its real socket, however busy the machine.
   w.d = { ...deps({ copilotHome: home, state: path.join(root, 'state') }), createConfigFile: w.createConfigFile, sendWaitMs: 5000, now: () => clock, sql: async () => [] };
+  if (recovery) w.d.pickupRecovery = true;
+  w.d.log = (message) => w.logs.push(message);
   w.runner = { name: 'pickups', command: [process.execPath, launcher, 'poll', '--pickup-receipts', '--config', config, '--state', state], everySeconds: 300, delivery: 'immediate', pickups: {}, ...over };
   const run = async (argv) => {
-    const kind = argv[2] === 'ack' ? 'ack' : argv.includes('--resume') ? 'resume' : 'poll';
+    const operation = argv.includes('--pickup-operation') ? JSON.parse(argv.at(-1)) : null;
+    const kind = operation?.action ?? (argv[2] === 'ack' ? 'ack' : argv.includes('--resume') ? 'resume' : 'poll');
     w.calls.push(kind);
+    if (operation) {
+      w.operations.push(operation);
+      return w.operation(operation, argv);
+    }
     if (kind === 'ack') assert.deepEqual(argv, w.offer.ack);
     if (kind === 'resume') assert.deepEqual(argv, [process.execPath, launcher, 'poll', '--pickup-receipts', '--resume', `${w.offer.repo}#7`, '--config', config, '--state', state]);
     return w[kind](argv);
@@ -79,19 +148,57 @@ async function world(fn, { workspace = {}, drains = [{ repo: REPO, pickupJournal
   w.count = (type) => app.received.filter((m) => m.type === type).length;
   w.status = () => readPickups(w.d.state);
   w.lines = () => wakeStatusLines([w.runner], readWakeStates(w.d.state), clock, readWakeDecisions(w.d.state), w.status()).join('\n');
-  w.record = () => JSON.parse(fs.readFileSync(path.join(w.d.state, 'pickups', `${ID}.json`), 'utf8')).data;
+  w.record = (id = ID) => JSON.parse(fs.readFileSync(path.join(w.d.state, 'pickups', `${id}.json`), 'utf8')).data;
   w.land = (change = {}) => {
     const sent = app.received.findLast((m) => m.type === 'send_message');
     const file = w.d.historyPath(WORKSPACE_SESSION);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.appendFileSync(file, `${JSON.stringify({ type: 'user.message', timestamp: new Date(clock + 1000).toISOString(), data: { content: sent.prompt, requestId: sent.request_id, ...change } })}\n`);
   };
+  w.event = (type, data = {}, ms = 0) => {
+    const file = w.d.historyPath(WORKSPACE_SESSION);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${JSON.stringify({ type, timestamp: new Date(clock + ms).toISOString(), data })}\n`);
+  };
   try { return await fn(w); } finally {
     await app.close();
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(dir, { recursive: true, force: true });
   }
+
 }
+
+for (const outcome of ['ended-after-delivery', 'closed-before-delivery']) test(`a ${outcome} worker releases its pickup through Desk, not a local retry`, async () => {
+    await world(async (w) => {
+      w.event('session.start', { sessionId: WORKSPACE_SESSION });
+      if (outcome === 'closed-before-delivery') {
+        const resume = w.resume;
+        let checks = 0;
+        w.resume = () => (++checks === 2 ? ok({ errors: [{ error: 'Hold before send' }] }) : resume());
+      }
+      await w.go();
+      assert.equal(w.record().bound, true, `${w.lines()}\n${w.logs.join('\n')}`);
+      if (outcome === 'ended-after-delivery') w.land();
+      w.event('session.shutdown', {}, 2000);
+      w.workspaces[0].session.isRunning = false;
+      await w.go(HOUR);
+      assert.equal(w.calls.filter((kind) => kind === 'successor').length, 1, 'the exact terminal case requests Desk authority');
+      const newId = w.offer.pickupId;
+      assert.equal(w.record().phase, 'replaced');
+      assert.equal(w.record(newId).phase, 'saved');
+      await w.go(2 * HOUR);
+      assert.equal(w.record(newId).phase, 'delivered');
+      assert.equal(w.count('create_session'), 2);
+      const sends = w.app.received.filter((m) => m.type === 'send_message');
+      assert.equal(sends.filter((m) => m.session_id === WORKSPACE_SESSION).length, outcome === 'ended-after-delivery' ? 1 : 0);
+      assert.equal(sends.filter((m) => m.session_id !== WORKSPACE_SESSION).length, 1);
+      assert.ok(sends.at(-1).prompt.includes('Fresh dispatch work'));
+      assert.ok(sends.at(-1).prompt.includes(w.offer.claimMarker));
+      assert.ok(sends.at(-1).prompt.includes(w.offer.answerMarker));
+      assert.equal(w.operations[0].action, 'bind');
+      assert.equal(w.operations[1].outcome, outcome);
+    }, { recovery: true });
+});
 
 test('a pickup reaches one new worker with Desk\'s message and markers unchanged, and only Desk ends it', async () => {
   await world(async (w) => {
