@@ -36,14 +36,16 @@ function* frames(buf) {
 // writes the session's history (a user message, then a new turn 30 ms later), except for ids in drop, which never take a turn.
 // reply(request, say) may return frames, use say(frame) to reply later on the same connection, or return null for the defaults.
 // push(frame) sends a frame to every connected client, as the app announces a question or plan.
-export async function startFakeApp(home, { token = 'tok', refuse = [], silent = [], turns = false, drop = [], reply = null, ignoreClose = false, ignoreUpgrade = false } = {}) {
+export async function startFakeApp(home, { token = 'tok', authenticate = null, refuse = [], silent = [], turns = false, drop = [], reply = null, ignoreClose = false, ignoreUpgrade = false } = {}) {
   fs.mkdirSync(path.join(home, 'run'), { recursive: true });
   const received = [];
   const server = http.createServer();
   const open = new Set();
   let connections = 0;
   server.on('upgrade', (req, socket) => {
-    if (new URL(req.url, 'http://x').searchParams.get('token') !== token) { socket.destroy(); return; }
+    const credential = new URL(req.url, 'http://x').searchParams.get('token');
+    const principal = authenticate ? authenticate(credential) : credential === token;
+    if (!principal) { socket.destroy(); return; }
     const key = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
     open.add(socket);
     connections += 1;
@@ -59,7 +61,7 @@ export async function startFakeApp(home, { token = 'tok', refuse = [], silent = 
         if (text === null) { if (!ignoreClose) socket.destroy(); return; }
         const m = JSON.parse(text);
         received.push(m);
-        const own = reply?.(m, say);
+        const own = reply?.(m, say, principal);
         if (own) { for (const f of own) say(f); continue; }
         const id = m.session_id || m.workspace_id;
         if (refuse.includes(id)) { say({ type: 'error', request_id: m.request_id, message: `${id} is archived` }); continue; }
@@ -77,10 +79,10 @@ export async function startFakeApp(home, { token = 'tok', refuse = [], silent = 
   fs.writeFileSync(path.join(home, 'run', 'ws.port'), String(server.address().port));
   fs.writeFileSync(path.join(home, 'run', 'ws.token'), token);
   const push = (o) => { for (const s of open) s.write(frame(JSON.stringify(o))); };
-  const close = () => waitingFor('fake app close', new Promise((r) => {
-    for (const s of open) s.destroy();
-    server.close(r);
-  }));
+  const close = () => waitingFor('fake app close', Promise.all([
+    ...[...open].map(s => new Promise(r => { s.once('close', r); s.destroy(); })),
+    new Promise(r => server.close(r)),
+  ]));
   return { received, push, get connections() { return connections; }, get active() { return open.size; }, close };
 }
 
