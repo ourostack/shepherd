@@ -1116,9 +1116,14 @@ function repositoryLabel(repo, index) {
   return name ? `repository '${name}'` : `repository entry ${index + 1}`;
 }
 
+// The app keeps a GitHub-only registration beside a checkout of the same repository, with an empty checkout path and no sidebar
+// row (ourostack/ouro-ui twice on 2026-12-31). It can host no local session, so it never competes with a checkout that matches.
+const remoteOnly = (repo) => isRecord(repo) && repo.mainRepoPath === '' && repo.showInSidebar === false;
+
 // A partial list can identify a checkout, but cannot establish that one is missing.
 function repositoryMatches(frame, source) {
   const matches = [];
+  const remote = [];
   const seen = new Set();
   const duplicates = new Set();
   let invalid, invalidMatch;
@@ -1137,12 +1142,19 @@ function repositoryMatches(frame, source) {
       if (!(error instanceof ShepherdError) || error.code !== 'bad-repository') throw error;
       problem = error.problem;
     }
+    if (match && !badScope && (source.path || !badHost) && remoteOnly(repo)) { remote.push([repo, `${repositoryLabel(repo, index)}: ${problem}`]); continue; }
     if (match && !badScope && (source.path || !badHost)) matches.push(repo);
     if (problem) {
       const detail = `${repositoryLabel(repo, index)}: ${problem}`;
       invalid ??= detail;
       if (match) invalidMatch ??= detail;
     }
+  }
+  // With no checkout to prefer, a remote-only match is refused as before.
+  if (!matches.length && remote.length) {
+    matches.push(...remote.map(([repo]) => repo));
+    invalid ??= remote[0][1];
+    invalidMatch ??= remote[0][1];
   }
   const duplicate = matches.length ? matches.find((repo) => duplicates.has(repo.id))?.id : duplicates.values().next().value;
   if (duplicate) throw new ShepherdError({ code: 'projects-unlisted', problem: `the app listed duplicate repository id '${duplicate}'`, fix: 'resolve the duplicate in the app before retrying the same shepherd create command; only use a unique repository id with --project, without --add' });

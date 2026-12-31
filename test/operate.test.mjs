@@ -4306,6 +4306,8 @@ test('create reuses a unique checkout even when hydration is incomplete or unrel
       { repositories: [{ id: 'other', mainRepoPath: loop }, repo] },
       { repositories: [{ id: 'other', mainRepoPath: 'pear' }, repo] },
       { repositories: [{ id: 'other', mainRepoPath: '/work/pear', workingDirectory: '/invalid-scope' }, repo] },
+      // The app's GitHub-only registration of the same repository, beside its checkout.
+      { repositories: [{ id: 'remote', name: 'orchard', mainRepoPath: '', githubOwner: 'Example', githubRepo: 'Orchard', githubHost: 'github.com', showInSidebar: false }, repo], hydration_complete: false },
     ]) {
       for (const project_id of ['example/orchard', root]) {
         const before = app.received.length;
@@ -4513,6 +4515,7 @@ test('create never guesses which repository to use or treats a failed listing as
     [{ repositories: [{ ...repo, githubHost: 42 }] }, 'projects-unlisted', /orchard.*githubHost/],
     [{ repositories: [repo, { ...repo, id: 'two', workingDirectory: 42 }] }, 'projects-unlisted', /orchard.*workingDirectory/, /matching: one\)/],
     [{ repositories: [repo, { ...repo, id: 'two', mainRepoPath: null }] }, 'projects-unlisted', /orchard.*mainRepoPath/, /one.*two/],
+    [{ repositories: [{ ...repo, id: 'remote', mainRepoPath: '', showInSidebar: false }] }, 'projects-unlisted', /orchard.*mainRepoPath/],
     [{ repositories: [repo, { ...repo, githubOwner: 'other' }] }, 'projects-unlisted', /duplicate.*one/i, /resolve the duplicate/],
     [{ repositories: [{ ...repo, mainRepoPath: 'remote://host/work' }] }, 'repository-unavailable'],
     [{ projects: [repo] }, 'projects-unlisted', /repositories/],
