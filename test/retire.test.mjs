@@ -3,9 +3,11 @@
 import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { archiveRow, statePath, writeJson } from '../src/store.mjs';
 import { FINISHED_IDLE_MS, HANDOFF_QUIET_MS, childrenNote, clearAutomationSupersession, drainTargets, readAutomationSupersessions, renderRetire, retireSessions, retireSupersessionsFile, supersedeAutomation, supersedeCurrentAutomation, watchRetire } from '../src/retire.mjs';
 import { fakeApp, iso, NOW, row, sessionHistory, sparseHistory, testDeps, working, writeHistory } from './fake-sidebar.mjs';
@@ -275,6 +277,23 @@ test('a clean worktree with a confirmed archived coordinator can retire, even wi
   assert.deepEqual(app.archived, ['workspace']);
   assert.equal(d.calls.filter((line) => line.startsWith('gh pr list')).length, 1);
   assert.equal(frames.filter((m) => m.type === 'probe_session_liveness').length, 2);
+});
+
+test('a finished session is archived when a history in a live hand-off chain was packed, and held when that history is gone or damaged', async (t) => {
+  for (const [state, archived] of [['packed', ['workspace']], ['gone', []], ['damaged', []]]) await t.test(state, async (t) => {
+    const { home, db, d, app, add } = inventory(t);
+    add(S, null, `Succeeds: ${CHILD}`);
+    db.prepare('INSERT INTO sessions(id, archived_at) VALUES (?, ?)').run(CHILD, day.updatedAt);
+    const file = sessionHistory(home, CHILD, 'Earlier job.', { turned: true });
+    // Longer than the part that gets unpacked, and it doesn't compress.
+    fs.appendFileSync(file, historyEvent('session.info', { text: randomBytes(200_000).toString('base64') }));
+    if (state === 'packed') fs.writeFileSync(`${file}.gz`, zlib.gzipSync(fs.readFileSync(file)));
+    if (state === 'damaged') fs.writeFileSync(`${file}.gz`, 'not a gzip file');
+    fs.rmSync(file);
+    const r = await watchRetire(d, { retire: true, apply: true });
+    assert.deepEqual(app.archived, archived);
+    if (!archived.length) assert.match(JSON.stringify(r.retire), /cannot verify the first message of session cccccccc/);
+  });
 });
 
 test('the inline creator flag cannot replace a missing workspace coordinator column', async (t) => {
@@ -1250,6 +1269,19 @@ test('preview reads only the first chunk of a 100 MiB history and rechecks its i
   assert.equal(bytes, first);
   sessionHistory(home, S, `Succeeds: ${CHILD}`, { turned: true });
   assert.equal(kickoff(S), `Succeeds: ${CHILD}`);
+});
+
+test('preview reads a packed first message, and reports no log when it is too far in to reach', async (t) => {
+  const { kickoffCause, kickoffReader } = await import('../src/retire-inventory.mjs');
+  const { home, d } = previewFixture(t);
+  const pack = (file) => { fs.writeFileSync(`${file}.gz`, zlib.gzipSync(fs.readFileSync(file))); fs.rmSync(file); };
+  const kickoff = kickoffReader(d, { preview: true });
+  pack(sessionHistory(home, S, `Succeeds: ${P}`, { turned: true }));
+  assert.equal(kickoff(S), `Succeeds: ${P}`);
+  const file = sessionHistory(home, CHILD, null);
+  fs.appendFileSync(file, historyEvent('session.info', { text: randomBytes(200_000).toString('base64') }) + historyEvent('user.message', { content: 'Work.' }));
+  pack(file);
+  assert.throws(() => kickoff(CHILD), (e) => kickoffCause(e) === 'no-log');
 });
 
 test('preview rejects a log replaced while reading a multi-chunk kickoff', async (t) => {
