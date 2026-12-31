@@ -6,12 +6,14 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { rows, rowsForWakes } from '../src/rows.mjs';
+import { listedForDrain, rows, rowsForWakes } from '../src/rows.mjs';
 import { savedList } from '../src/saved-list.mjs';
 import { sessions } from '../src/operate.mjs';
+import { stoppedReason, wakeSender } from '../src/wakes.mjs';
 import { deps } from '../src/sessions.mjs';
 import { watchDuties } from '../src/resident.mjs';
-import { readViaWatch } from '../src/serve.mjs';
+import { heldExchange, readViaWatch } from '../src/serve.mjs';
+import { appReady } from '../src/socket.mjs';
 import { startFakeApp, writeHistory } from './fake-app.mjs';
 
 const id = (n) => `${String(n).repeat(8)}-0000-4000-8000-000000000000`;
@@ -81,7 +83,7 @@ test('the saved list gives the rows the app would, without asking it', { skip },
   assert.equal(asked.length, 1, 'the sessions verb reads it too');
 });
 
-test('the app is asked when the watch has no live connection, when the database has another shape, and for wakes and archived rows', { skip }, async (t) => {
+test('the app is asked when the watch has no live connection, when the database has another shape, and for archived rows', { skip }, async (t) => {
   const down = world(t, { greeted: false });
   await rows(down.d, 0, { saved: true });
   assert.equal(down.asked.length, 1, 'saved rows outlive the app');
@@ -97,8 +99,12 @@ test('the app is asked when the watch has no live connection, when the database 
   const up = world(t);
   await rows(up.d, 0);
   await rows(up.d, 0, { archived: true, saved: true });
-  await rowsForWakes(up.d, 0);
-  assert.equal(up.asked.length, 3);
+  await rowsForWakes(up.d, 0, { saved: false });
+  assert.equal(up.asked.length, 3, 'archiving asks for the app\'s own list');
+
+  await rowsForWakes(down.d, 0);
+  await rowsForWakes(other.d, 0, { drain: true });
+  assert.deepEqual([down.asked.length, other.asked.length], [2, 2], 'and so do wakes');
 });
 
 // The real app answers list_workspaces once on each connection, and says nothing to the next one there.
@@ -111,7 +117,8 @@ async function watched(t, { frames = APP } = {}) {
   const answered = new Set();
   const app = await startFakeApp(home, { reply(m) {
     if (m.type === 'list_general_chat_sessions') return [frames[1]];
-    if (m.type !== 'list_workspaces' || answered.has(app.connections)) return [];
+    if (m.type !== 'list_workspaces') return null;
+    if (answered.has(app.connections)) return [];
     answered.add(app.connections);
     return [frames[0]];
   } });
@@ -155,4 +162,35 @@ test('a first look that had to ask the app is not asked again', { skip, timeout:
   await run('stuck resume');
   await t.waitFor(() => assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1), { timeout: 10000 });
   assert.equal(lists(app), 1);
+});
+
+test('wakes read the same rows and drain facts from the saved list as from the app', { skip }, async (t) => {
+  const { d, asked } = world(t);
+  const now = Date.parse(AT) + 1000;
+  const saved = await rowsForWakes(d, now, { drain: true });
+  assert.deepEqual(asked, []);
+  d.exchange.greeted = () => false;
+  const app = await rowsForWakes(d, now, { drain: true });
+  assert.equal(asked.length, 1);
+  assert.deepEqual(saved, app);
+  assert.deepEqual(listedForDrain(saved), listedForDrain(app));
+});
+
+test('one wake after another needs no new list, and a session cut off mid-turn is still held', { skip, timeout: 40000 }, async (t) => {
+  const { home, app } = await watched(t);
+  const exchange = heldExchange(home);
+  t.after(() => exchange.close());
+  const d = { ...deps({ copilotHome: home, state: path.join(home, 'state') }), exchange };
+  assert.equal(await appReady(d), true);
+  const send = wakeSender(d);
+  for (let i = 0; i < 4; i++) assert.equal((await send(id(3), `wake ${i}`, 'immediate')).ok, true);
+  assert.equal(app.received.filter((m) => m.type === 'send_message').length, 4);
+  assert.equal(lists(app), 0);
+  assert.equal(app.connections, 2, 'one to read, one to send');
+
+  const at = Date.now() - 600000;
+  writeHistory(home, id(3), [['user.message', { content: 'go' }, at], ['assistant.turn_start', {}, at]]);
+  const row = (await rowsForWakes(d, d.now())).find((r) => r.id === id(3));
+  assert.match(stoppedReason(d, row), /its loop stopped/);
+  assert.equal(lists(app), 0);
 });

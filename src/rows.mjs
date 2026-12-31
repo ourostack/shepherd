@@ -391,7 +391,7 @@ async function sidebarItems(d, { drain = false, retry = false, priorChats, saved
   const ours = (f) => !f.request_id || requests.some((r) => r.request_id === f.request_id);
   const refused = (f) => f.type === 'socket_error' || (f.type === 'error' && ours(f));
   // Only while the watch's own connection shows the app is up: saved rows outlive the app.
-  const kept = saved && !drain && d.exchange.greeted?.() ? await savedList(d) : null;
+  const kept = saved && !retry && d.exchange.greeted?.() ? await savedList(d) : null;
   const got = kept ?? await d.exchange(requests, {
     ...(fresh ? { fresh } : {}),
     beforeSend: () => { opened = true; return true; },
@@ -569,8 +569,8 @@ function chatRow(d, now, chat, meta) {
 }
 
 // Live sidebar rows (with history state) plus lightweight archived metadata from one sidebar exchange, never reading archived histories.
-export async function rowsWithArchivedMeta(d, now = d.now(), { drain = false } = {}) {
-  const { workspaces, chats, facts } = await sidebarItems(d, { drain });
+export async function rowsWithArchivedMeta(d, now = d.now(), { drain = false, saved = false } = {}) {
+  const { workspaces, chats, facts } = await sidebarItems(d, { drain, saved });
   const live = [];
   const archived = [];
   const liveIds = new Set();
@@ -602,9 +602,12 @@ export async function rowsWithArchivedMeta(d, now = d.now(), { drain = false } =
   return { live, archived };
 }
 
-// Wake routing needs archived predecessors as well as the live rows' original identity checks.
+// Wake routing needs archived predecessors as well as the live rows' original identity checks. It reads the app's saved list when the
+// watch has a live connection. The app can still call a session running after its turn ended when the saved row
+// doesn't. A wake may go to either. One whose saved row is idle and whose history stops mid-turn is stuck, and held. Archiving passes
+// saved: false, since it must not take a session the app still runs.
 export async function rowsForWakes(d, now, options) {
-  const { live, archived } = await rowsWithArchivedMeta(d, now, options);
+  const { live, archived } = await rowsWithArchivedMeta(d, now, { saved: true, ...options });
   const listed = [...live, ...archived];
   LISTED.set(listed, { drain: listedForDrain(live) });
   return listed;
@@ -613,7 +616,7 @@ export async function rowsForWakes(d, now, options) {
 // Every session in the app's sidebar (not archived, unless `archived` asks for those too, each marked archived: true), with its state, what the state rests on, and what its history says it
 // waits on. Throws ShepherdError when the app is not serving.
 // `saved` is for a caller that only looks: a watch then reads the app's saved list, not its one answer for each connection. The app can
-// still call a session running after its turn ended (a shell it left, say) when the saved row doesn't, so never archive or wake on it.
+// still call a session running after its turn ended (a shell it left, say) when the saved row doesn't, so never archive on it.
 // `fresh` asks the app on a connection of its own, since one that has given a list gives no other.
 const SAVED = new WeakSet();
 export const fromSavedList = (listed) => SAVED.has(listed);
