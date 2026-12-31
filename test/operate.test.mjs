@@ -4306,6 +4306,8 @@ test('create reuses a unique checkout even when hydration is incomplete or unrel
       { repositories: [{ id: 'other', mainRepoPath: loop }, repo] },
       { repositories: [{ id: 'other', mainRepoPath: 'pear' }, repo] },
       { repositories: [{ id: 'other', mainRepoPath: '/work/pear', workingDirectory: '/invalid-scope' }, repo] },
+      // The app's GitHub-only registration of the same repository, beside its checkout.
+      { repositories: [{ id: 'remote', name: 'orchard', mainRepoPath: '', githubOwner: 'Example', githubRepo: 'Orchard', githubHost: 'github.com', showInSidebar: false }, repo], hydration_complete: false },
     ]) {
       for (const project_id of ['example/orchard', root]) {
         const before = app.received.length;
@@ -4353,6 +4355,23 @@ test('create finds the checkout by its own origin when the app never answers wit
       assert.equal(app.received[2].repository_id, 'orchard');
     });
   }
+});
+
+test('create uses the checkout, not the app\'s GitHub-only registration beside it, in the plain list', async () => {
+  // ourostack/ouro-ui on 2026-12-31: the app lists a GitHub-only entry with an empty path beside the checkout, which has no GitHub name yet.
+  const remote = { id: 'remote', name: 'orchard', containerKind: 'repository', mainRepoPath: '', githubOwner: 'example', githubRepo: 'orchard', githubHost: 'github.com', showInSidebar: false };
+  await withUnhydratedApp({ orchard: 'https://github.com/example/orchard.git' }, async ({ d, app, repositories, asked }) => {
+    repositories.unshift(remote);
+    const made = await create(d, { project_id: 'example/orchard' });
+    assert.equal(made.repository_id, 'orchard');
+    assert.deepEqual(asked(), ['list_repositories', 'list_repositories', 'create_worktree_workspace', 'create_session']);
+    assert.equal(app.received[2].repository_id, 'orchard');
+  });
+  // Beside two checkouts it decides nothing: they are still ambiguous.
+  await withUnhydratedApp({ one: 'https://github.com/example/orchard.git', two: 'git@github.com:example/orchard.git' }, async ({ d, repositories }) => {
+    repositories.unshift(remote);
+    await assert.rejects(create(d, { project_id: 'example/orchard' }), { code: 'ambiguous-project' });
+  });
 });
 
 test('create finds a path in the plain list when the app never answers with hydrated repositories', async () => {
@@ -4513,6 +4532,7 @@ test('create never guesses which repository to use or treats a failed listing as
     [{ repositories: [{ ...repo, githubHost: 42 }] }, 'projects-unlisted', /orchard.*githubHost/],
     [{ repositories: [repo, { ...repo, id: 'two', workingDirectory: 42 }] }, 'projects-unlisted', /orchard.*workingDirectory/, /matching: one\)/],
     [{ repositories: [repo, { ...repo, id: 'two', mainRepoPath: null }] }, 'projects-unlisted', /orchard.*mainRepoPath/, /one.*two/],
+    [{ repositories: [{ ...repo, id: 'remote', mainRepoPath: '', showInSidebar: false }] }, 'projects-unlisted', /orchard.*mainRepoPath/],
     [{ repositories: [repo, { ...repo, githubOwner: 'other' }] }, 'projects-unlisted', /duplicate.*one/i, /resolve the duplicate/],
     [{ repositories: [{ ...repo, mainRepoPath: 'remote://host/work' }] }, 'repository-unavailable'],
     [{ projects: [repo] }, 'projects-unlisted', /repositories/],
