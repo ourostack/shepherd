@@ -1558,6 +1558,18 @@ function kickoffRetry(d, receipt) {
 // Whether this key's receipts still name the session it made.
 export const createdSession = (d, key) => fs.existsSync(path.join(d.state, 'create-receipts', digest(key), 'session.json'));
 
+export function createEvidence(d, args, key) {
+  const receipt = createReceipt(d, args, key);
+  let delivery = receipt.read('result');
+  if (!delivery) for (let n = 0; n < 1024; n++) {
+    const attempt = receipt.read(n ? `kickoff-${n}` : 'kickoff');
+    if (!attempt) break;
+    delivery = attempt;
+    if (n === 1023) throw new Error('the create has too many unsettled send attempts');
+  }
+  return { session: receipt.read('session'), request: receipt.read('request'), delivery };
+}
+
 // The native transport can reserve only once the socket opens. An injected
 // transport without that hook might write as soon as it receives the frames.
 function guardedExchange(d, frames, options, reserve) {
@@ -1567,13 +1579,17 @@ function guardedExchange(d, frames, options, reserve) {
   return allowed ? d.exchange(frames, options) : [];
 }
 
-async function askCreate(d, frame, success, waitMs, claim) {
-  let dispatched = false, concurrent;
-  const sending = { exchange: (frames, options) => guardedExchange(d, frames, options, () => {
+async function askCreate(d, frame, success, waitMs, claim, before) {
+  let dispatched = false, concurrent, refused;
+  const reserve = () => {
     concurrent = claim();
     dispatched = !concurrent;
     return dispatched;
-  }) };
+  };
+  const sending = { exchange: (frames, options) => guardedExchange(d, frames, options, before ? async () => {
+    refused = await before();
+    return refused ? false : reserve();
+  } : reserve) };
   let result;
   try {
     result = await ask(sending, frame, (reply, requestId) => {
@@ -1585,7 +1601,7 @@ async function askCreate(d, frame, success, waitMs, claim) {
     if (error.code === 'create-receipt' || error.code === 'create-key-conflict') throw error;
     result = { ok: false, error: error.message };
   }
-  return { ...result, dispatched, concurrent };
+  return { ...result, ...(refused ? { error: refused } : {}), dispatched, concurrent };
 }
 
 // Old receipts used just eight hex digits. They still identify an acknowledged
@@ -1806,7 +1822,7 @@ export async function create(d, args, first = null) {
       ...(worktree ? { branch_name: request.branch_name, checkout_existing_branch: false } : (request.branch_name ? { branch: request.branch_name } : {})),
       ...(name ? { name } : {}), kickoff_permission_mode: permissionMode,
       ...compact({ kickoff_model: model, kickoff_agent: agent, kickoff_reasoning_effort: reasoning_effort, kickoff_context_tier: context_tier }),
-    }, 'workspace_created', CREATE_WAIT_MS, () => receipt?.claim('request', request));
+    }, 'workspace_created', CREATE_WAIT_MS, () => receipt?.claim('request', request), first?.beforeCreate);
     if (!made.ok) return failed(made, request.request_id);
     workspace = made.frame.workspace;
   }
@@ -1846,7 +1862,7 @@ export async function create(d, args, first = null) {
         if (chat) return receipt?.claim('request', request);
         open = { workspace_id: knownWorkspace, request_id };
         return receipt?.claim('open', open);
-      });
+      }, first?.beforeCreate);
       if (!created.ok) return failed(created, request_id);
       if ((request.verify || created.frame.workspace_id) && created.frame.workspace_id !== knownWorkspace) return unknown('the app did not confirm the requested workspace');
       id = str(created.frame.session_id);
@@ -1856,6 +1872,8 @@ export async function create(d, args, first = null) {
     session = compact({ session_id: id, workspace_id: knownWorkspace });
     if (receipt?.claim('session', session)) return create(d, args, first);
   }
+  const held = first?.afterCreate && await first.afterCreate(session.session_id, session.workspace_id);
+  if (held) return finish({ ok: false, created: true, ...session, delivery_state: 'not_sent', error: held });
   const result = await finishCreate(d, args, session, request.registration, receipt, first, retry);
   if (retry && !result.reused && result.delivery_state === 'not_sent' && (!await retry.empty() || !retry.release())) return retry.held();
   return finish(result);
@@ -1911,8 +1929,13 @@ async function finishCreate(d, args, session, registration, receipt, first, retr
       reserved = !concurrent;
       return reserved;
     };
+    let frame;
     const reserve = first || retry ? async () => {
-      if (first) refused = await first.beforeSend(id, text);
+      if (first) {
+        const checked = await first.beforeSend(id, text);
+        if (checked && typeof checked === 'object' && typeof checked.prompt === 'string') frame.prompt = checked.prompt;
+        else refused = checked;
+      }
       if (retry && !await retry.empty()) {
         concurrent = retry.held();
         return false;
@@ -1923,6 +1946,7 @@ async function finishCreate(d, args, session, registration, receipt, first, retr
     } : claim;
     const sending = receipt ? { ...d, exchange(frames, options) {
       if (frames[0].type === 'send_message') {
+        frame = frames[0];
         return guardedExchange(d, frames, options, reserve);
       }
       return d.exchange(frames, options);

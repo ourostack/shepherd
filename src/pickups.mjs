@@ -8,10 +8,11 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { checkpoint, observeDelivery } from './delivery.mjs';
+import { checkpoint, observeDelivery, sessionActivity } from './delivery.mjs';
 import { promptHash } from './history.mjs';
 import { pickupPoll } from './issue-wake.mjs';
-import { create, createdSession } from './operate.mjs';
+import { create, createdSession, createEvidence } from './operate.mjs';
+import { pickupWorker } from './pickup-worker.mjs';
 import { listedForDrain, rowsForWakes } from './rows.mjs';
 import { ownedLock, readJson } from './store.mjs';
 
@@ -138,7 +139,7 @@ const stateEntry = (pickupState, { repo, number }) => {
 };
 
 // Save every offer before anything slow. Desk repeats one until its save is confirmed, so a repeat finds its record.
-export function savePickups(runner, source, output, stateDir, nowIso) {
+export function savePickups(runner, source, output, stateDir, nowIso, successorOf) {
   const problems = [];
   for (const offer of output.pickups) {
     const problem = offerProblem(offer, source, runner);
@@ -149,6 +150,7 @@ export function savePickups(runner, source, output, stateDir, nowIso) {
       const entry = stateEntry(output.pickupState, offer);
       try {
         writeRecord(file, { pickup: offer, runner: runner.name, phase: 'saved', savedAt: nowIso, attempt: 1,
+          ...(successorOf ? { successorOf } : {}),
           ...(entry?.updatedAt === offer.updatedAt && text(entry.offeredAt) ? { offeredAt: entry.offeredAt } : {}) }, true);
         continue;
       } catch (error) { if (error.code !== 'EEXIST') throw error; }
@@ -185,19 +187,33 @@ async function runJson(deps, argv) {
 }
 
 // Whether Desk still offers exactly this pickup to this machine. Any other answer means wait, not that the work is over.
-async function stillOffered(deps, { pickup }) {
+async function targeted(deps, pickup, operation) {
   const [node, script] = pickup.ack;
-  const { value, error } = await runJson(deps, [node, script, 'poll', '--pickup-receipts', '--resume', label(pickup), ...pickup.ack.slice(-4)]);
+  return runJson(deps, [node, script, 'poll', '--pickup-receipts', '--resume', label(pickup), ...pickup.ack.slice(-4),
+    ...(operation ? ['--pickup-operation', JSON.stringify(operation)] : [])]);
+}
+
+function deskProblem(value, error) {
   if (error) return `Desk could not check it again (${error})`;
-  if (!Array.isArray(value.errors) || value.errors.length) {
-    const refusal = value.errors?.[0];
+  if (!Array.isArray(value?.errors) || value.errors.length) {
+    const refusal = value?.errors?.[0];
     const why = [refusal?.error, refusal?.code].filter(text).map(oneLine).join('; ');
     return `Desk could not check it again${why ? ` (${why})` : ''}`;
   }
-  if (!isDeepStrictEqual(value.resumed, pickup)) return 'Desk no longer offers exactly this pickup here';
-  const entry = stateEntry(value.pickupState, pickup);
-  if (entry?.runnerSave !== 'saved' || entry.updatedAt !== pickup.updatedAt || entry.status !== 'unconfirmed') return 'Desk does not show this pickup as saved and unconfirmed';
   return null;
+}
+
+async function stillOffered(deps, { pickup, successorOf, offeredAt }) {
+  const { value, error } = await targeted(deps, pickup);
+  const problem = deskProblem(value, error);
+  if (problem) return { problem };
+  const dispatch = value.pickupDispatch;
+  if (!isDeepStrictEqual(successorOf ? dispatch?.offer : value.resumed, pickup)) return { problem: 'Desk no longer offers exactly this pickup here' };
+  const entry = stateEntry(value.pickupState, pickup);
+  if (entry?.runnerSave !== 'saved' || entry.updatedAt !== pickup.updatedAt || entry.status !== 'unconfirmed') return { problem: 'Desk does not show this pickup as saved and unconfirmed' };
+  if (offeredAt && entry.offeredAt !== offeredAt) return { problem: 'Desk shows a different exact offer generation' };
+  if (successorOf && !text(dispatch.message)) return { problem: 'Desk gave no checked dispatch message' };
+  return { message: successorOf ? dispatch.message : pickup.message, offeredAt: entry.offeredAt };
 }
 
 // Why the session cannot take the first message now. The app must say it runs here: a missing location can be another machine.
@@ -219,13 +235,81 @@ async function advance(file, record, { runner, output, deps, app, list }) {
   const clock = () => deps.clock?.() ?? deps.now;
   const save = (change) => { record = { ...record, ...change }; writeRecord(file, record); return record; };
   const hold = (note, change = {}) => save({ ...change, note: oneLine(note) });
+  // Qualification injection only. No CLI, config, environment or production dependency enables recovery.
+  const recovery = app.pickupRecovery === true;
+  const key = () => record.attempt === 1 ? pickup.pickupId : `${pickup.pickupId}:${record.attempt}`;
+  const operation = async (request) => {
+    const { value, error } = await targeted(deps, pickup, request);
+    return { result: value?.pickupOperation, problem: deskProblem(value, error) };
+  };
+  const settledOperation = (result) => ['claimed', 'answered'].includes(result?.status) && Number.isSafeInteger(result.commentId) && result.commentId > 0;
+  const settled = (result) => save({ phase: 'settled', status: result.status, note: undefined, awaiting: undefined });
+
+  const recover = async () => {
+    if (!record.worker || !record.bound) return ['sent', 'delivered'].includes(record.phase)
+      ? hold('this legacy pickup has no exact bound worker; keep its reservation and check shepherd wakes status') : null;
+    const worker = pickupWorker(app, record.session_id, pickup, record.check);
+    if (worker.problem || worker.worker !== record.worker) return hold(worker.problem ?? 'the exact bound worker incarnation changed; keep its reservation and check shepherd wakes status');
+    if (worker.postingRefusal) {
+      const report = { action: 'posting-refused', pickupId: pickup.pickupId, worker: record.worker, ...worker.postingRefusal };
+      if (!isDeepStrictEqual(record.postingOperation, report) || !record.postingRecorded) {
+        save({ postingOperation: report, postingRecorded: false });
+        const { result, problem } = await operation(report);
+        if (problem || result?.status !== 'posting-paused' || !Number.isFinite(Date.parse(result.retryAt))) return hold(problem ?? 'Desk has not recorded the posting refusal; keep the saved report and check shepherd wakes status');
+        save({ postingRecorded: true, postingRetryAt: result.retryAt });
+      }
+    }
+    if (Date.parse(record.postingRetryAt) > clock()) return hold(`GitHub posts are paused until ${record.postingRetryAt}; check shepherd wakes status after then`);
+    if (!worker.ended || worker.pending) {
+      hold('the exact worker is live, sleeping or has unfinished work; keep its reservation and check shepherd wakes status');
+      return null;
+    }
+    let evidence;
+    try { evidence = createEvidence(app, record.args, key()); }
+    catch (error) { return hold(`the durable create/send evidence could not be read (${reasonOf(error)}); do not start another worker`); }
+    const { session, request, delivery } = evidence;
+    if (!request || session?.session_id !== record.session_id || session.workspace_id !== record.workspace_id
+      || delivery?.session_id !== record.session_id || delivery.workspace_id !== record.workspace_id || delivery.created !== true) {
+      return hold('the durable create/send evidence does not name this exact worker; do not start another worker');
+    }
+    let outcome;
+    if (delivery.delivery_state === 'accepted' && record.check && worker.received === 1) outcome = 'ended-after-delivery';
+    if (delivery.delivery_state === 'not_sent' && !record.check && worker.messages === 0) outcome = 'closed-before-delivery';
+    if (!outcome) return hold('the first create or send is still uncertain or could land; keep its reservation and check shepherd wakes status');
+    const fresh = await rowsForWakes(app, app.now(), { saved: false, drain: true });
+    const problem = workerProblem(fresh, record.session_id);
+    const row = fresh.find((item) => item.id === record.session_id);
+    const facts = listedForDrain(fresh);
+    if (problem || !facts?.confirmed?.has(record.session_id) || row.workspaceId !== record.workspace_id || row.isRunning || row.awaiting || row.wasInterrupted) {
+      return hold(problem ?? 'the app does not confirm the exact worker has finished; keep its reservation and check shepherd wakes status');
+    }
+    const activity = await sessionActivity(app, record.session_id, 30000, true);
+    const final = pickupWorker(app, record.session_id, pickup, record.check);
+    if (!activity.idle || activity.items?.length !== 0 || final.problem || final.stamp !== worker.stamp || final.worker !== record.worker) {
+      return hold('the exact worker or its transport is still live or unknown; keep its reservation and check shepherd wakes status');
+    }
+    const requestOperation = { action: 'successor', pickupId: pickup.pickupId, worker: record.worker, outcome };
+    if (record.successorOperation && !isDeepStrictEqual(record.successorOperation, requestOperation)) return hold('the saved successor evidence conflicts; do not start another worker');
+    save({ successorOperation: requestOperation });
+    const { result, problem: refused } = await operation(requestOperation);
+    if (refused) return hold(refused);
+    if (settledOperation(result)) return settled(result);
+    if (result?.status === 'no-work-remains') return save({ phase: 'dropped', note: 'Desk confirms no work remains' });
+    if (result?.status !== 'successor-authorized' || result.offer?.pickupId === pickup.pickupId) return hold('Desk has not authorized a new saved offer; keep the original operation and check shepherd wakes status');
+    const problems = savePickups(runner, { launcher: pickup.ack[1], config: pickup.ack.at(-3), state: pickup.ack.at(-1) },
+      { pickups: [result.offer], pickupState: {} }, app.state, new Date(clock()).toISOString(), pickup.pickupId);
+    if (problems.length) return hold(problems.join('; '));
+    const savedOffer = readRecord(path.join(pickupsDir(app.state), `${result.offer.pickupId}.json`));
+    if (!isDeepStrictEqual(savedOffer.pickup, result.offer) || savedOffer.successorOf !== pickup.pickupId) return hold('the exact successor offer was not saved; keep the original operation');
+    return save({ phase: 'replaced', successorId: result.offer.pickupId, note: 'Desk authorized one successor; its offer is saved for the next poll', awaiting: undefined });
+  };
 
   // Only Desk's reading of the worker's marked comment ends a pickup.
   const entry = stateEntry(output.pickupState, pickup);
   if (entry && record.offeredAt && entry.updatedAt === pickup.updatedAt && entry.offeredAt === record.offeredAt && ['claimed', 'answered'].includes(entry.status)) {
     return save({ phase: 'settled', status: entry.status, note: undefined, awaiting: undefined });
   }
-  if (entry && record.offeredAt && Date.parse(entry.offeredAt) > Date.parse(record.offeredAt)) {
+  if (entry && record.offeredAt && !record.successorOperation && Date.parse(entry.offeredAt) > Date.parse(record.offeredAt)) {
     return save({ phase: 'replaced', note: 'Desk has made a newer offer for this issue', awaiting: undefined });
   }
   // Desk drops an issue that has been closed for a month, and a review nobody asks for any more. An empty list can also mean
@@ -234,12 +318,21 @@ async function advance(file, record, { runner, output, deps, app, list }) {
     return save({ phase: 'dropped', note: 'Desk no longer lists this pickup', awaiting: undefined });
   }
 
+  if (!recovery && (record.successorOf || (record.worker && record.phase === 'acked'))) {
+    return hold('this fenced pickup requires the qualified runner; recovery is held. Check shepherd wakes status; do not start another worker');
+  }
+
   if (record.phase === 'saved') {
     const { value, error } = await runJson(deps, pickup.ack);
     const saved = value?.ok === true && !value.error && ((value.changed === true && value.reason === 'saved') || (value.changed === false && value.reason === 'already_saved'));
     if (!saved && value?.reason === 'stale_or_wrong_observer') return hold('Desk refused the save: the pickup is stale or belongs to another observer. Desk offers the issue again if it still needs a worker', { phase: 'refused' });
     if (!saved) return hold(`Desk has not confirmed the save (${error ?? oneLine(value.reason ?? 'unexpected answer')})`);
     save({ phase: 'acked', note: undefined });
+  }
+
+  if (recovery && record.session_id) {
+    const recovered = await recover();
+    if (recovered) return recovered;
   }
 
   if (record.phase === 'sent' || record.phase === 'delivered') {
@@ -256,14 +349,14 @@ async function advance(file, record, { runner, output, deps, app, list }) {
   // An earlier pass stopped while it was sending. `create` knows whether that message may have gone, so ask it before anything
   // else can hold the pickup: beforeSend still makes both checks if it was never sent.
   const interrupted = Boolean(record.check);
-  const key = record.attempt === 1 ? pickup.pickupId : `${pickup.pickupId}:${record.attempt}`;
   // Without its receipts, create would take this for new work and make a second session.
-  if (interrupted && !createdSession(app, key)) return hold('the record of its create is missing', { phase: 'sent' });
+  if (interrupted && !createdSession(app, key())) return hold('the record of its create is missing', { phase: 'sent' });
   if (!interrupted && record.retryAt && Date.parse(record.retryAt) > deps.now) return record;
   const later = (note, change = {}, most = MAX_RETRY_MINUTES) => hold(note, { ...change, tries: (record.tries ?? 0) + 1, retryAt: retryAt(clock(), record.tries ?? 0, most) });
 
-  const changed = interrupted ? null : await stillOffered(deps, record);
-  if (changed) return later(changed);
+  const checked = interrupted ? {} : await stillOffered(deps, record);
+  if (checked.problem) return later(checked.problem);
+  if (!record.offeredAt && text(checked.offeredAt)) save({ offeredAt: checked.offeredAt });
   if (record.session_id && !interrupted) {
     let problem;
     try { problem = workerProblem(await list(), record.session_id); } catch (error) { problem = `the app could not list its sessions (${reasonOf(error)})`; }
@@ -271,28 +364,54 @@ async function advance(file, record, { runner, output, deps, app, list }) {
   }
 
   // The app binds a create to its inputs, so a retry repeats the ones first used.
-  if (!record.args) save({ args: { project_id: pickup.repo, name: label(pickup), kickoff: { prompt: firstMessage(pickup), ...(runner.pickups.model ? { model: runner.pickups.model } : {}) } } });
+  if (!record.args) save({ args: { project_id: pickup.repo, name: label(pickup), kickoff: { prompt: firstMessage({ ...pickup, message: checked.message ?? pickup.message }), ...(runner.pickups.model ? { model: runner.pickups.model } : {}) } } });
   const requestId = randomUUID();
   const first = {
     request_id: requestId,
+    ...(recovery ? { async beforeCreate() { return (await stillOffered(deps, record)).problem ?? null; } } : {}),
+    ...(recovery ? { async afterCreate(id, workspace) {
+      save({ session_id: id, workspace_id: workspace });
+      const evidence = createEvidence(app, record.args, key());
+      if (!evidence.request || evidence.session?.session_id !== id || evidence.session.workspace_id !== workspace) return 'the exact create evidence is missing; do not start another worker';
+      const worker = pickupWorker(app, id, pickup, record.check);
+      if (worker.problem) return worker.problem;
+      if (worker.ended || (record.worker && record.worker !== worker.worker)) return 'the exact worker has ended or changed; its first message was not sent';
+      const problem = workerProblem(await rowsForWakes(app, app.now(), { saved: false, fresh: true }), id);
+      if (problem) return problem;
+      if (!record.worker) save({ worker: worker.worker });
+      const request = { action: 'bind', pickupId: pickup.pickupId, worker: record.worker };
+      save({ bindOperation: request });
+      const { result, problem: refused } = await operation(request);
+      if (refused) return refused;
+      if (settledOperation(result)) { settled(result); return 'Desk confirms a marked claim or answer; no message was sent'; }
+      if (result?.status !== 'worker-bound') return 'Desk has not bound the exact worker; its first message was not sent';
+      save({ bound: true });
+      return null;
+    } } : {}),
     async beforeSend(id, prompt) {
       if (record.session_id !== id) save({ session_id: id });
-      const moved = await stillOffered(deps, record);
-      if (moved) return moved;
-      const problem = workerProblem(await rowsForWakes(app, app.now()), id);
+      const problem = workerProblem(await rowsForWakes(app, app.now(), recovery ? { saved: false } : undefined), id);
       if (problem) return problem;
+      const moved = await stillOffered(deps, record);
+      if (moved.problem) return moved.problem;
+      if (recovery) {
+        const worker = pickupWorker(app, id, pickup, record.check);
+        if (!record.bound || worker.problem || worker.worker !== record.worker || worker.ended) return 'the bound worker is unavailable, changed or ended; its first message was not sent';
+      }
+      const message = record.successorOf ? firstMessage({ ...pickup, message: moved.message }) : prompt;
       // Saved before the write, so a lost reply is looked up by this exact request and never sent again.
-      save({ check: { session_id: id, request_id: requestId, hash: promptHash(prompt), cursor: checkpoint(app, id), sent_at: new Date(app.now()).toISOString() } });
-      return null;
+      save({ check: { session_id: id, request_id: requestId, hash: promptHash(message), cursor: checkpoint(app, id), sent_at: new Date(app.now()).toISOString() } });
+      return record.successorOf ? { prompt: message } : null;
     },
   };
   let made;
-  try { made = await create(app, { ...record.args, idempotency_key: key }, first); }
+  try { made = await create(app, { ...record.args, idempotency_key: key() }, first); }
   catch (error) { return later(reasonOf(error), error?.code === 'missing-model' ? { args: undefined } : {}); }
   const session = made.session_id ? { session_id: made.session_id } : {};
-  const settled = { ...session, tries: undefined, retryAt: undefined };
-  if (made.delivery_state === 'accepted') return save({ ...settled, phase: 'delivered', deliveredAt: new Date(clock()).toISOString(), note: undefined });
-  if (made.delivery_state === 'unknown') return hold(withoutAdvice(made.error), { ...settled, phase: 'sent' });
+  if (record.phase === 'settled') return record;
+  const completed = { ...session, tries: undefined, retryAt: undefined };
+  if (made.delivery_state === 'accepted') return save({ ...completed, phase: 'delivered', deliveredAt: new Date(clock()).toISOString(), note: undefined });
+  if (made.delivery_state === 'unknown') return hold(withoutAdvice(made.error), { ...completed, phase: 'sent' });
   // Everything below is proof that no first message went out.
   if (made.created === false) return later(withoutAdvice(made.error), { attempt: record.attempt + 1, args: undefined, check: undefined }, MAX_REFUSED_MINUTES);
   return later(withoutAdvice(made.error), { ...session, check: undefined });
@@ -307,7 +426,7 @@ function describe(record) {
   if (phase === 'acked' && record.check) return `session ${id} may have it: its first message was being sent. Shepherd checks on the next poll. Do not start another worker for it`;
   if (phase === 'acked') return `no worker has it yet. ${(note ?? 'A session is being started').replace(/\.$/, '')}. ${next ? `Shepherd tries again after ${next}` : 'Shepherd tries again on the next poll'}`;
   if (phase === 'sent') return `session ${id} may have it, but Shepherd has no receipt. It is held for that session and will not be sent again.${waiting || ` Run shepherd messages ${id} to look`}`;
-  if (phase === 'delivered') return `delivered to session ${id}, not claimed yet: Desk confirms that from the issue.${waiting}`;
+  if (phase === 'delivered') return `delivered to session ${id}, not claimed yet: Desk confirms that from the issue.${waiting}${note ? ` ${note}.` : ''}`;
   return note ?? phase;
 }
 
