@@ -1406,6 +1406,45 @@ test('unreconstructable visibility explains why placement waits, without a spent
   }
 });
 
+test('use that cannot be proven free is counted, and only holds cloud when it could reach the stop', async () => {
+  const renamed = { action: 'repo.rename', repo: 'example/renamed', old_name: 'free', repo_id: 3 };
+  const paid = { id: 2, name: 'paid', visibility: 'private' };
+  const free = { id: 1, name: 'free', visibility: 'public' };
+  for (const [setup, why] of [
+    [{ audit: [[visibilityChange('2001-09-08T12:00:00Z')]] }, 'a billed day spans a repository visibility change'],
+    [{ audit: [[renamed]] }, 'a billed repository changed identity during the month'],
+    [{ repos: [[paid]] }, 'a billed repository is missing from the repository list'],
+    [{ repos: [[{ ...free, visibility: undefined }, paid]] }, 'repository visibility is unknown'],
+  ]) {
+    const small = withHome();
+    billingFixture(small, { amount: 5, publicAmount: 1, ...setup });
+    const until = nextReset(NOW);
+    fs.writeFileSync(path.join(small.state, 'cloud-blocks.json'), JSON.stringify([{ repo: null, owner: 'example', reason: 'spent', usage: true, at: NOW - 1000, until }]));
+    const expected = [{ owner: 'example', status: 'below', usedCents: 750, stopCents: 850, why: `at most: ${why}` }];
+    for (const answer of [await ask(small), await ask(small)]) {
+      assert.equal(answer.place, 'cloud', why);
+      assert.deepEqual(answer.cloud.usage, expected, 'a cached answer keeps the reason too');
+    }
+    assert.deepEqual(cloudBlocks(small), []);
+
+    const exact = withHome();
+    billingFixture(exact, { amount: 5, publicAmount: 2, ...setup });
+    const held = await ask(exact);
+    assert.equal(held.place, 'wait');
+    assert.deepEqual(held.cloud.usage, [{ owner: 'example', status: 'uncertain', why }]);
+    assert.deepEqual(cloudBlocks(exact), []);
+  }
+});
+
+test('one unsplittable day leaves the free days of a busy public repository uncounted', async () => {
+  const d = withHome();
+  billingFixture(d, { amount: 5, publicAmount: 158782.23,
+    actions: [actionsRow('2001-09-05T00:00:00Z', 0.25)], audit: [[visibilityChange('2001-09-05T12:00:00Z')]] });
+  const answer = await ask(d);
+  assert.equal(answer.place, 'cloud');
+  assert.deepEqual(answer.cloud.usage.map((u) => [u.status, u.usedCents]), [['below', 675]]);
+});
+
 test('a reliable correction evicts a legacy gross-total cache and removes only its calculated closure', async () => {
   for (const protectedBlock of [null, 'manual', 'manual-spent', 'refused', 'spent']) {
     const d = withHome();

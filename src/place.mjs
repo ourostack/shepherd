@@ -652,14 +652,14 @@ function finishUsageRead(d, owner, id) {
   });
 }
 
-function recordUsage(d, { owner, month, checkedAt, usedCents, stopCents, now, until, readId }) {
+function recordUsage(d, { owner, month, checkedAt, usedCents, stopCents, uncertain, now, until, readId }) {
   return updateBlocks(d, () => {
     const record = startsRecord(d);
     if (record.usageReads[owner]?.id !== readId) return;
     const cache = readJson(at(d, BILLING_CACHE), {});
     const next = isRecord(cache) ? { ...cache } : {};
     try {
-      next[owner] = { version: BILLING_CACHE_VERSION, month, checkedAt, usedCents, stopCents, readId };
+      next[owner] = { version: BILLING_CACHE_VERSION, month, checkedAt, usedCents, stopCents, ...(uncertain ? { uncertain } : {}), readId };
       writeJson(d, BILLING_CACHE, next);
     } catch {
       return false;
@@ -692,6 +692,8 @@ function freshUsage(saved, month, now) {
     && Number.isSafeInteger(saved.stopCents) && saved.stopCents > 0;
 }
 
+const atMost = (bill) => typeof bill.uncertain === 'string' ? { why: `at most: ${bill.uncertain}` } : {};
+
 function confirmUsage(d, result) {
   if (!result.readings?.size) return result;
   const { usageReads, usageCommitted } = startsRecord(d);
@@ -714,7 +716,7 @@ function confirmUsage(d, result) {
     }
     if (latest && (latest.pending || saved?.readId === latest.id) && saved?.readId === usageCommitted[owner]
         && freshUsage(saved, read.month, now) && matchesBlock(saved, blocks, owner, until)) {
-      return { owner, status: saved.usedCents >= saved.stopCents ? 'reached' : 'below', usedCents: saved.usedCents, stopCents: saved.stopCents };
+      return { owner, status: saved.usedCents >= saved.stopCents ? 'reached' : 'below', usedCents: saved.usedCents, stopCents: saved.stopCents, ...atMost(saved) };
     }
     if (latest) {
       wait = true;
@@ -764,7 +766,7 @@ async function checkUsage(d, repo, read) {
     let bill;
     const { saved, id: readId } = readState;
     const cached = freshUsage(saved, month, askedAt);
-    if (cached) bill = { usedCents: saved.usedCents, complete: true };
+    if (cached) bill = { ...saved, complete: true };
     else {
       try { bill = await read(owner, askedAt, gh); } catch { bill = null; }
     }
@@ -772,7 +774,8 @@ async function checkUsage(d, repo, read) {
     const usedCents = bill?.usedCents;
     const stopCents = includedCents - reserveCents;
     const current = Number.isSafeInteger(usedCents) && usedCents >= 0 && now < until;
-    if (!current || bill.complete !== true) {
+    // An uncertain total is the most that can have been used, so it only matters once it reaches the stop.
+    if (!current || bill.complete !== true || (bill.uncertain && usedCents >= stopCents)) {
       if (now < until && bill?.uncertain) {
         usage.push({ owner, status: 'uncertain', why: bill.uncertain });
         readState.note = `monthly usage for ${owner} is uncertain: ${bill.uncertain}; have the owner verify history and that the configured gh can read the organization's audit log, then retry shepherd place`;
@@ -786,14 +789,14 @@ async function checkUsage(d, repo, read) {
       finishUsageRead(d, owner, readId);
       continue;
     }
-    const recorded = recordUsage(d, { owner, month, checkedAt: cached ? saved.checkedAt : askedAt, usedCents, stopCents, now, until, readId });
+    const recorded = recordUsage(d, { owner, month, checkedAt: cached ? saved.checkedAt : askedAt, usedCents, stopCents, uncertain: bill.uncertain, now, until, readId });
     if (recorded === false) {
       readState.wait = true;
       readState.note = `could not save monthly usage for ${owner}; check that Shepherd state is writable, then retry shepherd place`;
       finishUsageRead(d, owner, readId);
       usage.push({ owner, status: 'unavailable' });
     } else {
-      usage.push({ owner, status: usedCents >= stopCents ? 'reached' : 'below', usedCents, stopCents });
+      usage.push({ owner, status: usedCents >= stopCents ? 'reached' : 'below', usedCents, stopCents, ...atMost(bill) });
     }
   }
   return { readings, notes, ...(usage.length ? { usage } : {}), note: notes.length ? notes.join('; ') : undefined,
