@@ -10,7 +10,7 @@ import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync
 import { userInfo } from "node:os";
 import nodePath, { basename, isAbsolute, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { CLAIM_SET, claimSetText, type Claim, type ClaimSurface, isChecksReport, type ChecksReport, isReservedPersonOnly, type UiEntry, devCommandIn, devCommandsIn, sourceCheckoutTexts, checkFailureCopyAllow, vagueFailureIn, vagueFailuresIn, type FailureCopyAllow, isGenericAudience, isOutcome, OUTCOME_STATES, validateOutcome, hasAnsi, stripAnsi, isWait, validateWait, checkWorkEvent, quietPipes, runCli, defineCli, defineCommand, parse, type FlagSpec, type Input, defineExitCodes, AxError, isAxError, shellWord as typedWord } from "./xray.kit.mts";
+import { CLAIM_SET, claimSetText, type Claim, type ClaimSurface, isChecksReport, type ChecksReport, isReservedPersonOnly, type UiEntry, devCommandIn, devCommandsIn, sourceCheckoutTexts, checkFailureCopyAllow, vagueFailureIn, vagueFailuresIn, wordsForPersonIn, wordsForPersonsIn, type FailureCopyAllow, isGenericAudience, isOutcome, OUTCOME_STATES, validateOutcome, hasAnsi, stripAnsi, isWait, validateWait, checkWorkEvent, quietPipes, runCli, defineCli, defineCommand, parse, type FlagSpec, type Input, defineExitCodes, AxError, isAxError, shellWord as typedWord } from "./xray.kit.mts";
 import { isGateSource } from "./xray.kit.mts";
 
 /**
@@ -690,7 +690,7 @@ function contains(folder: string, path: string, paths: PlatformPath = nodePath):
 
 function insideRoots(real: string, roots: readonly string[]): boolean {
   return roots.some((root) => {
-    const base = realOrNull(root);
+    const base = systemPathOrNull(root);
     return base !== null && contains(base, real);
   });
 }
@@ -848,6 +848,8 @@ function mockFileProblem(opts: XrayOptions, name: string, guardPath?: string): s
   let path = value;
   if (value.startsWith("file:")) {
     if (!/^file:\/(?:\/{2})?[^/]/.test(value) || /[?#\\]/.test(value)) return invalid;
+    // Node collapses `..` in a file URL, and some servers, SQLite's own URLs among them, hand it to the system.
+    if (/\/(?:\.|%2e){2}(?:\/|$)/i.test(value)) return invalid;
     try {
       path = fileURLToPath(value);
     } catch {
@@ -856,9 +858,12 @@ function mockFileProblem(opts: XrayOptions, name: string, guardPath?: string): s
   }
   if (!isAbsolute(path) || /^[/\\]{2}/.test(path)) return invalid;
   const real = realOrNull(path);
-  if (!real || !insideRoots(real, [home, process.cwd()])) return invalid;
-  const file = statSync(real);
-  if (!file.isFile() || file.nlink !== 1) return invalid;
+  if (!real) return invalid;
+  const file = resolvedPath(real, nodePath);
+  // The server may follow `link/..` or collapse it, so both must lead to the file the guard confirms.
+  if (readings(path).some((read) => resolvedPath(read, nodePath) !== file) || !insideRoots(file, [home, process.cwd()])) return invalid;
+  const found = statSync(real);
+  if (!found.isFile() || found.nlink !== 1) return invalid;
   if (guardPath !== undefined && guardPath !== real) return "have --guard verify the synthetic database and print only its real absolute path";
   return null;
 }
@@ -877,9 +882,11 @@ async function checkSafety(opts: XrayOptions, guardPassed: boolean, guardPath?: 
   const far = urls.filter((u) => !isLoopback(u));
   // A stub is an --env value naming an executable file: a program the CLI is pointed at instead of the real service.
   // A data path is not a stub. Only --mock-file opts into a separate file check.
-  const stubs = Object.values(opts.env).filter((v) => isAbsolute(v) && isExecutableFileSync(v));
+  const stubs = Object.values(opts.env).filter((v) => isAbsolute(v) && readings(v).some(isExecutableFileSync));
   const roots = [opts.home, process.cwd()].flatMap((r) => (r ? [resolve(r)] : []));
-  const stubProblems = stubs.map((s) => realpathSync(s)).filter((real) => !insideRoots(real, roots)).map((real) => `${real} is outside the X-ray's home and the repository`);
+  // Node also collapses `link/..` inside a link's own target, and runs its main script from there.
+  const stubPaths = stubs.flatMap((s) => readings(s)).flatMap((path) => [path, realOrNull(path) ?? path]);
+  const stubProblems = [...new Set(stubPaths.map((path) => resolvedPath(path, nodePath)))].filter((real) => !insideRoots(real, roots)).map((real) => `${real} is outside the X-ray's home and the repository`);
   if (stubs.length) checks.push({ name: "stub", ok: stubProblems.length === 0, note: stubProblems.length ? stubProblems.join("; ") : `${stubs.length} stub(s) inside the home or the repository` });
   if (opts.mockFile !== undefined) {
     const problem = mockFileProblem(opts, opts.mockFile, guardPath ?? "");
@@ -1764,6 +1771,29 @@ async function checkCli(ctx: Context) {
     for (const [text, note] of found) rec.add("copy.precise-failure", clip(text, 60), "fail", note);
     for (const [match, reason] of allowed) rec.add("copy.precise-failure", clip(match, 60), "pass", `allowed: ${reason}`);
     if (!found.size && !allowed.size) rec.add("copy.precise-failure", `all ${calls.length} calls`, "pass", "every failure in help, errors, refusals, outcomes and findings says what happened");
+  }
+
+  // No message hands the agent a ready-made sentence for the person: read where copy.precise-failure reads.
+  {
+    const found = new Map<string, string>();
+    const allowed = new Map<string, string>();
+    for (const c of calls) {
+      const isHelp = c.args[0] === "help" || c.args.includes("--help");
+      const j = parseJson(c.stdout);
+      const say = (where: string, match: string, text: string, entry: FailureCopyAllow | null) => {
+        if (entry) allowed.set(entry.match, entry.reason);
+        else if (!found.has(text)) found.set(text, `\`${clip(c.shown, 80)}\` ${where}: ${JSON.stringify(clip(match, 120))} hands the agent words to repeat; give it what happened and what it can do next`);
+      };
+      if (j.ok) for (const f of wordsForPersonsIn(j.value, { messagesOnly: !isHelp, allow: ctx.allow })) say(f.where, f.match, f.text, f.allowed);
+      const text = [c.stderr, ...(!j.ok && (isHelp || c.code !== 0) ? [c.stdout] : [])];
+      for (const said of text) {
+        const match = wordsForPersonIn(said);
+        if (match) say("prints", match, match, ctx.allow.find((e) => said.includes(e.match)) ?? null);
+      }
+    }
+    for (const [text, note] of found) rec.add("copy.agents-own-words", clip(text, 60), "fail", note);
+    for (const [match, reason] of allowed) rec.add("copy.agents-own-words", clip(match, 60), "pass", `allowed: ${reason}`);
+    if (!found.size && !allowed.size) rec.add("copy.agents-own-words", `all ${calls.length} calls`, "pass", "no help, error, refusal, outcome or finding hands the agent a sentence to repeat to the person");
   }
 
   // Across every call.
