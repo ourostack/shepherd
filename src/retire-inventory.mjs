@@ -1,5 +1,6 @@
 // The database selects possible retirees. Only the app can confirm what a session is doing now.
 import fs from 'node:fs';
+import zlib from 'node:zlib';
 import { checkpoint, recentHistoryFacts, sessionActivity, stillIdle } from './delivery.mjs';
 import { FIRST_MESSAGE_SCAN_BYTES, MESSAGE_HEAD_CHARS, hydrateLiveAncestors, mergeSuccessions, namedPredecessor, refreshSuccessions } from './handoff.mjs';
 import { MAX_LINE_BYTES, loopState, promptHash, readFrom } from './history.mjs';
@@ -406,11 +407,13 @@ export const kickoffCause = (error) => error instanceof KickoffFailure ? error.c
 
 // Unlike readFrom, never skip an oversized line or replace invalid UTF-8:
 // either could hide the first claim. Keep only one event across chunks.
-export function* kickoffLines(fd, length) {
+// `log` is an open file, or the bytes of a log that was packed.
+export function* kickoffLines(log, length) {
   let parts = [], bytes = 0;
   for (let pos = 0; pos < length;) {
-    const chunk = Buffer.allocUnsafe(Math.min(16 * 1024, length - pos));
-    if (fs.readSync(fd, chunk, 0, chunk.length, pos) !== chunk.length) throw new Error('session kickoff changed');
+    const size = Math.min(16 * 1024, length - pos);
+    const chunk = Buffer.isBuffer(log) ? log.subarray(pos, pos + size) : Buffer.allocUnsafe(size);
+    if (!Buffer.isBuffer(log) && fs.readSync(log, chunk, 0, size, pos) !== size) throw new Error('session kickoff changed');
     pos += chunk.length;
     for (let start = 0; start < chunk.length;) {
       const end = chunk.indexOf(10, start);
@@ -429,6 +432,15 @@ export function* kickoffLines(fd, length) {
 
 export const kickoffStamp = (stat) => `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
 
+// The start of a log that archiving packed. Only a prefix is unpacked, so a
+// first message further in than this stays unverified.
+const PACKED_BYTES = 64 * 1024;
+function unpackedStart(fd, size) {
+  const packed = Buffer.allocUnsafe(Math.min(size, PACKED_BYTES));
+  if (fs.readSync(fd, packed, 0, packed.length, 0) !== packed.length) throw new Error('session kickoff changed');
+  return zlib.gunzipSync(packed, { finishFlush: zlib.constants.Z_SYNC_FLUSH });
+}
+
 // Dispatch keeps its conservative 64 KiB window and 64 MiB pass budget.
 // A read-only preview limits the first user event, not its position in the log.
 export function kickoffReader(d, { preview = false } = {}) {
@@ -436,8 +448,10 @@ export function kickoffReader(d, { preview = false } = {}) {
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let remaining = 64 * 1024 * 1024;
   return (id) => {
-    const file = d.historyPath(id);
-    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    let file = d.historyPath(id);
+    let stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    const packed = !stat;
+    if (packed) stat = fs.lstatSync(file += '.gz', { throwIfNoEntry: false });
     if (!stat) throw new KickoffFailure(cache.has(id) ? 'read-error' : 'no-log');
     const stamp = kickoffStamp(stat);
     const hit = cache.get(id);
@@ -449,7 +463,8 @@ export function kickoffReader(d, { preview = false } = {}) {
     let head;
     try {
       let identified = false;
-      for (const line of kickoffLines(fd, length)) {
+      const log = packed ? unpackedStart(fd, stat.size) : fd;
+      for (const line of kickoffLines(log, packed ? log.length : length)) {
         let event;
         try { event = JSON.parse(decoder.decode(line)); }
         catch { throw new KickoffFailure('parse-error'); }
