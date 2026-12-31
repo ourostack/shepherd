@@ -4357,6 +4357,23 @@ test('create finds the checkout by its own origin when the app never answers wit
   }
 });
 
+test('create uses the checkout, not the app\'s GitHub-only registration beside it, in the plain list', async () => {
+  // ourostack/ouro-ui on 2026-12-31: the app lists a GitHub-only entry with an empty path beside the checkout, which has no GitHub name yet.
+  const remote = { id: 'remote', name: 'orchard', containerKind: 'repository', mainRepoPath: '', githubOwner: 'example', githubRepo: 'orchard', githubHost: 'github.com', showInSidebar: false };
+  await withUnhydratedApp({ orchard: 'https://github.com/example/orchard.git' }, async ({ d, app, repositories, asked }) => {
+    repositories.unshift(remote);
+    const made = await create(d, { project_id: 'example/orchard' });
+    assert.equal(made.repository_id, 'orchard');
+    assert.deepEqual(asked(), ['list_repositories', 'list_repositories', 'create_worktree_workspace', 'create_session']);
+    assert.equal(app.received[2].repository_id, 'orchard');
+  });
+  // Beside two checkouts it decides nothing: they are still ambiguous.
+  await withUnhydratedApp({ one: 'https://github.com/example/orchard.git', two: 'git@github.com:example/orchard.git' }, async ({ d, repositories }) => {
+    repositories.unshift(remote);
+    await assert.rejects(create(d, { project_id: 'example/orchard' }), { code: 'ambiguous-project' });
+  });
+});
+
 test('create finds a path in the plain list when the app never answers with hydrated repositories', async () => {
   await withUnhydratedApp({ orchard: null }, async ({ d, repositories }) => {
     assert.equal((await create(d, { project_id: repositories[0].mainRepoPath })).repository_id, 'orchard');
