@@ -3,7 +3,7 @@
 import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -718,6 +718,14 @@ test('a refusal comes back as the same error, and with no server the read return
     assert.equal(fs.existsSync(servePath(root)), false);
     assert.equal(await readViaWatch(root, 'sessions', {}), null);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a command with no TMPDIR, as over SSH, looks for the watch in the user's own temporary folder", { skip: process.platform !== 'darwin' && 'only macOS has one' }, () => {
+  const own = execFileSync('/usr/bin/getconf', ['DARWIN_USER_TEMP_DIR'], { encoding: 'utf8' }).trim();
+  const ask = (env) => execFileSync(process.execPath, ['--input-type=module', '-e', `import { servePath } from ${JSON.stringify(new URL('../src/serve.mjs', import.meta.url).href)}; console.log(servePath('/some/home'));`], { encoding: 'utf8', env: { HOME: process.env.HOME, ...env } }).trim();
+  assert.equal(path.dirname(ask({})), path.resolve(own));
+  assert.equal(ask({}), ask({ TMPDIR: own }), 'where a watch started by launchd listens');
+  assert.equal(path.dirname(ask({ TMPDIR: process.env.TMPDIR })), process.env.TMPDIR, 'a TMPDIR that is set still decides');
 });
 
 test('a socket file left by a dead watch is replaced; a live one is respected', async () => {

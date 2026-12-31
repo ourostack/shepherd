@@ -461,7 +461,7 @@ function status(row, listed, pending, d, successors) {
 
 // Every session in the sidebar with its status, counts by state; `state` keeps only the sessions in that state.
 export async function sessions(d, { state } = {}) {
-  const listed = await rows(d);
+  const listed = await rows(d, d.now(), { saved: true });
   const pending = readPending(d);
   const successors = handoffSuccessors(d);
   const count = (keep) => listed.filter(keep).length;

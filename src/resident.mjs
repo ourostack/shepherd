@@ -7,9 +7,9 @@ import { healthDeps, pass } from './health-watch.mjs';
 import { config as quotaConfig, listen as listenQuota, tick as quotaTick } from './quota.mjs';
 import { sidebarConfig, tidy as sidebarTidy, unsupportedLine } from './sidebar.mjs';
 import { actionLine, retireDeps, watchRetire } from './retire.mjs';
-import { rows as sessionRows } from './rows.mjs';
+import { fromSavedList, rows as sessionRows } from './rows.mjs';
 import { runDueWakes, wakesConfig } from './wakes.mjs';
-import { resumeStuck, stuckResumeConfig } from './stuck-resume.mjs';
+import { resumeStuck, stuckPlan, stuckResumeConfig } from './stuck-resume.mjs';
 import { trustAll, trustConfig } from './trust.mjs';
 import { inboxConfig, pollInboxes } from './inbox.mjs';
 import { morning as signinMorning, routeHousesitter, signinConfig, undeliveredMorning } from './signin.mjs';
@@ -175,9 +175,12 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
       name: 'stuck resume',
       run: async () => {
         if (!stuckResumeConfig().enabled) return;
-        const listed = await sessionRows(d);
+        // The saved list is enough to look every pass. Before it sends a resume message, the app has to list the session too.
+        const at = d.now();
+        let listed = await sessionRows(d, at, { saved: true });
+        if (fromSavedList(listed) && stuckPlan(listed, d, at).some((s) => s.resume)) listed = await sessionRows(d, at, { fresh: true });
         // Not awaited: one session that will not wake holds its send for minutes, and the next pass has others to resume.
-        resumeStuck(listed, { ...d, tell: health.tell })
+        resumeStuck(listed, { ...d, tell: health.tell }, at)
           .then((resumed) => { if (!quiet && resumed) say(`stuck resume: ${resumed} session(s) resumed`); })
           .catch((e) => log(`shepherd: stuck resume failed: ${e.message}`));
       },

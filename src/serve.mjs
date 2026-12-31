@@ -2,6 +2,7 @@
 // bootstrap, so a caller that polls `sessions`, `session` or `messages` every few seconds costs real quota. The resident
 // `watch --every` instead shares one app connection for reads over a small local Unix socket; the CLI
 // tries that socket first and reads directly (a new connection) only when nothing is serving.
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -17,10 +18,21 @@ export const SERVED_VERBS = ['sessions', 'session', 'messages', 'catch-up-ready'
 export const SERVE_CALL_MS = 15000;
 const CONNECT_MS = 5000;
 
+// macOS gives each user one temporary folder, but a command run over SSH has no TMPDIR to name it. os.tmpdir() then says /tmp,
+// where no watch is listening, and the command opens its own connection to the app. So ask the system, not the environment.
+let userTemp;
+function tempFolder() {
+  if (process.env.TMPDIR || process.platform !== 'darwin') return os.tmpdir();
+  if (userTemp === undefined) {
+    try { userTemp = execFileSync('/usr/bin/getconf', ['DARWIN_USER_TEMP_DIR'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { userTemp = ''; }
+  }
+  return userTemp || os.tmpdir();
+}
+
 // Short enough for the 104-byte Unix socket limit however deep the home folder is; one per Copilot home, and per user.
 export function servePath(copilotHome) {
   const key = createHash('sha256').update(path.resolve(copilotHome)).digest('hex').slice(0, 10);
-  return path.join(os.tmpdir(), `shepherd-${process.getuid?.() ?? 'u'}-${key}.sock`);
+  return path.join(tempFolder(), `shepherd-${process.getuid?.() ?? 'u'}-${key}.sock`);
 }
 
 // These requests can get answers without an ID even when we supplied one.
@@ -175,8 +187,8 @@ export function heldExchange(copilotHome) {
     }
   }
   function exchange(messages, options = {}) {
-    const { done, waitMs = 10000, keep = () => true, beforeSend, deadline = Infinity } = options;
-    const isolated = messages.some((m) => needsOwnSocket(m, beforeSend));
+    const { done, waitMs = 10000, keep = () => true, beforeSend, deadline = Infinity, fresh = false } = options;
+    const isolated = fresh || messages.some((m) => needsOwnSocket(m, beforeSend));
     const exclusive = !isolated && messages.some(untagged);
     const sending = messages.some((m) => m.type === 'send_message');
     return new Promise((resolve, reject) => {
@@ -258,7 +270,7 @@ export function heldExchange(copilotHome) {
       }
       if (isolated) {
         let connection;
-        try { connection = takeWriter(messages.some(untagged)); } catch { return finish(unavailable()); }
+        try { connection = fresh ? open(socketUrl(copilotHome), true) : takeWriter(messages.some(untagged)); } catch { return finish(unavailable()); }
         job.start(connection);
         return;
       }
