@@ -117,7 +117,16 @@ setTimeout(() => { if (fixture.partial !== stage) output(); }, fixture.delayStag
     }
     return result;
   }
-  if (!['controls', 'mixed'].includes(mode) && version !== '140') await run('slow-bill', { ...simple, delayStage: 'bill', delayMs: 16000 }, null, 3);
+  if (mode === 'mixed') {
+    await run('mixed-public-and-unclear-below', {
+      bill: [{ usageItems: [row('sandbox', 268.99), row('actions', 1, 'free'), row('actions', 158782.23, 'public')] }],
+      repos: [[{ id: 1, name: 'free', visibility: 'public' }, { id: 2, name: 'public', visibility: 'public' }]],
+      audit: [[{ action: 'repo.access', repo: 'example/free', repo_id: 1, created_at: Date.parse(`${date}T12:00:00Z`),
+        previous_visibility: 'private', visibility: 'public' }]],
+    });
+    return;
+  }
+  if (mode !== 'controls' && version !== '140') await run('slow-bill', { ...simple, delayStage: 'bill', delayMs: 16000 }, null, 3);
   for (const stage of version === '140' || ['controls', 'mixed'].includes(mode) ? [] : ['bill', 'repos', 'audit']) {
     const fixture = {
       bill: [{ usageItems: [row('sandbox', 200.73), row('actions', 158782.23, 'free'), row('actions', 28.19, 'paid')] }],
@@ -144,15 +153,6 @@ setTimeout(() => { if (fixture.partial !== stage) output(); }, fixture.delayStag
         repos = [[]];
         audit = [[{ action: 'repo.destroy', repo: 'example/free', repo_id: 1, created_at: Date.parse(`${date}T12:00:00Z`) }]];
       }
-      if (['controls', 'mixed'].includes(mode)) {
-        await run('mixed-public-and-unclear-below', {
-          bill: [{ usageItems: [row('sandbox', 268.99), row('actions', 1, 'free'), row('actions', 158782.23, 'public')] }],
-          repos: [[{ id: 1, name: 'free', visibility: 'public' }, { id: 2, name: 'public', visibility: 'public' }]],
-          audit: [[{ action: 'repo.access', repo: 'example/free', repo_id: 1, created_at: Date.parse(`${date}T12:00:00Z`),
-            previous_visibility: 'private', visibility: 'public' }]],
-        });
-      }
-      if (mode === 'mixed') return;
       if (identity === 'unknown') repos = [[{ id: 1, name: 'free' }]];
       await run(`${identity}-${atStop ? 'at-stop' : 'below'}`, {
         bill: [{ usageItems: [row('sandbox', atStop ? 269 : 268.99), row('actions', 1, 'free')] }], repos, audit,

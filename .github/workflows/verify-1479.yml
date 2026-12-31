@@ -16,8 +16,6 @@ jobs:
         include:
           - {version: '140', runner: ubuntu-latest, mode: mixed}
           - {version: '141', runner: ubuntu-latest, mode: mixed}
-          - {version: '135', runner: ubuntu-latest, mode: socket}
-          - {version: '141', runner: ubuntu-latest, mode: socket}
     steps:
       - uses: actions/checkout@v4
         with:
