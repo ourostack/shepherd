@@ -1,6 +1,6 @@
 // Stuck resume: a session with work waiting gets a message to carry on, every time it stops: there is no daily count. A
 // message that failed, or that arrived and started no turn, is sent again after a wait, up to RESUME_TRIES times per stop;
-// one the app took is not. A session still stopped after that, or left alone for its size, is kept in `left`, which
+// one the app took is not, and one that may still arrive is given the whole send time first. A session still stopped after that, or left alone for its size, is kept in `left`, which
 // `shepherd watch --status` shows, and the agent is told once (the size watch speaks for the ones over the size limit). A
 // send can wait minutes for a slow session, so a later pass may run while one is out: the record on disk says which are.
 // Its own history says whether work waits: its agent loop stopped (its last turn called tools and no next turn
@@ -50,8 +50,10 @@ function reachesBackTo(lines, since) {
   return false;
 }
 const startOf = (entry) => Date.parse(entry.started_at ?? entry.at);
+// Whether a send started by this try could still be out.
+const inTime = (entry, now) => now - startOf(entry) < RESUME_SEND_MS + 60000;
 // Out now, in this process or another. A Shepherd that died mid-send leaves the mark, so it lapses once no send could still be out.
-const sending = (entry, now) => entry?.delivery === 'sending' && now - startOf(entry) < RESUME_SEND_MS + 60000;
+const sending = (entry, now) => entry?.delivery === 'sending' && inTime(entry, now);
 // Records from before `delivery` was kept say only whether the app took the message.
 const taken = (entry) => (entry.delivery ? entry.delivery === 'accepted' : entry.ok === true);
 
@@ -140,6 +142,8 @@ function holdReason(row, { resumed, left }, now, d, successor) {
   const tries = before.tries ?? 1;
   const failed = ['not_sent', 'refused'].includes(before.delivery) && !arrived;
   const spent = tries >= RESUME_TRIES;
+  // The app can hang up on a message it still delivers minutes later, so a second one now could make two.
+  if (before.delivery === 'unknown' && inTime(before, now)) return alone('its resume message may still arrive; it is checked again 11 minutes after it was sent');
   if (!(spent && failed) && now - Date.parse(before.at) < RESUME_WAIT_MS) return alone(taken(before) ? 'it was just sent its resume message' : 'its resume message just failed; it is checked again after 5 minutes');
   if (queued) return alone('the app took its resume message, but no turn started', true);
   if (spent) return alone(`it is still stopped after ${tries} resume messages${before.error ? ` (the last: ${before.error})` : ''}`, true);
