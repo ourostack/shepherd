@@ -27,6 +27,8 @@ const sql = SCHEMA + insert('sessions', {
 
 async function receipts(r) {
   const { deps } = await load(r, 'sessions.mjs');
+  const { checkpoint, saveCheck } = await load(r, 'delivery.mjs');
+  const { promptHash } = await load(r, 'history.mjs');
   const { startReadServer, servePath } = await load(r, 'serve.mjs');
   const { copilotReplies } = await import(pathToFileURL(path.join(r.dir, 'test', 'fake-copilot.mjs')));
   const receipt = id(77);
@@ -35,7 +37,7 @@ async function receipts(r) {
     toolCallId: source, toolName: 'bash',
     arguments: { command: `shepherd send ${id(6)} --message "Synthetic request" --why "Disposable verification" --json` },
   }, new Date().toISOString()]];
-  let queue = [];
+  let queue = [{ kind: 'message', text: 'Synthetic delivered prompt', request_id: receipt }];
   const stock = copilotReplies({ chats: [chat(S)] });
   const reply = m => m.type === 'get_session_queue'
     ? [{ type: 'session_queue', request_id: m.request_id, session_id: S, data: { items: queue } }]
@@ -45,7 +47,11 @@ async function receipts(r) {
   const lookup = (kind, more = {}) => w.run(['messages', S, kind, kind === '--request-id' ? receipt : source, '--json'], more);
   try {
     w.history(S, [...settled, ...sourceEvents]);
-    resident = await startReadServer(deps({ copilotHome: w.copilotHome, state: path.join(w.root, 'state') }));
+    const d = deps({ copilotHome: w.copilotHome, state: path.join(w.home, 'Library', 'Caches', 'shepherd') });
+    saveCheck(d, { session_id: S, request_id: receipt, sent_at: new Date().toISOString(),
+      hash: promptHash('Synthetic delivered prompt'), cursor: checkpoint(d, S),
+      status: 'queued', delivery_state: 'accepted' });
+    resident = await startReadServer(d);
     const before = w.fake.connections;
     for (let i = 0; i < 3; i++) {
       for (const kind of ['--request-id', '--sent']) {
@@ -63,6 +69,7 @@ async function receipts(r) {
     show('fresh request evidence', { status: fresh.status, receipt_state: fresh.json?.receipt_state });
     assert.equal(fresh.json?.receipt_state, 'received');
     show('receipt connections', { sequential, afterConcurrent, fresh: fresh.json?.receipt_state });
+    w.history(S, [...settled, ...sourceEvents]);
     await resident.close(); resident = null;
     const directBefore = w.fake.connections;
     for (const kind of ['--sent', '--request-id']) assert.equal((await lookup(kind)).status, 0);
