@@ -252,8 +252,6 @@ export function agentCommands({ guard, copilotHome }) {
         }
         try {
           const home = copilotHome(input);
-          // An older resident would ignore the lookup and return unrelated conversation text.
-          if (verb === 'messages' && (args.sent !== undefined || args.request_id !== undefined)) return await guard(verb, () => runOperation(verb, args, deps({ copilotHome: home })));
           // A resident watch answers the reads over its one held app connection; without one, the read opens its own.
           const result = await guard(verb, async () => (await readViaWatch(home, verb, args)) ?? runOperation(verb, args, { ...deps({ copilotHome: home }), notice: (text) => process.stderr.write(`shepherd: ${text}\n`) }));
           if (verb === 'archive' && result.code === 'desk-schedules' && ctx?.json) process.stderr.write(`shepherd: ${result.code}: ${result.error}\n`);
