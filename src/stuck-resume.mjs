@@ -143,7 +143,7 @@ function holdReason(row, { resumed, left }, now, d, successor) {
   const failed = ['not_sent', 'refused'].includes(before.delivery) && !arrived;
   const spent = tries >= RESUME_TRIES;
   // The app can hang up on a message it still delivers minutes later, so a second one now could make two.
-  if (before.delivery === 'unknown' && inTime(before, now)) return alone('its resume message may still arrive; it is checked again 11 minutes after it was sent');
+  if (before.delivery === 'unknown' && inTime(before, now)) return alone('its resume message may still arrive; it is checked again at least 11 minutes after it was sent');
   if (!(spent && failed) && now - Date.parse(before.at) < RESUME_WAIT_MS) return alone(taken(before) ? 'it was just sent its resume message' : 'its resume message just failed; it is checked again after 5 minutes');
   if (queued) return alone('the app took its resume message, but no turn started', true);
   if (spent) return alone(`it is still stopped after ${tries} resume messages${before.error ? ` (the last: ${before.error})` : ''}`, true);
