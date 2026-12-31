@@ -117,8 +117,8 @@ setTimeout(() => { if (fixture.partial !== stage) output(); }, fixture.delayStag
     }
     return result;
   }
-  if (mode !== 'controls' && version !== '140') await run('slow-bill', { ...simple, delayStage: 'bill', delayMs: 16000 }, null, 3);
-  for (const stage of version === '140' || mode === 'controls' ? [] : ['bill', 'repos', 'audit']) {
+  if (!['controls', 'mixed'].includes(mode) && version !== '140') await run('slow-bill', { ...simple, delayStage: 'bill', delayMs: 16000 }, null, 3);
+  for (const stage of version === '140' || ['controls', 'mixed'].includes(mode) ? [] : ['bill', 'repos', 'audit']) {
     const fixture = {
       bill: [{ usageItems: [row('sandbox', 200.73), row('actions', 158782.23, 'free'), row('actions', 28.19, 'paid')] }],
       repos: [[{ id: 1, name: 'free', visibility: 'public' }, { id: 2, name: 'paid', visibility: 'private' }]],
@@ -130,7 +130,7 @@ setTimeout(() => { if (fixture.partial !== stage) output(); }, fixture.delayStag
     await run(`denied-${stage}`, { ...fixture, fail: stage, delayMs: 0 });
   }
   if (version === '130') return;
-  for (const identity of mode === 'controls' ? [] : ['newly-public', 'renamed', 'deleted', 'unknown']) {
+  for (const identity of ['controls', 'mixed'].includes(mode) ? [] : ['newly-public', 'renamed', 'deleted', 'unknown']) {
     for (const atStop of [false, true]) {
       let repos = [[{ id: 1, name: 'free', visibility: 'public' }]], audit = [[]];
       if (identity === 'newly-public') audit = [[{ action: 'repo.access', repo: 'example/free', repo_id: 1,
@@ -140,7 +140,11 @@ setTimeout(() => { if (fixture.partial !== stage) output(); }, fixture.delayStag
         audit = [[{ action: 'repo.rename', repo: 'example/renamed', old_name: 'free', repo_id: 1,
           created_at: Date.parse(`${date}T12:00:00Z`) }]];
       }
-      if (mode === 'controls') {
+      if (identity === 'deleted') {
+        repos = [[]];
+        audit = [[{ action: 'repo.destroy', repo: 'example/free', repo_id: 1, created_at: Date.parse(`${date}T12:00:00Z`) }]];
+      }
+      if (['controls', 'mixed'].includes(mode)) {
         await run('mixed-public-and-unclear-below', {
           bill: [{ usageItems: [row('sandbox', 268.99), row('actions', 1, 'free'), row('actions', 158782.23, 'public')] }],
           repos: [[{ id: 1, name: 'free', visibility: 'public' }, { id: 2, name: 'public', visibility: 'public' }]],
@@ -148,10 +152,7 @@ setTimeout(() => { if (fixture.partial !== stage) output(); }, fixture.delayStag
             previous_visibility: 'private', visibility: 'public' }]],
         });
       }
-      if (identity === 'deleted') {
-        repos = [[]];
-        audit = [[{ action: 'repo.destroy', repo: 'example/free', repo_id: 1, created_at: Date.parse(`${date}T12:00:00Z`) }]];
-      }
+      if (mode === 'mixed') return;
       if (identity === 'unknown') repos = [[{ id: 1, name: 'free' }]];
       await run(`${identity}-${atStop ? 'at-stop' : 'below'}`, {
         bill: [{ usageItems: [row('sandbox', atStop ? 269 : 268.99), row('actions', 1, 'free')] }], repos, audit,
@@ -253,7 +254,7 @@ async function socket() {
     for (let i = 0; i < 2; i++) afterRestart.push(await s.cli(['sessions', '--json']));
     record({ version, scenario: 'app-restart', exits: afterRestart.map(r => r.status),
       replacementConnections: app.connections, requests: app.received.map(r => r.type) });
-    const old = Date.now() - 120000;
+    const old = Date.now() - 300000;
     writeHistory(s.appHome, lane, [['assistant.turn_start', {}, old],
       ['assistant.message', { toolRequests: [{ toolCallId: 'one', name: 'bash' }] }, old + 1],
       ['tool.execution_start', { toolCallId: 'one', toolName: 'bash' }, old + 2],

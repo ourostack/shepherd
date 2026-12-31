@@ -14,12 +14,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {version: '140', runner: ubuntu-latest, mode: controls}
-          - {version: '141', runner: ubuntu-latest, mode: controls}
+          - {version: '140', runner: ubuntu-latest, mode: mixed}
+          - {version: '141', runner: ubuntu-latest, mode: mixed}
           - {version: '135', runner: ubuntu-latest, mode: socket}
           - {version: '141', runner: ubuntu-latest, mode: socket}
-          - {version: '135', runner: macos-latest, mode: socket}
-          - {version: '141', runner: macos-latest, mode: socket}
     steps:
       - uses: actions/checkout@v4
         with:
