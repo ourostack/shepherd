@@ -24,6 +24,15 @@ const settled = [
 const sql = SCHEMA + insert('sessions', {
   id: S, title: 'Synthetic lane', session_type: 'general_chat', mode: 'autopilot', updated_at: ago(30),
 });
+const savedExtras = `
+ALTER TABLE workspaces ADD COLUMN created_at TEXT;
+ALTER TABLE workspaces ADD COLUMN source_path TEXT;
+ALTER TABLE workspace_repo_contexts ADD COLUMN created_pr_number INTEGER;
+ALTER TABLE workspace_repo_contexts ADD COLUMN created_pr_html_url TEXT;
+ALTER TABLE workspace_repo_contexts ADD COLUMN created_pr_state TEXT;
+CREATE TABLE workspace_checkout_bindings (workspace_id TEXT, checkout_path TEXT, repo_full_name TEXT);
+CREATE TABLE chat_parent_links (session_id TEXT, parent_session_id TEXT, coordinating_creator_session_id TEXT);
+`;
 
 async function receipts(r) {
   const { deps } = await load(r, 'sessions.mjs');
@@ -51,7 +60,7 @@ async function receipts(r) {
     saveCheck(d, { session_id: S, request_id: receipt, sent_at: new Date().toISOString(),
       hash: promptHash('Synthetic delivered prompt'), cursor: checkpoint(d, S),
       status: 'queued', delivery_state: 'accepted' });
-    resident = await startReadServer(d);
+    resident = await startReadServer(d, { path: path.join(w.tmp, path.basename(servePath(w.copilotHome))) });
     const before = w.fake.connections;
     for (let i = 0; i < 3; i++) {
       for (const kind of ['--request-id', '--sent']) {
@@ -77,7 +86,7 @@ async function receipts(r) {
     const disabledBefore = w.fake.connections;
     for (const kind of ['--sent', '--request-id']) assert.equal((await lookup(kind, { env: { SHEPHERD_NO_SERVE: '1' } })).status, 0);
     const disabled = w.fake.connections - disabledBefore;
-    const sock = servePath(w.copilotHome);
+    const sock = path.join(w.tmp, path.basename(servePath(w.copilotHome)));
     const older = net.createServer(c => {
       c.once('data', () => c.end(`${JSON.stringify({ ok: true, result: { receipt_state: 'received' } })}\n`));
     });
@@ -119,10 +128,8 @@ async function retirement(r) {
   return result;
 }
 
-async function carry(r) {
-  const { runCases } = await saved('cases/c-wake.mjs');
+async function carryRefusal(r) {
   const { pretendApp, stock } = await saved('cases/c-lib.mjs');
-  const refusal = async () => {
     const w = await world(r, { label: 'clear-refusal', app: false, sql });
     w.history(S, history);
     const base = await stock(r, {});
@@ -133,7 +140,7 @@ async function carry(r) {
       if (m.type === 'list_general_chat_sessions') return conn.say({ type: 'general_chat_sessions_list', request_id: m.request_id, sessions: [chat(S, { mode: 'autopilot' })] });
       if (m.type === 'send_message') {
         asked.push(Math.round((Date.now() - start) / 1000));
-        return conn.say({ type: 'error', request_id: m.request_id, message: 'synthetic explicit refusal' });
+        return conn.say({ type: 'error', request_id: m.request_id, message: `${m.session_id} is archived` });
       }
       (base(m) ?? []).forEach(conn.say);
     });
@@ -147,7 +154,9 @@ async function carry(r) {
       assert.ok(asked[1] - asked[0] >= 300 && asked[1] - asked[0] <= 345);
       return asked;
     } finally { await watch.stop(); await app.close(); await w.close(); }
-  };
+}
+async function carry(r) {
+  const { runCases } = await saved('cases/c-wake.mjs');
   const [delivery, refused] = await Promise.all([
     runCases(r, [
       { name: 'hangup then delivery at 330 seconds', stuck: true, keeps: true, want: 1, forMs: 780000, load: 330, dropAt: 5 },
@@ -155,7 +164,7 @@ async function carry(r) {
       { name: 'hangup then delivery at 100 seconds', stuck: true, keeps: true, want: 1, forMs: 780000, load: 100, dropAt: 5 },
       { name: 'lost first message is retried', stuck: true, keeps: true, want: 1, forMs: 780000, load: 2, dropAt: 5, loseFirst: true },
     ]),
-    refusal(),
+    carryRefusal(r),
   ]);
   return { delivery, refused };
 }
@@ -237,7 +246,7 @@ async function wakes(r) {
   const { runnerDeps, runWakeRunners } = await load(r, 'wakes.mjs');
   const { pretendApp } = await saved('cases/c-lib.mjs');
   const { copilotReplies } = await import(pathToFileURL(path.join(r.dir, 'test', 'fake-copilot.mjs')));
-  const w = await world(r, { label: 'wakes', sql, app: false });
+  const w = await world(r, { label: 'wakes', sql: sql + savedExtras, app: false });
   const stock = copilotReplies({ chats: [chat(S, { name: 'Synthetic lane', mode: 'autopilot' })] });
   const seen = new WeakMap();
   const connections = new Set();
@@ -290,7 +299,7 @@ async function wakeControls(r) {
   const { runnerDeps } = await load(r, 'wakes.mjs');
   const result = {};
   for (const kind of ['compatible', 'no-greeting', 'incompatible']) {
-    const w = await world(r, { label: kind, sql, app: { reply: lists({ chats: [chat(S), chat(id(6))] }) } });
+    const w = await world(r, { label: kind, sql: sql + savedExtras, app: { reply: lists({ chats: [chat(S), chat(id(6))] }) } });
     const held = heldExchange(w.copilotHome);
     const exchange = (...args) => held(...args);
     exchange.greeted = kind === 'no-greeting' ? () => false : held.greeted;
@@ -315,7 +324,7 @@ async function wakeControls(r) {
 }
 
 async function pickups(r) {
-  const w = await world(r, { label: 'pickups', sql: SCHEMA, app: false });
+  const w = await world(r, { label: 'pickups', sql: SCHEMA + savedExtras, app: false });
   const dir = path.join(w.root, 'drains');
   process.env.DESK_DRAINS_DIR = dir;
   fs.mkdirSync(dir);
@@ -390,8 +399,8 @@ async function pickups(r) {
 }
 
 const name = process.env.PROBE_CASE;
-const cases = { receipts, retirement, carry, quota, wakes, wakeControls, pickups };
-const old = { receipts: 'v0.22.132', retirement: 'v0.22.133', carry: 'v0.22.134', quota: 'v0.22.136', wakes: 'v0.22.137', wakeControls: 'v0.22.137', pickups: 'v0.22.137' };
+const cases = { receipts, retirement, carry, carryRefusal, quota, wakes, wakeControls, pickups };
+const old = { receipts: 'v0.22.132', retirement: 'v0.22.133', carry: 'v0.22.134', carryRefusal: 'v0.22.134', quota: 'v0.22.136', wakes: 'v0.22.137', wakeControls: 'v0.22.137', pickups: 'v0.22.137' };
 for (const tag of process.env.ONLY_TAG ? [process.env.ONLY_TAG] : [old[name], process.env.SEE_NEW]) {
   const release = install(tag);
   const sha = spawnSync('git', ['-C', release.dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
