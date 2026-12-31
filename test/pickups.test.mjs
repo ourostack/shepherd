@@ -20,7 +20,7 @@ const HOUR = 3600_000;
 const ok = (value) => ({ ok: true, stdout: JSON.stringify(value), error: null });
 
 // Desk, the app and one runner. `desk` and `reply` change what each says. go(ms) is one pass of the watch, ms after the first.
-async function world(fn, { workspace = {}, drains = [{ repo: REPO, pickupJournal: {} }], runner: over = {}, require_model } = {}) {
+async function world(fn, { workspace = {}, drains = [{ repo: REPO, pickupJournal: {} }], runner: over = {}, require_model, recovery = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-pickups-'));
   const dir = drainsDir();
   fs.mkdirSync(dir, { recursive: true });
@@ -63,6 +63,7 @@ async function world(fn, { workspace = {}, drains = [{ repo: REPO, pickupJournal
   const start = clock;
   // Real milliseconds for the pretend app to answer over its real socket, however busy the machine.
   w.d = { ...deps({ copilotHome: home, state: path.join(root, 'state') }), createConfigFile: w.createConfigFile, sendWaitMs: 5000, now: () => clock, sql: async () => [] };
+  if (recovery) w.d.pickupRecovery = true;
   w.runner = { name: 'pickups', command: [process.execPath, launcher, 'poll', '--pickup-receipts', '--config', config, '--state', state], everySeconds: 300, delivery: 'immediate', pickups: {}, ...over };
   const run = async (argv) => {
     const kind = argv[2] === 'ack' ? 'ack' : argv.includes('--resume') ? 'resume' : 'poll';
@@ -86,12 +87,35 @@ async function world(fn, { workspace = {}, drains = [{ repo: REPO, pickupJournal
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.appendFileSync(file, `${JSON.stringify({ type: 'user.message', timestamp: new Date(clock + 1000).toISOString(), data: { content: sent.prompt, requestId: sent.request_id, ...change } })}\n`);
   };
+  w.event = (type, data = {}, ms = 0) => {
+    const file = w.d.historyPath(WORKSPACE_SESSION);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${JSON.stringify({ type, timestamp: new Date(clock + ms).toISOString(), data })}\n`);
+  };
   try { return await fn(w); } finally {
     await app.close();
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(dir, { recursive: true, force: true });
   }
+
 }
+
+for (const outcome of ['ended-after-delivery', 'closed-before-delivery']) test(`a ${outcome} worker releases its pickup through Desk, not a local retry`, async () => {
+    await world(async (w) => {
+      w.event('session.start', { sessionId: WORKSPACE_SESSION });
+      if (outcome === 'closed-before-delivery') {
+        const resume = w.resume;
+        let checks = 0;
+        w.resume = () => (++checks === 2 ? ok({ errors: [{ error: 'Hold before send' }] }) : resume());
+      }
+      await w.go();
+      if (outcome === 'ended-after-delivery') w.land();
+      w.event('session.shutdown', {}, 2000);
+      w.workspaces[0].session.isRunning = false;
+      await w.go(HOUR);
+      assert.equal(w.calls.filter((kind) => kind === 'successor').length, 1, 'the exact terminal case requests Desk authority');
+    }, { recovery: true });
+});
 
 test('a pickup reaches one new worker with Desk\'s message and markers unchanged, and only Desk ends it', async () => {
   await world(async (w) => {
