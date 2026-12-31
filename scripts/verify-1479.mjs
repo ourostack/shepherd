@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 
-const [release, version] = process.argv.slice(2);
+const [release, version, mode] = process.argv.slice(2);
 const load = file => import(pathToFileURL(path.join(release, file)));
 const api = await load('src/index.mjs');
 const resultsDir = path.join(process.env.RUNNER_TEMP, 'proof-results');
@@ -58,7 +58,7 @@ async function billing() {
   fs.writeFileSync(gh, `#!${process.execPath}
 const fs = require('node:fs');
 const fixture = JSON.parse(fs.readFileSync(process.env.PROOF_FIXTURE, 'utf8'));
-const endpoint = process.argv[3];
+const endpoint = process.argv.at(-1);
 const stage = endpoint.startsWith('organizations/') ? 'bill' : endpoint.includes('/audit-log') ? 'audit' : 'repos';
 fs.appendFileSync(process.env.PROOF_CALLS, stage + '\\n');
 const response = stage === 'bill' ? fixture.bill : stage === 'repos' ? fixture.repos : fixture.audit;
@@ -86,7 +86,7 @@ setTimeout(() => { if (fixture.partial !== stage) output(); }, fixture.delayStag
       const response = await s.cli(['place', '--repo', 'example/project', '--json'],
         { PROOF_FIXTURE: fixtureFile, PROOF_CALLS: calls });
       const answer = JSON.parse(response.stdout);
-      answers.push({ exit: response.status, ms: response.ms, answer });
+      answers.push({ exit: response.status, ms: response.ms, answer, stderr: response.stderr });
       if (name === 'slow-bill') fs.rmSync(path.join(s.state, 'cloud-usage.json'), { force: true });
     }
     const read = file => fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
@@ -96,10 +96,29 @@ setTimeout(() => { if (fixture.partial !== stage) output(); }, fixture.delayStag
       cache: read(path.join(s.state, 'cloud-usage.json')) };
     record(result);
     fs.rmSync(s.home, { recursive: true, force: true });
+    if (version === '141') {
+      const usage = result.answers[0].answer.cloud.usage[0];
+      if (name === 'slow-bill') assert.equal(usage.status, 'below');
+      if (name.endsWith('-below')) {
+        assert.equal(usage.status, 'below');
+        assert.equal(usage.usedCents, 26999);
+        assert.ok(usage.why);
+      }
+      if (name.endsWith('-at-stop') || name === 'unreadable-history') assert.equal(usage.status, 'uncertain');
+      if (name.startsWith('timeout-') || name.startsWith('partial-timeout-')) {
+        assert.equal(result.answers[0].exit, 3);
+        assert.equal(result.cache, null);
+        assert.equal(result.blocks, null);
+        assert.match(result.answers[0].answer.cloud.note, /timed out/);
+      }
+      if (name.startsWith('denied-')) assert.doesNotMatch(result.answers[0].answer.cloud.note ?? '', /timed out/);
+      if (name.startsWith('preserve-')) assert.deepEqual(result.blocks, [block]);
+      if (name === 'lift-calculated') assert.deepEqual(result.blocks, []);
+    }
     return result;
   }
-  await run('slow-bill', { ...simple, delayStage: 'bill', delayMs: 16000 }, null, 3);
-  for (const stage of ['bill', 'repos', 'audit']) {
+  if (version !== '140') await run('slow-bill', { ...simple, delayStage: 'bill', delayMs: 16000 }, null, 3);
+  for (const stage of version === '140' ? [] : ['bill', 'repos', 'audit']) {
     const fixture = {
       bill: [{ usageItems: [row('sandbox', 200.73), row('actions', 158782.23, 'free'), row('actions', 28.19, 'paid')] }],
       repos: [[{ id: 1, name: 'free', visibility: 'public' }, { id: 2, name: 'paid', visibility: 'private' }]],
@@ -110,6 +129,7 @@ setTimeout(() => { if (fixture.partial !== stage) output(); }, fixture.delayStag
       bill: [{ usageItems: [row('sandbox', 500), row('actions', 1, 'free')] }] });
     await run(`denied-${stage}`, { ...fixture, fail: stage, delayMs: 0 });
   }
+  if (version === '130') return;
   for (const identity of ['newly-public', 'renamed', 'deleted', 'unknown']) {
     for (const atStop of [false, true]) {
       let repos = [[{ id: 1, name: 'free', visibility: 'public' }]], audit = [[]];
@@ -144,29 +164,51 @@ setTimeout(() => { if (fixture.partial !== stage) output(); }, fixture.delayStag
 
 async function socket() {
   const s = await setup('saved-list');
+  if (process.env.TMPDIR) s.env.TMPDIR = process.env.TMPDIR;
+  else delete s.env.TMPDIR;
   const { startFakeApp, writeHistory } = await load('test/fake-app.mjs');
   const { copilotReplies } = await load('test/fake-copilot.mjs');
   const lane = 'a1000000-0000-4000-8000-000000000001';
   const workspaces = [{ id: 'w1', name: 'Synthetic lane', workspaceType: 'worktree',
     session: { sessionId: lane, isRunning: false, updatedAt: new Date().toISOString(), executionLocation: 'local' } }];
-  const db = new DatabaseSync(path.join(s.appHome, 'data.db'));
+  const dbPath = path.join(s.appHome, 'data.db');
+  const db = new DatabaseSync(dbPath);
   db.exec(`CREATE TABLE sessions (id TEXT, title TEXT, mode TEXT, is_running INTEGER,
-    was_interrupted INTEGER, execution_location TEXT, archived_at TEXT);
-    CREATE TABLE workspaces (id TEXT, session_id TEXT, archived_at TEXT);
-    INSERT INTO sessions VALUES ('${lane}', 'Synthetic lane', 'agent', 0, 0, 'local', NULL);
-    INSERT INTO workspaces VALUES ('w1', '${lane}', NULL);`);
+    was_interrupted INTEGER, execution_location TEXT, archived_at TEXT, created_at TEXT,
+    updated_at TEXT, session_type TEXT);
+    CREATE TABLE workspaces (id TEXT, session_id TEXT, archived_at TEXT, name TEXT, branch TEXT,
+    workspace_type TEXT, host_id TEXT, created_at TEXT, updated_at TEXT, agent_merge_enabled INTEGER,
+    creator_session_id TEXT, coordinating_creator_session_id TEXT, source_path TEXT, worktree_id TEXT, project_id TEXT);
+    CREATE TABLE worktrees (id TEXT, path TEXT);
+    CREATE TABLE projects (id TEXT, main_repo_path TEXT);
+    CREATE TABLE workspace_checkout_bindings (workspace_id TEXT, checkout_path TEXT, repo_full_name TEXT);
+    CREATE TABLE workspace_repo_contexts (workspace_id TEXT, created_pr_number INTEGER, created_pr_html_url TEXT, created_pr_state TEXT);
+    CREATE TABLE workspace_session_aliases (workspace_id TEXT, session_id TEXT);
+    CREATE TABLE session_automations (session_id TEXT);
+    CREATE TABLE chat_parent_links (session_id TEXT, parent_session_id TEXT, coordinating_creator_session_id TEXT);
+    INSERT INTO sessions VALUES ('${lane}', 'Synthetic lane', 'agent', 0, 0, 'local', NULL,
+    '${new Date().toISOString()}', '${new Date().toISOString()}', 'workspace');
+    INSERT INTO workspaces (id, session_id, name, workspace_type, host_id)
+    VALUES ('w1', '${lane}', 'Synthetic lane', 'worktree', 'local');`);
   db.close();
   writeHistory(s.appHome, lane, [['assistant.turn_end']]);
   const answered = new WeakSet();
   const fallback = copilotReplies({ workspaces });
-  const app = await startFakeApp(s.appHome, { reply: (message, say) => {
+  let liveRunning = false;
+  const reply = (message, say) => {
     if (message.type === 'list_workspaces') {
       if (answered.has(say)) return [];
       answered.add(say);
+      workspaces[0].session.isRunning = liveRunning;
     }
     return fallback(message);
-  } });
-  const server = await api.startReadServer(api.deps({ copilotHome: s.appHome, state: s.state }));
+  };
+  let app = await startFakeApp(s.appHome, { reply });
+  const held = api.heldExchange(s.appHome);
+  const shared = Object.assign((frames, options) => held(frames, { ...options, waitMs: Math.min(options?.waitMs ?? 30000, 1200) }),
+    { greeted: held.greeted, supportsBeforeSend: true });
+  const d = { ...api.deps({ copilotHome: s.appHome, state: s.state }), exchange: shared };
+  const server = await api.startReadServer(d, { shared });
   try {
     const answers = [];
     for (let i = 0; i < 3; i++) {
@@ -174,7 +216,12 @@ async function socket() {
       answers.push({ exit: response.status, ms: response.ms, answer: JSON.parse(response.stdout) });
     }
     const simultaneous = await Promise.all([1, 2].map(() => s.cli(['sessions', '--json'], {}, 45000)));
-    record({ version, scenario: 'saved-list', answers, simultaneous: simultaneous.map(r => ({
+    const passes = [];
+    for (let i = 0; i < 9; i++) {
+      try { passes.push({ ok: true, ids: (await api.rows(d, d.now(), { saved: true })).map(r => r.id) }); }
+      catch (e) { passes.push({ ok: false, error: e.message }); }
+    }
+    record({ version, scenario: 'saved-list', listingBudgetMs: 1200, answers, passes, simultaneous: simultaneous.map(r => ({
       exit: r.status, ms: r.ms, answer: JSON.parse(r.stdout) })),
       connections: app.connections, requests: app.received.map(r => r.type) });
     const noTmpEnv = { ...s.env };
@@ -182,15 +229,46 @@ async function socket() {
     const response = await command(s.bin, ['sessions', '--json', '--copilot-home', s.appHome], noTmpEnv, 45000);
     record({ version, scenario: 'without-TMPDIR', exit: response.status, ms: response.ms,
       answer: JSON.parse(response.stdout), connections: app.connections, requests: app.received.map(r => r.type) });
+    if (version === '141') {
+      assert.equal(answers.filter(r => r.exit === 0).length, 3);
+      assert.equal(passes.filter(r => r.ok).length, 9);
+      if (process.platform === 'darwin') assert.equal(app.connections, 1);
+    }
+    await app.close();
+    app = await startFakeApp(s.appHome, { token: 'replacement', reply });
+    await delay(200);
+    const afterRestart = [];
+    for (let i = 0; i < 2; i++) afterRestart.push(await s.cli(['sessions', '--json']));
+    record({ version, scenario: 'app-restart', exits: afterRestart.map(r => r.status),
+      replacementConnections: app.connections, requests: app.received.map(r => r.type) });
+    writeHistory(s.appHome, lane, [['assistant.turn_start'], ['tool.execution_start', { toolCallId: 'one', toolName: 'bash' }],
+      ['tool.execution_complete', { toolCallId: 'one', success: true }], ['assistant.turn_end']]);
+    const stopped = await api.rows(d, d.now(), { saved: true });
+    liveRunning = true;
+    const before = app.received.filter(r => r.type === 'send_message').length;
+    const refused = await api.resumeStuck(stopped, d);
+    const after = app.received.filter(r => r.type === 'send_message').length;
+    liveRunning = false;
+    fs.rmSync(path.join(s.state, 'stuck-resume.json'), { force: true });
+    const resumed = await api.resumeStuck(stopped, d);
+    const repeated = await api.resumeStuck(stopped, d);
+    record({ version, scenario: 'stopped-and-live-disagreement', stopped: stopped.map(r => ({ id: r.id, state: r.state })),
+      refused, unexpectedSends: after - before, resumed, repeated,
+      sends: app.received.filter(r => r.type === 'send_message').map(r => r.session_id),
+      connections: app.connections, requests: app.received.map(r => r.type) });
+    const incompatible = new DatabaseSync(dbPath);
+    incompatible.exec('DROP TABLE workspace_checkout_bindings');
+    incompatible.close();
+    const brokenShape = await s.cli(['sessions', '--json']);
+    record({ version, scenario: 'incompatible-database-fallback', exit: brokenShape.status,
+      answer: JSON.parse(brokenShape.stdout), connections: app.connections, requests: app.received.map(r => r.type) });
   } finally {
     await server.close();
+    held.close();
     await app.close();
     fs.rmSync(s.home, { recursive: true, force: true });
   }
 }
 
-if (version === '135') await socket();
-else {
-  await billing();
-  if (version === '141') await socket();
-}
+if (mode === 'socket') await socket();
+else await billing();

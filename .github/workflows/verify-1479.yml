@@ -8,12 +8,19 @@ permissions:
   contents: read
 jobs:
   compare:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        version: ['130', '135', '140', '141']
+        include:
+          - {version: '130', runner: ubuntu-latest, mode: billing}
+          - {version: '140', runner: ubuntu-latest, mode: billing}
+          - {version: '141', runner: ubuntu-latest, mode: billing}
+          - {version: '135', runner: ubuntu-latest, mode: socket}
+          - {version: '141', runner: ubuntu-latest, mode: socket}
+          - {version: '135', runner: macos-latest, mode: socket}
+          - {version: '141', runner: macos-latest, mode: socket}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,9 +40,10 @@ jobs:
       - name: Try installed CLI with synthetic data
         env:
           VERSION: ${{ matrix.version }}
-        run: node scripts/verify-1479.mjs "$RUNNER_TEMP/release" "$VERSION"
+          MODE: ${{ matrix.mode }}
+        run: node scripts/verify-1479.mjs "$RUNNER_TEMP/release" "$VERSION" "$MODE"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: release-comparison-${{ matrix.version }}
+          name: release-comparison-${{ matrix.version }}-${{ matrix.runner }}-${{ matrix.mode }}
           path: ${{ runner.temp }}/proof-results
