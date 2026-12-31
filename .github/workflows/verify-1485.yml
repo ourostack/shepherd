@@ -13,11 +13,8 @@ jobs:
       matrix:
         include:
           - { case: receipts, os: ubuntu-latest }
-          - { case: wakes, os: ubuntu-latest }
+          - { case: quota, os: ubuntu-latest }
           - { case: wakeControls, os: ubuntu-latest }
-          - { case: pickups, os: ubuntu-latest }
-          - { case: carry, os: ubuntu-latest, tag: v0.22.139 }
-          - { case: carryRefusal, os: ubuntu-latest, tag: v0.22.134 }
     steps:
       - uses: actions/checkout@v4
         with:

@@ -78,6 +78,12 @@ async function receipts(r) {
     show('fresh request evidence', { status: fresh.status, receipt_state: fresh.json?.receipt_state });
     assert.equal(fresh.json?.receipt_state, 'received');
     show('receipt connections', { sequential, afterConcurrent, fresh: fresh.json?.receipt_state });
+    fs.appendFileSync(path.join(w.copilotHome, 'session-state', S, 'events.jsonl'),
+      JSON.stringify({ type: 'tool.execution_complete', timestamp: new Date().toISOString(),
+        data: { toolCallId: source, success: true, result: '{}' } }) + '\n');
+    const changedSource = await lookup('--sent');
+    show('changed source evidence', { status: changedSource.status, evidence: changedSource.json?.evidence });
+    assert.equal(changedSource.json?.evidence, 'unverifiable');
     w.history(S, [...settled, ...sourceEvents]);
     await resident.close(); resident = null;
     const directBefore = w.fake.connections;
@@ -87,12 +93,17 @@ async function receipts(r) {
     for (const kind of ['--sent', '--request-id']) assert.equal((await lookup(kind, { env: { SHEPHERD_NO_SERVE: '1' } })).status, 0);
     const disabled = w.fake.connections - disabledBefore;
     const sock = path.join(w.tmp, path.basename(servePath(w.copilotHome)));
+    let olderReply = { ok: true, result: { receipt_state: 'received' } };
     const older = net.createServer(c => {
-      c.once('data', () => c.end(`${JSON.stringify({ ok: true, result: { receipt_state: 'received' } })}\n`));
+      c.once('data', () => c.end(`${JSON.stringify(olderReply)}\n`));
     });
     await new Promise((resolve, reject) => { older.once('error', reject); older.listen(sock, resolve); });
     const olderBefore = w.fake.connections;
-    try { assert.equal((await lookup('--request-id')).status, 0); }
+    try {
+      assert.equal((await lookup('--request-id')).status, 0);
+      olderReply = { ok: false, error: { code: 'sidebar-unlisted', problem: 'An older reader error', fix: 'Direct fallback' } };
+      assert.equal((await lookup('--request-id')).status, 0);
+    }
     finally { await new Promise(resolve => older.close(resolve)); }
     show('receipt fallbacks', { absent, disabled, older: w.fake.connections - olderBefore, writes: w.sent().length });
     assert.equal(w.sent().length, 0);
@@ -229,8 +240,11 @@ async function quota(r) {
       results.push(entry);
       show('quota pass', entry);
     }
-    const cli = await w.run(['quota']);
+    const cli = await w.run(['quota'], { env: Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => key.startsWith('SHEPHERD_QUOTA_')),
+    ) });
     ran('quota while unsupported', cli);
+    if (r.tag === process.env.SEE_NEW) assert.match(cli.stdout, /cannot move a project.*rechecks after/s);
     accept = true;
     now = start + 86400001;
     const before = app.received.length;
@@ -299,7 +313,9 @@ async function wakeControls(r) {
   const { runnerDeps } = await load(r, 'wakes.mjs');
   const result = {};
   for (const kind of ['compatible', 'no-greeting', 'incompatible']) {
-    const w = await world(r, { label: kind, sql: sql + savedExtras, app: { reply: lists({ chats: [chat(S), chat(id(6))] }) } });
+    const w = await world(r, { label: kind, sql: sql + savedExtras + insert('sessions', {
+      id: id(6), title: 'Synthetic decoy', session_type: 'general_chat', updated_at: ago(30),
+    }), app: { reply: lists({ chats: [chat(S), chat(id(6))] }) } });
     const held = heldExchange(w.copilotHome);
     const exchange = (...args) => held(...args);
     exchange.greeted = kind === 'no-greeting' ? () => false : held.greeted;
