@@ -4,7 +4,7 @@
     {
       "id": "ourostack-ouro-ui-ax",
       "repository": "ourostack/ouro-ui",
-      "commit": "6b81532159863ad86c52e4a144e9b713d048e64d",
+      "commit": "198796c49a966cfb9a37e5cd9806daa6818e709e",
       "license": "MIT",
       "files": [
         {
@@ -155,7 +155,7 @@
         {
           "sourcePath": "registry/ouro/ax/xray.ts",
           "generatedPath": "lib/ouro-ui/registry/ouro/ax/xray.ts",
-          "sha256": "d1af2b150bc1410758304af5c82f5182cdb84217c096e09f6b626ebe6430af41"
+          "sha256": "dc66a76bb3a703b492b45e853295e5ddc21e9ea378aefd1e7dddf67f8c912e3f"
         }
       ]
     }
