@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { APP_DOWN, ShepherdError, SidebarTimeout } from './error.mjs';
 import { isPersonAbort, readTail } from './history.mjs';
+import { savedList } from './saved-list.mjs';
 
 export const HUNG_MS = 30 * 60000;
 const STUCK_GRACE_MS = 120000;
@@ -383,13 +384,16 @@ function factsOf(d, id) {
 // Only these fixed reasons, never a socket's error text, may appear in a wake decision.
 export class DrainListError extends Error {}
 
-async function sidebarItems(d, { drain = false, retry = false, priorChats } = {}) {
+async function sidebarItems(d, { drain = false, retry = false, priorChats, saved = false, fresh = false } = {}) {
   let opened = false;
   const requests = [{ type: 'list_workspaces' }, { type: 'list_general_chat_sessions' }];
   if (drain) for (const request of requests) request.request_id = randomUUID();
   const ours = (f) => !f.request_id || requests.some((r) => r.request_id === f.request_id);
   const refused = (f) => f.type === 'socket_error' || (f.type === 'error' && ours(f));
-  const got = await d.exchange(requests, {
+  // Only while the watch's own connection shows the app is up: saved rows outlive the app.
+  const kept = saved && !drain && d.exchange.greeted?.() ? await savedList(d) : null;
+  const got = kept ?? await d.exchange(requests, {
+    ...(fresh ? { fresh } : {}),
     beforeSend: () => { opened = true; return true; },
     keep: (f) => refused(f) || /^(server_hello|workspace_list|general_chat_sessions_list)$/.test(String(f.type)),
     done: (f, all) => refused(f) || (all.some((f) => f.type === 'workspace_list') && all.some((f) => f.type === 'general_chat_sessions_list')),
@@ -435,7 +439,7 @@ async function sidebarItems(d, { drain = false, retry = false, priorChats } = {}
   // For caller and drain checks: exactly one usable answer of each kind, as #1275's listing check requires. The rows
   // themselves still come from the first of each, as before.
   const facts = listingFacts(workspaceList, chatList, { drain, retry, priorChats });
-  return { workspaces: arr(workspaces.workspaces), chats: arr(chats.sessions), facts };
+  return { workspaces: arr(workspaces.workspaces), chats: arr(chats.sessions), facts, saved: kept !== null };
 }
 
 export function workspaceMeta(workspace) {
@@ -608,8 +612,13 @@ export async function rowsForWakes(d, now, options) {
 
 // Every session in the app's sidebar (not archived, unless `archived` asks for those too, each marked archived: true), with its state, what the state rests on, and what its history says it
 // waits on. Throws ShepherdError when the app is not serving.
-export async function rows(d, now = d.now(), { archived = false } = {}) {
-  const { workspaces, chats, facts } = await sidebarItems(d);
+// `saved` is for a caller that only looks: a watch then reads the app's saved list, not its one answer for each connection. The app can
+// still call a session running after its turn ended (a shell it left, say) when the saved row doesn't, so never archive or wake on it.
+// `fresh` asks the app on a connection of its own, since one that has given a list gives no other.
+const SAVED = new WeakSet();
+export const fromSavedList = (listed) => SAVED.has(listed);
+export async function rows(d, now = d.now(), { archived = false, saved = false, fresh = false } = {}) {
+  const { workspaces, chats, facts, saved: kept } = await sidebarItems(d, { saved: saved && !archived, fresh });
   const out = [];
   const seen = new Set();
   for (const workspace of workspaces) {
@@ -627,6 +636,7 @@ export async function rows(d, now = d.now(), { archived = false } = {}) {
     out.push(chatRow(d, now, chat, meta));
   }
   if (facts) LISTED.set(out, facts);
+  if (kept) SAVED.add(out);
   return out;
 }
 
