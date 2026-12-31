@@ -1,0 +1,34 @@
+name: Independent release comparison 1485
+on:
+  push:
+    branches: [lane/devbox-shepherd-1485-r17f344d37b7463d2978a15fc]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [receipts, retirement, carry, quota, wakes]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Recover the verified independent fixture
+        env:
+          SAVED: 4a81cc4c221b98b50cc540f1793a32a100b37485
+        run: |
+          git fetch --no-tags origin "$SAVED"
+          mkdir -p "$RUNNER_TEMP/saved-probe"
+          git archive "$SAVED" see | tar -x -C "$RUNNER_TEMP/saved-probe"
+      - name: Compare installed releases with synthetic data
+        env:
+          SAVED_PROBE: ${{ runner.temp }}/saved-probe/see
+          SEE_NEW: v0.22.139
+          PROBE_CASE: ${{ matrix.case }}
+        run: node .github/probes/1485.mjs
