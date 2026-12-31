@@ -282,13 +282,15 @@ const FAILURES = {
 };
 
 for (const [what, failure] of Object.entries(FAILURES)) {
-  test(`a resume that ${what} is sent again by a later pass, after a wait`, async (t) => {
+  // A message that may still be on its way gets the whole send time to arrive (#1482).
+  const wait = failure === FAILURES['has an unknown delivery'] ? 11 : 5;
+  test(`a resume that ${what} is sent again by a later pass, after ${wait} minutes`, async (t) => {
     const w = afterCrash(t, [failure]);
     assert.equal(await w.pass(0), 0);
-    assert.equal(await w.pass(4), 0);
+    assert.equal(await w.pass(wait - 1), 0);
     assert.equal(w.sent.length, 1, 'not before the wait is over');
     // The failed try may have loaded the session, which clears the app's banner.
-    assert.equal(await w.pass(5, [crashed(TRACKER, { wasInterrupted: false })]), 1);
+    assert.equal(await w.pass(wait, [crashed(TRACKER, { wasInterrupted: false })]), 1);
     assert.equal(w.sent.length, 2);
     assert.deepEqual(w.told, []);
   });
@@ -301,6 +303,15 @@ test('a session that took a turn after a resume of unknown delivery is not messa
   assert.equal(await w.pass(30), 0);
   assert.equal(w.sent.length, 1);
   assert.equal(w.status().stuck, undefined);
+});
+
+test('a resume of unknown delivery that arrives late is not repeated while its turn is starting', async (t) => {
+  const w = afterCrash(t, [FAILURES['has an unknown delivery']]);
+  await w.pass(0);
+  const late = { type: 'user.message', data: { content: 'Carry on.' }, at: NOW + 6 * MIN };
+  writeHistory(w.home, TRACKER, [...CUT, late]);
+  await w.pass(6, [crashed(TRACKER, { lastActivity: iso(late.at) })]);
+  assert.equal(w.sent.length, 1);
 });
 
 test('a message that arrived and started no turn counts toward the same stop, so the tries stay bounded', async (t) => {
@@ -380,7 +391,7 @@ test('loading a session that only closes its cut-off turn is not a new stop', as
   writeHistory(w.home, TRACKER, [...CUT, { type: 'abort', data: { reason: 'system' }, at: NOW + MIN }]);
   const again = [stuck(TRACKER, { lastActivity: iso(NOW + MIN) })];
   assert.equal(await w.pass(2, again), 0);
-  assert.equal(await w.pass(5, again), 1);
+  assert.equal(await w.pass(11, again), 1);
   assert.equal(recorded(w.d).resumed[TRACKER].tries, 2);
 });
 
