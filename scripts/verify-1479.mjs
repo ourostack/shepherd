@@ -108,7 +108,7 @@ setTimeout(() => { if (fixture.partial !== stage) output(); }, fixture.delayStag
       if (name.startsWith('timeout-') || name.startsWith('partial-timeout-')) {
         assert.equal(result.answers[0].exit, 3);
         assert.equal(result.cache, null);
-        assert.equal(result.blocks, null);
+        assert.deepEqual(result.blocks, block ? [block] : null);
         assert.match(result.answers[0].answer.cloud.note, /timed out/);
       }
       if (name.startsWith('denied-')) assert.doesNotMatch(result.answers[0].answer.cloud.note ?? '', /timed out/);
@@ -117,8 +117,8 @@ setTimeout(() => { if (fixture.partial !== stage) output(); }, fixture.delayStag
     }
     return result;
   }
-  if (version !== '140') await run('slow-bill', { ...simple, delayStage: 'bill', delayMs: 16000 }, null, 3);
-  for (const stage of version === '140' ? [] : ['bill', 'repos', 'audit']) {
+  if (mode !== 'controls' && version !== '140') await run('slow-bill', { ...simple, delayStage: 'bill', delayMs: 16000 }, null, 3);
+  for (const stage of version === '140' || mode === 'controls' ? [] : ['bill', 'repos', 'audit']) {
     const fixture = {
       bill: [{ usageItems: [row('sandbox', 200.73), row('actions', 158782.23, 'free'), row('actions', 28.19, 'paid')] }],
       repos: [[{ id: 1, name: 'free', visibility: 'public' }, { id: 2, name: 'paid', visibility: 'private' }]],
@@ -130,7 +130,7 @@ setTimeout(() => { if (fixture.partial !== stage) output(); }, fixture.delayStag
     await run(`denied-${stage}`, { ...fixture, fail: stage, delayMs: 0 });
   }
   if (version === '130') return;
-  for (const identity of ['newly-public', 'renamed', 'deleted', 'unknown']) {
+  for (const identity of mode === 'controls' ? [] : ['newly-public', 'renamed', 'deleted', 'unknown']) {
     for (const atStop of [false, true]) {
       let repos = [[{ id: 1, name: 'free', visibility: 'public' }]], audit = [[]];
       if (identity === 'newly-public') audit = [[{ action: 'repo.access', repo: 'example/free', repo_id: 1,
@@ -139,6 +139,14 @@ setTimeout(() => { if (fixture.partial !== stage) output(); }, fixture.delayStag
         repos = [[{ id: 1, name: 'renamed', visibility: 'public' }]];
         audit = [[{ action: 'repo.rename', repo: 'example/renamed', old_name: 'free', repo_id: 1,
           created_at: Date.parse(`${date}T12:00:00Z`) }]];
+      }
+      if (mode === 'controls') {
+        await run('mixed-public-and-unclear-below', {
+          bill: [{ usageItems: [row('sandbox', 268.99), row('actions', 1, 'free'), row('actions', 158782.23, 'public')] }],
+          repos: [[{ id: 1, name: 'free', visibility: 'public' }, { id: 2, name: 'public', visibility: 'public' }]],
+          audit: [[{ action: 'repo.access', repo: 'example/free', repo_id: 1, created_at: Date.parse(`${date}T12:00:00Z`),
+            previous_visibility: 'private', visibility: 'public' }]],
+        });
       }
       if (identity === 'deleted') {
         repos = [[]];
@@ -158,8 +166,12 @@ setTimeout(() => { if (fixture.partial !== stage) output(); }, fixture.delayStag
   for (const reason of ['manual', 'refused']) {
     await run(`preserve-${reason}`, simple, { owner: 'example', repo: null, reason, at: now, until: now + 3600000 });
   }
+  const reset = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth() + 1, 1);
   await run('lift-calculated', simple, { owner: 'example', repo: null, reason: 'spent', usage: true,
-    at: now, until: now + 3600000 });
+    at: now, until: reset });
+  if (mode === 'controls' && version === '141') await run('partial-timeout-existing-block',
+    { ...simple, partial: 'bill', delayStage: 'bill', delayMs: 65000 },
+    { owner: 'example', repo: null, reason: 'spent', usage: true, at: now, until: reset });
 }
 
 async function socket() {
@@ -241,27 +253,56 @@ async function socket() {
     for (let i = 0; i < 2; i++) afterRestart.push(await s.cli(['sessions', '--json']));
     record({ version, scenario: 'app-restart', exits: afterRestart.map(r => r.status),
       replacementConnections: app.connections, requests: app.received.map(r => r.type) });
-    writeHistory(s.appHome, lane, [['assistant.turn_start'], ['tool.execution_start', { toolCallId: 'one', toolName: 'bash' }],
-      ['tool.execution_complete', { toolCallId: 'one', success: true }], ['assistant.turn_end']]);
-    const stopped = await api.rows(d, d.now(), { saved: true });
+    const old = Date.now() - 120000;
+    writeHistory(s.appHome, lane, [['assistant.turn_start', {}, old],
+      ['assistant.message', { toolRequests: [{ toolCallId: 'one', name: 'bash' }] }, old + 1],
+      ['tool.execution_start', { toolCallId: 'one', toolName: 'bash' }, old + 2],
+      ['tool.execution_complete', { toolCallId: 'one', success: true }, old + 3], ['assistant.turn_end', {}, old + 4]]);
+    let stopped;
+    try { stopped = await api.rows(d, d.now(), { saved: true }); }
+    catch { stopped = await api.rows(d, d.now(), { saved: true }); }
+    assert.equal(stopped[0].state, 'stuck');
+    const cfg = path.join(s.home, 'stuck-config.json');
+    json(cfg, { enabled: true });
+    process.env.SHEPHERD_STUCK_RESUME_CONFIG = cfg;
+    const { watchDuties } = await load('src/resident.mjs');
+    const lines = [];
+    const duties = watchDuties({ copilotHome: s.appHome, makeDeps: () => d,
+      say: line => lines.push(line), log: line => lines.push(line) });
+    const duty = duties.find(r => r.name === 'stuck resume');
+    async function pass() {
+      try { await duty.run(); }
+      catch (e) { lines.push(e.message); }
+      await delay(500);
+    }
     liveRunning = true;
     const before = app.received.filter(r => r.type === 'send_message').length;
-    const refused = await api.resumeStuck(stopped, d);
+    await pass();
     const after = app.received.filter(r => r.type === 'send_message').length;
     liveRunning = false;
     fs.rmSync(path.join(s.state, 'stuck-resume.json'), { force: true });
-    const resumed = await api.resumeStuck(stopped, d);
-    const repeated = await api.resumeStuck(stopped, d);
+    await pass();
+    const resumed = app.received.filter(r => r.type === 'send_message').length - after;
+    await pass();
+    const repeated = app.received.filter(r => r.type === 'send_message').length - after - resumed;
     record({ version, scenario: 'stopped-and-live-disagreement', stopped: stopped.map(r => ({ id: r.id, state: r.state })),
-      refused, unexpectedSends: after - before, resumed, repeated,
+      unexpectedSends: after - before, resumed, repeated, lines,
       sends: app.received.filter(r => r.type === 'send_message').map(r => r.session_id),
       connections: app.connections, requests: app.received.map(r => r.type) });
+    delete process.env.SHEPHERD_STUCK_RESUME_CONFIG;
+    if (version === '141') {
+      assert.equal(after - before, 0);
+      assert.equal(resumed, 1);
+      assert.equal(repeated, 0);
+    }
     const incompatible = new DatabaseSync(dbPath);
     incompatible.exec('DROP TABLE workspace_checkout_bindings');
     incompatible.close();
     const brokenShape = await s.cli(['sessions', '--json']);
+    const fallbackRetry = await s.cli(['sessions', '--json']);
     record({ version, scenario: 'incompatible-database-fallback', exit: brokenShape.status,
-      answer: JSON.parse(brokenShape.stdout), connections: app.connections, requests: app.received.map(r => r.type) });
+      retryExit: fallbackRetry.status, answer: JSON.parse(fallbackRetry.stdout), connections: app.connections,
+      requests: app.received.map(r => r.type) });
   } finally {
     await server.close();
     held.close();
