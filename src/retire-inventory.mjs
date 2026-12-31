@@ -432,13 +432,14 @@ export function* kickoffLines(log, length) {
 
 export const kickoffStamp = (stat) => `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
 
-// The start of a log that archiving packed. Only a prefix is unpacked, so a
-// first message further in than this stays unverified.
+// The whole lines at the start of a log that archiving packed. A first message
+// further in than this counts as no log, as every packed one once did.
 const PACKED_BYTES = 64 * 1024;
 function unpackedStart(fd, size) {
   const packed = Buffer.allocUnsafe(Math.min(size, PACKED_BYTES));
   if (fs.readSync(fd, packed, 0, packed.length, 0) !== packed.length) throw new Error('session kickoff changed');
-  return zlib.gunzipSync(packed, { finishFlush: zlib.constants.Z_SYNC_FLUSH });
+  const log = zlib.gunzipSync(packed, { finishFlush: zlib.constants.Z_SYNC_FLUSH });
+  return size > PACKED_BYTES ? log.subarray(0, log.lastIndexOf(10) + 1) : log;
 }
 
 // Dispatch keeps its conservative 64 KiB window and 64 MiB pass budget.
@@ -494,7 +495,7 @@ export function kickoffReader(d, { preview = false } = {}) {
       }
       if (kickoffStamp(fs.fstatSync(fd)) !== stamp || kickoffStamp(fs.lstatSync(file)) !== stamp) throw new Error('session kickoff changed');
     } finally { fs.closeSync(fd); }
-    if (!head) throw new KickoffFailure('no-user-message');
+    if (!head) throw new KickoffFailure(packed && stat.size > PACKED_BYTES ? 'no-log' : 'no-user-message');
     cache.set(id, { stamp, head });
     return head;
   };

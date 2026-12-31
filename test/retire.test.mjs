@@ -1271,6 +1271,19 @@ test('preview reads only the first chunk of a 100 MiB history and rechecks its i
   assert.equal(kickoff(S), `Succeeds: ${CHILD}`);
 });
 
+test('preview reads a packed first message, and reports no log when it is too far in to reach', async (t) => {
+  const { kickoffCause, kickoffReader } = await import('../src/retire-inventory.mjs');
+  const { home, d } = previewFixture(t);
+  const pack = (file) => { fs.writeFileSync(`${file}.gz`, zlib.gzipSync(fs.readFileSync(file))); fs.rmSync(file); };
+  const kickoff = kickoffReader(d, { preview: true });
+  pack(sessionHistory(home, S, `Succeeds: ${P}`, { turned: true }));
+  assert.equal(kickoff(S), `Succeeds: ${P}`);
+  const file = sessionHistory(home, CHILD, null);
+  fs.appendFileSync(file, historyEvent('session.info', { text: randomBytes(200_000).toString('base64') }) + historyEvent('user.message', { content: 'Work.' }));
+  pack(file);
+  assert.throws(() => kickoff(CHILD), (e) => kickoffCause(e) === 'no-log');
+});
+
 test('preview rejects a log replaced while reading a multi-chunk kickoff', async (t) => {
   const { kickoffReader } = await import('../src/retire-inventory.mjs');
   const { home, d } = previewFixture(t);
