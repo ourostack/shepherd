@@ -34,7 +34,7 @@ export function isIssuePoll([node, script, ...args] = []) {
 export function pickupPoll([node, script, ...args] = []) {
   const dir = drainsDir();
   const launcher = path.resolve(dir, 'run.mjs');
-  if (!node || path.basename(node) !== 'node' || !script || path.resolve(script) !== launcher) return { reason: `its command must run ${launcher} with node` };
+  if (!node || !['node', ...(process.platform === 'win32' ? ['node.exe'] : [])].includes(path.basename(node)) || !script || path.resolve(script) !== launcher) return { reason: `its command must run ${launcher} with node` };
   const files = pollArguments(args, dir);
   if (files.reason) return files;
   return files.receipts ? { launcher, config: files.config, state: files.state } : { reason: 'its poll needs --pickup-receipts, so Desk repeats a pickup until it is saved' };

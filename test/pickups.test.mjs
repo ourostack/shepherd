@@ -20,7 +20,7 @@ const HOUR = 3600_000;
 const ok = (value) => ({ ok: true, stdout: JSON.stringify(value), error: null });
 
 // Desk, the app and one runner. `desk` and `reply` change what each says. go(ms) is one pass of the watch, ms after the first.
-async function world(fn, { workspace = {}, drains = [{ repo: REPO, pickupJournal: {} }], runner: over = {}, require_model } = {}) {
+export async function world(fn, { workspace = {}, drains = [{ repo: REPO, pickupJournal: {} }], runner: over = {}, require_model, recovery = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-pickups-'));
   const dir = drainsDir();
   fs.mkdirSync(dir, { recursive: true });
@@ -31,7 +31,7 @@ async function world(fn, { workspace = {}, drains = [{ repo: REPO, pickupJournal
   const workspaces = [];
   const base = copilotReplies({ workspaces, projects: [{ id: 'p1', name: 'widgets', mainRepoPath: root, githubOwner: 'example', githubRepo: 'widgets' }] });
   const w = {
-    root, config, state, launcher, workspaces, calls: [], reply: null, workspace,
+    root, config, state, launcher, workspaces, calls: [], operations: [], logs: [], observers: new Map([[config, state]]), reply: null, workspace,
     offer: {
       repo: REPO, number: 7, title: 'Repair a widget', updatedAt: '2026-11-16T15:58:00Z', seenAt: '2026-11-16T16:00:00.000Z', why: 'new issue',
       claimMarker: '<!-- ouro-drain-status -->\n<!-- ouro-pickup 00000000-0000-4000-8000-000000000007 claim -->',
@@ -48,9 +48,73 @@ async function world(fn, { workspace = {}, drains = [{ repo: REPO, pickupJournal
     poll: () => ok({ at: w.entry.offeredAt, wakes: [], pickups: w.entry.runnerSave === 'pending' ? [w.offer] : [], pickupState: { [REPO]: [w.entry] }, status: ['shared pickup'], errors: [], calls: 1 }),
     resume: () => ok({ at: w.entry.offeredAt, wakes: [], pickups: [], status: [], errors: [], resumed: w.offer, pickupState: { [REPO]: [w.entry] } }),
   };
+  const authority = { worker: null, successor: null, winner: null, postingRetryAt: 0 };
+  w.authority = authority;
+  w.operation = (operation, argv) => {
+    assert.deepEqual(Object.keys(operation).sort(), (operation.action === 'successor' ? ['action', 'outcome', 'pickupId', 'worker']
+      : operation.action === 'posting-refused' ? ['action', 'pickupId', 'refusedAt', 'worker', ...(operation.retryAt !== undefined ? ['retryAt'] : [])] : ['action', 'pickupId', 'worker']).sort());
+    const observer = argv[argv.indexOf('--state') + 1];
+    if (['claimed', 'answered'].includes(w.entry.status)) return ok({ errors: [], pickupOperation: { status: w.entry.status, commentId: 7 } });
+    const fail = (error) => ok({ errors: [{ error }] });
+    if (operation.action === 'posting-refused') {
+      if (authority.worker !== operation.worker) return fail('Wrong worker');
+      authority.postingRetryAt = Math.max(authority.postingRetryAt, operation.refusedAt + 15 * 60_000, operation.retryAt ?? 0);
+      return ok({ errors: [], pickupOperation: { status: 'posting-paused', retryAt: new Date(authority.postingRetryAt).toISOString() } });
+    }
+    if (authority.postingRetryAt > w.d.now()) return fail('Posting paused');
+    if (operation.action === 'bind') {
+      if (w.entry.runnerSave !== 'saved' || operation.pickupId !== w.offer.pickupId
+        || (authority.worker && authority.worker !== operation.worker)) return fail('Wrong worker');
+      authority.worker = operation.worker;
+      return ok({ errors: [], pickupOperation: { status: 'worker-bound' } });
+    }
+    if (operation.action === 'successor') {
+      if (authority.successor) return observer === authority.winner
+        ? ok({ errors: [], pickupOperation: { status: 'successor-authorized', offer: authority.successor } }) : fail('Another observer won');
+      if (operation.pickupId !== ID || authority.worker !== operation.worker) return fail('Wrong worker');
+      const next = `pickup-${'b2'.repeat(32)}`;
+      const paths = ['--config', argv[argv.indexOf('--config') + 1], '--state', observer];
+      w.offer = { ...w.offer, pickupId: next, seenAt: new Date(w.d.now()).toISOString(), message: 'Checked successor work',
+        claimMarker: '<!-- ouro-drain-status -->\n<!-- ouro-pickup 00000000-0000-4000-8000-000000000008 claim -->',
+        answerMarker: '<!-- ouro-drain-status -->\n<!-- ouro-pickup 00000000-0000-4000-8000-000000000008 answer -->',
+        ack: [process.execPath, launcher, 'ack', '--repo', REPO, '--wake', next, ...paths] };
+      w.entry = { ...w.entry, offeredAt: w.offer.seenAt, runnerSave: 'pending' };
+      authority.successor = w.offer;
+      authority.winner = observer;
+      authority.worker = null;
+      return ok({ errors: [], pickupOperation: { status: 'successor-authorized', offer: w.offer } });
+    }
+    return fail('Invalid operation');
+  };
+  const resume = w.resume;
+  const poll = w.poll;
+  w.poll = () => authority.successor ? ok({ wakes: [], pickups: [], pickupState: { [REPO]: [w.entry] }, status: [], errors: [] }) : poll();
+  w.resume = () => authority.successor
+    ? ok({ errors: authority.postingRetryAt > w.d.now() ? [{ error: 'Posting paused' }] : [],
+      pickupDispatch: { offer: w.offer, message: 'Fresh dispatch work' }, pickupState: { [REPO]: [w.entry] } })
+    : resume();
+  let creating = 0;
   const app = await startFakeApp(home, { reply: (m, say) => {
     const own = w.reply?.(m, say);
     if (own) return own;
+    if (recovery && m.type === 'create_worktree_workspace') {
+      creating++;
+      return [{ type: 'workspace_created', request_id: m.request_id,
+        workspace: { id: `w-new-${creating}`, repositoryId: m.repository_id, displayPath: root } }];
+    }
+    if (recovery && m.type === 'create_session') {
+      const sessionId = creating === 1 ? WORKSPACE_SESSION : `successor-session-${creating}`;
+      workspaces.push({ id: m.workspace_id, name: 'new', workspaceType: 'worktree', repositoryId: 'p1', archivedAt: null,
+        session: { sessionId, isRunning: true, wasInterrupted: false, executionLocation: 'local' }, ...w.workspace });
+      const file = w.d.historyPath(sessionId);
+      if (!fs.existsSync(file)) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, `${JSON.stringify({ type: 'session.start', timestamp: new Date(w.d.now()).toISOString(), data: { sessionId } })}\n`);
+      }
+      return [{ type: 'session_created', request_id: m.request_id, session_id: sessionId, workspace_id: m.workspace_id }];
+    }
+    if (recovery && m.type === 'probe_session_liveness') return [{ type: 'session_liveness_result', request_id: m.request_id,
+      session_id: m.session_id, status: 'responsive', is_running: workspaces.find((item) => item.session?.sessionId === m.session_id)?.session.isRunning ?? true }];
     if (m.type === 'create_session' && !workspaces.length) {
       workspaces.push({ id: 'w-new', name: 'new', workspaceType: 'worktree', repositoryId: 'p1', session: { sessionId: WORKSPACE_SESSION, isRunning: true, executionLocation: 'local' }, ...w.workspace });
     }
@@ -63,12 +127,22 @@ async function world(fn, { workspace = {}, drains = [{ repo: REPO, pickupJournal
   const start = clock;
   // Real milliseconds for the pretend app to answer over its real socket, however busy the machine.
   w.d = { ...deps({ copilotHome: home, state: path.join(root, 'state') }), createConfigFile: w.createConfigFile, sendWaitMs: 5000, now: () => clock, sql: async () => [] };
+  if (recovery) w.d.pickupRecovery = true;
+  w.d.log = (message) => w.logs.push(message);
   w.runner = { name: 'pickups', command: [process.execPath, launcher, 'poll', '--pickup-receipts', '--config', config, '--state', state], everySeconds: 300, delivery: 'immediate', pickups: {}, ...over };
   const run = async (argv) => {
-    const kind = argv[2] === 'ack' ? 'ack' : argv.includes('--resume') ? 'resume' : 'poll';
+    const operation = argv.includes('--pickup-operation') ? JSON.parse(argv.at(-1)) : null;
+    const kind = operation?.action ?? (argv[2] === 'ack' ? 'ack' : argv.includes('--resume') ? 'resume' : 'poll');
     w.calls.push(kind);
+    if (operation) {
+      w.operations.push(operation);
+      return w.operation(operation, argv);
+    }
     if (kind === 'ack') assert.deepEqual(argv, w.offer.ack);
-    if (kind === 'resume') assert.deepEqual(argv, [process.execPath, launcher, 'poll', '--pickup-receipts', '--resume', `${w.offer.repo}#7`, '--config', config, '--state', state]);
+    if (kind === 'resume') {
+      assert.deepEqual(argv, [process.execPath, launcher, 'poll', '--pickup-receipts', '--resume', `${w.offer.repo}#7`, ...argv.slice(-4)]);
+      assert.equal(w.observers.get(argv.at(-3)), argv.at(-1));
+    }
     return w[kind](argv);
   };
   w.go = async (ms = 0) => {
@@ -79,12 +153,22 @@ async function world(fn, { workspace = {}, drains = [{ repo: REPO, pickupJournal
   w.count = (type) => app.received.filter((m) => m.type === type).length;
   w.status = () => readPickups(w.d.state);
   w.lines = () => wakeStatusLines([w.runner], readWakeStates(w.d.state), clock, readWakeDecisions(w.d.state), w.status()).join('\n');
-  w.record = () => JSON.parse(fs.readFileSync(path.join(w.d.state, 'pickups', `${ID}.json`), 'utf8')).data;
+  w.record = (id = ID) => JSON.parse(fs.readFileSync(path.join(w.d.state, 'pickups', `${id}.json`), 'utf8')).data;
+  w.persist = (record, stateDir = w.d.state) => {
+    const dir = path.join(stateDir, 'pickups');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${record.pickup.pickupId}.json`), JSON.stringify({ data: record, checksum: promptHash(JSON.stringify(record)) }));
+  };
   w.land = (change = {}) => {
     const sent = app.received.findLast((m) => m.type === 'send_message');
     const file = w.d.historyPath(WORKSPACE_SESSION);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.appendFileSync(file, `${JSON.stringify({ type: 'user.message', timestamp: new Date(clock + 1000).toISOString(), data: { content: sent.prompt, requestId: sent.request_id, ...change } })}\n`);
+  };
+  w.event = (type, data = {}, ms = 0) => {
+    const file = w.d.historyPath(WORKSPACE_SESSION);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${JSON.stringify({ type, timestamp: new Date(clock + ms).toISOString(), data })}\n`);
   };
   try { return await fn(w); } finally {
     await app.close();
@@ -92,6 +176,452 @@ async function world(fn, { workspace = {}, drains = [{ repo: REPO, pickupJournal
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
+
+for (const outcome of ['ended-after-delivery', 'closed-before-delivery']) test(`a ${outcome} worker releases its pickup through Desk, not a local retry`, async () => {
+    await world(async (w) => {
+      const checkedResume = w.resume;
+      w.event('session.start', { sessionId: WORKSPACE_SESSION });
+      if (outcome === 'closed-before-delivery') {
+        const resume = w.resume;
+        w.resume = () => w.count('create_session') === 1 ? ok({ errors: [{ error: 'Hold before send' }] }) : resume();
+      }
+      await w.go();
+      w.resume = checkedResume;
+      assert.equal(w.record().bound, true, `${w.lines()}\n${w.logs.join('\n')}`);
+      if (outcome === 'ended-after-delivery') w.land();
+      w.event('session.shutdown', {}, 2000);
+      w.workspaces[0].session.isRunning = false;
+      await w.go(HOUR);
+      assert.equal(w.calls.filter((kind) => kind === 'successor').length, 1, 'the exact terminal case requests Desk authority');
+      const newId = w.offer.pickupId;
+      assert.equal(w.record().phase, 'replaced');
+      assert.equal(w.record(newId).phase, 'saved');
+      await w.go(2 * HOUR);
+      assert.equal(w.record(newId).phase, 'delivered', w.lines());
+      assert.equal(w.count('create_session'), 2);
+      const sends = w.app.received.filter((m) => m.type === 'send_message');
+      assert.equal(sends.filter((m) => m.session_id === WORKSPACE_SESSION).length, outcome === 'ended-after-delivery' ? 1 : 0);
+      assert.equal(sends.filter((m) => m.session_id !== WORKSPACE_SESSION).length, 1);
+      assert.ok(sends.at(-1).prompt.includes('Fresh dispatch work'));
+      assert.ok(sends.at(-1).prompt.includes(w.offer.claimMarker));
+      assert.ok(sends.at(-1).prompt.includes(w.offer.answerMarker));
+      assert.equal(w.operations[0].action, 'bind');
+      assert.equal(w.operations[1].outcome, outcome);
+    }, { recovery: true });
+});
+
+export async function terminal(w, { before = false, end = true } = {}) {
+  const resume = w.resume;
+  if (before) {
+    w.resume = () => w.count('create_session') === 1 ? ok({ errors: [{ error: 'Hold before send' }] }) : resume();
+  }
+  await w.go();
+  w.resume = resume;
+  assert.equal(w.record().bound, true, w.lines());
+  if (!before) w.land();
+  if (end) {
+    w.event('session.shutdown', {}, 2000);
+    w.workspaces[0].session.isRunning = false;
+  }
+}
+
+for (const [name, change] of [
+  ['a live runtime', (w) => { w.workspaces[0].session.isRunning = true; }],
+  ['a sleeping runtime', (w) => { w.event('permission.requested', { requestId: 'permission-1', permissionRequest: { kind: 'shell' } }, 3000); }],
+  ['unknown location', (w) => { w.workspaces[0].session.executionLocation = undefined; }],
+  ['a remote runtime', (w) => { w.workspaces[0].session.executionLocation = 'remote'; }],
+  ['an interrupted runtime', (w) => { w.workspaces[0].session.wasInterrupted = true; }],
+  ['a duplicate listing', (w) => { w.workspaces.push({ ...w.workspaces[0] }); }],
+  ['a missing listing', (w) => { w.workspaces.length = 0; }],
+  ['legacy unbound custody', (w) => { const record = w.record(); delete record.worker; delete record.bound; w.persist(record); }],
+  ['a reused session incarnation', (w) => { w.event('session.resume', { sessionId: WORKSPACE_SESSION }, 3000); w.event('session.shutdown', {}, 4000); }],
+  ['a partial history', (w) => { fs.appendFileSync(w.d.historyPath(WORKSPACE_SESSION), '{"type":'); }],
+  ['a packed history', (w) => { fs.writeFileSync(`${w.d.historyPath(WORKSPACE_SESSION)}.gz`, 'packed'); }],
+  ['missing create custody', (w) => { fs.renameSync(path.join(w.d.state, 'create-receipts'), path.join(w.root, 'lost-create')); }],
+  ['unfinished tool work', (w) => { w.event('tool.execution_start', { toolCallId: 'tool-1', toolName: 'bash', arguments: { command: 'work' } }, 3000); w.event('session.shutdown', {}, 4000); }],
+  ['an unknown queue', (w) => { w.reply = (m) => m.type === 'get_session_queue' ? [{ type: 'command_result', request_id: m.request_id, data: {} }] : null; }],
+  ['an outstanding queued send', (w) => { w.reply = (m) => m.type === 'get_session_queue' ? [{ type: 'command_result', request_id: m.request_id, data: { items: [{ kind: 'message', text: 'pending' }] } }] : null; }],
+  ['an unknown runtime probe', (w) => { w.reply = (m) => m.type === 'probe_session_liveness' ? [{ type: 'session_liveness_result', request_id: m.request_id, status: 'unknown', is_running: false }] : null; }],
+]) test(`${name} never authorizes a successor`, async () => {
+  await world(async (w) => {
+    await terminal(w);
+    change(w);
+    await w.go(HOUR);
+    assert.equal(w.calls.includes('successor'), false, `${w.lines()}\n${w.logs.join('\n')}`);
+    assert.equal(w.count('create_session'), 1);
+    assert.equal(w.count('send_message'), 1);
+  }, { recovery: true });
+});
+
+test('a receipt or silence is not a terminal outcome, and an uncertain send cannot be replaced', async () => {
+  await world(async (w) => {
+    await terminal(w, { end: false });
+    w.workspaces[0].session.isRunning = false;
+    await w.go(HOUR);
+    assert.equal(w.calls.includes('successor'), false);
+    assert.equal(w.count('create_session'), 1);
+  }, { recovery: true });
+  await world(async (w) => {
+    w.reply = (m) => m.type === 'send_message' ? [] : null;
+    await w.go();
+    assert.equal(w.record().phase, 'sent');
+    w.event('session.shutdown', {}, 2000);
+    w.workspaces[0].session.isRunning = false;
+    await w.go(HOUR);
+    assert.equal(w.calls.includes('successor'), false);
+    assert.equal(w.count('create_session'), 1);
+    assert.equal(w.count('send_message'), 1);
+    assert.match(w.lines(), /could land|still uncertain/);
+  }, { recovery: true });
+});
+
+test('a lost bind reply repeats the same exact binding and create, not a new worker', async () => {
+  await world(async (w) => {
+    const operation = w.operation;
+    let lost = true;
+    w.operation = (request, argv) => {
+      const answer = operation(request, argv);
+      if (request.action === 'bind' && lost) { lost = false; return { ok: false, error: 'lost reply' }; }
+      return answer;
+    };
+    await w.go();
+    const original = w.record();
+    assert.equal(w.count('send_message'), 0);
+    await w.go(HOUR);
+    assert.equal(w.record().phase, 'delivered');
+    assert.equal(w.record().worker, original.worker);
+    assert.deepEqual(w.operations[0], w.operations[1]);
+    assert.equal(w.count('create_session'), 1);
+    assert.equal(w.count('send_message'), 1);
+  }, { recovery: true });
+});
+
+test('a lost successor reply and restart recover the same saved offer once', async () => {
+  await world(async (w) => {
+    await terminal(w);
+    const operation = w.operation;
+    let lost = true;
+    w.operation = (request, argv) => {
+      const answer = operation(request, argv);
+      if (request.action === 'successor' && lost) { lost = false; return { ok: false, error: 'lost successor reply' }; }
+      return answer;
+    };
+    await w.go(HOUR);
+    assert.equal(w.record().phase, 'delivered');
+    const savedOperation = w.record().successorOperation;
+    fs.rmSync(path.join(w.d.state, 'wake-runners.json'));
+    await w.go(2 * HOUR);
+    await w.go(3 * HOUR);
+    assert.equal(w.count('create_session'), 2);
+    assert.equal(w.count('send_message'), 2);
+    assert.deepEqual(w.operations.filter((entry) => entry.action === 'successor'), [savedOperation, savedOperation]);
+    assert.equal(w.record(w.offer.pickupId).phase, 'delivered');
+  }, { recovery: true });
+});
+
+for (const status of ['claimed', 'answered']) test(`a late marked ${status} is reconciled before replacement and before successor delivery`, async () => {
+  await world(async (w) => {
+    await terminal(w);
+    w.entry = { ...w.entry, status, commentId: 7 };
+    await w.go(HOUR);
+    assert.equal(w.record().phase, 'settled');
+    assert.equal(w.count('create_session'), 1);
+    assert.equal(w.calls.includes('successor'), false);
+  }, { recovery: true });
+  for (const step of ['create', 'send']) await world(async (w) => {
+    await terminal(w);
+    await w.go(HOUR);
+    if (step === 'create') w.entry = { ...w.entry, status, commentId: 7 };
+    else {
+      const operation = w.operation;
+      w.operation = (request, argv) => {
+        const answer = operation(request, argv);
+        if (request.action === 'bind') w.entry = { ...w.entry, status, commentId: 7 };
+        return answer;
+      };
+    }
+    await w.go(2 * HOUR);
+    await w.go(3 * HOUR);
+    assert.equal(w.count('create_session'), step === 'create' ? 1 : 2);
+    assert.equal(w.count('send_message'), 1);
+  }, { recovery: true });
+});
+
+for (const step of ['create', 'send']) test(`the entire saved successor dispatch is required immediately before ${step}`, async () => {
+  for (const bad of ['different-offer', 'missing-dispatch', 'unsaved', 'errors', 'missing-message']) await world(async (w) => {
+    await terminal(w);
+    await w.go(HOUR);
+    const resume = w.resume;
+    w.resume = () => {
+      const reply = JSON.parse(resume().stdout);
+      if (step === 'send' && w.count('create_session') === 1) return ok(reply);
+      if (bad === 'different-offer') reply.pickupDispatch.offer = { ...w.offer, message: 'different offer' };
+      if (bad === 'missing-dispatch') { delete reply.pickupDispatch; reply.resumed = w.offer; }
+      if (bad === 'unsaved') reply.pickupState[REPO][0] = { ...w.entry, runnerSave: 'pending' };
+      if (bad === 'errors') reply.errors = [{ error: 'No exact dispatch' }];
+      if (bad === 'missing-message') delete reply.pickupDispatch.message;
+      return ok(reply);
+    };
+    await w.go(2 * HOUR);
+    assert.equal(w.count('create_session'), step === 'create' ? 1 : 2, bad);
+    assert.equal(w.count('send_message'), 1, bad);
+    assert.notEqual(w.record(w.offer.pickupId).phase, 'delivered');
+  }, { recovery: true });
+});
+
+test('a real tool refusal is durably reported before replacement and survives a restart', async () => {
+  await world(async (w) => {
+    await terminal(w, { end: false });
+    w.event('tool.execution_start', { toolCallId: 'post-1', toolName: 'bash',
+      arguments: { command: `gh issue comment ${REPO}#7 --body "${w.offer.claimMarker}"` } }, 2000);
+    w.event('tool.execution_complete', { toolCallId: 'post-1', success: false, result: 'gh: temporarily blocked from content creation (HTTP 403)' }, 3000);
+    w.event('session.shutdown', {}, 4000);
+    w.workspaces[0].session.isRunning = false;
+    const refusedAt = w.d.now() + 3000;
+    await w.go(5 * 60_000);
+    assert.deepEqual(w.operations.at(-1), { action: 'posting-refused', pickupId: ID, worker: w.record().worker, refusedAt });
+    assert.equal(w.calls.includes('successor'), false);
+    assert.match(w.lines(), /posts are paused until.*check shepherd wakes status/);
+    fs.rmSync(path.join(w.d.state, 'wake-runners.json'));
+    await w.go(10 * 60_000);
+    assert.equal(w.operations.filter((entry) => entry.action === 'posting-refused').length, 1);
+    assert.equal(w.calls.includes('successor'), false);
+    await w.go(20 * 60_000);
+    await w.go(25 * 60_000);
+    assert.equal(w.count('create_session'), 2);
+    assert.equal(w.count('send_message'), 2);
+  }, { recovery: true });
+});
+
+test('refusal-looking user text cannot set a posting pause', async () => {
+  await world(async (w) => {
+    await terminal(w, { end: false });
+    w.event('user.message', { content: 'gh: temporarily blocked from content creation', requestId: 'unrelated-message' }, 2000);
+    w.event('session.shutdown', {}, 3000);
+    w.workspaces[0].session.isRunning = false;
+    await w.go(HOUR);
+    assert.equal(w.calls.includes('posting-refused'), false);
+    assert.equal(w.record().phase, 'replaced');
+  }, { recovery: true });
+});
+
+test('the held integration is inaccessible to an ordinary runner and preserves fenced custody', async () => {
+  await world(async (w) => {
+    await terminal(w);
+    await w.go(HOUR);
+    const successor = w.record(w.offer.pickupId);
+    delete w.d.pickupRecovery;
+    const count = w.operations.length;
+    await w.go(2 * HOUR);
+    assert.equal(w.operations.length, count);
+    assert.equal(w.count('create_session'), 1);
+    assert.equal(w.count('send_message'), 1);
+    assert.equal(w.record(w.offer.pickupId).phase, successor.phase);
+    assert.match(w.lines(), /qualified runner.*recovery is held/);
+  }, { recovery: true });
+});
+
+test('competing observers and their restarts deliver exactly one saved successor', async () => {
+  for (const before of [false, true]) await world(async (w) => {
+    await terminal(w, { before });
+    const otherState = path.join(w.root, 'other-state');
+    const otherConfig = path.join(path.dirname(w.config), 'other-config.json');
+    const otherDesk = path.join(path.dirname(w.state), 'other-desk.json');
+    fs.writeFileSync(otherConfig, fs.readFileSync(w.config));
+    w.observers.set(otherConfig, otherDesk);
+    const otherApp = { ...w.d, state: otherState };
+    fs.cpSync(path.join(w.d.state, 'create-receipts'), path.join(otherState, 'create-receipts'), { recursive: true });
+    const original = w.record();
+    const other = { ...original, pickup: { ...original.pickup, ack: [...original.pickup.ack.slice(0, -4),
+      '--config', otherConfig, '--state', otherDesk] } };
+    w.persist(other, otherState);
+    const runner = { ...w.runner, command: [...w.runner.command.slice(0, -4), '--config', otherConfig, '--state', otherDesk] };
+    const source = pickupSource(runner);
+    const output = () => ({ pickups: [], pickupState: { [REPO]: [{ ...w.entry }] }, pickupsComplete: true });
+    const advanceOther = () => deliverPickups(runner, source, output(), runnerDeps(otherApp, w.d.now(), w.run), otherState);
+    await Promise.all([w.go(HOUR), advanceOther()]);
+    const winner = w.authority.winner;
+    assert.ok([w.state, otherDesk].includes(winner));
+    assert.equal(fs.existsSync(path.join(w.d.state, 'pickups', `${w.offer.pickupId}.json`))
+      + fs.existsSync(path.join(otherState, 'pickups', `${w.offer.pickupId}.json`)), 1);
+    await w.go(2 * HOUR);
+    await advanceOther();
+    await w.go(3 * HOUR);
+    await advanceOther();
+    assert.equal(w.count('create_session'), 2);
+    assert.equal(w.count('send_message'), before ? 1 : 2);
+    const winnerState = winner === w.state ? w.d.state : otherState;
+    assert.equal(JSON.parse(fs.readFileSync(path.join(winnerState, 'pickups', `${w.offer.pickupId}.json`), 'utf8')).data.phase, 'delivered');
+  }, { recovery: true });
+});
+
+test('a dispatch withdrawn while create inputs are read prevents the irreversible create', async () => {
+  await world(async (w) => {
+    await terminal(w);
+    await w.go(HOUR);
+    w.reply = (m) => {
+      if (m.type === 'list_repositories') w.entry = { ...w.entry, status: 'answered', commentId: 7 };
+      return null;
+    };
+    await w.go(2 * HOUR);
+    assert.equal(w.count('create_worktree_workspace'), 1);
+    assert.equal(w.count('create_session'), 1);
+    assert.equal(w.count('send_message'), 1);
+  }, { recovery: true });
+});
+
+test('asynchronous shell custody follows exact running and terminal results', async () => {
+  for (const finish of ['running', 'read', 'stop', 'notification', 'late-notification', 'wrong-shell', 'reused-shell']) await world(async (w) => {
+    await terminal(w, { end: false });
+    w.event('tool.execution_start', { toolCallId: 'async-1', toolName: 'bash', arguments: { command: 'synthetic work', mode: 'async' } }, 2000);
+    w.event('tool.execution_complete', { toolCallId: 'async-1', success: true,
+      result: finish === 'running' ? '<command with shellId: job-1 is still running after 30 seconds.>' : 'shellId: job-1' }, 3000);
+    if (['read', 'wrong-shell', 'reused-shell'].includes(finish)) {
+      w.event('tool.execution_start', { toolCallId: 'read-1', toolName: 'read_bash', arguments: { shellId: 'job-1' } }, 4000);
+      w.event('tool.execution_complete', { toolCallId: 'read-1', success: true,
+        result: `<shellId: ${finish === 'wrong-shell' ? 'job-2' : 'job-1'} completed with exit code 0>` }, 5000);
+    }
+    if (finish === 'stop') {
+      w.event('tool.execution_start', { toolCallId: 'stop-1', toolName: 'stop_bash', arguments: { shellId: 'job-1' } }, 4000);
+      w.event('tool.execution_complete', { toolCallId: 'stop-1', success: true, result: 'Shell stopped' }, 5000);
+    }
+    if (finish === 'notification') w.event('system.notification', { kind: { type: 'shell_completed', shellId: 'job-1' } }, 5000);
+    if (finish === 'reused-shell') {
+      w.event('tool.execution_start', { toolCallId: 'async-2', toolName: 'bash', arguments: { command: 'more work', mode: 'async' } }, 5500);
+      w.event('tool.execution_complete', { toolCallId: 'async-2', success: true, result: 'shellId: job-1' }, 5600);
+    }
+    w.event('session.shutdown', {}, 6000);
+    if (finish === 'late-notification' || finish === 'reused-shell') w.event('system.notification', { kind: { type: 'shell_completed', shellId: 'job-1' } }, 7000);
+    w.workspaces[0].session.isRunning = false;
+    await w.go(HOUR);
+    const completed = ['read', 'stop', 'notification', 'late-notification'].includes(finish);
+    assert.equal(w.calls.includes('successor'), completed, finish);
+    assert.equal(w.record().phase, completed ? 'replaced' : 'delivered', finish);
+  }, { recovery: true });
+});
+
+test('exact received history and ended transport settle a lost send acknowledgement, never an in-flight send', async () => {
+  for (const ended of [false, true]) await world(async (w) => {
+    w.reply = (m) => m.type === 'send_message' ? [] : null;
+    await w.go();
+    w.land();
+    w.event('session.shutdown', {}, 2000);
+    w.workspaces[0].session.isRunning = false;
+    const dir = path.join(w.d.state, 'create-receipts');
+    const marker = fs.readdirSync(dir, { recursive: true }).find((name) => name.endsWith('kickoff-ended.json'));
+    assert.ok(marker);
+    if (!ended) fs.renameSync(path.join(dir, marker), path.join(w.root, 'unfinished-transport.json'));
+    await w.go(HOUR);
+    assert.equal(w.calls.includes('successor'), ended);
+    assert.equal(w.count('send_message'), 1);
+    assert.equal(w.count('create_session'), 1);
+  }, { recovery: true });
+});
+
+test('a bind committed before a lost reply is reconciled after the exact worker closes before delivery', async () => {
+  await world(async (w) => {
+    const operation = w.operation;
+    let lost = true;
+    w.operation = (request, argv) => {
+      const answer = operation(request, argv);
+      if (request.action === 'bind' && lost) { lost = false; return { ok: false, error: 'lost bind reply' }; }
+      return answer;
+    };
+    await w.go();
+    assert.equal(w.record().bound, undefined);
+    assert.equal(w.count('send_message'), 0);
+    w.event('session.shutdown', {}, 2000);
+    w.workspaces[0].session.isRunning = false;
+    await w.go(HOUR);
+    assert.equal(w.record().phase, 'replaced', w.lines());
+    assert.deepEqual(w.operations[0], w.operations[1]);
+    await w.go(2 * HOUR);
+    assert.equal(w.count('create_session'), 2);
+    assert.equal(w.count('send_message'), 1);
+  }, { recovery: true });
+});
+
+test('numeric, URL and API marked posting refusals retain their real retry deadline, not body-text targets', async () => {
+  for (const style of ['number', 'url', 'api', 'wrong-target']) await world(async (w) => {
+    await terminal(w, { end: false });
+    const body = `${w.offer.claimMarker}\n${REPO}#7`;
+    const command = style === 'api' ? `gh api repos/${REPO}/issues/7/comments -f 'body=${body}'`
+      : style === 'url' ? `gh issue comment https://github.com/${REPO}/issues/7 --body '${body}'`
+        : `gh issue comment ${style === 'wrong-target' ? 8 : 7} --repo ${REPO} --body '${body}'`;
+    w.event('tool.execution_start', { toolCallId: 'post-1', toolName: 'bash', arguments: { command } }, 2000);
+    const retryAt = w.d.now() + HOUR;
+    w.event('tool.execution_complete', { toolCallId: 'post-1', success: false,
+      result: { content: 'gh: temporarily blocked from content creation (HTTP 403)', retryAt } }, 3000);
+    w.event('session.shutdown', {}, 4000);
+    w.workspaces[0].session.isRunning = false;
+    await w.go(20 * 60_000);
+    assert.equal(w.calls.includes('posting-refused'), style !== 'wrong-target', style);
+    assert.equal(w.calls.includes('successor'), false, style);
+    if (style !== 'wrong-target') assert.equal(w.record().postingRetryAt, new Date(retryAt).toISOString());
+  }, { recovery: true });
+});
+
+test('already-offered authorization reconciles only an exact locally saved successor', async () => {
+  await world(async (w) => {
+    await terminal(w);
+    await w.go(HOUR);
+    const old = w.record();
+    await w.go(2 * HOUR);
+    w.persist({ ...old, phase: 'delivered' });
+    const operation = w.operation;
+    w.operation = (request, argv) => request.action === 'successor'
+      ? ok({ errors: [], pickupOperation: { status: 'successor-already-offered', next: ['not-an-authority'] } }) : operation(request, argv);
+    await w.go(3 * HOUR);
+    assert.equal(w.record().phase, 'replaced');
+    assert.equal(w.count('create_session'), 2);
+    assert.equal(w.count('send_message'), 2);
+    fs.renameSync(path.join(w.d.state, 'pickups', `${w.offer.pickupId}.json`), path.join(w.root, 'lost-successor.json'));
+    w.persist({ ...old, phase: 'delivered' });
+    await w.go(4 * HOUR);
+    assert.equal(w.record().phase, 'delivered');
+    assert.match(w.record().note, /saved offer is missing/);
+    assert.equal(w.count('create_session'), 2);
+    assert.equal(w.count('send_message'), 2);
+  }, { recovery: true });
+});
+
+test('all supported asynchronous shell result forms retain custody until the exact final footer', async () => {
+  for (const format of ['trailing-handle', 'moved', 'running-and-completed']) await world(async (w) => {
+    await terminal(w, { end: false });
+    w.event('tool.execution_start', { toolCallId: 'async-1', toolName: 'bash', arguments: { command: 'synthetic work', mode: 'async' } }, 2000);
+    w.event('tool.execution_complete', { toolCallId: 'async-1', success: true, result: format === 'trailing-handle'
+      ? 'some output\n<shellId: job-1>' : '<command with shellId: job-1 moved to background for a new user message. It is still running.>' }, 3000);
+    if (format === 'running-and-completed') {
+      w.event('tool.execution_start', { toolCallId: 'read-1', toolName: 'read_bash', arguments: { shellId: 'job-1' } }, 4000);
+      w.event('tool.execution_complete', { toolCallId: 'read-1', success: true,
+        result: '<command with shellId: job-1 is still running after 30 seconds.>\n<shellId: job-1 completed with exit code 0>' }, 5000);
+    }
+    w.event('session.shutdown', {}, 6000);
+    w.workspaces[0].session.isRunning = false;
+    await w.go(HOUR);
+    assert.equal(w.calls.includes('successor'), format === 'running-and-completed', format);
+    assert.equal(w.count('create_session'), 1);
+    assert.equal(w.count('send_message'), 1);
+  }, { recovery: true });
+});
+
+test('quoted equals bodies and method-first API posts report the same exact refusal', async () => {
+  for (const format of ['equals-body', 'method-first-api', 'equals-field', 'flags-first-comment']) await world(async (w) => {
+    await terminal(w, { end: false });
+    const body = w.offer.claimMarker;
+    const command = format === 'equals-body' ? `gh issue comment 7 --repo ${REPO} --body='${body}'`
+      : format === 'equals-field' ? `gh api --method=POST repos/${REPO}/issues/7/comments --raw-field='body=${body}'`
+        : format === 'flags-first-comment' ? `gh issue comment --repo=${REPO} --body='${body}' 7`
+          : `gh api -X POST repos/${REPO}/issues/7/comments -f 'body=${body}'`;
+    w.event('tool.execution_start', { toolCallId: 'post-1', toolName: 'bash', arguments: { command } }, 2000);
+    w.event('tool.execution_complete', { toolCallId: 'post-1', success: false, result: 'gh: temporarily blocked from content creation (HTTP 403)' }, 3000);
+    w.event('session.shutdown', {}, 4000);
+    w.workspaces[0].session.isRunning = false;
+    await w.go(5 * 60_000);
+    assert.equal(w.calls.includes('posting-refused'), true, format);
+    assert.equal(w.calls.includes('successor'), false, format);
+  }, { recovery: true });
+});
 
 test('a pickup reaches one new worker with Desk\'s message and markers unchanged, and only Desk ends it', async () => {
   await world(async (w) => {
