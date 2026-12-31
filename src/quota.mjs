@@ -732,13 +732,20 @@ export const resumePrompt = (why, from, to, cap) => why === 'quota-only'
     ? `[quota-balance] This project's Copilot account was switched (at ${from}), so the app stopped your runtime while you were working and will restart it on the new account; your history is intact. Continue exactly where you left off. Anything that was in flight or running in the background (a shell command, a detector or watcher, a subagent, a push) was stopped: re-check its real state and restart it if it is still needed.`
   : `[quota-balance] This project's Copilot account was switched from ${from} to ${to} (${why === 'out' ? `${from} ran out of premium requests` : why === 'tranche' ? `${from} reached the ${cap}% usage tranche; accounts fill in turn to 30, 60, 90, then 100% used` : why === 'unlimited' ? `${to} has no premium-request limit` : why === 'scope' ? `${from} may not bill this repository` : why === 'included' ? `${to} has included premium requests left; ${from} was spending enterprise overage` : `${to} has far more premium requests left`}), so the app restarted your runtime on the new account; your history is intact. Continue exactly where you left off. Anything that was in flight or running in the background (a shell command, a detector or watcher, a subagent, a push) was stopped: re-check its real state and restart it if it is still needed.`;
 
+// An app without this request answers with an unknown variant, with no request ID, so asking costs the watch its shared
+// connection, and each new connection makes the app run Git in every session folder. So remember the refusal for a day, as the
+// sidebar tidy does; a newer app that takes the request is used from the next recheck on.
+const MOVE_UNSUPPORTED = /unknown variant .?set_project_copilot_account/i;
+export const MOVE_RECHECK_MS = 24 * 3600000;
+
 async function setAccount(d, projectId, accountId) {
   const got = await d.exchange([{ type: 'set_project_copilot_account', project_id: projectId, account_id: accountId }], {
     keep: (j) => (j.type === 'project_updated' && j.project?.id === projectId) || j.type === 'error' || j.type === 'socket_error',
-    done: (j) => j.type !== 'error' || /copilot account/i.test(j.message || ''),
+    done: (j) => j.type !== 'error' || /copilot account/i.test(j.message || '') || MOVE_UNSUPPORTED.test(j.message || ''),
     waitMs: 8000,
   });
   const [row] = await d.sql(`SELECT copilot_account_id FROM projects WHERE id = '${String(projectId).replace(/[^\w-]/g, '')}'`);
+  if (got.some((j) => j.type === 'error' && MOVE_UNSUPPORTED.test(j.message || ''))) return { ok: false, reply: 'error', error: 'this app version cannot move a project to another account', unsupported: true };
   const err = got.find((j) => j.type === 'error' && /copilot account/i.test(j.message || ''));
   return { ok: row?.copilot_account_id === accountId && !err, reply: got.at(-1)?.type || 'no reply', error: err?.message || got.find((j) => j.type === 'socket_error')?.message || null };
 }
@@ -932,10 +939,14 @@ export async function tick(d, { apply = false, only = null, cfg = config(), now 
       const stall = live[id]?.stall;
       return { why, error_id: stall?.id ?? null, tries: sameStall(state.resumed[id], stall) ? 2 : 1 };
     };
-    for (const m of p.moves.filter((x) => x.to_id)) {
+    const canMove = !(now < Date.parse(state.move_unsupported?.recheckAt));
+    for (const m of canMove ? p.moves.filter((x) => x.to_id) : []) {
       const r = await setAccount(d, m.project_id, m.to_id);
+      if (r.unsupported) state.move_unsupported = { since: state.move_unsupported?.since ?? new Date(now).toISOString(), recheckAt: new Date(now + MOVE_RECHECK_MS).toISOString() };
+      else if (r.ok) delete state.move_unsupported;
       logLine({ act: 'move', ...m, resume: m.resume.map((s) => s.id), result: r });
       done.moved.push({ project: m.project, from: m.from, to: m.to, why: m.why, ok: r.ok, error: r.error });
+      if (r.unsupported) break;
       if (!r.ok) continue;
       state.pins[m.project_id] = m.to_id;
       for (const s of m.resume) {
@@ -986,6 +997,7 @@ export async function tick(d, { apply = false, only = null, cfg = config(), now 
     const log = readAppLog(state.evict_cursor, { dir: path.join(d.copilotHome, 'logs') });
     p.evicted = evictionResumes(parseEvictions(log.text), history, { now, windowMin: cfg.resume_window_min, resumed: state.resumed || {} });
   }
+  if (typeof state.move_unsupported?.recheckAt === 'string' && p.moves.some((m) => m.to_id)) p.notes.push(`this app version cannot move a project to another account (rechecks after ${state.move_unsupported.recheckAt.slice(0, 16).replace('T', ' ')} UTC)`);
   state.readings = readings;
   if (apply && cfg.share?.gist_id && Object.keys(own).length) {
     const sig = JSON.stringify(Object.fromEntries(Object.entries(own).map(([k, v]) => [k, Math.round(v.pct)])));
