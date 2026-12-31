@@ -77,10 +77,10 @@ export async function startFakeApp(home, { token = 'tok', refuse = [], silent = 
   fs.writeFileSync(path.join(home, 'run', 'ws.port'), String(server.address().port));
   fs.writeFileSync(path.join(home, 'run', 'ws.token'), token);
   const push = (o) => { for (const s of open) s.write(frame(JSON.stringify(o))); };
-  const close = () => waitingFor('fake app close', new Promise((r) => {
-    for (const s of open) s.destroy();
-    server.close(r);
-  }));
+  const close = () => waitingFor('fake app close', Promise.all([
+    ...[...open].map(s => new Promise(r => { s.once('close', r); s.destroy(); })),
+    new Promise(r => server.close(r)),
+  ]));
   return { received, push, get connections() { return connections; }, get active() { return open.size; }, close };
 }
 
