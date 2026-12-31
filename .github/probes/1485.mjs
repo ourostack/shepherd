@@ -4,6 +4,7 @@ import net from 'node:net';
 import zlib from 'node:zlib';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 const saved = name => import(pathToFileURL(path.join(process.env.SAVED_PROBE, name)));
 const { install, world, SCHEMA, insert, id, ago, chat, lists, ran, show, sleep } = await saved('lib.mjs');
@@ -232,7 +233,9 @@ async function wakes(r) {
   const w = await world(r, { label: 'wakes', sql, app: false });
   const stock = copilotReplies({ chats: [chat(S, { name: 'Synthetic lane', mode: 'autopilot' })] });
   const seen = new WeakMap();
+  const connections = new Set();
   const app = await pretendApp(w.copilotHome, (m, conn) => {
+    connections.add(conn);
     if (m.type === 'list_workspaces' || m.type === 'list_general_chat_sessions') {
       const set = seen.get(conn) ?? new Set();
       if (set.has(m.type)) return;
@@ -252,6 +255,9 @@ async function wakes(r) {
   const result = [];
   try {
     w.history(S, settled);
+    await held([{ type: 'get_session_queue', request_id: id(80), session_id: S }], {
+      done: f => f.request_id === id(80), keep: f => f.request_id === id(80), waitMs: 2000,
+    });
     const runner = { name: 'synthetic', command: ['fake-poll'], everySeconds: 1, session: S, delivery: 'immediate' };
     for (let i = 0; i < 4; i++) {
       const output = { wakes: [{ session: S, message: `Synthetic wake ${i}` }], status: [] };
@@ -267,13 +273,118 @@ async function wakes(r) {
       async () => ({ ok: true, stdout: JSON.stringify({ wakes: [{ session: S, message: 'Must not reach interrupted lane' }] }), error: null })));
     show('idle row with interrupted history', interrupted);
     const after = app.of('send_message').length;
-    return { passes: result, listRequests: app.of('list_workspaces').length, delivered, afterInterrupted: after };
+    return { passes: result, connections: connections.size, listRequests: app.of('list_workspaces').length, delivered, afterInterrupted: after };
   } finally { held.close(); await app.close(); await w.close(); }
 }
 
+async function wakeControls(r) {
+  const { deps } = await load(r, 'sessions.mjs');
+  const { heldExchange } = await load(r, 'serve.mjs');
+  const { runnerDeps } = await load(r, 'wakes.mjs');
+  const result = {};
+  for (const kind of ['compatible', 'no-greeting', 'incompatible']) {
+    const w = await world(r, { label: kind, sql, app: { reply: lists({ chats: [chat(S), chat(id(6))] }) } });
+    const held = heldExchange(w.copilotHome);
+    const exchange = (...args) => held(...args);
+    exchange.greeted = kind === 'no-greeting' ? () => false : held.greeted;
+    const d = { ...deps({ copilotHome: w.copilotHome, state: path.join(w.root, 'state') }), exchange };
+    try {
+      if (kind === 'incompatible') {
+        const db = new DatabaseSync(path.join(w.copilotHome, 'data.db'));
+        db.exec('ALTER TABLE sessions RENAME COLUMN title TO legacy_title'); db.close();
+      }
+      await held([{ type: 'get_session_queue', request_id: id(81), session_id: S }], {
+        done: f => f.type === 'session_queue', waitMs: 300,
+      });
+      const before = w.fake.received.length;
+      const rows = await runnerDeps(d, Date.now()).listSessions();
+      const listsAsked = w.fake.received.slice(before).filter(m => m.type.startsWith('list_')).length;
+      result[kind] = { rows: rows.map(row => row.id), listsAsked };
+      show(`wake list ${kind}`, result[kind]);
+      if (kind !== 'compatible') assert.ok(listsAsked > 0);
+    } finally { held.close(); await w.close(); }
+  }
+  return result;
+}
+
+async function pickups(r) {
+  const w = await world(r, { label: 'pickups', sql: SCHEMA, app: false });
+  const dir = path.join(w.root, 'drains');
+  process.env.DESK_DRAINS_DIR = dir;
+  fs.mkdirSync(dir);
+  const launcher = path.join(dir, 'run.mjs');
+  fs.writeFileSync(launcher, '// Synthetic producer; invoked through the supplied callback.\n');
+  const config = path.join(dir, 'config.json'), state = path.join(dir, 'state.json');
+  const repo = 'example/widgets';
+  fs.writeFileSync(config, JSON.stringify({ drains: [{ repo, pickupJournal: {} }] }));
+  const { deps } = await load(r, 'sessions.mjs');
+  const { heldExchange } = await load(r, 'serve.mjs');
+  const { runWakeRunners, runnerDeps } = await load(r, 'wakes.mjs');
+  const { copilotReplies, WORKSPACE_SESSION } = await import(pathToFileURL(path.join(r.dir, 'test', 'fake-copilot.mjs')));
+  const { pretendApp } = await saved('cases/c-lib.mjs');
+  const db = new DatabaseSync(path.join(w.copilotHome, 'data.db'));
+  db.exec(insert('projects', { id: 'p1', name: 'widgets', main_repo_path: w.root, github_owner: 'example', github_repo: 'widgets' }));
+  const workspaces = [], connections = new Set(), seen = new WeakMap();
+  const stock = copilotReplies({ workspaces, projects: [{ id: 'p1', name: 'widgets', mainRepoPath: w.root, githubOwner: 'example', githubRepo: 'widgets' }] });
+  const app = await pretendApp(w.copilotHome, (m, conn) => {
+    connections.add(conn);
+    if (m.type === 'list_workspaces' || m.type === 'list_general_chat_sessions') {
+      const set = seen.get(conn) ?? new Set();
+      if (set.has(m.type)) return;
+      set.add(m.type); seen.set(conn, set);
+    }
+    if (m.type === 'create_session' && !workspaces.length) {
+      workspaces.push({ id: 'w-new', name: 'new', workspaceType: 'worktree', repositoryId: 'p1', session: { sessionId: WORKSPACE_SESSION, isRunning: true, executionLocation: 'local' } });
+      db.exec(insert('sessions', { id: WORKSPACE_SESSION, title: 'new', is_running: 1, updated_at: new Date().toISOString() }));
+      db.exec(insert('workspaces', { id: 'w-new', session_id: WORKSPACE_SESSION, project_id: 'p1', name: 'new' }));
+    }
+    if (m.type === 'send_message') {
+      const file = path.join(w.copilotHome, 'session-state', m.session_id, 'events.jsonl');
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.appendFileSync(file, JSON.stringify({ type: 'user.message', timestamp: new Date().toISOString(), data: { content: m.prompt, requestId: m.request_id } }) + '\n');
+    }
+    (stock(m) ?? []).forEach(conn.say);
+  });
+  const held = heldExchange(w.copilotHome);
+  const exchange = (frames, opts) => held(frames, { ...opts, waitMs: Math.min(opts?.waitMs ?? 30000, 1200) });
+  exchange.greeted = held.greeted; exchange.supportsBeforeSend = true;
+  const d = { ...deps({ copilotHome: w.copilotHome, state: path.join(w.root, 'state') }), exchange, sendWaitMs: 3000 };
+  const pickupId = `pickup-${'a1'.repeat(32)}`;
+  const at = new Date().toISOString();
+  const offer = {
+    repo, number: 7, title: 'Synthetic job', updatedAt: at, seenAt: at, why: 'new issue',
+    claimMarker: '<!-- ouro-drain-status -->\n<!-- ouro-pickup 00000000-0000-4000-8000-000000000007 claim -->',
+    answerMarker: '<!-- ouro-drain-status -->\n<!-- ouro-pickup 00000000-0000-4000-8000-000000000007 answer -->',
+    code: 'drains_pickup_unconfirmed', message: 'Please perform this synthetic job.',
+    pickupId, ack: [process.execPath, launcher, 'ack', '--repo', repo, '--wake', pickupId, '--config', config, '--state', state],
+  };
+  const runner = { name: 'pickups', command: [process.execPath, launcher, 'poll', '--pickup-receipts', '--config', config, '--state', state], everySeconds: 300, delivery: 'immediate', pickups: {} };
+  let savedOffer = false;
+  const entry = () => ({ number: 7, updatedAt: at, offeredAt: at, status: 'unconfirmed', runnerSave: savedOffer ? 'saved' : 'pending' });
+  const ok = value => ({ ok: true, stdout: JSON.stringify(value), error: null });
+  const run = async argv => {
+    if (argv[2] === 'ack') { savedOffer = true; return ok({ ok: true, changed: true, reason: 'saved' }); }
+    const output = { at, wakes: [], pickups: savedOffer ? [] : [offer], pickupState: { [repo]: [entry()] }, status: [], errors: [], calls: 1 };
+    if (argv.includes('--resume')) output.resumed = offer;
+    return ok(output);
+  };
+  const passes = [];
+  try {
+    await held([{ type: 'get_session_queue', request_id: id(82), session_id: S }], { done: f => f.request_id === id(82), waitMs: 500 });
+    for (let i = 0; i < 4; i++) {
+      const out = await runWakeRunners(d.state, [runner], runnerDeps(d, Date.now() + i * 3600000, run));
+      const p = out.pickups;
+      passes.push({ lastPickupsDelivered: p.lastPickupsDelivered, lastError: p.lastError });
+      show(`pickup pass ${i}`, passes.at(-1));
+    }
+    const writes = app.of('send_message').map(m => ({ to: m.session_id, correct: m.prompt.includes(offer.message) }));
+    return { passes, connections: connections.size, listRequests: app.of('list_workspaces').length, created: app.of('create_session').length, writes };
+  } finally { held.close(); db.close(); await app.close(); await w.close(); }
+}
+
 const name = process.env.PROBE_CASE;
-const cases = { receipts, retirement, carry, quota, wakes };
-const old = { receipts: 'v0.22.132', retirement: 'v0.22.133', carry: 'v0.22.134', quota: 'v0.22.136', wakes: 'v0.22.137' };
+const cases = { receipts, retirement, carry, quota, wakes, wakeControls, pickups };
+const old = { receipts: 'v0.22.132', retirement: 'v0.22.133', carry: 'v0.22.134', quota: 'v0.22.136', wakes: 'v0.22.137', wakeControls: 'v0.22.137', pickups: 'v0.22.137' };
 for (const tag of process.env.ONLY_TAG ? [process.env.ONLY_TAG] : [old[name], process.env.SEE_NEW]) {
   const release = install(tag);
   const sha = spawnSync('git', ['-C', release.dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();

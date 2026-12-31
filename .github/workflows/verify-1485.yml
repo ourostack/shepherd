@@ -12,12 +12,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { case: receipts, os: ubuntu-latest }
-          - { case: quota, os: ubuntu-latest }
           - { case: wakes, os: ubuntu-latest }
-          - { case: retirement, os: macos-latest }
-          - { case: carry, os: ubuntu-latest, tag: v0.22.134 }
-          - { case: carry, os: ubuntu-latest, tag: v0.22.139 }
+          - { case: wakeControls, os: ubuntu-latest }
+          - { case: pickups, os: ubuntu-latest }
     steps:
       - uses: actions/checkout@v4
         with:
