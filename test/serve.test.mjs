@@ -14,7 +14,7 @@ import { create, deliver, messages } from '../src/operate.mjs';
 import { checkpoint, saveCheck, sessionActivity } from '../src/delivery.mjs';
 import { promptHash } from '../src/history.mjs';
 import { recoverModels } from '../src/model-fallback.mjs';
-import { deps } from '../src/sessions.mjs';
+import { deps, stateDir } from '../src/sessions.mjs';
 import { rows } from '../src/rows.mjs';
 import { appReady, archive, sendOnce } from '../src/socket.mjs';
 import { heldExchange, readViaWatch, servePath, startReadServer } from '../src/serve.mjs';
@@ -38,7 +38,7 @@ async function withServer(fn, reply = copilotReplies({ workspaces }), overrides 
 }
 
 const cli = (args, home, timeout, env = {}) => new Promise((resolve) => {
-  const child = spawn(process.execPath, [bin, ...args], { env: { ...process.env, HOME: home, ...env }, timeout });
+  const child = spawn(process.execPath, [bin, ...args], { env: { ...process.env, HOME: home, USERPROFILE: home, ...env }, timeout });
   let stdout = '';
   child.stdout.on('data', (c) => { stdout += c; });
   child.on('close', (status) => resolve({ status, stdout }));
@@ -516,10 +516,11 @@ test('the CLI reads through the resident server instead of opening its own conne
 for (const mode of ['absent', 'resident', 'disabled']) test(`CLI receipt lookups with the reader ${mode} never resend`, async (t) => {
   let queued = false;
   const replies = copilotReplies({ workspaces });
-  const { app, d, held, home } = await withHeld(t, (m) => m.type === 'get_session_queue'
+  const { app, d: original, held, home } = await withHeld(t, (m) => m.type === 'get_session_queue'
     ? [{ type: 'command_result', request_id: m.request_id, session_id: m.session_id,
       data: { items: queued ? [{ kind: 'message', text: 'Earlier request', request_id: 'receipt-one' }] : [] } }]
     : replies(m));
+  const d = { ...original, state: stateDir(home) };
   const server = mode !== 'absent' ? await startReadServer(d, { shared: held }) : null;
   try {
     const lookup = async (flag, ref) => {
