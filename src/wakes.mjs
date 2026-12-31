@@ -928,7 +928,7 @@ export const wakeSender = (d) => async (session, message, delivery, replaces, op
   const lookup = async () => {
     let listing;
     try {
-      listing = await rowsWithArchivedMeta(d, d.now(), { drain });
+      listing = await rowsWithArchivedMeta(d, d.now(), { drain, saved: true });
       return await resolveListed(d, session, listing, opts?.resolved !== true);
     } catch (error) {
       return { listed: listing?.live, error };

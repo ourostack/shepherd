@@ -1980,7 +1980,7 @@ export async function archiveSession(d, args) {
     checkRunning((await resolveSession(d, row.id, { follow: false })).row);
   }
   const refreshListed = async () => {
-    const all = await rowsForWakes(d, d.now());
+    const all = await rowsForWakes(d, d.now(), { saved: false });
     const current = all.find(r => !r.archived && r.id === row.id);
     if (!current || current.workspaceId !== row.workspaceId) {
       throw new ShepherdError({ code: 'session-changed', problem: 'the archive target is no longer listed in the same workspace', fix: 'check shepherd sessions and retry the preview' });
