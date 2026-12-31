@@ -247,6 +247,7 @@ async function wakes(r) {
   const held = heldExchange(w.copilotHome);
   const exchange = (frames, opts) => held(frames, { ...opts, waitMs: Math.min(opts?.waitMs ?? 30000, 1200) });
   exchange.supportsBeforeSend = true;
+  exchange.greeted = held.greeted;
   const d = { ...deps({ copilotHome: w.copilotHome, state: path.join(w.root, 'state') }), exchange };
   const result = [];
   try {
@@ -273,7 +274,7 @@ async function wakes(r) {
 const name = process.env.PROBE_CASE;
 const cases = { receipts, retirement, carry, quota, wakes };
 const old = { receipts: 'v0.22.132', retirement: 'v0.22.133', carry: 'v0.22.134', quota: 'v0.22.136', wakes: 'v0.22.137' };
-for (const tag of [old[name], process.env.SEE_NEW]) {
+for (const tag of process.env.ONLY_TAG ? [process.env.ONLY_TAG] : [old[name], process.env.SEE_NEW]) {
   const release = install(tag);
   const sha = spawnSync('git', ['-C', release.dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
   const v = spawnSync(release.command, ['--version'], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: path.join(release.dir, 'isolated-version-home') } });

@@ -6,12 +6,18 @@ permissions:
   contents: read
 jobs:
   compare:
-    runs-on: macos-latest
-    timeout-minutes: 30
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        case: [receipts, retirement, carry, quota, wakes]
+        include:
+          - { case: receipts, os: ubuntu-latest }
+          - { case: quota, os: ubuntu-latest }
+          - { case: wakes, os: ubuntu-latest }
+          - { case: retirement, os: macos-latest }
+          - { case: carry, os: ubuntu-latest, tag: v0.22.134 }
+          - { case: carry, os: ubuntu-latest, tag: v0.22.139 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,4 +37,5 @@ jobs:
           SAVED_PROBE: ${{ runner.temp }}/saved-probe/see
           SEE_NEW: v0.22.139
           PROBE_CASE: ${{ matrix.case }}
+          ONLY_TAG: ${{ matrix.tag }}
         run: node .github/probes/1485.mjs
