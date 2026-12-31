@@ -308,7 +308,7 @@ export async function startReadServer(d, { path: sockPath = servePath(d.copilotH
           : await runOperation(verb, args ?? {}, served);
         reply = { ok: true, result };
       } catch (e) { reply = { ok: false, error: wire(e) }; }
-      conn.end(`${JSON.stringify(reply)}\n`);
+      conn.end(`${JSON.stringify({ ...reply, messageLookups: true })}\n`);
     });
   });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(sockPath, resolve); });
@@ -343,6 +343,11 @@ export function readViaWatch(copilotHome, verb, args, { path: sockPath = servePa
     conn.on('end', () => {
       let reply;
       try { reply = JSON.parse(buffer); } catch { unavailable(); return; }
+      // Older residents ignore these filters, even when they return an operation error.
+      if (verb === 'messages' && (args?.sent !== undefined || args?.request_id !== undefined) && reply.messageLookups !== true) {
+        settle(resolve, null);
+        return;
+      }
       if (reply.ok) settle(resolve, reply.result);
       else settle(reject, new ShepherdError({ code: reply.error.code, problem: reply.error.problem, fix: reply.error.fix }));
     });

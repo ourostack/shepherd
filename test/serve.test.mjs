@@ -11,7 +11,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { create, deliver, messages } from '../src/operate.mjs';
-import { sessionActivity } from '../src/delivery.mjs';
+import { checkpoint, saveCheck, sessionActivity } from '../src/delivery.mjs';
+import { promptHash } from '../src/history.mjs';
 import { recoverModels } from '../src/model-fallback.mjs';
 import { deps } from '../src/sessions.mjs';
 import { rows } from '../src/rows.mjs';
@@ -36,8 +37,8 @@ async function withServer(fn, reply = copilotReplies({ workspaces }), overrides 
   }
 }
 
-const cli = (args, home, timeout) => new Promise((resolve) => {
-  const child = spawn(process.execPath, [bin, ...args], { env: { ...process.env, HOME: home }, timeout });
+const cli = (args, home, timeout, env = {}) => new Promise((resolve) => {
+  const child = spawn(process.execPath, [bin, ...args], { env: { ...process.env, HOME: home, ...env }, timeout });
   let stdout = '';
   child.stdout.on('data', (c) => { stdout += c; });
   child.on('close', (status) => resolve({ status, stdout }));
@@ -512,6 +513,65 @@ test('the CLI reads through the resident server instead of opening its own conne
   });
 });
 
+for (const mode of ['absent', 'resident', 'disabled']) test(`CLI receipt lookups with the reader ${mode} never resend`, async (t) => {
+  let queued = false;
+  const replies = copilotReplies({ workspaces });
+  const { app, d, held, home } = await withHeld(t, (m) => m.type === 'get_session_queue'
+    ? [{ type: 'command_result', request_id: m.request_id, session_id: m.session_id,
+      data: { items: queued ? [{ kind: 'message', text: 'Earlier request', request_id: 'receipt-one' }] : [] } }]
+    : replies(m));
+  const server = mode !== 'absent' ? await startReadServer(d, { shared: held }) : null;
+  try {
+    const lookup = async (flag, ref) => {
+      const result = await cli(['messages', LANE, flag, ref, '--json', '--copilot-home', home], home, 5000,
+        mode === 'disabled' ? { SHEPHERD_NO_SERVE: '1' } : {});
+      assert.equal(result.status, 0, result.stdout);
+      return JSON.parse(result.stdout);
+    };
+    const calls = (ref) => ['tool.execution_start', { toolCallId: ref, toolName: 'bash',
+      arguments: { command: `shepherd send ${LANE} --message Brief --why handoff --json` } }];
+    writeHistory(home, LANE, [calls('send-one')]);
+    assert.equal((await lookup('--sent', 'send-one')).evidence, 'recorded_intent');
+    writeHistory(home, LANE, [calls('send-two')]);
+    assert.equal((await lookup('--sent', 'send-two')).send_id, 'send-two', 'the next read sees the new source call');
+    for (const ref of ['receipt-one', 'receipt-two']) saveCheck(d, {
+      session_id: LANE, request_id: ref, sent_at: new Date().toISOString(), hash: promptHash('Earlier request'),
+      cursor: checkpoint(d, LANE), delivery_state: 'accepted', status: 'queued',
+    });
+    assert.equal((await lookup('--request-id', 'receipt-one')).receipt_state, 'not_observed');
+    queued = true;
+    assert.equal((await lookup('--request-id', 'receipt-one')).receipt_state, 'queued', 'the next read sees the current queue');
+    const concurrent = await Promise.all(['receipt-one', 'receipt-two'].map((ref) => lookup('--request-id', ref)));
+    assert.deepEqual(concurrent.map((r) => [r.request_id, r.receipt_state]), [
+      ['receipt-one', 'queued'], ['receipt-two', 'not_observed'],
+    ]);
+    assert.equal(app.connections, mode === 'resident' ? 1 : 6);
+    assert.equal(app.received.some((m) => m.type === 'send_message'), false);
+  } finally { await server?.close(); }
+});
+
+for (const ok of [false, true]) test(`an older resident's ${ok ? 'unfiltered result' : 'error'} cannot answer a CLI lookup`, async (t) => {
+  const { app, home } = await withHeld(t, copilotReplies({ workspaces }));
+  writeHistory(home, LANE, [['tool.execution_start', { toolCallId: 'send-one', toolName: 'bash',
+    arguments: { command: `shepherd send ${LANE} --message Brief --why handoff --json` } }]]);
+  const server = net.createServer((conn) => conn.once('data', () => conn.end(`${JSON.stringify(ok
+    ? { ok: true, result: { messages: [{ text: 'Unfiltered conversation' }] } }
+    : { ok: false, error: { code: 'no-session', problem: 'old lookup', fix: 'retry' } })}\n`)));
+  await new Promise((resolve, reject) => server.once('error', reject).listen(servePath(home), resolve));
+  try {
+    for (const [flag, ref, field, value] of [
+      ['--sent', 'send-one', 'evidence', 'recorded_intent'],
+      ['--request-id', 'missing', 'receipt_state', 'unavailable'],
+    ]) {
+      const result = await cli(['messages', LANE, flag, ref, '--json', '--copilot-home', home], home, 5000);
+      assert.equal(JSON.parse(result.stdout)[field], value, result.stdout);
+      assert.doesNotMatch(result.stdout, /Unfiltered conversation|old lookup/);
+    }
+    assert.equal(app.connections, 1, 'only the recorded-send fallback needs the app');
+    assert.equal(app.received.some((m) => m.type === 'send_message'), false);
+  } finally { await new Promise((resolve) => server.close(resolve)); }
+});
+
 test('a timely listing followed by a slow database lookup never exposes a predecessor', async () => {
   const missing = 'b0000000-0000-4000-8000-000000000001';
   const old = 'c0000000-0000-4000-8000-000000000001';
@@ -650,6 +710,7 @@ test('messages exits on local history even while another read blocks the residen
 test('a refusal comes back as the same error, and with no server the read returns null for a direct one', async () => {
   await withServer(async ({ appHome }) => {
     await assert.rejects(readViaWatch(appHome, 'session', { session_id: 'no-such-session' }), (e) => e.name === 'ShepherdError' && e.code.length > 0 && /Fix:/.test(e.message));
+    await assert.rejects(readViaWatch(appHome, 'messages', { session_id: LANE, sent: 'invalid lookup' }), (e) => e.code === 'bad-send-lookup');
   });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-serve-none-'));
   try {
