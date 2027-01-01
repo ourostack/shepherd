@@ -3166,8 +3166,9 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   if (stopBefore?.code === 'explicit-stop') return heldFor(stopBefore);
   let candidates;
   let pending;
+  let pendingSuccessor;
   try {
-    ({ budget, candidates, pending } = recoveryFacts(stateDir, scope, {
+    ({ budget, candidates, pending, pendingSuccessor } = recoveryFacts(stateDir, scope, {
       apply, link: !stopBefore && !receiptHold, predecessorId: effectiveSessionId,
     }));
   } catch (error) { return unavailable(error); }
@@ -3233,10 +3234,10 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     { receipt, receiptPath, ...(diagnostics ? { diagnostics } : {}) },
   );
   if (!budget.remaining) return exhausted();
-  const pendingCreation = () => held('delivery-uncertain',
+  const pendingCreation = (successorId = null, error = null) => held('delivery-uncertain',
     'read-only candidate creation is unconfirmed; keep recovery off and check shepherd sessions before retrying',
-    { receipt, receiptPath, deliveryState: 'unknown' });
-  if (pending) return pendingCreation();
+    { receipt, receiptPath, deliveryState: 'unknown', successor_id: successorId, ...(error ? { error } : {}) });
+  if (pending) return pendingCreation(pendingSuccessor);
 
   if (!apply) {
     return {
@@ -3333,18 +3334,21 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     reservation = reserveAttempt(stateDir, scope, record);
     budget = reservation.budget;
   } catch (error) { return unavailable(error, { deliveryState: 'not_sent' }); }
-  if (!reservation.id) return reservation.pending ? pendingCreation() : exhausted();
+  if (!reservation.id) return reservation.pending ? pendingCreation(reservation.pendingSuccessor) : exhausted();
 
   let created;
   try {
     if (clear()) created = await createSession(watched, createArgs);
   } catch (error) {
-    created = { ok: false, error: error?.message || String(error) };
+    created = { ok: false, created: 'unknown', error: error?.message || String(error) };
   }
   const id = created?.session_id ?? null;
   const capacity = created?.held && !created.created;
   const skipped = !written && !id && (stopAtSend || capacity);
-  const outcome = skipped ? 'not-attempted' : stopAtSend ? 'held' : created?.ok && id ? 'recovered' : 'failed';
+  const uncertain = created?.created === 'unknown' || created?.delivery_state === 'unknown'
+    || (!created?.ok && created?.created === true && id);
+  const outcome = skipped ? 'not-attempted' : stopAtSend ? 'held'
+    : uncertain ? 'uncertain' : created?.ok && id ? 'recovered' : 'failed';
   try {
     ({ budget } = finishAttempt(stateDir, scope, reservation.id, {
       ...record, outcome, successorId: id,
@@ -3360,6 +3364,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     return heldFor({ ...stopAtSend, why: `${stopAtSend.why}${left}` }, { deliveryState: 'not_sent', successor_id: id });
   }
   if (capacity) return held('capacity', created.error, { receipt, receiptPath, budget });
+  if (outcome === 'uncertain') return pendingCreation(id, created?.error);
 
   if (!created?.ok || !created?.session_id) {
     return {

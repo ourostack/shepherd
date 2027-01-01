@@ -1304,6 +1304,32 @@ test('an unresolved candidate creation holds with attempts remaining instead of 
   assert.equal(readAbruptRecoveryState(c.state).scopes.worker.attempts, 1);
 });
 
+for (const result of [
+  { ok: false, created: 'unknown', delivery_state: 'unknown', error: 'creation reply lost' },
+  { ok: false, created: true, session_id: SESSION_C, delivery_state: 'unknown', error: 'kickoff reply lost' },
+  { ok: false, created: true, session_id: SESSION_C, delivery_state: 'not_sent', error: 'kickoff refused' },
+]) {
+  test(`an unconfirmed candidate result retains its debit and cannot create D (${result.error})`, async (t) => {
+    const c = await candidateCase(t);
+    const opts = candidateOptions(c, 2);
+    const first = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => result });
+    assert.equal(first.code, 'delivery-uncertain', first.why);
+    assert.equal(first.error, result.error);
+    assert.equal(first.successor_id, result.session_id ?? null);
+    const record = readAbruptRecoveryState(c.state).scopes.worker.records[0];
+    assert.equal(record.outcome, 'uncertain');
+    assert.equal(record.successorId, result.session_id ?? null);
+    for (const run of [planAbruptRecovery, applyAbruptRecovery]) {
+      const held = await run(c.d, { ...opts, listed: [row(SESSION_C)],
+        createSession: async () => assert.fail('must not create another candidate') });
+      assert.equal(held.code, 'delivery-uncertain', held.why);
+      assert.equal(held.successor_id, result.session_id ?? null);
+      assert.deepEqual(held.budget, { attempts: 1, maxAttempts: 2, remaining: 1 });
+    }
+    assert.equal(readAbruptRecoveryState(c.state).scopes.worker.attempts, 1);
+  });
+}
+
 test('two candidate callers cannot reserve a second creation while the first result is unresolved', async (t) => {
   const c = await candidateCase(t);
   const opts = candidateOptions(c, 2);

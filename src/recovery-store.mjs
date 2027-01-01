@@ -214,9 +214,11 @@ function candidateFacts(db, scope, predecessorId) {
       AND record ->> 'authorityMode' = 'read-only-candidate'
       AND record ->> 'outcome' IN ('recovered', 'uncertain')
   `).all(JSON.stringify([scope.card, ...scope.previousCards]), predecessorId) : [];
+  const pendingIds = [...new Set(records.filter((row) => row.outcome === 'uncertain' && row.id).map((row) => row.id))];
   return {
     candidates: [...new Set(records.filter((row) => row.outcome === 'recovered' && row.id).map((row) => row.id))],
     pending: records.some((row) => row.outcome === 'uncertain'),
+    pendingSuccessor: pendingIds.length === 1 ? pendingIds[0] : null,
   };
 }
 
@@ -236,7 +238,10 @@ export function reserveAttempt(dir, scope, record, key = null, delivery = null) 
     const existing = prior(db, key);
     const before = budget(db, scope);
     if (existing || !before.remaining) return { prior: existing, budget: before };
-    if (!key && candidateFacts(db, scope, record.predecessorId).pending) return { pending: true, budget: before };
+    if (!key) {
+      const candidate = candidateFacts(db, scope, record.predecessorId);
+      if (candidate.pending) return { pending: true, pendingSuccessor: candidate.pendingSuccessor, budget: before };
+    }
     const id = randomUUID();
     db.prepare(`
       INSERT INTO attempts (id, card, scope, maximum, record, deliveryKey, delivery) VALUES (?, ?, ?, ?, ?, ?, ?)
