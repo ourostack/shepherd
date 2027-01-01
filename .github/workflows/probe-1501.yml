@@ -1,0 +1,42 @@
+name: Independent installed hook comparison 1501
+on:
+  push:
+    branches:
+      - probe/1501-independent-release
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Obtain separate tagged release distributions
+        run: |
+          mkdir -p releases evidence
+          for version in 0.22.143 0.22.144; do
+            curl --fail --silent --show-error --location --max-time 90 \
+              "https://codeload.github.com/ourostack/shepherd/tar.gz/refs/tags/v$version" \
+              --output "releases/v$version.tar.gz"
+            tar -xzf "releases/v$version.tar.gz" -C releases
+          done
+          sha256sum releases/*.tar.gz > evidence/distributions.sha256
+      - name: Exercise generated installed hooks with fictional database facts
+        run: node probes/mac-mini-work-machine-setup-44a6682b-step-1501-attempt-1/evaluate.mjs
+      - name: Digest independently retrievable evidence
+        if: always()
+        run: |
+          find evidence -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > evidence/SHA256SUMS
+          sha256sum evidence/SHA256SUMS
+          cat evidence/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: independent-1501-installed-hooks
+          path: evidence
+          retention-days: 30
