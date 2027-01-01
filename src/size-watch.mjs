@@ -11,8 +11,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
-import { scheduleHold, scheduleKey, scheduleWarning } from './desk-schedules.mjs';
+import { changedScheduleWarning, deskSchedules, scheduleHold, scheduleKey, schedulesChanged, scheduleWarning } from './desk-schedules.mjs';
 import { retireSessions } from './retire.mjs';
+import { guardedMessages } from './retire-inventory.mjs';
 import { readTail } from './history.mjs';
 import { MAX_HISTORY_BYTES } from './sessions.mjs';
 import { mb, plain } from './notice.mjs';
@@ -164,7 +165,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
   for (const id of held) if (before[id]) next[id] = before[id];
   for (const [id, bytes] of sizes) {
     if (held.has(id) || bytes <= OVERSIZE_BYTES) continue;
-    const { unlisted: _unlisted, ...kept } = before[id] ?? {};
+    const { unlisted: _unlisted, softOnly: _softOnly, ...kept } = before[id] ?? {};
     const row = listedById.get(id);
     next[id] = { ...kept, bytes, name: row?.name ?? kept.name ?? savedName(d, id) ?? id, checkedAt: at, ...(row ? {} : { unlisted: true }) };
   }
@@ -182,24 +183,37 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
   const reachable = (lane) => {
     const found = coordinatorOf(lane, listed.filter((row) => !row.remote), { d, successorOf: successors });
     const row = found && 'id' in found ? listedById.get(found.id) : undefined;
-    if (row?.identityHold) lane.identityHold = row.identityHold;
+    if (row?.identityHold) lane.coordinatorHold = row.identityHold;
+    if (lane.coordinatorHold) return undefined;
     return row && (row.isRunning || !next[row.id]) ? row : undefined;
   };
-  const ask = async (row, to, text) => {
+  const beforeWrite = (row, checkpointOnly = false) => async (frames) => {
+    const config = deskSchedules();
+    const destinations = frames.flatMap((m) => [m.session_id, m.workspace_id]).filter(Boolean);
+    return await verify(row, { destinations }) && (checkpointOnly || !row.coordinatorHold) && !schedulesChanged(config);
+  };
+  const ask = async (row, to, text, checkpointOnly = false) => {
+    const checked = verify ? guardedMessages(d, beforeWrite(row, checkpointOnly)) : d;
     const reached = [];
     const misses = [];
     for (const [index, id] of to.entries()) {
       // Sending to the coordinator can take long enough for a binding to change.
-      if (index && verify && !await verify(row).catch(() => false)) break;
-      const res = await send(d, id, text).catch(failed);
+      if (index && verify && (!await verify(row).catch(() => false) || row.coordinatorHold)) break;
+      const res = await send(checked, id, text).catch(failed);
       if (res?.ok) reached.push(id);
       else misses.push(`${id.slice(0, 8)}: ${res?.error || res?.reply || 'no reply'}`);
     }
     return { reached, misses };
   };
   const ownerWarnings = new Map();
-  const handoffAdvice = async (row) => {
-    const warning = ownerWarnings.get(row.id) ?? await scheduleWarning(d, row, listed);
+  // Resolving schedule aliases can take long enough for a binding to change.
+  // Verify identities last, then check for an intervening schedule edit.
+  const checkSchedules = async (row) => {
+    const config = deskSchedules();
+    const warning = await scheduleWarning(d, row, listed, { config });
+    return () => schedulesChanged(config) ? changedScheduleWarning(row) : warning;
+  };
+  const handoffAdvice = (row, warning) => {
     if (!warning) return '';
     actions.push(scheduleHold(row, warning, apply));
     return `\nBefore handing off: ${warning.error} Do not change Desk or archive the predecessor automatically.`;
@@ -211,6 +225,27 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
 
   let nudged = 0;
   let handedOff = 0;
+  // Saving work is safe while the coordinator is disputed. This reminder
+  // must not consume the hand-off request once the links are repaired.
+  const askForCheckpoint = async (row, bytes) => {
+    const soft = bytes <= OVERSIZE_BYTES;
+    const entry = next[row.id] ??= { ...before[row.id], bytes, name: row.name, softOnly: true };
+    if (entry.checkpointBytes && (soft || (entry.checkpointBytes > OVERSIZE_BYTES && bytes < entry.checkpointBytes * RENUDGE_GROWTH))) return;
+    const action = { what: soft ? 'soft-ask' : 'ask', id: row.id, name: row.name, to: [row.id], done: false };
+    const why = 'only this session to save a checkpoint because its coordinator is disputed';
+    if (!apply) { actions.push({ ...action, why: `asks ${why}` }); return; }
+    const text = `Your history has reached ${mb(bytes)}. Save a checkpoint of open work. Shepherd could not identify your coordinator. Check the conflicting links in \`shepherd retire plan\` before starting a successor.`;
+    const { reached, misses } = await ask(row, action.to, text, true);
+    if (!reached.length) {
+      entry.to = 'unreached';
+      const error = plain(misses.join('; '), 300);
+      actions.push({ ...action, error, why: `could not ask for a checkpoint (${error}); tried again next pass` });
+      return;
+    }
+    Object.assign(entry, { checkpointBytes: bytes, to: row.id });
+    nudged += 1;
+    actions.push({ ...action, done: true, why: `asked ${why}` });
+  };
   // Proactive soft rotation for running sessions between SOFT_ROTATE_BYTES and OVERSIZE_BYTES (nudged once while healthy).
   for (const row of listedById.values()) {
     const bytes = sizes.get(row.id) ?? 0;
@@ -218,11 +253,13 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     if (liveSuccessor(row.id)) continue;
     const prev = before[row.id];
     if (prev?.softNudgedAt) { next[row.id] = { ...prev, bytes, name: row.name, softOnly: true }; continue; }
+    const warning = await checkSchedules(row);
     if (verify && !await verify(row)) continue;
     const boss = reachable(row);
     if (row.identityHold) continue;
+    if (row.coordinatorHold) { await askForCheckpoint(row, bytes); continue; }
     const to = [...(boss && boss.id !== row.id ? [boss.id] : []), row.id];
-    const text = softRotateNudge(row.name, bytes, row.id) + await handoffAdvice(row);
+    const text = softRotateNudge(row.name, bytes, row.id) + handoffAdvice(row, warning());
     if (!apply) {
       actions.push({ what: 'soft-ask', id: row.id, name: row.name, done: false, to, why: `history is ${mb(bytes)}, approaching the ${mb(OVERSIZE_BYTES)} cap: asks ${to.map((id) => id.slice(0, 8)).join(', ')} to rotate` });
       continue;
@@ -256,32 +293,39 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     if (entry.handedOffAt) continue;
     if (heir) {
       delete entry.lapsedSuccessorId;
+      delete entry.partialHandoff;
       Object.assign(entry, { to: 'successor', successorId: heir });
+      continue;
+    }
+    if (entry.partialHandoff) {
+      actions.push({ what: 'hold', id: row.id, reason: 'unverified', done: false, why: entry.handoffError });
       continue;
     }
     const due = row.isRunning ? entry.nudgedBytes === undefined || entry.bytes >= entry.nudgedBytes * RENUDGE_GROWTH : !entry.nudgedAt;
     // A reminder sent while running is not an owner notice for a subsequently stopped giant.
     if (!due && (row.isRunning || !autoHandoff || (!entry.scheduleNotice && !await scheduleWarning(d, row, listed)))) continue;
+    const warning = await checkSchedules(row);
     const checked = !verify || await verify(row).catch(() => false);
     const boss = reachable(row);
-    if (row.identityHold || (!due && boss)) continue;
+    if (row.identityHold || (row.coordinatorHold && !row.isRunning) || (!due && boss)) continue;
     if (!checked) {
       unverified.add(row.id);
       fallbackOwnerRows.push(row);
       continue;
     }
+    if (row.coordinatorHold) { await askForCheckpoint(row, entry.bytes); continue; }
     const to = [...(boss && boss.id !== row.id ? [boss.id] : []), ...(row.isRunning ? [row.id] : [])];
     if (!to.length) { ownerRows.push(row); continue; }
     // An entry from before asks were counted had one ask.
     const asked = entry.nudges ?? (entry.nudgedAt ? 1 : 0);
-    const text = handoffNudge(row.name, entry.bytes, asked, entry.nudgedBytes, row.id) + await handoffAdvice(row);
+    const text = handoffNudge(row.name, entry.bytes, asked, entry.nudgedBytes, row.id) + handoffAdvice(row, warning());
     if (!apply) { actions.push({ what: 'ask', id: row.id, name: row.name, done: false, to, why: `asks ${to.map((id) => id.slice(0, 8)).join(', ')} to hand off` }); continue; }
     const { reached, misses } = await ask(row, to, text);
     if (!reached.length) {
       if (row.identityHold) continue;
       const error = plain(misses.join('; '), 300);
       Object.assign(entry, { askFailedAt: at, askError: error });
-      actions.push({ what: 'ask', id: row.id, name: row.name, done: false, to, error, why: `could not ask ${to.map((id) => id.slice(0, 8)).join(', ')} to hand off (${error}); ${row.isRunning ? 'asked again next pass' : 'it is not running, so it is handed off instead'}` });
+      actions.push({ what: 'ask', id: row.id, name: row.name, done: false, to, error, why: `could not ask ${to.map((id) => id.slice(0, 8)).join(', ')} to hand off (${error})${row.isRunning ? '; asked again next pass' : ''}` });
       if (row.isRunning) entry.to = 'unreached';
       else ownerRows.push(row);
       continue;
@@ -298,18 +342,22 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
   const leftBehind = new Map();
   if (ownerRows.length && autoHandoff) {
     // The predecessor is not archived here: the pass below archives it once its successor is listed and has taken its first turn.
-    const runHandoff = handoff ?? d.handoff ?? ((r, bytes) => coldHandoff(d, r.id, { row: r, name: r.name, bytes, why: 'the size watch', listed, archive: false }));
+    const runHandoff = handoff ?? d.handoff ?? ((r, bytes) => coldHandoff(d, r.id, { row: r, name: r.name, bytes, why: 'the size watch', listed,
+      archive: false, beforeWrite: verify ? beforeWrite(r) : undefined }));
     for (const row of ownerRows) {
       const entry = next[row.id];
+      const currentWarning = await checkSchedules(row);
       // An earlier hand-off can change the identities in the queue.
-      if (apply && verify && !await verify(row).catch(() => false)) {
-        if (!row.identityHold) {
+      if (apply && verify) {
+        const checked = await verify(row).catch(() => false);
+        if (row.identityHold || row.coordinatorHold) continue;
+        if (!checked) {
           unverified.add(row.id);
           fallbackOwnerRows.push(row);
+          continue;
         }
-        continue;
       }
-      const warning = await scheduleWarning(d, row, listed);
+      const warning = currentWarning();
       if (warning) {
         ownerWarnings.set(row.id, warning);
         fallbackOwnerRows.push(row);
@@ -338,6 +386,12 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
         if (res?.code === 'desk-schedules') ownerWarnings.set(row.id, res);
         const error = res?.code === 'desk-schedules' ? res.error : plain(res?.error || 'the hand-off returned no successor', 300);
         entry.handoffError = error;
+        if (res?.partial) entry.partialHandoff = res.partial;
+        if (res?.code === 'handoff-unverified') {
+          if (!res.partial) delete entry.nudgedAt;
+          actions.push({ what: 'handoff', id: row.id, name: row.name, done: false, error, why: error });
+          continue;
+        }
         actions.push({ what: 'handoff', id: row.id, name: row.name, done: false, error, why: `could not hand off (${error}); the owner is told` });
         fallbackOwnerRows.push(row);
       }
@@ -351,11 +405,13 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     const pending = new Map();
     for (const row of fallbackOwnerRows) {
       // A stopped session can reach the owner before hand-off verification succeeds.
-      const advice = await handoffAdvice(row);
-      const notice = advice && createHash('sha256').update(advice).digest('hex');
+      const advice = handoffAdvice(row, ownerWarnings.get(row.id) ?? await scheduleWarning(d, row, listed));
+      const notice = advice ? createHash('sha256').update(advice).digest('hex') : row.coordinatorHold ? 'disputed-coordinator' : null;
       if (notice && next[row.id].scheduleNotice === notice) continue;
       pending.set(row, notice);
-      lines.push(`- "${plain(row.name, 60)}" (${mb(next[row.id].bytes)})${unverified.has(row.id) ? ': check its activity before handing it off' : ''}${advice}`);
+      const check = row.coordinatorHold ? ': check its activity and resolve the disputed coordinator in shepherd retire plan before handing it off'
+        : unverified.has(row.id) ? ': check its activity before handing it off' : '';
+      lines.push(`- "${plain(row.name, 60)}" (${mb(next[row.id].bytes)})${check}${advice}`);
     }
     const text = `These sessions have histories over ${mb(OVERSIZE_BYTES)} and cannot be nudged without reloading them. They need a hand-off to a fresh successor session (checkpoint, tail, archive); keep images out of chat:\n${lines.join('\n')}`;
     const error = apply && pending.size ? await tellOwner(d, text) : null;

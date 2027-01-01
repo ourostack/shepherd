@@ -1,8 +1,9 @@
 // The database selects possible retirees. Only the app can confirm what a session is doing now.
 import fs from 'node:fs';
 import zlib from 'node:zlib';
+import { coordinatorOf } from './coordinator.mjs';
 import { checkpoint, recentHistoryFacts, sessionActivity, stillIdle } from './delivery.mjs';
-import { FIRST_MESSAGE_SCAN_BYTES, MESSAGE_HEAD_CHARS, hydrateLiveAncestors, mergeSuccessions, namedPredecessor, refreshSuccessions } from './handoff.mjs';
+import { FIRST_MESSAGE_SCAN_BYTES, MESSAGE_HEAD_CHARS, hydrateLiveAncestors, mergeSuccessions, namedPredecessor, refreshSuccessions, successorOf } from './handoff.mjs';
 import { MAX_LINE_BYTES, loopState, promptHash, readFrom } from './history.mjs';
 import { parseLines, rowIds } from './rows.mjs';
 import { readPending, statePath } from './store.mjs';
@@ -66,15 +67,15 @@ function identityConflicts(rows, claims, timers) {
   }
   if (!blocked.size) return blocked;
 
-  const peers = new Map(), parents = new Map(), children = new Map();
+  const dependencies = new Map();
   const link = (edges, from, to) => {
     const a = identityKey(from), b = identityKey(to);
     if (!edges.has(a)) edges.set(a, new Set());
     edges.get(a).add(b);
   };
   const connect = (a, b) => {
-    link(peers, a, b);
-    link(peers, b, a);
+    link(dependencies, a, b);
+    link(dependencies, b, a);
   };
   const handoffs = new Map();
   for (const [id, entry] of Object.entries(claims())) if (entry.predecessor) link(handoffs, id, entry.predecessor);
@@ -86,32 +87,15 @@ function identityConflicts(rows, claims, timers) {
   for (const row of rows) for (const name of rowIds(row)) connect(row.id, name);
   // A fingerprint covers the saved timer, not who its two IDs resolve to.
   for (const [target, owner] of timers) if (target && owner) connect(target, owner);
-  for (const row of rows) {
-    for (const parent of row.parents) {
-      if (!parent) continue;
-      const key = identityKey(parent);
-      const owners = bindings.get(key);
-      const ids = owners ? owners.map((owner) => owner.id) : peers.has(key) ? [key] : [];
-      for (const id of ids) {
-        link(parents, row.id, id);
-        link(children, id, row.id);
-      }
-    }
+  // Archiving a parent needs evidence about its children. A child's own
+  // hand-off does not need its parent, so never walk these links downhill.
+  for (const row of rows) for (const parent of row.parents) {
+    if (parent && dependencies.has(identityKey(parent))) link(dependencies, row.id, parent);
   }
-  // An affected child keeps its parent. That does not dispute the parent's
-  // own identity, so never walk back down to an independent sibling.
-  const propagate = (direction) => {
-    const held = new Map(blocked);
-    for (const [id, identity] of held) {
-      for (const edges of [peers, direction]) {
-        for (const other of edges.get(id) ?? []) if (!held.has(other)) held.set(other, identity);
-      }
-    }
-    return held;
-  };
-  const affected = propagate(parents);
-  for (const [id, identity] of propagate(children)) if (!affected.has(id)) affected.set(id, identity);
-  return affected;
+  for (const [id, identity] of blocked) {
+    for (const other of dependencies.get(id) ?? []) if (!blocked.has(other)) blocked.set(other, identity);
+  }
+  return blocked;
 }
 
 export function identityHold(id, identity, chatIds = null) {
@@ -199,8 +183,8 @@ async function inventoryQuery(d) {
   for (const [table, , key, , ...fields] of relations) {
     if (![key, ...fields].every((name) => columns.has(`${table}.${name}`))) throw new Error(`incomplete ${table} relationships in data.db`);
   }
-  const joins = relations.map(([table, alias, key, target]) => `LEFT JOIN ${table} ${alias} ON ${alias}.${key} = ${target}`);
-  if (hasTable('workspace_parent_links')) joins.push('LEFT JOIN workspaces pw ON pw.id = wp.parent_workspace_id');
+  const joins = relations.map(([table, alias, key, target]) => `LEFT JOIN ${table} ${alias} ON ${alias}.${key} COLLATE NOCASE = ${target}`);
+  if (hasTable('workspace_parent_links')) joins.push('LEFT JOIN workspaces pw ON pw.id COLLATE NOCASE = wp.parent_workspace_id');
   const worktrees = columns.has('worktrees.id') && columns.has('worktrees.path');
   if (worktrees) joins.push('LEFT JOIN worktrees t ON t.id = w.worktree_id');
   // A schedule or prompt can change without a new updated_at. Compare the
@@ -520,7 +504,7 @@ function previewGuard(d, query) {
 function previewQuery(planQuery, relations) {
   const dangling = relations.flatMap(([table, , key, , ...fields]) => fields.map((field) =>
     `SELECT 'child' AS kind, l.${field} AS id FROM ${table} l
-      LEFT JOIN ${key === 'session_id' ? 'sessions' : 'workspaces'} c ON c.id = l.${key}
+      LEFT JOIN ${key === 'session_id' ? 'sessions' : 'workspaces'} c ON c.id COLLATE NOCASE = l.${key}
       WHERE c.id IS NULL AND l.${field} IS NOT NULL`));
   const evidence = [`SELECT 'alias' AS kind, a.session_id AS id FROM workspace_session_aliases a
     LEFT JOIN workspaces w ON w.id = a.workspace_id WHERE w.id IS NULL`, ...dangling,
@@ -540,6 +524,19 @@ function previewQuery(planQuery, relations) {
     ) SELECT roster.*, CASE WHEN row_number() OVER () = 1 THEN
     (SELECT json_group_array(json_array(kind,id)) FROM (${evidence})) END AS preview_links
     FROM roster`;
+}
+
+// Model selection and opening the socket can both wait. Check the address
+// again before either changing its model or sending the message.
+export function guardedMessages(d, check) {
+  const exchange = async (frames, options = {}) => {
+    if (!frames.some((m) => m.type === 'send_message' || m.type === 'set_session_model')) return d.exchange(frames, options);
+    const beforeSend = async () => (!options.beforeSend || await options.beforeSend()) && check(frames);
+    if (d.exchange.supportsBeforeSend) return d.exchange(frames, { ...options, beforeSend });
+    return await beforeSend() ? d.exchange(frames, options) : [];
+  };
+  exchange.supportsBeforeSend = true;
+  return { ...d, exchange };
 }
 
 export async function retirementInventory(d, plan = null) {
@@ -601,10 +598,21 @@ export async function retirementInventory(d, plan = null) {
   const listed = [...sessions.values()];
   const kickoff = kickoffReader(d);
   let unresolvedOwnership = null;
+  // Equivalent parent references can prove presence even if another alias
+  // is disputed. Never add the disputed row to the actionable owners.
+  const parentNames = new Map();
+  for (const group of Map.groupBy(rows, (row) => identityKey(row.id)).values()) {
+    const id = identityKey(group[0].id), workspace = identityKey(group[0].workspaceId);
+    const conflict = conflicts.get(id);
+    if (group.length === 1 && workspace && conflict && !conflict.keys.includes(workspace) && !conflict.keys.includes(id)) parentNames.set(workspace, id);
+  }
   for (const row of listed) {
     if (row.identityHold) continue;
     const record = row.inventory;
-    const canonical = (id) => owners.get(identityKey(id))?.id ?? id;
+    const canonical = (id) => {
+      const key = identityKey(id);
+      return owners.get(key)?.id ?? parentNames.get(key) ?? (conflicts.has(key) ? key : id);
+    };
     row.coordinatingCreatorSessionId = canonical(record.coordinator);
     row.relatedParents = new Set(parentFields.map((field) => record[field]).filter((id) => id !== null).map(canonical));
     if (record.parent_workspace && owners.has(identityKey(record.parent_workspace))) row.relatedParents.add(canonical(record.parent_workspace));
@@ -619,9 +627,18 @@ export async function retirementInventory(d, plan = null) {
 
   // Check dependants first. The last probe is always the session about to leave.
   // Read its bindings again after the probes: a workspace can switch sessions while git runs.
-  async function verify(row, { successor, chain = [], children = [], quietBefore = d.now(), orphan = false, authorization, checkWork, explain } = {}) {
+  async function verify(row, { successor, chain = [], children = [], destinations = [], quietBefore = d.now(), orphan = false, authorization, checkWork, explain } = {}) {
     const keep = (why) => { explain?.(why); return false; };
     if (row.identityHold) return false;
+    // Only orphan checks and size requests need to resolve the coordinator.
+    // Keep that decision separate from the child's identity as a destination.
+    const coordinator = identityKey(row.inventory.coordinator);
+    const blockedByCoordinator = (holds) => {
+      if (successor || !coordinator) return false;
+      row.coordinatorHold ??= holds.get(coordinator);
+      return row.coordinatorHold && !row.isRunning;
+    };
+    if (blockedByCoordinator(conflicts)) return false;
     if (checkWork && missingAliases) return keep('could not verify workspace aliases');
     if (checkWork && missingAuthority) return keep(`could not verify retirement authority: data.db lacks ${missingAuthority}`);
     if (orphan && unresolvedOwnership) return keep(unresolvedOwnership);
@@ -660,7 +677,7 @@ export async function retirementInventory(d, plan = null) {
     // A dangling link cannot prove its child idle. Use the same snapshot as
     // the final identity check, including links that appeared during Git I/O.
     const missingChild = relations.map(([table, , key, , ...fields]) =>
-      `EXISTS (SELECT 1 FROM ${table} l LEFT JOIN ${key === 'session_id' ? 'sessions' : 'workspaces'} child ON child.id = l.${key}
+      `EXISTS (SELECT 1 FROM ${table} l LEFT JOIN ${key === 'session_id' ? 'sessions' : 'workspaces'} child ON child.id COLLATE NOCASE = l.${key}
         WHERE child.id IS NULL AND (${fields.map((field) => `l.${field} COLLATE NOCASE IN (${names})`).join(' OR ')}))`).join(' OR ');
     const childCheck = checkChildren && missingChild ? `, (${missingChild}) AS missing_child` : '';
     // A restored session or new alias can collide without changing the
@@ -678,8 +695,24 @@ export async function retirementInventory(d, plan = null) {
       if (!validId(id) || (workspaceId !== null && !validId(workspaceId)) || !Array.isArray(aliases) || !aliases.every(validId)) throw new Error('incomplete live session identity');
       return { id, workspaceId, aliases, parents };
     });
-    const disputed = identityConflicts(rosterRows, () => mergeSuccessions(claims(), claimRecords(d, seen)), snapshot.timers);
-    if (disputed.size) for (const item of listed) item.identityHold ??= disputed.get(identityKey(item.id));
+    let liveClaims;
+    const disputed = identityConflicts(rosterRows, () => {
+      // A restored session or a pending first message can claim a hand-off during a probe.
+      const previous = claims();
+      const changed = rosterRows.filter((item) => previous[item.id]?.pending || !signatures.has(signature(item))).map((item) => item.id);
+      const current = changed.length ? mergeSuccessions(previous, refreshSuccessions(d, changed, { write: false })) : previous;
+      liveClaims = mergeSuccessions(current, claimRecords(d, seen));
+      return liveClaims;
+    }, snapshot.timers);
+    if (disputed.size) {
+      for (const item of listed) item.identityHold ??= disputed.get(identityKey(item.id));
+      if (!successor && coordinator) {
+        const target = coordinatorOf(row, rosterRows, { d, successorOf: (id) => successorOf(id, liveClaims) });
+        if (target?.id) row.coordinatorHold ??= disputed.get(identityKey(target.id));
+      }
+    }
+    if (destinations.some((id) => disputed.has(identityKey(id)))) return false;
+    if (blockedByCoordinator(disputed)) return false;
     if (row.identityHold || [...related].some((item) => item.identityHold) || chain.some((id) => disputed.has(identityKey(id)))) return false;
     // The initial hand-off check cannot see a rival added while the app
     // answered. Read fresh kickoffs for new, rebound and disputed identities.
@@ -690,7 +723,6 @@ export async function retirementInventory(d, plan = null) {
       const liveSessions = new Set(rosterRows.map((item) => item.id));
       const protectedIds = new Set(chain.flatMap((id) => identityKeys(owners.get(identityKey(id)) ?? { id })));
       if (orphan) {
-        const coordinator = identityKey(row.inventory.coordinator);
         const coordinators = current.filter((r) => [r.id, r.workspace_id].some((id) => identityKey(id) === coordinator));
         if (coordinators.length !== 1 || coordinators[0].id !== row.inventory.coordinator || !Number.isFinite(Date.parse(coordinators[0].archived_at))) return keep('could not confirm that its coordinator is archived');
         const remaining = new Map(signatures);
