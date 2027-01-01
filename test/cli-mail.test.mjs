@@ -30,9 +30,9 @@ async function withCli(fn, { startedAfterHook = 5000 } = {}) {
   const log = (type, data, more = {}) => fs.appendFileSync(history, `${JSON.stringify({ type, data, timestamp: new Date().toISOString(), ...more })}\n`);
   log('session.start', { sessionId: ID });
   installCliHook(d, { node: process.execPath, now: installed });
-  const hook = (event, call = {}, index = 0) => {
+  const hook = (event, call = {}) => {
     const { hooks } = JSON.parse(fs.readFileSync(path.join(home, 'hooks', 'shepherd.json'), 'utf8'));
-    return JSON.parse(execFileSync('/bin/sh', ['-c', hooks[event][index].bash], { input: JSON.stringify({ sessionId: ID, ...call }), encoding: 'utf8' }));
+    return JSON.parse(execFileSync('bash', ['--norc', '--noprofile', '-c', hooks[event][0].bash], { input: JSON.stringify({ sessionId: ID, ...call }), encoding: 'utf8' }));
   };
   const state = async (ref) => (await runOperation('messages', { session_id: ID, request_id: ref }, d)).receipt_state;
   try { return await fn({ d, app, log, hook, state, processes }); } finally {
@@ -43,18 +43,21 @@ async function withCli(fn, { startedAfterHook = 5000 } = {}) {
 
 test('the installed hook tells a session of a block written while it runs, once, and leaves its mail alone', () => withCli(async ({ d, hook }) => {
   const blocks = path.join(d.state, 'cloud-blocks.json');
-  const quiet = () => assert.deepEqual(hook('postToolUse', { toolName: 'bash' }, 1), {});
+  const quiet = () => assert.deepEqual(hook('postToolUse', { toolName: 'bash' }), {});
   assert.deepEqual(hook('userPromptSubmitted', { prompt: 'Go' }), {});
   quiet();
   fs.writeFileSync(blocks, JSON.stringify([{ owner: 'example', reason: 'spent', until: Date.now() + 86400000 }]));
-  await send(d, { session_id: ID, message: 'Hello' });
-  assert.match(hook('postToolUse', { toolName: 'bash' }, 1).additionalContext, /cloud is closed.*example's repositories.*local session/i);
+  assert.match(hook('postToolUse', { toolName: 'bash' }).additionalContext, /cloud is closed.*example's repositories.*local session/i);
   quiet();
   assert.deepEqual(hook('userPromptSubmitted', { prompt: 'Go on' }), {});
-  assert.match(hook('postToolUse').additionalContext, /Hello/);
+  await send(d, { session_id: ID, message: 'Hello' });
+  assert.deepEqual(hook('postToolUse', { toolName: 'bash', agentId: 'sub' }), {}, 'a subagent leaves the mail');
+  const mail = hook('postToolUse').additionalContext;
+  assert.match(mail, /Hello/);
+  assert.doesNotMatch(mail, /cloud is closed/i, 'told once');
   // A look at a session says nothing new, so it doesn't put off the reminder.
   const file = path.join(d.state, 'cloud-shown', ID), before = fs.statSync(file).mtimeMs;
-  assert.deepEqual(hook('postToolUse', { toolName: 'get_session' }, 1), {});
+  assert.deepEqual(hook('postToolUse', { toolName: 'get_session' }), {});
   assert.equal(fs.statSync(file).mtimeMs, before);
   // Told again after six hours and when the closure changes, but not when the file is only written again.
   const told = path.join(d.state, 'cloud-shown', ID);
@@ -66,9 +69,9 @@ test('the installed hook tells a session of a block written while it runs, once,
   fs.utimesSync(blocks, new Date(Date.now() + 1000), new Date(Date.now() + 1000));
   quiet();
   fs.writeFileSync(blocks, JSON.stringify([{ owner: 'example', reason: 'spent', until: Date.now() + 2 * 86400000 }]));
-  assert.match(hook('postToolUse', { toolName: 'bash' }, 1).additionalContext, /cloud is closed/i);
+  assert.match(hook('postToolUse', { toolName: 'bash' }).additionalContext, /cloud is closed/i);
   fs.writeFileSync(blocks, '[]');
-  assert.match(hook('postToolUse', { toolName: 'bash' }, 1).additionalContext, /closure.*is over.*shepherd place/i);
+  assert.match(hook('postToolUse', { toolName: 'bash' }).additionalContext, /closure.*is over.*shepherd place/i);
   quiet();
 }));
 
@@ -76,11 +79,26 @@ test('one tool call can bring both its mail and the cloud line, and a missing re
   const blocks = path.join(d.state, 'cloud-blocks.json');
   fs.writeFileSync(blocks, JSON.stringify([{ owner: 'example', reason: 'spent', until: Date.now() + 86400000 }]));
   await send(d, { session_id: ID, message: 'Hello' });
-  assert.match(hook('postToolUse', { toolName: 'bash' }, 0).additionalContext, /Hello/);
-  assert.match(hook('postToolUse', { toolName: 'bash' }, 1).additionalContext, /cloud is closed/i);
+  assert.match(hook('postToolUse', { toolName: 'bash', agentId: 'sub' }).additionalContext, /^Cloud is closed(?![\s\S]*Hello)/, 'mail waiting for the session does not hide the line from its subagent');
+  fs.rmSync(path.join(d.state, 'cloud-shown'), { recursive: true });
+  const both = hook('postToolUse', { toolName: 'bash' }).additionalContext;
+  assert.match(both, /^Cloud is closed[\s\S]*Hello[\s\S]*<!-- shepherd-request: \S+ -->$/, 'the mail ends the text, so a cut would show');
+  assert.deepEqual(hook('postToolUse', { toolName: 'bash' }), {});
+  // A message with no room beside it goes alone, and the cloud line comes at the next call.
+  fs.rmSync(path.join(d.state, 'cloud-shown'), { recursive: true });
+  await send(d, { session_id: ID, message: 'y'.repeat(8800) });
+  assert.doesNotMatch(hook('postToolUse', { toolName: 'bash' }).additionalContext, /cloud is closed/i);
+  assert.match(hook('postToolUse', { toolName: 'bash' }).additionalContext, /cloud is closed/i);
   fs.writeFileSync(path.join(d.state, 'cli-mail', 'cloud-hook.mjs'), "await import('./gone.mjs');\n");
   fs.rmSync(path.join(d.state, 'cloud-shown'), { recursive: true });
-  assert.deepEqual(hook('postToolUse', { toolName: 'bash' }, 1), {});
+  assert.deepEqual(hook('postToolUse', { toolName: 'bash' }), {});
+}));
+
+test('a cloud hook that hangs does not hold up the mail', () => withCli(async ({ d, hook }) => {
+  fs.writeFileSync(path.join(d.state, 'cloud-blocks.json'), '[]');
+  await send(d, { session_id: ID, message: 'Hello' });
+  fs.writeFileSync(path.join(d.state, 'cli-mail', 'cloud-hook.mjs'), 'setInterval(() => {}, 1000);\n');
+  assert.match(hook('postToolUse', { toolName: 'bash' }).additionalContext, /Hello/);
 }));
 
 test('send leaves a message a running command-line session reads after its tool call, and says when it was read', () => withCli(async ({ d, app, log, hook, state }) => {
@@ -91,6 +109,14 @@ test('send leaves a message a running command-line session reads after its tool 
 
   assert.deepEqual(hook('postToolUse', { agentId: 'sub' }), {}, 'a subagent does not take it');
   assert.deepEqual(hook('postToolUse', { sessionId: 'someone-else', toolResult: 'x'.repeat(1 << 20) }), {}, 'it reads a large input it does not need');
+  const { hooks } = JSON.parse(fs.readFileSync(path.join(d.copilotHome, 'hooks', 'shepherd.json'), 'utf8'));
+  for (const [event, list] of Object.entries(hooks)) {
+    assert.equal(list.length, 1, `${event} runs one hook`);
+    assert.match(list[0].bash, /^IFS= read -r -d '' /, `${event} reads its input before it starts anything`);
+  }
+  // The shell takes the start of a large input and cat the rest, and nothing between them is lost.
+  const echo = `${hooks.agentStop[0].bash.split('; ')[0]}; printf %s "$call" | wc -c`;
+  for (const size of [1, 511, 16383, 16384, 16385, 300000]) assert.equal(Number(execFileSync('bash', ['-c', echo], { input: 'é'.repeat(size), encoding: 'utf8', env: { ...process.env, LC_ALL: 'en_US.UTF-8' } })), 2 * size);
   const { additionalContext } = hook('postToolUse');
   assert.match(additionalContext, /not the owner[\s\S]*The plan changed/);
   assert.deepEqual(hook('postToolUse'), {}, 'it arrives once');

@@ -97,7 +97,7 @@ test('the installed hook pauses a start, and lets every call through when it bre
   const matches = (tool) => new RegExp(`^(?:${hook.matcher})$`).test(tool);
   assert.deepEqual(['create_session', 'app-create_session', 'send_session_message', 'bash'].map(matches), [true, true, false, false]);
   const run = (name) => new Promise((resolve, reject) => {
-    const child = execFile('/bin/sh', ['-c', hook.bash], { encoding: 'utf8' }, (error, out) => (error ? reject(error) : resolve(JSON.parse(out))));
+    const child = execFile('bash', ['--norc', '--noprofile', '-c', hook.bash], { encoding: 'utf8' }, (error, out) => (error ? reject(error) : resolve(JSON.parse(out))));
     child.stdin.end(JSON.stringify({ sessionId: 'boss', toolName: 'create_session', toolArgs: { execution_location: 'cloud', name } }));
   });
   assert.equal((await run("the owner's next")).permissionDecision, 'deny');
