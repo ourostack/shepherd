@@ -15,6 +15,7 @@ import { deps as realDeps, stateDir } from '../src/sessions.mjs';
 import { heldExchange } from '../src/serve.mjs';
 import { drainsDir, drainTargets } from '../src/store.mjs';
 import { remoteFile } from '../src/remote-wakes.mjs';
+import { ISSUE_RECEIPT_SETTLE_MS } from '../src/issue-wake.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { fakeApp, NOW, row, sessionHistory, sparseHistory, testDeps, writeHistory } from './fake-sidebar.mjs';
 
@@ -801,6 +802,65 @@ test('issue delivery stays unknown across empty, unavailable, queued and ambiguo
   assert.equal(sends.length, 1);
   assert.deepEqual(writes, []);
   assert.ok(reports.every((argv) => argv.includes('--error')));
+});
+
+// A watch restart once cut off an issue send after its claim, and every later batch for that drain was held behind it for hours.
+function cutOffIssue(t, lost) {
+  const poll = capturedIssue(t, (m, n) => {
+    if (n <= lost) throw new Error('socket closed');
+    return poll.app.exchange([m]);
+  });
+  const exchange = poll.d.exchange;
+  poll.queue = { items: [] };
+  poll.d.exchange = async (frames, opts) => frames[0].type === 'get_session_queue'
+    ? [{ type: 'session_queue', request_id: frames[0].request_id, data: poll.queue }] : exchange(frames, opts);
+  const { go } = poll;
+  poll.go = (now = NOW) => {
+    poll.d.now = () => now;
+    return go(now);
+  };
+  return poll;
+}
+
+test('an issue send cut off before it reached the drain is offered again once its history shows it never arrived', async (t) => {
+  const { go, d, file, sends, reports, wake, queue } = cutOffIssue(t, 2);
+  await go();
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).data.phase, 'unknown');
+  assert.match((await go(NOW + 60_000)).lastError, /held: issue-delivery-unknown:/);
+  delete queue.items;
+  assert.match((await go(NOW + ISSUE_RECEIPT_SETTLE_MS + 60_000)).lastError, /held: issue-delivery-unknown:/, 'an unreadable queue keeps it held');
+  assert.equal(sends.length, 1);
+
+  queue.items = [];
+  await go(NOW + ISSUE_RECEIPT_SETTLE_MS + 120_000);
+  assert.equal(sends.length, 2, 'released after the bound and sent once more');
+  assert.equal(sends[1].prompt, sends[0].prompt);
+  assert.notEqual(sends[1].request_id, sends[0].request_id);
+
+  // The second try is cut off too: it settles the same way rather than holding for good.
+  assert.match((await go(NOW + ISSUE_RECEIPT_SETTLE_MS + 180_000)).lastError, /held: issue-delivery-unknown:/);
+  const delivered = await go(NOW + 2 * ISSUE_RECEIPT_SETTLE_MS + 180_000);
+  assert.equal(sends.length, 3);
+  assert.equal(delivered.lastError, undefined);
+  assert.equal(delivered.lastDelivered, 1);
+  assert.equal(readWakeDecisions(d.state).at(-1).decision, 'delivered');
+  assert.deepEqual(reports.filter((argv) => !argv.includes('--error')), [wake.done]);
+});
+
+test('an issue send cut off after it reached the drain is acknowledged from its history, never sent again', async (t) => {
+  const { go, d, sends, reports, wake, land, queue } = cutOffIssue(t, 1);
+  await go();
+  const [m] = sends;
+  queue.items = [{ id: 'pending', kind: 'message', source: 'user', display_text: m.prompt, request_id: m.request_id }];
+  assert.match((await go(NOW + ISSUE_RECEIPT_SETTLE_MS + 60_000)).lastError, /held: issue-delivery-unknown:/, 'still queued in the app');
+  queue.items = [];
+  land({}, { at: NOW + ISSUE_RECEIPT_SETTLE_MS + 90_000 });
+  const settled = await go(NOW + ISSUE_RECEIPT_SETTLE_MS + 120_000);
+  assert.equal(settled.lastError, undefined);
+  assert.equal(readWakeDecisions(d.state).at(-1).decision, 'acknowledged');
+  await go(NOW + 3 * ISSUE_RECEIPT_SETTLE_MS);
+  assert.equal(sends.length, 1);
+  assert.deepEqual(reports.filter((argv) => !argv.includes('--error')), [wake.done]);
 });
 
 for (const kind of ['plain', 'broken', 'edited']) test(`an issue claim with ${kind} data never authorizes an ack or resend`, async (t) => {
