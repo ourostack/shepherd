@@ -2010,7 +2010,7 @@ test('an interrupted successor gets the issue wake only once Desk names it in th
   fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events, successor: { from: DRAIN_1, to: DRAIN_2 } } }));
   assert.match((await go()).lastError, /interrupted/);
   workspaces.push({ ...lane(DRAIN_2, 'Next worker', { wasInterrupted: true }), archivedAt: null });
-  sessionHistory(home, DRAIN_2, `Succeeds: ${DRAIN_1}`, { turned: true });
+  sessionHistory(home, DRAIN_2, `Succeeds: ${DRAIN_1}`, { turned: true, at: NOW - 600_000 });
   assert.match((await go()).lastError, /issue-handoff: .*interrupted/);
   assert.equal(readWakeDecisions(d.state).at(-1).resolvedSession, DRAIN_2);
   wake.session = DRAIN_2;
@@ -2101,7 +2101,7 @@ for (const [index, [reason, alter]] of [
   }],
   ['redirected', ({ workspaces, home }) => {
     workspaces.push(lane(DRAIN_2, 'Next worker'));
-    sessionHistory(home, DRAIN_2, `Succeeds: ${DRAIN_1}`, { turned: true });
+    sessionHistory(home, DRAIN_2, `Succeeds: ${DRAIN_1}`, { turned: true, at: NOW - 600_000 });
   }],
   ['not-idle', ({ home }) => { writeHistory(home, DRAIN_1, [{ type: 'assistant.turn_start', at: NOW - 600_000 }]); }],
   ['alias-changed', ({ workspaces }) => { delete workspaces[0].sessionAliases; }],
@@ -3038,7 +3038,7 @@ test('confirmed scoped cutover routes outstanding, new, and challenge wakes over
   sessionHistory(home, CUT_A, 'Original work.', { turned: true });
   sessionHistory(home, CUT_B, `Succeeds: ${CUT_A}\n\nTaking over.`, { turned: true });
   sessionHistory(home, CUT_D, 'Drain original.', { turned: true });
-  sessionHistory(home, CUT_C, `Succeeds: ${CUT_D}\n\nDrain takeover.`, { turned: true });
+  sessionHistory(home, CUT_C, `Succeeds: ${CUT_D}\n\nDrain takeover.`, { turned: true, at: NOW - 600_000 });
   fs.writeFileSync(path.join(drainsDir, 'config.json'), JSON.stringify({ drains: [{ repo: 'example/widget', session: CUT_D }] }));
 
   // Queued user messages on predecessor A: one stale watchdog wake matching `replaces`, plus one unrelated user message.
