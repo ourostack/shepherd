@@ -4,7 +4,7 @@ import path from 'node:path';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { checkpoint, historyMatches, observeDelivery } from './delivery.mjs';
 import { promptHash } from './history.mjs';
-import { drainsDir, ownedLock, readJson } from './store.mjs';
+import { SEND_WAIT_MS, drainsDir, ownedLock, readJson } from './store.mjs';
 import { rowMatchesId } from './rows.mjs';
 
 // Desk's launcher runs drains.js from a release or the plugin cache. A direct poll and its ack use the same script.
@@ -150,6 +150,9 @@ export function issueWakeCheck(runner, wake, remote) {
   return { check, current, successor };
 }
 
+// Twice the longest a send waits for the app: past this, an unconfirmed issue send is no longer in flight.
+export const ISSUE_RECEIPT_SETTLE_MS = 2 * SEND_WAIT_MS;
+
 const digest = (value) => promptHash(JSON.stringify(value));
 const route = ({ session, row, from, code }) => [session, row?.workspaceId, row?.projectSessionId, from, code];
 const destination = (target, primary) => digest([route(target), primary && route(primary)]);
@@ -255,7 +258,15 @@ export function reserveIssueBatch(stateDir, wake, issue, app, now) {
           && !save({ ...record, phase: 'unknown' })) return 'held';
         if (receipt_state === 'received') return 'received';
         if (record.previous && (await observeDelivery(app, { ...record.previous, marked: false }, 0)).receipt_state === 'received') return 'received';
-        return record.phase === 'not_sent' && record.attempt === 1 ? 'retry' : 'held';
+        if (record.phase === 'not_sent' && record.attempt === 1) return 'retry';
+        // A send cut off mid-flight (a restart, a lost reply) leaves its outcome unknown. Once no send can still be
+        // waiting, the destination's own history and queue settle it: a clean read with no trace releases it for one more try.
+        if (record.phase !== 'unknown' || receipt_state !== 'not_observed') return 'held';
+        const sentAt = Date.parse(record.check.sent_at);
+        if (!Number.isFinite(sentAt) || now - sentAt < ISSUE_RECEIPT_SETTLE_MS) return 'held';
+        if (record.previous && (await observeDelivery(app, { ...record.previous, marked: false })).receipt_state !== 'not_observed') return 'held';
+        const { previous, ...released } = record;
+        return save({ ...released, phase: 'not_sent', attempt: 1 }) ? 'retry' : 'held';
       },
       begin(target, message, primary) {
         if (record && (record.phase !== 'not_sent' || record.attempt !== 1)) return null;
