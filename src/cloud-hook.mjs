@@ -1,8 +1,10 @@
 // What a session is told while cloud is closed for spent compute. The app's own send_session_message and create_session know
-// nothing of the block, so the line has to reach the agent before it calls them. It only informs: no call is refused.
+// nothing of the block, so the line has to reach the agent before it calls them. It only informs: no call is refused. The one
+// call it pauses, once, is a cloud start the caller's own finished worker could take (cloud-reuse.mjs).
 import fs from 'node:fs';
 import path from 'node:path';
 import { BLOCKS, holds, SESSIONS } from './cloud-followup.mjs';
+import { reuse } from './cloud-reuse.mjs';
 import { rowIds, rows } from './rows.mjs';
 import { deps } from './sessions.mjs';
 
@@ -66,6 +68,12 @@ async function finishedWorker(d, call, blocks, list) {
 }
 
 export async function cloudHook(d, event, call, { list = rows } = {}) {
+  if (event === 'preToolUse') {
+    try { return await reuse(d, call); } catch (error) {
+      log(d, `could not look for a finished worker to take this job: ${error.message}`);
+      return {};
+    }
+  }
   let raw;
   try { raw = fs.readFileSync(path.join(d.state, BLOCKS), 'utf8'); } catch (error) {
     if (error.code !== 'ENOENT') log(d, `could not read the cloud block: ${error.code}`);
