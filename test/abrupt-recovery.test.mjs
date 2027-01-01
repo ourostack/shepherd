@@ -2657,13 +2657,17 @@ test('verified local hostRelease without Desk authority refuses write-resumption
   assert.equal(promoSends, 0);
 });
 
-test('read-only recovery preserves the later attempt timestamp on reversed completions', async (t) => {
+test('read-only recovery preserves the later attempt timestamp on independent reversed completions', async (t) => {
   for (const outcome of ['success', 'failure']) {
     await t.test(`earlier ${outcome} completes last`, async (t) => {
       const home = mkTmp(t, 'shepherd-candidate-order-');
       const state = path.join(home, 'state');
       const { file: checkpoint } = makeCompleteCheckpoint(home, SESSION_B);
+      const other = path.join(home, 'other-checkpoint');
+      fs.mkdirSync(other);
+      const { file: otherCheckpoint } = makeCompleteCheckpoint(other, SESSION_A);
       writeHistory(home, SESSION_B, [{ type: 'assistant.turn_start', data: {}, at: NOW - 5000 }], NOW);
+      writeHistory(home, SESSION_A, [{ type: 'assistant.turn_start', data: {}, at: NOW - 5000 }], NOW);
       const d = { ...testDeps(home, { state, now: NOW }), hostname: () => LOCAL_HOST };
       const opts = {
         scope: { name: 'worker', armed: true, maxAttempts: 2, card: CARD_1, leaseToken: LEASE_SHA_1 },
@@ -2689,6 +2693,9 @@ test('read-only recovery preserves the later attempt timestamp on reversed compl
         await Promise.race([creating, older.then((result) => assert.fail(`earlier creation did not start: ${JSON.stringify(result)}`))]);
         const newer = await applyAbruptRecovery(d, {
           ...opts,
+          scope: { ...opts.scope, card: CARD_2 },
+          sessionId: SESSION_A,
+          checkpoint: otherCheckpoint,
           now: NOW + 1000,
           createSession: async () => ({ ok: true, session_id: SESSION_D }),
         });
@@ -2704,6 +2711,7 @@ test('read-only recovery preserves the later attempt timestamp on reversed compl
       assert.equal(current.attempts, 2);
       assert.equal(current.lastAttemptAt, new Date(NOW + 1000).toISOString());
       assert.equal(current.records.length, 2);
+      assert.deepEqual(new Set(current.records.map((record) => record.card)), new Set([CARD_1, CARD_2]));
     });
   }
 });
