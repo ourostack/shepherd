@@ -21,6 +21,7 @@ import { recoverModels } from './model-fallback.mjs';
 import { tendCliMail } from './cli-mail.mjs';
 import { hasCatchUp, releaseDue } from './catch-up.mjs';
 import { appReady } from './socket.mjs';
+import { watchBilling } from './place.mjs';
 
 // Runs the duties every everyMs until stop() is true. The clock and the sleep are injected, so a test can run it on a fake one.
 // A duty that runs past its limit (`maxMs` on the duty, else DUTY_MAX_MS) is logged and left running in the background, and the pass moves
@@ -68,12 +69,13 @@ export function watchDeps(options) {
 // oversized sessions to hand off and hands off the ones nobody can ask; a pass it skips (the app not serving) and a step that
 // fails each log a line, at most once every TROUBLE_LOG_MS per kind. The wake runners and the stuck
 // resume are off until wakes.json and stuck-resume.json say so; a runner's own cadence is checked on each pass.
-export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = () => {}, makeDeps = watchDeps, listen = listenQuota, now = () => Date.now() } = {}) {
+export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = () => {}, makeDeps = watchDeps, listen = listenQuota, readUsage, now = () => Date.now() } = {}) {
   const d = makeDeps({ copilotHome });
   const health = healthDeps({ base: d });
   const sizeTrouble = rateLimited(log, { now });
   let listener = null;
   let prompts = null;
+  let billingTimer = null;
   let lastTidy = -Infinity;
   const wakeDue = new Map();
   let reads = null;
@@ -85,6 +87,23 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
         if (reads) return;
         reads = startReadServer(d, { shared: d.exchange, catchUp: true, canResume: () => stuckResumeConfig().enabled });
         try { await reads; } catch (e) { reads = null; log(`shepherd: read server: ${e.message}`); }
+      },
+    },
+    // The app announces questions and plans only once. Start listening before waiting for a bill.
+    { name: 'prompt tracker', run: () => { prompts ??= listenPrompts(d); } },
+    {
+      name: 'cloud billing',
+      run: async () => {
+        if (billingTimer) return;
+        const check = async () => {
+          try {
+            const note = await watchBilling(d, readUsage);
+            if (note) log(`shepherd: cloud billing: ${note}`);
+          } catch (e) { log(`shepherd: cloud billing failed: ${e.message}`); }
+        };
+        // A slow pass or an outstanding coordinator notice cannot postpone the next bill.
+        billingTimer = setInterval(check, 30 * 60000);
+        await check();
       },
     },
     {
@@ -99,8 +118,6 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
     },
     { name: 'health watch', run: () => pass({}, health, (line) => { if (!quiet) say(line); }) },
     { name: 'responsiveness', run: () => sampleResponsiveness(d) },
-    // Holds one observer connection open, so the questions and plans the app announces are heard for answer and plan.
-    { name: 'prompt tracker', run: () => { prompts ??= listenPrompts(d); } },
     {
       name: 'plan backstop',
       run: async () => {
@@ -227,6 +244,7 @@ export function watchDuties({ copilotHome, quiet = false, say = () => {}, log = 
     },
   ];
   duties.close = async () => {
+    clearInterval(billingTimer);
     prompts?.stop();
     listener?.stop();
     d.exchange.close?.();
