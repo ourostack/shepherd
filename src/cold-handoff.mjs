@@ -284,7 +284,7 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
     const beforeSend = async () => {
       blocked ??= await checkSchedules();
       if (blocked) return false;
-      if (beforeWrite && !await beforeWrite(frames)) {
+      if (beforeWrite && !await beforeWrite(frames).catch(() => false)) {
         blocked = { code: 'handoff-unverified', error: 'The size watch could not recheck this hand-off.' };
         return false;
       }
@@ -301,13 +301,9 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
   }
   if (blocked) {
     const partial = created?.session_id ?? created?.workspace_id;
-    if (blocked.code === 'handoff-unverified') {
-      const outcome = partial ? `The app created ${partial}, but the kickoff was not sent. Check shepherd sessions before retrying; do not create a duplicate.`
-        : 'No successor was created. Check the links in shepherd retire plan.';
-      return { ok: false, predecessor_id: sessionId, archived: false, ...blocked, partial, error: `${blocked.error} ${outcome}` };
-    }
-    const note = partial ? ` The app already created ${partial}. Check shepherd sessions before retrying; do not create a duplicate.` : '';
-    return { ok: false, predecessor_id: sessionId, archived: false, ...blocked, error: blocked.error + note };
+    const outcome = partial ? `The app created ${partial}, but the kickoff was not sent. Check shepherd sessions before retrying; do not create a duplicate.`
+      : 'No successor was created. Check the links in shepherd retire plan.';
+    return { ok: false, predecessor_id: sessionId, archived: false, ...blocked, partial, error: `${outcome} ${blocked.error}` };
   }
   if (!created?.ok || !created?.session_id) {
     return { ok: false, predecessor_id: sessionId, successor_id: created?.session_id ?? null, error: created?.error || 'could not create successor session' };

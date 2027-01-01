@@ -2244,6 +2244,8 @@ test('a verified hand-off does not need either session’s disputed coordinator'
     const parent = retire ? ORPHAN : CHILD;
     db.prepare('UPDATE workspaces SET creator_session_id=?, coordinating_creator_session_id=? WHERE session_id=?')
       .run(parent.toUpperCase(), retire ? `w-${parent}` : parent, P);
+    if (retire) db.prepare('INSERT INTO workspace_parent_links(child_workspace_id,parent_workspace_id) VALUES (?,?)')
+      .run(`w-${P}`, `W-${parent.toUpperCase()}`);
     add(S, true);
     db.prepare('INSERT INTO chat_parent_links(session_id,coordinating_creator_session_id) VALUES (?,?)').run(S, CHILD);
     sessionHistory(home, S, `Succeeds: ${P}`, { turned: true });
@@ -2381,8 +2383,11 @@ test('an existing disputed session can first claim the coordinator during an act
 });
 
 test('the watch rechecks after model selection and before each cold hand-off write', async (t) => {
-  for (const boundary of ['model', 'create_session', 'send_message', 'unchanged']) await t.test(boundary, async (t) => {
-    const { db, d, add } = linkedInventory(t);
+  for (const [boundary, fault] of [['model'], ['create_session', 'collision'], ['send_message', 'collision'],
+    ['create_session', 'read'], ['send_message', 'read'], ['send_message', 'schedule'], ['unchanged']]) await t.test(`${boundary} ${fault ?? ''}`, async (t) => {
+    const { home, db, d, add } = linkedInventory(t);
+    process.env.DESK_DRAINS_DIR = home;
+    t.after(() => { delete process.env.DESK_DRAINS_DIR; });
     const running = boundary === 'model';
     add(CHILD);
     if (running) {
@@ -2395,7 +2400,9 @@ test('the watch rechecks after model selection and before each cold hand-off wri
     }
     const collide = (id) => db.prepare('INSERT OR IGNORE INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(id, `w-${CHILD}`);
     const { sql } = d;
+    let failRead = false;
     d.sql = async (query) => {
+      if (failRead && query.includes('AS live_ids')) { failRead = false; throw new Error('database busy'); }
       if (running && query.includes('s.model IS NOT NULL')) collide(S);
       if (query.includes('s.permission_mode')) return [{ id: P, session_type: 'general_chat', permission_mode: 'manual' }];
       if (query.includes('s.model IS NOT NULL')) return [];
@@ -2403,10 +2410,15 @@ test('the watch rechecks after model selection and before each cold hand-off wri
     };
     const writes = [];
     let repaired = false;
+    if (boundary === 'create_session') writeJson(statePath(d, 'oversize'), { sessions: { [P]: { nudgedAt: quiet.updatedAt, scheduleNotice: 'previous' } } });
     const reply = copilotReplies({ chats: [{ id: P, permissionMode: 'manual' }] });
     d.historySize = (id) => id === P ? 501 * 1024 * 1024 : 1;
     d.exchange = async (frames, options) => {
-      if (!repaired && frames[0].type === boundary) collide(P);
+      if (!repaired && frames[0].type === boundary) {
+        if (fault === 'read') failRead = true;
+        else if (fault === 'schedule') writeJson(path.join(home, 'schedules.json'), { schedules: [{ name: 'Builds', session: P }] });
+        else collide(P);
+      }
       if (options?.beforeSend && !await options.beforeSend()) return [];
       for (const frame of frames) if (['create_session', 'send_message'].includes(frame.type)) writes.push(frame.type);
       return frames.flatMap((m) => reply(m) ?? activityReply(m, { is_running: running }));
@@ -2422,6 +2434,7 @@ test('the watch rechecks after model selection and before each cold hand-off wri
       assert.match(error, boundary === 'create_session' ? /no successor was created/i : /chat-session-.*kickoff was not sent/i);
       repaired = true;
       db.exec('DELETE FROM workspace_session_aliases');
+      if (fault === 'schedule') writeJson(path.join(home, 'schedules.json'), { schedules: [] });
       await watchRetire(d, { apply: true, autoHandoff: true });
       assert.deepEqual(writes, boundary === 'create_session' ? ['create_session', 'send_message'] : ['create_session']);
     }

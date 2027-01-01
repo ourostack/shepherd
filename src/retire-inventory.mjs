@@ -184,7 +184,7 @@ async function inventoryQuery(d) {
     if (![key, ...fields].every((name) => columns.has(`${table}.${name}`))) throw new Error(`incomplete ${table} relationships in data.db`);
   }
   const joins = relations.map(([table, alias, key, target]) => `LEFT JOIN ${table} ${alias} ON ${alias}.${key} = ${target}`);
-  if (hasTable('workspace_parent_links')) joins.push('LEFT JOIN workspaces pw ON pw.id = wp.parent_workspace_id');
+  if (hasTable('workspace_parent_links')) joins.push('LEFT JOIN workspaces pw ON pw.id COLLATE NOCASE = wp.parent_workspace_id');
   const worktrees = columns.has('worktrees.id') && columns.has('worktrees.path');
   if (worktrees) joins.push('LEFT JOIN worktrees t ON t.id = w.worktree_id');
   // A schedule or prompt can change without a new updated_at. Compare the

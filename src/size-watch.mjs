@@ -386,8 +386,9 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
         if (res?.code === 'desk-schedules') ownerWarnings.set(row.id, res);
         const error = res?.code === 'desk-schedules' ? res.error : plain(res?.error || 'the hand-off returned no successor', 300);
         entry.handoffError = error;
+        if (res?.partial) entry.partialHandoff = res.partial;
         if (res?.code === 'handoff-unverified') {
-          if (res.partial) entry.partialHandoff = res.partial;
+          if (!res.partial) delete entry.nudgedAt;
           actions.push({ what: 'handoff', id: row.id, name: row.name, done: false, error, why: error });
           continue;
         }
