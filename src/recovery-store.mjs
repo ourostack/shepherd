@@ -200,14 +200,25 @@ function prior(db, key) {
   return entry.outcome === 'failed' ? null : { id: row.id, entry };
 }
 
-export function recoveryFacts(dir, scope, { key = null, apply, link = false }) {
+export function recoveryFacts(dir, scope, { key = null, apply, link = false, predecessorId = null }) {
   const join = apply && link && scope.previousCards.length > 0;
   return withLedger(dir, join ? 'link' : apply ? 'inspect' : 'read', (db) => {
     if (join) {
       const link = db.prepare('INSERT INTO links VALUES (?, ?) ON CONFLICT DO NOTHING');
       for (const previous of scope.previousCards) link.run(scope.card, previous);
     }
-    return { budget: budget(db, scope), prior: prior(db, key) };
+    const candidates = db && predecessorId ? db.prepare(`
+      WITH RECURSIVE family(name) AS (
+        SELECT value FROM json_each(?)
+        UNION SELECT previous FROM links JOIN family ON card = name
+        UNION SELECT card FROM links JOIN family ON previous = name
+      )
+      SELECT DISTINCT record ->> 'successorId' AS id FROM attempts
+      WHERE card IN family AND record ->> 'predecessorId' = ?
+        AND record ->> 'authorityMode' = 'read-only-candidate'
+        AND record ->> 'outcome' = 'recovered' AND record ->> 'successorId' IS NOT NULL
+    `).all(JSON.stringify([scope.card, ...scope.previousCards]), predecessorId).map((row) => row.id) : [];
+    return { budget: budget(db, scope), prior: prior(db, key), candidates };
   });
 }
 
