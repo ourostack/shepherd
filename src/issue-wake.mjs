@@ -259,9 +259,10 @@ export function reserveIssueBatch(stateDir, wake, issue, app, now) {
         if (receipt_state === 'received') return 'received';
         if (record.previous && (await observeDelivery(app, { ...record.previous, marked: false }, 0)).receipt_state === 'received') return 'received';
         if (record.phase === 'not_sent' && record.attempt === 1) return 'retry';
-        // A send cut off mid-flight (a restart, a lost reply) leaves its outcome unknown. Once no send can still be
-        // waiting, the destination's own history and queue settle it: a clean read with no trace releases it for one more try.
-        if (record.phase !== 'unknown' || receipt_state !== 'not_observed') return 'held';
+        // A send cut off mid-flight (a restart, a lost reply) leaves its outcome unknown, and a refused retry has no
+        // try left. Once no send can still be waiting, the destination's own history and queue settle either one:
+        // a clean read with no trace releases it for one more try.
+        if (!['unknown', 'not_sent'].includes(record.phase) || receipt_state !== 'not_observed') return 'held';
         const sentAt = Date.parse(record.check.sent_at);
         if (!Number.isFinite(sentAt) || now - sentAt < ISSUE_RECEIPT_SETTLE_MS) return 'held';
         if (record.previous && (await observeDelivery(app, { ...record.previous, marked: false })).receipt_state !== 'not_observed') return 'held';

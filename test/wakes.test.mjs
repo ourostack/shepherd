@@ -805,8 +805,9 @@ test('issue delivery stays unknown across empty, unavailable, queued and ambiguo
 });
 
 // A watch restart once cut off an issue send after its claim, and every later batch for that drain was held behind it for hours.
-function cutOffIssue(t, lost) {
+function cutOffIssue(t, lost, refuse = false) {
   const poll = capturedIssue(t, (m, n) => {
+    if (n <= lost && refuse) return [{ type: 'error', request_id: m.request_id, message: 'not found' }];
     if (n <= lost) throw new Error('socket closed');
     return poll.app.exchange([m]);
   });
@@ -844,6 +845,21 @@ test('an issue send cut off before it reached the drain is offered again once it
   assert.equal(delivered.lastError, undefined);
   assert.equal(delivered.lastDelivered, 1);
   assert.equal(readWakeDecisions(d.state).at(-1).decision, 'delivered');
+  assert.deepEqual(reports.filter((argv) => !argv.includes('--error')), [wake.done]);
+});
+
+test('an issue batch refused on its retry too is offered again after the bound, not held for good', async (t) => {
+  const { go, file, sends, reports, wake } = cutOffIssue(t, 2, true);
+  await go();
+  await go(NOW + 60_000);
+  assert.equal(sends.length, 2);
+  const { data } = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual([data.phase, data.attempt], ['not_sent', 2]);
+  assert.match((await go(NOW + 120_000)).lastError, /held: issue-delivery-unknown:/);
+  assert.equal(sends.length, 2);
+  const delivered = await go(NOW + ISSUE_RECEIPT_SETTLE_MS + 120_000);
+  assert.equal(delivered.lastError, undefined);
+  assert.equal(sends.length, 3);
   assert.deepEqual(reports.filter((argv) => !argv.includes('--error')), [wake.done]);
 });
 
