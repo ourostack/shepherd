@@ -21,20 +21,25 @@ const hookFile = (d) => path.join(d.copilotHome, 'hooks', 'shepherd.json');
 const quote = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
 const names = (dir) => { try { return fs.readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { return []; } };
 
-// It runs after every tool call of every session, so the shell starts Node only for a session with a message of its own. It reads
-// its input either way, or Copilot could be left writing to a closed pipe.
+// It runs after every tool call of every session, so the shell starts Node only for a session with something of its own to read.
+// Copilot writes a hook's input without waiting for room, so it uses a whole core from the start of the hook until the input is
+// read, and on a Mac with many pipes open a new pipe holds only 512 bytes. So the shell reads the input itself, first, in one
+// hook: starting `cat`, Node or a second hook keeps that core busy for longer. The shell reads a byte at a time, so `cat` takes
+// what is left of a large input.
+const READ = `IFS= read -r -d '' -n 16384 call && call="$call$(cat)"`;
+
 function hookText(d, node) {
   const dir = root(d);
-  const command = (event) => ({ type: 'command', timeoutSec: 60,
-    bash: `call=$(cat); for f in ${quote(path.join(dir, 'waiting'))}/*.json; do [ -e "$f" ] || break; id=\${f##*/}; id=\${id%%.*}; case "$call" in *"$id"*) printf %s "$call" | ${quote(node)} ${quote(path.join(dir, 'hook.mjs'))} ${quote(dir)} ${event}; exit;; esac; done; echo '{}'` });
-  // Node starts only when there is a block this session wasn't told of lately. The call names its session first.
   const blocks = quote(path.join(d.state, BLOCKS));
-  const cloud = (event) => ({ type: 'command', timeoutSec: 60,
-    bash: `call=$(cat); if [ -e ${blocks} ]; then id=\${call#*'"sessionId":"'}; id=\${id%%'"'*}; case "$call" in *get_session*) told= ;; *) told=$(find ${quote(path.join(d.state, SHOWN))}/"$id" -newer ${blocks} -mmin -${AGAIN_MINUTES} 2>/dev/null) ;; esac; if [ -z "$told" ]; then printf %s "$call" | ${quote(node)} ${quote(path.join(dir, 'cloud-hook.mjs'))} ${quote(d.copilotHome)} ${quote(d.state)} ${event} 2>/dev/null && exit; fi; fi; echo '{}'` });
+  const mail = (event) => `for f in ${quote(path.join(dir, 'waiting'))}/*.json; do [ -e "$f" ] || break; id=\${f##*/}; id=\${id%%.*}; case "$call" in *"$id"*) printf %s "$call" | ${quote(node)} ${quote(path.join(dir, 'hook.mjs'))} ${quote(dir)} ${event}${event === 'postToolUse' ? ` ${blocks} ${quote(path.join(dir, 'cloud-hook.mjs'))} ${quote(d.copilotHome)} ${quote(d.state)}` : ''}; exit;; esac; done`;
+  // Node starts only when there is a block this session wasn't told of lately. The call names its session first.
+  const cloud = (event) => `if [ -e ${blocks} ]; then id=\${call#*'"sessionId":"'}; id=\${id%%'"'*}; case "$call" in *get_session*) told= ;; *) told=$(find ${quote(path.join(d.state, SHOWN))}/"$id" -newer ${blocks} -mmin -${AGAIN_MINUTES} 2>/dev/null) ;; esac; if [ -z "$told" ]; then printf %s "$call" | ${quote(node)} ${quote(path.join(dir, 'cloud-hook.mjs'))} ${quote(d.copilotHome)} ${quote(d.state)} ${event} 2>/dev/null && exit; fi; fi`;
+  const command = (...parts) => ({ type: 'command', timeoutSec: 60, bash: [READ, ...parts, "echo '{}'"].join('; ') });
   // Copilot refuses the call when this kind of hook fails, so it ends well whatever happened to Node.
   const reuse = { type: 'command', timeoutSec: 20, matcher: '(?:.*[./_-])?create_session',
-    bash: `call=$(cat); case "$call" in *create_session*) out=$(printf %s "$call" | ${quote(node)} ${quote(path.join(dir, 'cloud-hook.mjs'))} ${quote(d.copilotHome)} ${quote(d.state)} preToolUse 2>/dev/null) && [ -n "$out" ] && printf %s "$out" && exit 0;; esac; echo '{}'` };
-  return `${JSON.stringify({ version: 1, hooks: { preToolUse: [reuse], userPromptSubmitted: [cloud('userPromptSubmitted')], postToolUse: [command('postToolUse'), cloud('postToolUse')], agentStop: [command('agentStop')] } }, null, 2)}\n`;
+    bash: `${READ}; case "$call" in *create_session*) out=$(printf %s "$call" | ${quote(node)} ${quote(path.join(dir, 'cloud-hook.mjs'))} ${quote(d.copilotHome)} ${quote(d.state)} preToolUse 2>/dev/null) && [ -n "$out" ] && printf %s "$out" && exit 0;; esac; echo '{}'` };
+  // A call with a message waiting asks the message's hook for the cloud line too, so one call can still bring both.
+  return `${JSON.stringify({ version: 1, hooks: { preToolUse: [reuse], userPromptSubmitted: [command(cloud('userPromptSubmitted'))], postToolUse: [command(mail('postToolUse'), cloud('postToolUse'))], agentStop: [command(mail('agentStop'))] } }, null, 2)}\n`;
 }
 
 function put(file, text) {

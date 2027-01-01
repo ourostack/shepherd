@@ -101,12 +101,12 @@ test('installed post-tool hook reads a fake app and its database', async (t) => 
   installCliHook(d, { node: process.execPath });
   fs.writeFileSync(path.join(state, 'cloud-blocks.json'), JSON.stringify([{ owner: 'example', reason: 'spent', until: Date.now() + 86400000 }]));
   const config = JSON.parse(fs.readFileSync(path.join(home, 'hooks', 'shepherd.json'), 'utf8'));
-  const command = config.hooks.postToolUse[1].bash;
+  const command = config.hooks.postToolUse[0].bash;
   // The hook a session loaded outlives the release that wrote it, so it names only the state folder.
   assert.doesNotMatch(command, /src\/cloud-hook/);
   const input = JSON.stringify({ toolName: 'get_session', toolArgs: { project_session_id: 'project-session' }, toolResult: { textResultForLlm: 'original answer' } });
   const stdout = await new Promise((resolve, reject) => {
-    const child = execFile('/bin/sh', ['-c', command], { encoding: 'utf8' }, (error, output) => error ? reject(error) : resolve(output));
+    const child = execFile('bash', ['--norc', '--noprofile', '-c', command], { encoding: 'utf8' }, (error, output) => error ? reject(error) : resolve(output));
     child.stdin.end(input);
   });
   const out = JSON.parse(stdout);
