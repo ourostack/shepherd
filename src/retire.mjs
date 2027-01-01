@@ -265,7 +265,7 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
       }
     } catch { /* Missing evidence or an unanswered archive keeps the session. */ }
     gated.add(row.id);
-    if (row.identityHold) return false;
+    if (row.identityHold || (!successor && row.coordinatorHold)) return false;
     if (schedules) entries.push(scheduleHold(row, schedules, apply));
     else if (gate) entries.push(gate);
     else if (holdReason) hold(row, holdReason);
@@ -395,7 +395,7 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
     const live = coordinatorOf(row, listed, { d, successorOf: (id) => successorOf(id, fullSuccessions) });
     if (live && 'id' in live) {
       plan?.excluded.set(row.id, 'live-coordinator');
-      if (byId.get(live.id)?.identityHold) row.identityHold = byId.get(live.id).identityHold;
+      if (byId.get(live.id)?.identityHold) row.coordinatorHold = byId.get(live.id).identityHold;
       else if (verify) hold(row, `this session still reports to ${short(live.id)}`);
       continue;
     }
@@ -438,7 +438,10 @@ export async function watchRetire(d, { apply = false, retire = false, autoHandof
   // A later probe can dispute a session already held by either duty. Keep
   // one decision with all reasons, without copying titles or work details.
   const disputed = new Map();
-  for (const row of listed) if (row.identityHold) disputed.set(row.id, identityHold(row.id, row.identityHold));
+  for (const row of listed) {
+    const conflict = row.identityHold ?? (!row.isRunning && row.coordinatorHold);
+    if (conflict) disputed.set(row.id, identityHold(row.id, conflict));
+  }
   if (disputed.size) {
     for (const action of [...out.retire, ...out.size]) if (action.what === 'archive') disputed.delete(action.id);
     for (const duty of ['retire', 'size']) out[duty] = out[duty].filter((action) => {

@@ -182,7 +182,8 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
   const reachable = (lane) => {
     const found = coordinatorOf(lane, listed.filter((row) => !row.remote), { d, successorOf: successors });
     const row = found && 'id' in found ? listedById.get(found.id) : undefined;
-    if (row?.identityHold) lane.identityHold = row.identityHold;
+    if (row?.identityHold) lane.coordinatorHold = row.identityHold;
+    if (lane.coordinatorHold) return undefined;
     return row && (row.isRunning || !next[row.id]) ? row : undefined;
   };
   const ask = async (row, to, text) => {
@@ -190,7 +191,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     const misses = [];
     for (const [index, id] of to.entries()) {
       // Sending to the coordinator can take long enough for a binding to change.
-      if (index && verify && !await verify(row).catch(() => false)) break;
+      if (index && verify && (!await verify(row).catch(() => false) || row.coordinatorHold)) break;
       const res = await send(d, id, text).catch(failed);
       if (res?.ok) reached.push(id);
       else misses.push(`${id.slice(0, 8)}: ${res?.error || res?.reply || 'no reply'}`);
@@ -211,6 +212,27 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
 
   let nudged = 0;
   let handedOff = 0;
+  // Saving work is safe while the coordinator is disputed. This reminder
+  // must not consume the hand-off request once the links are repaired.
+  const askForCheckpoint = async (row, bytes) => {
+    const soft = bytes <= OVERSIZE_BYTES;
+    const entry = next[row.id] ??= { ...before[row.id], bytes, name: row.name, softOnly: true };
+    if (entry.checkpointBytes && (soft || (entry.checkpointBytes > OVERSIZE_BYTES && bytes < entry.checkpointBytes * RENUDGE_GROWTH))) return;
+    const action = { what: soft ? 'soft-ask' : 'ask', id: row.id, name: row.name, to: [row.id], done: false };
+    const why = 'only this session to save a checkpoint because its coordinator is disputed';
+    if (!apply) { actions.push({ ...action, why: `asks ${why}` }); return; }
+    const text = `Your history has reached ${mb(bytes)}. Save a checkpoint of open work. Shepherd could not identify your coordinator. Check the conflicting links in \`shepherd retire plan\` before starting a successor.`;
+    const { reached, misses } = await ask(row, action.to, text);
+    if (!reached.length) {
+      entry.to = 'unreached';
+      const error = plain(misses.join('; '), 300);
+      actions.push({ ...action, error, why: `could not ask for a checkpoint (${error}); tried again next pass` });
+      return;
+    }
+    Object.assign(entry, { checkpointBytes: bytes, to: row.id });
+    nudged += 1;
+    actions.push({ ...action, done: true, why: `asked ${why}` });
+  };
   // Proactive soft rotation for running sessions between SOFT_ROTATE_BYTES and OVERSIZE_BYTES (nudged once while healthy).
   for (const row of listedById.values()) {
     const bytes = sizes.get(row.id) ?? 0;
@@ -221,6 +243,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     if (verify && !await verify(row)) continue;
     const boss = reachable(row);
     if (row.identityHold) continue;
+    if (row.coordinatorHold) { await askForCheckpoint(row, bytes); continue; }
     const to = [...(boss && boss.id !== row.id ? [boss.id] : []), row.id];
     const text = softRotateNudge(row.name, bytes, row.id) + await handoffAdvice(row);
     if (!apply) {
@@ -265,6 +288,10 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     const checked = !verify || await verify(row).catch(() => false);
     const boss = reachable(row);
     if (row.identityHold || (!due && boss)) continue;
+    if (row.coordinatorHold) {
+      if (checked && row.isRunning) await askForCheckpoint(row, entry.bytes);
+      continue;
+    }
     if (!checked) {
       unverified.add(row.id);
       fallbackOwnerRows.push(row);
@@ -302,12 +329,16 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     for (const row of ownerRows) {
       const entry = next[row.id];
       // An earlier hand-off can change the identities in the queue.
-      if (apply && verify && !await verify(row).catch(() => false)) {
-        if (!row.identityHold) {
+      if (apply && verify) {
+        const checked = await verify(row).catch(() => false);
+        // A reporting target found in the history can become disputed after a failed send.
+        reachable(row);
+        if (row.identityHold || row.coordinatorHold) continue;
+        if (!checked) {
           unverified.add(row.id);
           fallbackOwnerRows.push(row);
+          continue;
         }
-        continue;
       }
       const warning = await scheduleWarning(d, row, listed);
       if (warning) {

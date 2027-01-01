@@ -66,15 +66,15 @@ function identityConflicts(rows, claims, timers) {
   }
   if (!blocked.size) return blocked;
 
-  const peers = new Map(), parents = new Map(), children = new Map();
+  const dependencies = new Map();
   const link = (edges, from, to) => {
     const a = identityKey(from), b = identityKey(to);
     if (!edges.has(a)) edges.set(a, new Set());
     edges.get(a).add(b);
   };
   const connect = (a, b) => {
-    link(peers, a, b);
-    link(peers, b, a);
+    link(dependencies, a, b);
+    link(dependencies, b, a);
   };
   const handoffs = new Map();
   for (const [id, entry] of Object.entries(claims())) if (entry.predecessor) link(handoffs, id, entry.predecessor);
@@ -86,32 +86,15 @@ function identityConflicts(rows, claims, timers) {
   for (const row of rows) for (const name of rowIds(row)) connect(row.id, name);
   // A fingerprint covers the saved timer, not who its two IDs resolve to.
   for (const [target, owner] of timers) if (target && owner) connect(target, owner);
-  for (const row of rows) {
-    for (const parent of row.parents) {
-      if (!parent) continue;
-      const key = identityKey(parent);
-      const owners = bindings.get(key);
-      const ids = owners ? owners.map((owner) => owner.id) : peers.has(key) ? [key] : [];
-      for (const id of ids) {
-        link(parents, row.id, id);
-        link(children, id, row.id);
-      }
-    }
+  // Archiving a parent needs evidence about its children. A child's own
+  // hand-off does not need its parent, so never walk these links downhill.
+  for (const row of rows) for (const parent of row.parents) {
+    if (parent && dependencies.has(identityKey(parent))) link(dependencies, row.id, parent);
   }
-  // An affected child keeps its parent. That does not dispute the parent's
-  // own identity, so never walk back down to an independent sibling.
-  const propagate = (direction) => {
-    const held = new Map(blocked);
-    for (const [id, identity] of held) {
-      for (const edges of [peers, direction]) {
-        for (const other of edges.get(id) ?? []) if (!held.has(other)) held.set(other, identity);
-      }
-    }
-    return held;
-  };
-  const affected = propagate(parents);
-  for (const [id, identity] of propagate(children)) if (!affected.has(id)) affected.set(id, identity);
-  return affected;
+  for (const [id, identity] of blocked) {
+    for (const other of dependencies.get(id) ?? []) if (!blocked.has(other)) blocked.set(other, identity);
+  }
+  return blocked;
 }
 
 export function identityHold(id, identity, chatIds = null) {
@@ -622,6 +605,15 @@ export async function retirementInventory(d, plan = null) {
   async function verify(row, { successor, chain = [], children = [], quietBefore = d.now(), orphan = false, authorization, checkWork, explain } = {}) {
     const keep = (why) => { explain?.(why); return false; };
     if (row.identityHold) return false;
+    // Only orphan checks and size requests need to resolve the coordinator.
+    // Keep that decision separate from the child's identity as a destination.
+    const coordinator = identityKey(row.inventory.coordinator);
+    const blockedByCoordinator = (holds) => {
+      if (successor || !coordinator) return false;
+      row.coordinatorHold ??= holds.get(coordinator);
+      return row.coordinatorHold && !row.isRunning;
+    };
+    if (blockedByCoordinator(conflicts)) return false;
     if (checkWork && missingAliases) return keep('could not verify workspace aliases');
     if (checkWork && missingAuthority) return keep(`could not verify retirement authority: data.db lacks ${missingAuthority}`);
     if (orphan && unresolvedOwnership) return keep(unresolvedOwnership);
@@ -680,6 +672,7 @@ export async function retirementInventory(d, plan = null) {
     });
     const disputed = identityConflicts(rosterRows, () => mergeSuccessions(claims(), claimRecords(d, seen)), snapshot.timers);
     if (disputed.size) for (const item of listed) item.identityHold ??= disputed.get(identityKey(item.id));
+    if (blockedByCoordinator(disputed)) return false;
     if (row.identityHold || [...related].some((item) => item.identityHold) || chain.some((id) => disputed.has(identityKey(id)))) return false;
     // The initial hand-off check cannot see a rival added while the app
     // answered. Read fresh kickoffs for new, rebound and disputed identities.
@@ -690,7 +683,6 @@ export async function retirementInventory(d, plan = null) {
       const liveSessions = new Set(rosterRows.map((item) => item.id));
       const protectedIds = new Set(chain.flatMap((id) => identityKeys(owners.get(identityKey(id)) ?? { id })));
       if (orphan) {
-        const coordinator = identityKey(row.inventory.coordinator);
         const coordinators = current.filter((r) => [r.id, r.workspace_id].some((id) => identityKey(id) === coordinator));
         if (coordinators.length !== 1 || coordinators[0].id !== row.inventory.coordinator || !Number.isFinite(Date.parse(coordinators[0].archived_at))) return keep('could not confirm that its coordinator is archived');
         const remaining = new Map(signatures);
