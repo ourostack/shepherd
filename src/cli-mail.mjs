@@ -31,7 +31,10 @@ function hookText(d, node) {
   const blocks = quote(path.join(d.state, BLOCKS));
   const cloud = (event) => ({ type: 'command', timeoutSec: 60,
     bash: `call=$(cat); if [ -e ${blocks} ]; then id=\${call#*'"sessionId":"'}; id=\${id%%'"'*}; case "$call" in *get_session*) told= ;; *) told=$(find ${quote(path.join(d.state, SHOWN))}/"$id" -newer ${blocks} -mmin -${AGAIN_MINUTES} 2>/dev/null) ;; esac; if [ -z "$told" ]; then printf %s "$call" | ${quote(node)} ${quote(path.join(dir, 'cloud-hook.mjs'))} ${quote(d.copilotHome)} ${quote(d.state)} ${event} 2>/dev/null && exit; fi; fi; echo '{}'` });
-  return `${JSON.stringify({ version: 1, hooks: { userPromptSubmitted: [cloud('userPromptSubmitted')], postToolUse: [command('postToolUse'), cloud('postToolUse')], agentStop: [command('agentStop')] } }, null, 2)}\n`;
+  // Copilot refuses the call when this kind of hook fails, so it ends well whatever happened to Node.
+  const reuse = { type: 'command', timeoutSec: 20, matcher: '(?:.*[./_-])?create_session',
+    bash: `call=$(cat); case "$call" in *create_session*) out=$(printf %s "$call" | ${quote(node)} ${quote(path.join(dir, 'cloud-hook.mjs'))} ${quote(d.copilotHome)} ${quote(d.state)} preToolUse 2>/dev/null) && [ -n "$out" ] && printf %s "$out" && exit 0;; esac; echo '{}'` };
+  return `${JSON.stringify({ version: 1, hooks: { preToolUse: [reuse], userPromptSubmitted: [cloud('userPromptSubmitted')], postToolUse: [command('postToolUse'), cloud('postToolUse')], agentStop: [command('agentStop')] } }, null, 2)}\n`;
 }
 
 function put(file, text) {
