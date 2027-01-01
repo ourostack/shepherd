@@ -10,7 +10,7 @@ import { cliProblem, cliSessionId, leaveMail, mailText } from './cli-mail.mjs';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
 import { cloudSendProblem } from './cloud-followup.mjs';
 import { canSendNow, checkDelivery, checkpoint, dispatchIds, observeDelivery, saveCheck, sessionActivity, stillIdle } from './delivery.mjs';
-import { allSuccessions, claimants, liveRivalClaimants, liveSuccessorOf, mergeSuccessions, refreshSuccessions, succeedsAny } from './handoff.mjs';
+import { allSuccessions, claimants, liveRivalClaimants, liveSuccessorOf, mergeSuccessions, refreshSuccessions, releasedTo, succeedsAny } from './handoff.mjs';
 import { messagesIn, promptHash, readFrom, readTail, readTailFrom, TAIL_BYTES } from './history.mjs';
 import { restoreHistory } from './compress.mjs';
 import { prepareSend } from './model-fallback.mjs';
@@ -157,6 +157,25 @@ function followChain(from, listed, successions) {
   return { row, from, note };
 }
 
+// followChain from a session that is still listed, stopping at the first listed hop that has not let go of its job: one under
+// the resume cap whose own history shows it still at work beside its claimant (releasedTo). Null when `from` itself keeps it.
+function followHandedOff(d, from, listed, successions) {
+  const live = new Set(listed.map((r) => r.id));
+  let at = from;
+  for (const seen = new Set([from]); ;) {
+    const next = claimants(at, successions)[0]?.id;
+    if (!next || seen.has(next)) break;
+    if (live.has(at) && !isOversizeSession(d, at) && !releasedTo(d, at, next, successions)) {
+      if (at === from) return null;
+      const row = listed.find((r) => r.id === at);
+      return { row, from, note: `${from.slice(0, 8)} has been handed off: delivered to its successor ${row.name} (${at.slice(0, 8)})` };
+    }
+    seen.add(next);
+    at = next;
+  }
+  return followChain(from, listed, successions);
+}
+
 // A session by id like findSession, and when a hand-off chain leads from it to a listed successor:
 // - when the named id is no longer listed (archived or gone), follows the chain to the live successor;
 // - when the named id is still listed but is an oversize session or an issue-drain target with a verified live successor,
@@ -180,7 +199,7 @@ export function followSession(d, listed, value, { archived = [], write = true } 
       }
     }
     if (shouldFollow) {
-      const redirected = followChain(direct.id, listed, allSuccessions(d, liveIds, { write }));
+      const redirected = followHandedOff(d, direct.id, listed, allSuccessions(d, liveIds, { write }));
       if (redirected) return redirected;
     }
     return { row: direct };
