@@ -561,6 +561,45 @@ test('an applied tick moves a project off a spent account, messages the session 
   assert.equal(Q.status().applied, true);
 });
 
+test('an app that has no request to move a project is asked once a day, at once and not once for each project', async (t) => {
+  // It ends an hour before NOW: readings are cached by the clock, and later tests must not meet ones from their future.
+  t.mock.timers.enable({ apis: ['Date'], now: NOW - Q.MOVE_RECHECK_MS - 3600000 - 5 * 60000 });
+  const home = fs.mkdtempSync(path.join(SANDBOX, 'no-move-'));
+  const previous = process.env.SHEPHERD_QUOTA_STATE;
+  process.env.SHEPHERD_QUOTA_STATE = path.join(home, 'state.json');
+  t.after(() => { process.env.SHEPHERD_QUOTA_STATE = previous; });
+  let asked = 0;
+  let newer = false;
+  const pins = { app: 'm', two: 'm' };
+  const pass = (elapsed = 0) => {
+    t.mock.timers.tick(elapsed);
+    const d = fakeDeps({
+      copilotHome: home, accounts: [A.ghe, A.two], projects: [proj('app', 'm'), proj('two', 'm')], pins, sessions: [], histories: {},
+      exchange: async ([m], { done }) => {
+        assert.equal(m.type, 'set_project_copilot_account');
+        asked++;
+        if (newer) { pins[m.project_id] = m.account_id; return [{ type: 'project_updated', project: { id: m.project_id } }]; }
+        const refusal = { type: 'error', message: 'Invalid message: unknown variant `set_project_copilot_account`, expected one of `create_session`' };
+        assert.ok(done(refusal, [refusal]), 'the refusal ends the wait');
+        return [refusal];
+      },
+    });
+    d.now = () => Date.now();
+    return Q.tick(d, { apply: true, cfg: { ...cfg, enabled: true }, fetchDirect: async (a) => reading(a.id === 'm' ? 0 : 99) });
+  };
+  const first = await pass();
+  assert.equal(first.moves.length, 2);
+  assert.equal(asked, 1);
+  assert.deepEqual(first.done.moved.map((m) => m.ok), [false]);
+  assert.match(first.notes.join(), /cannot move a project/);
+  for (let i = 0; i < 5; i++) assert.deepEqual((await pass(60000)).done.moved, []);
+  assert.equal(asked, 1);
+  newer = true;
+  const later = await pass(Q.MOVE_RECHECK_MS);
+  assert.deepEqual(later.done.moved.map((m) => m.ok), [true, true]);
+  assert.doesNotMatch(later.notes.join(), /cannot move a project/);
+});
+
 // A new set of deps on every pass: only the saved balancer state survives a restart.
 function resumePasses(t, send, { evicted = false } = {}) {
   t.mock.timers.enable({ apis: ['Date'], now: NOW });

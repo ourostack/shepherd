@@ -5,8 +5,13 @@ import { FILE as READINGS, LIST_EVERY_MS, TARGETS } from './responsiveness.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { readTail } from './history.mjs';
-import { macHold } from './hold.mjs';
+import { ownedLock } from './store.mjs';
+import { ShepherdError } from './error.mjs';
+import { monthlyUsage } from './cloud-usage.mjs';
+import { BLOCKS, FOLLOW_UP, cloudBlocks, holds, ownerOf, warnCoordinators } from './cloud-followup.mjs';
+export { cloudBlocks };
 
 export const LIMITS = {
   staleIntervals: 2, defaultIntervalSec: 600, blockMinutes: 60,
@@ -16,9 +21,11 @@ export const LIMITS = {
 // Cloud starts are read from histories changed in the last lookback (newest first, at most `files`, the last `tailBytes`
 // of each); a judged start is remembered for `keepHours`.
 export const CLOUD_START = { lookbackMinutes: 180, files: 60, tailBytes: 1024 * 1024, keepHours: 24 };
-export const PLACES = ['cloud', 'mini', 'laptop', 'wait'];
-const BLOCKS = 'cloud-blocks.json';
+export const PLACES = ['cloud', 'mini', 'laptop', 'host', 'provision', 'wait'];
 const STARTS = 'cloud-starts.json';
+const BILLING_CACHE = 'cloud-usage.json';
+const BILLING_CACHE_MS = 5 * 60000;
+const BILLING_CACHE_VERSION = 2;
 const REASONS = ['manual', 'refused', 'spent'];
 const BLOCKING = ['refused', 'spent'];
 const LOG = 'place-log.jsonl';
@@ -37,47 +44,189 @@ const writeJson = (d, name, value) => {
   fs.writeFileSync(tmp, `${JSON.stringify(value)}\n`);
   fs.renameSync(tmp, at(d, name));
 };
+function clearUsageCache(d, owner) {
+  try {
+    const cache = readJson(at(d, BILLING_CACHE), {});
+    if (!isRecord(cache)) return;
+    if (owner) delete cache[owner];
+    else for (const key of Object.keys(cache)) delete cache[key];
+    writeJson(d, BILLING_CACHE, cache);
+  } catch { /* an explicit reopening still takes effect if cache cleanup fails */ }
+}
 const at = (d, name) => path.join(d.state, name);
+function placeConfig(d) {
+  for (const file of [placeConfigFile(), at(d, CONFIG)]) {
+    try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (error) {
+      if (error.code !== 'ENOENT') throw new ShepherdError({ code: 'place-config', problem: 'could not read place.json', fix: 'have the owner check that place.json is readable and valid JSON, then retry shepherd place' });
+    }
+  }
+  return {};
+}
 const laptopConfig = (d) => (readJson(placeConfigFile(), null) ?? readJson(at(d, CONFIG), {}))?.laptop;
 const mins = (ms) => Math.round(ms / 60000);
 const nonNegMins = (ms) => Math.max(0, mins(ms));
 const nonnegative = (v) => Number.isFinite(v) && v >= 0;
 const isRecord = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const utc = (ms) => `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+const commandLine = (words) => words.map((word, i) => i > 0 && /^[A-Za-z0-9_./:@,=+-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`).join(' ');
+
+const printable = (v) => typeof v === 'string' && v.trim().length > 0 && !/[\u0000-\u001f\u007f-\u009f]/.test(v);
+const argv = (v) => Array.isArray(v) && v.length > 0 && v.every((word) => typeof word === 'string' && !/[\u0000-\u001f\u007f-\u009f]/.test(word)) && printable(v[0]);
+function capacityConfig(d) {
+  const cfg = placeConfig(d) ?? {};
+  const invalid = (field, expected) => { throw new ShepherdError({ code: 'place-config', problem: `${field} in place.json ${expected}`, fix: 'have the owner correct place.json, then retry shepherd place' }); };
+  if (!isRecord(cfg)) invalid('the configuration', 'must be an object');
+  if (cfg.hosts !== undefined) {
+    if (!Array.isArray(cfg.hosts)) invalid('hosts', 'must be an array');
+    const ids = new Set();
+    for (const [i, h] of cfg.hosts.entries()) {
+      if (!isRecord(h) || !printable(h.id) || ids.has(h.id)) invalid(`hosts[${i}].id`, 'must be a unique, nonempty printable ID');
+      ids.add(h.id);
+      if (!printable(h.heartbeat) || !path.isAbsolute(h.heartbeat)) invalid(`hosts[${i}].heartbeat`, 'must be an absolute path to a capacity snapshot');
+      if (!argv(h.start)) invalid(`hosts[${i}].start`, 'must be a program and string arguments');
+      if (h.local !== undefined && typeof h.local !== 'boolean') invalid(`hosts[${i}].local`, 'must be true or false');
+    }
+  }
+  if (cfg.provision !== undefined) {
+    const p = cfg.provision;
+    if (!isRecord(p) || !argv(p.command) || !p.command.slice(1).includes('{workId}')
+      || p.command.some((v) => v.includes('{workId}') && v !== '{workId}') || p.command[0] === '{workId}') {
+      invalid('provision.command', 'must be a program and string arguments, including {workId} as a whole argument');
+    }
+    if (p.idempotent !== true) invalid('provision.idempotent', 'must be true: the owner must ensure concurrent calls with the same work ID return the same machine');
+    if (p.local !== undefined && typeof p.local !== 'boolean') invalid('provision.local', 'must be true or false');
+  }
+  return { hosts: cfg.hosts, provision: cfg.provision };
+}
+
+function configuredHosts(config, now, local) {
+  return config.map((h) => {
+    const state = (eligible, why) => ({ id: h.id, local: h.local === true, eligible, why });
+    if (local && h.local !== true) return state(false, 'this host is not configured for local tools or state');
+    let beat;
+    try { beat = JSON.parse(fs.readFileSync(h.heartbeat, 'utf8')); } catch {
+      return state(false, 'could not read capacity snapshot; have the owner refresh it');
+    }
+    if (!isRecord(beat) || typeof beat.available !== 'boolean' || beat.error) return state(false, 'invalid capacity snapshot; have the owner refresh it');
+    const at = timestamp(beat.at);
+    if (!Number.isFinite(at) || at > now || now - at > LIMITS.readingMs) return state(false, 'no fresh capacity snapshot; have the owner refresh it');
+    return state(beat.available, beat.available ? `owner reports room; capacity reading ${nonNegMins(now - at)} min old` : 'owner reports no room');
+  });
+}
 
 // The included compute resets at the start of the billing cycle, 00:00 UTC on the 1st of each month for metered products.
 export const nextReset = (ms) => { const t = new Date(ms); return Date.UTC(t.getUTCFullYear(), t.getUTCMonth() + 1, 1); };
 
-// The cloud blocks still open at `now`: { until, repo, owner?, reason?, at?, start? }. repo is null and owner absent
-// for a block on every repository; owner is set on a block a refused start recorded for the repositories that owner bills.
-export function cloudBlocks(d, now = d.now()) {
-  const raw = readJson(at(d, BLOCKS), []);
-  return (Array.isArray(raw) ? raw : []).filter((b) => b && Number.isFinite(b.until) && b.until > now);
-}
-
-const ownerOf = (repo) => (typeof repo === 'string' && repo.includes('/') ? repo.split('/')[0].toLowerCase() : null);
-// A lane with no --repo is held by every owner's block: it may be one of theirs.
-const holds = (b, repo) => (b.owner ? repo == null || ownerOf(repo) === b.owner : (b.repo ?? null) === null || b.repo === repo);
 const sameScope = (a, b) => (a.repo ?? null) === (b.repo ?? null) && (a.owner ?? null) === (b.owner ?? null);
 
-// A block recorded by hand: `minutes` long (60 by default), or with `spent` until the included compute resets. It replaces
-// the block recorded by hand for the same repository; a block a start recorded stays.
-export function blockCloud(d, { repo = null, minutes = LIMITS.blockMinutes, spent = false } = {}) {
-  const now = d.now();
-  const block = { until: spent ? nextReset(now) : now + minutes * 60000, repo, reason: spent ? 'spent' : 'manual', at: now };
-  const kept = cloudBlocks(d, now).filter((b) => b.start || !sameScope(b, block));
-  writeJson(d, BLOCKS, [...kept, block]);
-  return block;
+// Atomic rename alone lets a simultaneous shorter request overwrite a longer one it never saw.
+function updateBlocks(d, update) {
+  fs.mkdirSync(d.state, { recursive: true });
+  const lock = at(d, `${BLOCKS}.lock`);
+  let marker;
+  const deadline = performance.now() + 1000;
+  while (!marker) {
+    try { marker = ownedLock(lock, 'cloud'); } catch (error) {
+      // The owner can also release the lock while ownedLock is reading its marker.
+      if (error.code !== 'EEXIST' && error.code !== 'ENOENT') throw error;
+      if (performance.now() >= deadline) throw new ShepherdError({ code: 'cloud-busy', problem: 'another cloud block update is still in progress', fix: 'check shepherd place cloud-status and retry the command' });
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+  }
+  try { return update(); } finally {
+    fs.unlinkSync(marker);
+    fs.rmdirSync(lock);
+  }
 }
 
-// Opens cloud for one repository, or for every one. Opening every one also means a start asked before now is never
-// recorded as a block, however late it is judged.
-export function clearCloud(d, { repo = null } = {}) {
-  const now = d.now();
-  const kept = cloudBlocks(d, now).filter((b) => repo !== null && (b.repo ?? null) !== repo);
-  writeJson(d, BLOCKS, kept);
-  if (repo === null) writeJson(d, STARTS, { ...startsRecord(d), openedAt: now });
-  return kept;
+export const validOwner = (owner) => typeof owner === 'string' && /^[a-z0-9][a-z0-9-]*$/i.test(owner);
+function scopeOf(repo, owner) {
+  if (owner == null) return { repo };
+  if (repo !== null || !validOwner(owner)) throw new TypeError('Give one owner or one repository.');
+  return { repo: null, owner: owner.toLowerCase() };
+}
+
+const longestFirst = (a, b) => b.until - a.until || Number(b.reason === 'spent') - Number(a.reason === 'spent');
+const covers = (b, scope) => scope.repo ? holds(b, scope.repo) : !b.repo && (!b.owner || b.owner === scope.owner);
+
+// Reserve before sending. A concurrent placement or an uncertain reply must never repeat a notice.
+export function notifySpent(d) {
+  return warnCoordinators(d, (before) => updateBlocks(d, () => {
+    const blocks = cloudBlocks(d);
+    const spent = blocks.filter((b) => b.reason === 'spent');
+    // A listing started before another owner's stop cannot reserve that owner's notice.
+    const pending = spent.filter((b) => !b.notified && before.some((p) =>
+      sameScope(p, b) && p.at === b.at && p.until === b.until && p.usage === b.usage && p.start === b.start));
+    const fresh = pending.filter((b) => !spent.some((prior) => prior.notified && covers(prior, b)));
+    if (pending.length) {
+      for (const b of pending) b.notified = true;
+      writeJson(d, BLOCKS, blocks);
+    }
+    return fresh.sort(longestFirst);
+  }));
+}
+
+const publicBlock = (b) => ({ repo: b.repo ?? null, ...(b.owner ? { owner: b.owner } : {}), until: b.until, reason: REASONS.includes(b.reason) ? b.reason : 'manual', ...(Number.isFinite(b.at) ? { at: b.at } : {}), ...(b.usage ? { usage: true } : {}) });
+
+export function cloudStatus(d, repo) {
+  return cloudBlocks(d).filter((b) => !repo || holds(b, repo)).sort(longestFirst).map(publicBlock);
+}
+
+// Only cloud-open can shorten a manual block. Keep blocks recorded from starts independently.
+export function blockCloud(d, { repo = null, owner, minutes, spent = false } = {}) {
+  const scope = scopeOf(repo, owner);
+  return updateBlocks(d, () => {
+    const now = d.now();
+    const block = { until: spent ? nextReset(now) : now + (minutes ?? LIMITS.blockMinutes) * 60000, ...scope, reason: spent ? 'spent' : 'manual', at: now };
+    if (!Number.isFinite(new Date(block.until).getTime()) || block.until <= now) {
+      throw new ShepherdError({ code: 'bad-duration', problem: 'the block has no valid end time', fix: 'use shepherd place cloud-blocked --minutes with a positive duration within the calendar range' });
+    }
+    const blocks = cloudBlocks(d, now).sort(longestFirst);
+    const manual = (b) => !b.start && !b.usage && sameScope(b, scope);
+    // Keep the spend signal until reset even if a timed block will outlast it.
+    const kept = blocks.find((b) => manual(b) && (spent
+      ? b.reason === 'spent' && b.until >= block.until
+      : longestFirst(b, block) <= 0 || (b.reason === 'spent' && minutes === undefined)));
+    if (!kept) {
+      const other = blocks.filter((b) => !manual(b) || b.until > block.until || (b.reason === 'spent' && !spent));
+      writeJson(d, BLOCKS, [...other, block]);
+    }
+    const result = kept ? { ...publicBlock(kept), kept: true } : block;
+    const effective = blocks.find((b) => covers(b, scope));
+    if (effective && longestFirst(effective, result) < 0) result.effective = publicBlock(effective);
+    return result;
+  });
+}
+
+// An explicit open also covers starts asked before it but judged afterwards.
+export function clearCloud(d, { repo = null, owner } = {}) {
+  const scope = scopeOf(repo, owner);
+  return updateBlocks(d, () => {
+    const now = d.now();
+    const kept = cloudBlocks(d, now).filter((b) => (repo !== null || scope.owner) && !sameScope(b, scope));
+    writeJson(d, BLOCKS, kept);
+    if (repo === null) {
+      const record = startsRecord(d);
+      if (scope.owner) {
+        record.openedOwners[scope.owner] = now;
+        delete record.usageReads[scope.owner];
+        delete record.usageCommitted[scope.owner];
+      } else {
+        record.openedAt = now;
+        record.usageReads = {};
+        record.usageCommitted = {};
+      }
+      writeJson(d, STARTS, record);
+      clearUsageCache(d, scope.owner);
+    }
+    return kept;
+  });
+}
+
+export function describeBlock(b) {
+  const scope = b.owner ? `${b.owner}'s repositories` : b.repo ?? 'every repository';
+  const reason = b.usage ? 'usage reached the configured reserve' : b.reason === 'spent' ? 'included compute spent' : b.reason === 'refused' ? 'start refused' : 'blocked by hand';
+  return `cloud is closed for ${scope} until ${new Date(b.until).toISOString()} (${reason})`;
 }
 
 // Why cloud is closed, from the block's reason, scope and times alone: never the words of the failure.
@@ -85,13 +234,14 @@ function closedWhy(reason, block, minutesLeft) {
   const scope = block.owner ? ` for ${block.owner}'s repositories` : '';
   const when = Number.isFinite(block.at) ? ` at ${utc(block.at)}` : '';
   const source = block.start ? `a cloud start was refused for it${when}` : 'recorded by hand';
+  if (block.usage) return `cloud usage${scope} reached the configured reserve, so cloud is closed until ${utc(block.until)}, when the allowance resets`;
   if (reason === 'spent') return `cloud's included compute is spent${scope} (${source}), so cloud is closed until ${utc(block.until)}, when it resets, or until shepherd place cloud-open after the budget changes`;
   if (reason === 'refused') return `cloud refused a start${scope}${when}, so it is closed for ${minutesLeft} more min`;
   return `cloud is blocked for ${minutesLeft} more min (recorded by hand)`;
 }
 
 export function cloudState(d, repo, now = d.now()) {
-  const hit = cloudBlocks(d, now).filter((b) => holds(b, repo)).sort((a, b) => b.until - a.until)[0];
+  const hit = cloudBlocks(d, now).filter((b) => holds(b, repo)).sort(longestFirst)[0];
   if (!hit) return { blocked: false };
   const minutesLeft = mins(hit.until - now);
   const reason = REASONS.includes(hit.reason) ? hit.reason : 'manual';
@@ -115,6 +265,7 @@ const FAILURES = [
 ];
 const SPEND = /\bbudget\b|spending limit|included (?:compute )?usage|compute (?:usage|allowance)|sandbox usage|payment method/i;
 const SPENT = /\b(?:reached|exceeded|exhausted|used up|use up|ran out|run out|depleted|insufficient|blocked)\b|limit reached|no valid payment method|stop usage/i;
+const USED_MINUTES = /(?:^|[.:;!])\s*all \d+ included compute minutes are used up\b/i;
 const REFUSED = /\b40[23]\b|payment required|forbidden|denied|not (?:allowed|permitted|enabled|entitled)|refused/i;
 const CREATE = /(?:^|[._-])create_session$/;
 
@@ -169,7 +320,7 @@ export function judgeStart(start) {
   const text = String(start.done.text ?? '').replace(/\s+/g, ' ').slice(0, 4000);
   const failure = FAILURES.find(([, re]) => re.test(text));
   if (failure) return { reason: 'failed', kind: failure[0], at };
-  if (SPEND.test(text) && SPENT.test(text)) return { reason: 'spent', at };
+  if (USED_MINUTES.test(text) || (SPEND.test(text) && SPENT.test(text))) return { reason: 'spent', at };
   if (REFUSED.test(text)) return { reason: 'refused', at };
   return { reason: 'failed', kind: 'an error Shepherd does not recognise', at };
 }
@@ -218,7 +369,9 @@ export async function readCloudStarts(d, now = d.now()) {
 
 function startsRecord(d) {
   const raw = readJson(at(d, STARTS), {});
-  return { seen: isRecord(raw?.seen) ? raw.seen : {}, openedAt: Number.isFinite(raw?.openedAt) ? raw.openedAt : 0 };
+  return { seen: isRecord(raw?.seen) ? raw.seen : {}, openedAt: Number.isFinite(raw?.openedAt) ? raw.openedAt : 0,
+    openedOwners: isRecord(raw?.openedOwners) ? raw.openedOwners : {}, usageReads: isRecord(raw?.usageReads) ? raw.usageReads : {},
+    usageCommitted: isRecord(raw?.usageCommitted) ? raw.usageCommitted : {} };
 }
 
 const blockUntil = (v) => (v.reason === 'spent' ? nextReset(v.at) : v.at + LIMITS.blockMinutes * 60000);
@@ -226,13 +379,16 @@ const blockUntil = (v) => (v.reason === 'spent' ? nextReset(v.at) : v.at + LIMIT
 // An automatic block never shortens a longer one a start recorded for the same scope, and is not written once cloud was
 // opened after its start was asked.
 function addBlock(d, block, now) {
-  if (block.askedAt < startsRecord(d).openedAt) return null;
-  const blocks = cloudBlocks(d, now);
-  const same = blocks.find((b) => b.start && sameScope(b, block));
-  if (same && same.until >= block.until) return null;
-  const { askedAt, ...kept } = block;
-  writeJson(d, BLOCKS, [...blocks.filter((b) => b !== same), kept]);
-  return kept;
+  return updateBlocks(d, () => {
+    const { openedAt, openedOwners } = startsRecord(d);
+    if (block.askedAt < openedAt || (block.owner && block.askedAt < openedOwners[block.owner])) return null;
+    const blocks = cloudBlocks(d, now);
+    const same = blocks.find((b) => b.start && b.reason === block.reason && sameScope(b, block));
+    if (same && same.until >= block.until) return null;
+    const { askedAt, ...kept } = block;
+    writeJson(d, BLOCKS, [...blocks.filter((b) => b !== same), kept]);
+    return kept;
+  });
 }
 
 // Judges each ended start once and records a block for one that was refused or found the compute spent: for the owner
@@ -256,7 +412,11 @@ export function noteCloudStarts(d, starts, now = d.now()) {
   }
   if (changed) {
     const keep = now - CLOUD_START.keepHours * 3600000;
-    writeJson(d, STARTS, { ...startsRecord(d), seen: Object.fromEntries(Object.entries(record.seen).filter(([, v]) => v?.at >= keep)) });
+    updateBlocks(d, () => {
+      const current = startsRecord(d);
+      const seen = Object.entries({ ...record.seen, ...current.seen }).filter(([, v]) => v?.at >= keep);
+      writeJson(d, STARTS, { ...current, seen: Object.fromEntries(seen) });
+    });
   }
   const fresh = latest?.v.reason === 'failed' && now - latest.v.at < LIMITS.blockMinutes * 60000 && latest.start.at >= record.openedAt;
   return { recorded, note: fresh ? `the last cloud start, ${nonNegMins(now - latest.v.at)} min ago, failed with ${latest.v.kind} and was not refused, so cloud stays open` : null };
@@ -273,7 +433,8 @@ const measured = (...values) => values.some(nonnegative) && values.every((v) => 
 function overloadIssue({ load1, load5, cores, pressure, swapInsPerSec: ins, swapout_per_s: outs }) {
   const hasCores = Number.isSafeInteger(cores) && cores > 0;
   const perCore = (load) => hasCores && nonnegative(load) ? load / cores : null;
-  if (perCore(load1) >= LIMITS.load1PerCore || perCore(load5) > LIMITS.load5PerCore) return 'load per core is too high';
+  if (perCore(load1) >= LIMITS.load1PerCore) return `load ${load1} (1 min) is too high for ${cores} cores`;
+  if (perCore(load5) > LIMITS.load5PerCore) return `load ${load5} (5 min) is too high for ${cores} cores`;
   if (pressure === 2) return 'memory pressure warning';
   if (pressure === 4) return 'memory pressure is critical';
   if (nonnegative(outs) && outs > LIMITS.swapOutsPerSec) return 'the swap-out rate is too high';
@@ -342,7 +503,7 @@ function miniState(d, freeBytes) {
   const now = d.now();
   const { latest, listing, capacity, why } = currentReadings(d.state, now);
   if (why) return { open: false, why };
-  if ('appMs' in latest && !nonnegative(latest.appMs)) return { open: false, why: 'the app did not answer its latest hello' };
+  if ('appMs' in latest && !nonnegative(latest.appMs)) return { open: false, why: 'the app did not answer the latest readiness check' };
   const issue = capacityIssue(capacity) || listingIssue(listing, now);
   return issue ? { open: false, why: issue } : { open: true, why: 'within limits' };
 }
@@ -360,27 +521,28 @@ function laptopDiskIssue(disk, now, maxAgeMs) {
   return diskIssue(bytes);
 }
 
-// The normal heartbeat reports overall health. If it also carries capacity data, that evidence must
-// stand on its own: a new heartbeat cannot refresh an older collection.
+// Capacity must have its own timestamp: a new heartbeat cannot refresh an older collection.
 function laptopIssue(beat, now) {
-  if (beat.healthy !== true) return beat.healthy === false ? 'the heartbeat reports unhealthy' : 'the heartbeat does not confirm health';
+  let capacity = false;
   for (const r of [beat, beat.admission, beat.admit === true ? undefined : beat.admit]) {
     if (r === undefined) continue;
     if (!r || typeof r !== 'object' || r.error) return 'the health check failed';
     if (r !== beat && (('exit' in r && r.exit !== 0) || ('healthy' in r && r.healthy !== true))) return 'the laptop health check did not pass';
-    if (('hold' in r && r.hold !== false) || ('ok' in r && r.ok !== true) || r.admit === false) return 'the health check did not pass';
+    if (('hold' in r && r.hold !== false) || ('ok' in r && r.ok !== true) || r.admit === false) return 'the admission check reports a hold';
     const at = timestamp(r.at);
     const { load1, load5, cores, pressure = r.memory_pressure, swapInsPerSec = r.swap_ins_per_s, swapout_per_s = r.swapoutPerSec } = r;
     if (r !== beat || [load1, load5, pressure, swapInsPerSec, swapout_per_s].some((v) => v !== undefined)) {
       if (!Number.isFinite(at) || at > now || now - at > LIMITS.readingMs) return 'no fresh capacity reading';
       const issue = capacityIssue({ load1, load5, cores, pressure, swapInsPerSec, swapout_per_s });
       if (issue) return issue;
+      if (r !== beat) capacity = true;
     }
     if (hasListing(r)) {
       const issue = listingIssue({ at, list: r.list, listMs: r.listMs }, now);
       if (issue) return issue;
     }
   }
+  if (!capacity) return 'no fresh capacity reading';
 }
 
 export function laptopState(beat, now) {
@@ -400,7 +562,7 @@ export function laptopState(beat, now) {
     return { ...offline(why), ageMin };
   }
   const issue = disk || laptopIssue(beat, now);
-  return { alive: true, eligible: !issue, why: issue || `healthy heartbeat ${ageMin} min old`, ageMin };
+  return { alive: true, eligible: !issue, why: issue || `capacity confirmed; heartbeat ${ageMin} min old`, ageMin };
 }
 
 const hostLabel = (name, available, why) => `${name}${available ? '' : ' unavailable'}: ${why || 'health unknown'}`;
@@ -411,9 +573,9 @@ export function renderPlacementStatus({ mini, laptop }) {
   return `placement: ${hosts.join('; ')}`;
 }
 
-export function decide({ local = false, miniOnly = false, mini, laptop, cloud }) {
-  if (!miniOnly && !local && !cloud.blocked) return { place: 'cloud', why: 'it needs nothing local, and cloud is the default' };
-  const need = miniOnly ? 'it needs state only the mini has' : local ? 'it needs local tools' : cloud.why ?? `cloud is blocked for ${cloud.minutesLeft} more min (403)`;
+export function decide({ local = false, miniOnly = false, mini, laptop, cloud, cloudUnavailable, hosts = [], provision, workId, configured = false }) {
+  if (!miniOnly && !local && !cloud.blocked && !cloudUnavailable) return { place: 'cloud', why: 'it needs nothing local, and cloud is the default' };
+  const need = miniOnly ? 'it needs state only the mini has' : local ? 'it needs local tools' : cloud.why ?? cloudUnavailable ?? `cloud is blocked for ${cloud.minutesLeft} more min (403)`;
   const canUseLaptop = !miniOnly && laptop?.alive === true && laptop.eligible === true;
   const reasons = [need, hostLabel('mini', mini?.open === true, mini?.why)];
   const reported = laptop?.alive === true || laptop?.ageMin !== undefined;
@@ -423,6 +585,22 @@ export function decide({ local = false, miniOnly = false, mini, laptop, cloud })
   const why = reasons.join('; ');
   if (mini?.open === true) return { place: 'mini', why, ...(canUseLaptop ? { fallback: 'laptop' } : {}) };
   if (canUseLaptop) return { place: 'laptop', why };
+  if (!miniOnly) {
+    const host = hosts.find((h) => h.eligible === true && (!local || h.local === true));
+    const hostWhy = [why, ...hosts.map((h) => hostLabel(h.id, h.eligible, h.why))].join('; ');
+    if (host) return { place: 'host', host: host.id, why: hostWhy };
+    if (provision && (!local || provision.local === true) && workId !== undefined) {
+      return { place: 'provision', why: `${hostWhy}; no eligible host; an owner-configured command can make room (not run)`, workId,
+        provision: { command: provision.command.map((v) => v === '{workId}' ? workId : v) } };
+    }
+    if (configured) {
+      const capacityReason = !provision ? 'provisioning-unconfigured' : local && provision.local !== true ? 'local-capacity-unconfigured' : 'work-id-required';
+      const missing = !provision ? 'no provisioning command is configured in place.json; wait for room or have the owner configure provision'
+        : local && provision.local !== true ? 'provisioning is not configured for local tools or state; wait for a compatible host'
+          : 'provisioning needs --work-id <stable-work-id>; reuse the same ID for this work';
+      return { place: 'wait', reason: 'no-eligible-host', capacityReason, why: `${hostWhy}; ${missing}` };
+    }
+  }
   return { place: 'wait', reason: 'no-eligible-host', why };
 }
 
@@ -444,11 +622,224 @@ export function laptopStart(d) {
 export const liveProbes = (d, freeBytes = (dir) => {
   const { bavail, bsize } = fs.statfsSync(dir);
   return bavail * bsize;
-}) => ({ mini: () => miniState(d, freeBytes), laptop: () => laptopBeat(d), starts: () => readCloudStarts(d) });
+}) => ({ mini: () => miniState(d, freeBytes), laptop: () => laptopBeat(d), starts: () => readCloudStarts(d), usage: monthlyUsage });
 
-// Cloud starts are read only for a lane that may go to the cloud, and never while a hold on this Mac (hold.json) asks
-// for its session histories to be left alone. Blocks already recorded, cloud-blocked and cloud-open work either way.
-const HELD = 'a hold is on for this Mac, so its session histories were not read for refused cloud starts; record one with shepherd place cloud-blocked';
+const calculatedBlock = (b, owner, until) => b.usage === true && !b.start && b.reason === 'spent' && sameScope(b, { owner }) && b.until === until;
+const matchesBlock = (bill, blocks, owner, until) =>
+  (bill.usedCents >= bill.stopCents) === blocks.some((b) => calculatedBlock(b, owner, until));
+
+function billingStop(cfg) {
+  const { includedCents, reserveCents, gh } = cfg ?? {};
+  if (!Number.isSafeInteger(includedCents) || !Number.isSafeInteger(reserveCents) || reserveCents <= 0 || reserveCents >= includedCents
+      || (gh !== undefined && (typeof gh !== 'string' || !gh))) return null;
+  return includedCents - reserveCents;
+}
+
+function beginUsageReads(d, owners, refresh) {
+  if (!owners.size) return new Map();
+  return updateBlocks(d, () => {
+    const record = startsRecord(d);
+    const cache = readJson(at(d, BILLING_CACHE), {});
+    const now = d.now(), blocks = cloudBlocks(d, now), until = nextReset(now);
+    const pending = new Map([...owners].map(([owner, cfg]) => {
+      const entry = cache?.[owner];
+      const saved = entry?.readId && entry.readId === record.usageCommitted[owner]
+        && matchesBlock(entry, blocks, owner, until) ? entry : null;
+      const stop = billingStop(cfg);
+      const prior = record.usageReads[owner];
+      const id = randomUUID();
+      // Reapplying a cached bill at the watch's stop must not supersede its in-flight reading.
+      if (!refresh && stop !== null && prior?.pending && prior.refreshStop === stop
+          && freshUsage(saved, new Date(now).toISOString().slice(0, 7), now)) {
+        return [owner, { id, saved, refreshId: prior.id }];
+      }
+      record.usageReads[owner] = { id, pending: true, ...(refresh ? { refreshStop: stop } : {}) };
+      return [owner, { id, saved }];
+    }));
+    writeJson(d, STARTS, record);
+    return pending;
+  });
+}
+
+function finishUsageRead(d, owner, id) {
+  updateBlocks(d, () => {
+    const record = startsRecord(d);
+    if (record.usageReads[owner]?.id !== id) return;
+    record.usageReads[owner].pending = false;
+    writeJson(d, STARTS, record);
+  });
+}
+
+function recordUsage(d, { owner, month, checkedAt, usedCents, stopCents, uncertain, now, until, readId, refreshId }) {
+  return updateBlocks(d, () => {
+    const record = startsRecord(d);
+    const latest = record.usageReads[owner];
+    if (latest?.id !== (refreshId ?? readId) || (refreshId && !latest.pending)) return;
+    const cache = readJson(at(d, BILLING_CACHE), {});
+    const next = isRecord(cache) ? { ...cache } : {};
+    try {
+      next[owner] = { version: BILLING_CACHE_VERSION, month, checkedAt, usedCents, stopCents, ...(uncertain ? { uncertain } : {}), readId };
+      writeJson(d, BILLING_CACHE, next);
+    } catch {
+      return false;
+    }
+    const blocks = cloudBlocks(d, now);
+    const calculated = (b) => calculatedBlock(b, owner, until);
+    const prior = blocks.find(calculated);
+    const reached = usedCents >= stopCents;
+    try {
+      if (reached && !prior) {
+        writeJson(d, BLOCKS, [...blocks, { repo: null, owner, reason: 'spent', usage: true, at: now, until }]);
+      } else if (!reached && prior) {
+        writeJson(d, BLOCKS, blocks.filter((b) => !calculated(b)));
+      }
+    } catch {
+      try { writeJson(d, BILLING_CACHE, cache); } catch { /* an uncommitted cache entry cannot be used */ }
+      return false;
+    }
+    if (!refreshId) latest.pending = false;
+    record.usageCommitted[owner] = readId;
+    writeJson(d, STARTS, record);
+
+    return true;
+  });
+}
+
+function freshUsage(saved, month, now) {
+  return saved?.version === BILLING_CACHE_VERSION && saved.month === month && Number.isSafeInteger(saved.checkedAt)
+    && saved.checkedAt <= now && now - saved.checkedAt <= BILLING_CACHE_MS && Number.isSafeInteger(saved.usedCents) && saved.usedCents >= 0
+    && Number.isSafeInteger(saved.stopCents) && saved.stopCents > 0;
+}
+
+const atMost = (bill) => typeof bill.uncertain === 'string' ? { why: `at most: ${bill.uncertain}` } : {};
+
+function confirmUsage(d, result) {
+  if (!result.readings?.size) return result;
+  const { usageReads, usageCommitted } = startsRecord(d);
+  const cache = readJson(at(d, BILLING_CACHE), {});
+  const now = d.now();
+  const blocks = cloudBlocks(d, now), until = nextReset(now);
+  const notes = [...result.notes];
+  let wait = false, unavailable = result.unavailable;
+  const usage = result.usage.map((row) => {
+    const { owner } = row;
+    const read = result.readings.get(owner);
+    if (!read) return row;
+    const latest = Object.hasOwn(usageReads, owner) ? usageReads[owner] : null;
+    const saved = cache?.[owner];
+    if (latest?.id === read.id || (latest?.pending && latest.id === read.refreshId)) {
+      if (read.note) notes.push(read.note);
+      if (read.wait) wait = true;
+      if (read.note) unavailable = true;
+      return row;
+    }
+    if (latest && (latest.pending || saved?.readId === latest.id) && saved?.readId === usageCommitted[owner]
+        && freshUsage(saved, read.month, now) && matchesBlock(saved, blocks, owner, until)) {
+      return { owner, status: saved.usedCents >= saved.stopCents ? 'reached' : 'below', usedCents: saved.usedCents, stopCents: saved.stopCents, ...atMost(saved) };
+    }
+    if (latest) {
+      wait = true;
+      notes.push(`a newer monthly usage check for ${owner} superseded this reading; retry shepherd place`);
+    } else {
+      notes.push(`cloud was explicitly reopened for ${owner} during the billing check; retry shepherd place for current usage`);
+    }
+    return { owner, status: 'unavailable' };
+  });
+  return { ...result, usage, unavailable, wait, note: notes.length ? notes.join('; ') : undefined };
+}
+
+async function checkUsage(d, repo, read, { billing = placeConfig(d)?.billing, refresh = false } = {}) {
+  if (billing === undefined) return {};
+  if (!isRecord(billing)) return { note: 'could not read billing settings; check billing in place.json', unavailable: true };
+  const usage = [], notes = [];
+  const entries = Object.entries(billing).map(([key, cfg]) => [key.toLowerCase(), cfg]);
+  const readings = beginUsageReads(d, new Map(entries.filter(([owner]) =>
+    validOwner(owner) && (!repo || ownerOf(repo) === owner))), refresh);
+  const until = nextReset(d.now());
+  let unavailable = false, checked = false;
+  for (const [owner, cfg] of entries) {
+    if (!validOwner(owner)) {
+      notes.push('could not read billing settings; check the organization name in place.json');
+      unavailable = true;
+      continue;
+    }
+    if (repo && ownerOf(repo) !== owner) continue;
+    const readState = readings.get(owner);
+    const askedAt = d.now();
+    const month = new Date(askedAt).toISOString().slice(0, 7);
+    readState.month = month;
+    const stopCents = billingStop(cfg);
+    if (stopCents === null) {
+      usage.push({ owner, status: 'unavailable' });
+      readState.note = `could not read usage for ${owner}; check includedCents, reserveCents and gh in place.json`;
+      finishUsageRead(d, owner, readState.id);
+      continue;
+    }
+    checked = true;
+    if (askedAt >= until) {
+      usage.push({ owner, status: 'unavailable' });
+      continue;
+    }
+    let bill;
+    const { saved, id: readId, refreshId } = readState;
+    const cached = !refresh && freshUsage(saved, month, askedAt);
+    if (cached) bill = { ...saved, complete: true };
+    else {
+      // The cache can expire while an unscoped ask is checking an earlier owner.
+      if (refreshId) updateBlocks(d, () => {
+        const record = startsRecord(d);
+        if (record.usageReads[owner]?.id !== refreshId) return;
+        record.usageReads[owner] = { id: readId, pending: true };
+        writeJson(d, STARTS, record);
+      });
+      try { bill = await read(owner, askedAt, cfg.gh); } catch { bill = null; }
+    }
+    const now = d.now();
+    const usedCents = bill?.usedCents;
+    const current = Number.isSafeInteger(usedCents) && usedCents >= 0 && now < until;
+    // An uncertain total is the most that can have been used, so it only matters once it reaches the stop.
+    if (!current || bill.complete !== true || (bill.uncertain && usedCents >= stopCents)) {
+      if (now < until && bill?.uncertain) {
+        usage.push({ owner, status: 'uncertain', why: bill.uncertain });
+        readState.note = `monthly usage for ${owner} is uncertain: ${bill.uncertain}; have the owner verify history and that the configured gh can read the organization's audit log, then retry shepherd place`;
+      } else {
+        usage.push({ owner, status: 'unavailable' });
+        readState.note = bill?.timedOut
+          ? `monthly usage for ${owner} is unavailable: reading ${bill.timedOut} timed out; retry shepherd place`
+          : `could not read monthly usage for ${owner}; check gh access to billing and private repositories, then retry shepherd place`;
+      }
+      readState.wait = true;
+      finishUsageRead(d, owner, readId);
+      continue;
+    }
+    const recorded = recordUsage(d, { owner, month, checkedAt: cached ? saved.checkedAt : askedAt, usedCents, stopCents, uncertain: bill.uncertain, now, until, readId, refreshId: cached ? refreshId : undefined });
+    if (recorded === false) {
+      readState.wait = true;
+      readState.note = `could not save monthly usage for ${owner}; check that Shepherd state is writable, then retry shepherd place`;
+      finishUsageRead(d, owner, readId);
+      usage.push({ owner, status: 'unavailable' });
+    } else {
+      usage.push({ owner, status: usedCents >= stopCents ? 'reached' : 'below', usedCents, stopCents, ...atMost(bill) });
+    }
+  }
+  return { readings, notes, ...(usage.length ? { usage } : {}), note: notes.length ? notes.join('; ') : undefined,
+    unavailable, ...(checked ? { until } : {}) };
+}
+
+export async function watchBilling(d, read = monthlyUsage) {
+  const settings = placeConfig(d)?.billing;
+  if (settings === undefined) return;
+  // A slow bill must not hold up another owner's stop or notice.
+  const owners = isRecord(settings) ? Object.entries(settings).map(([owner, cfg]) => ({ [owner]: cfg })) : [settings];
+  const notes = await Promise.all(owners.map(async (billing) => {
+    const result = await checkUsage(d, null, read, { billing, refresh: true });
+    if (!result.readings?.size) return result.note;
+    const notice = await notifySpent(d);
+    const { note } = updateBlocks(d, () => confirmUsage(d, result));
+    return [note, notice].filter(Boolean).join('; ');
+  }));
+  return notes.filter(Boolean).join('; ');
+}
 
 async function readHosts(d, probes, miniOnly) {
   let beat, state;
@@ -466,23 +857,44 @@ export function placementStatus(d) {
   return readHosts(d, liveProbes(d), !laptopConfig(d)?.gist);
 }
 
-export async function place(d, { repo = null, local = false, miniOnly = false } = {}, probes = liveProbes(d)) {
+export async function place(d, { repo = null, local = false, miniOnly = false, workId } = {}, probes = liveProbes(d)) {
+  if (workId !== undefined && !printable(workId)) throw new ShepherdError({ code: 'place-work-id', problem: 'the work ID must be a nonempty printable string', fix: 'retry shepherd place --work-id <stable-work-id> with the same flags and reuse that ID for this work' });
+  const config = miniOnly ? {} : capacityConfig(d);
   // The cloud starts are recorded first, so a refusal since the last answer closes cloud in this one.
   const cloudCapable = !local && !miniOnly;
-  const held = cloudCapable && probes.starts ? macHold() !== null : false;
-  const { note } = cloudCapable && probes.starts && !held ? noteCloudStarts(d, await probes.starts(), d.now()) : { note: null };
-  let cloud = cloudState(d, repo);
+  const { note } = cloudCapable && probes.starts ? noteCloudStarts(d, await probes.starts(), d.now()) : { note: null };
+  const billing = cloudCapable && probes.usage ? await checkUsage(d, repo, probes.usage) : {};
+  const notice = cloudCapable && await notifySpent(d);
+  const snapshot = () => {
+    const usage = confirmUsage(d, billing);
+    const cloud = cloudState(d, repo);
+    const spent = cloud.blocked && cloudBlocks(d).some((b) => b.reason === 'spent' && holds(b, repo));
+    return { usage, cloud, spent };
+  };
+  const placementSnapshot = () => billing.readings?.size ? updateBlocks(d, snapshot) : snapshot();
+  let { usage, cloud, spent } = placementSnapshot();
   let hosts = {};
-  if (miniOnly || local || cloud.blocked) {
+  if (!usage.wait && (miniOnly || local || cloud.blocked || usage.unavailable)) {
     hosts = await readHosts(d, probes, miniOnly);
-    if (!local && !miniOnly) cloud = cloudState(d, repo);
+    if (!local && !miniOnly) {
+      ({ usage, cloud, spent } = placementSnapshot());
+    }
   }
-  if (!cloud.blocked && note) cloud = { ...cloud, note };
-  if (held) cloud = { ...cloud, unread: HELD };
+  if (usage.until !== undefined && d.now() >= usage.until) {
+    usage = { wait: true, note: 'the billing month reset during placement; retry shepherd place for the new month',
+      usage: usage.usage.map(({ owner }) => ({ owner, status: 'unavailable' })) };
+  }
+  if (usage.usage) cloud.usage = usage.usage;
+  const notes = [!cloud.blocked && note, usage.note, spent && FOLLOW_UP, notice].filter(Boolean);
+  if (notes.length) cloud.note = notes.join('; ');
   const { mini, laptop = { alive: false, eligible: false, why: 'not checked' } } = hosts;
-  const answer = decide({ local, miniOnly, mini, laptop, cloud });
-  const start = answer.place === 'laptop' || answer.fallback ? { start: laptopStart(d) } : {};
-  const result = { ...answer, repo, local, miniOnly, mini, laptop, cloud, ...start };
+  const extra = config.hosts && (miniOnly || local || cloud.blocked || usage.unavailable) ? configuredHosts(config.hosts, d.now(), local) : undefined;
+  const answer = usage.wait ? { place: 'wait', reason: 'billing-unavailable', why: usage.note }
+    : decide({ local, miniOnly, mini, laptop, cloud, cloudUnavailable: usage.unavailable ? usage.note : null, hosts: extra,
+      provision: config.provision, workId, configured: config.hosts !== undefined || config.provision !== undefined });
+  const start = answer.place === 'host' ? { start: { route: 'command', command: config.hosts.find((h) => h.id === answer.host).start } }
+    : answer.place === 'laptop' || answer.fallback ? { start: laptopStart(d) } : {};
+  const result = { ...answer, repo, local, miniOnly, mini, laptop, cloud, ...start, ...(extra ? { hosts: extra } : {}) };
   try {
     fs.mkdirSync(d.state, { recursive: true });
     fs.appendFileSync(at(d, LOG), `${JSON.stringify({ at: d.now(), repo, local, miniOnly, place: answer.place, reason: answer.reason, why: answer.why })}\n`);
@@ -537,10 +949,14 @@ export async function report(d, { days = 7 } = {}) {
 }
 
 export function renderPlace(r) {
-  const result = `${r.place}: ${r.why}`;
-  if (r.place === 'wait') return `${result}\n  Try shepherd place again with the same flags after the next health check.`;
-  if (r.place === 'cloud' && (r.cloud?.note || r.cloud?.unread)) return [result, r.cloud.note, r.cloud.unread].filter(Boolean).join('\n  ');
+  if (r.reason === 'billing-unavailable') {
+    return `wait: ${[r.cloud?.why, r.cloud?.note ?? r.why].filter(Boolean).join('; ')}`;
+  }
+  const result = `${r.place}: ${r.why}${r.cloud?.note ? `\n  ${r.cloud.note}` : ''}`;
+  if (r.place === 'wait') return `${result}\n  ${r.capacityReason === 'work-id-required' ? 'Run shepherd place again with the same flags and --work-id <stable-work-id>; reuse it for this work.' : 'Try shepherd place again with the same flags after the next health check.'}`;
+  if (r.place === 'provision') return `${result}\n  work ID: ${r.workId}\n  provision (POSIX shell): ${commandLine(r.provision.command)}\n  The owner must ensure this returns the same machine for the same work ID, including concurrent calls. Placement ran nothing; run it only when authorized, then put this work on the returned host.`;
   if (!r.start) return result;
+  if (r.place === 'host') return `${result}\n  start on ${r.host}: ${commandLine(r.start.command)}\n  Recommendation only; no capacity is reserved and no command was run.`;
   return `${result}${r.fallback ? '; fallback: laptop' : ''}\n  laptop start: ${r.start.command}${r.start.hub ? ` (hub device ${r.start.hub})` : ''}`;
 }
 

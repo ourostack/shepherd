@@ -20,16 +20,17 @@ export async function waitForArchive(deps, id, waitMs = COMPRESS_WAIT_MS) {
 }
 
 // Compress an archived (or unlisted) session's history. Refuses, leaving everything untouched, unless the app does not
-// list the session as live, events.jsonl exists with no .gz beside it, and no process has it open.
+// list the session as live, events.jsonl exists with no .gz beside it, and no process has it open. The disk is checked
+// before the database, so a session with nothing to compress costs no query.
 export async function compressHistory(deps, id, { dryRun = false } = {}) {
   const no = (why) => ({ id, ok: false, before: null, after: null, why });
   if (!ID.test(id)) return no(`"${id}" is not a session id`);
   try {
-    const row = await rowOf(deps, id);
-    if (row && !row.archived_at) return no('the app lists it as live, not archived');
     const file = deps.historyPath(id), gz = `${file}.gz`;
     if (fs.existsSync(gz)) return no('its history is already compressed');
     if (!fs.existsSync(file)) return no('there is no events.jsonl to compress');
+    const row = await rowOf(deps, id);
+    if (row && !row.archived_at) return no('the app lists it as live, not archived');
     let open;
     try { open = await deps.openBy(file); } catch (e) { return no(`lsof could not say whether a process has the history open (${e.message})`); }
     if (open.length) return no(`process ${open.join(', ')} has the history open`);

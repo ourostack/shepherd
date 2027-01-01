@@ -52,13 +52,15 @@ export class ListingSocket extends EventTarget {
 // Keep the evidence on the local result, not a frame from the app. A timeout can return an empty
 // array both before and after a write; only this exchange knows which happened.
 const unwritten = new WeakSet();
-function beforeWrite(frames) {
+export function beforeWrite(frames) {
   unwritten.add(frames);
   return frames;
 }
 
 // Send `messages`, then collect what the app says until done(message) or waitMs passes. keep filters what is collected.
-export function exchange(copilotHome, messages, { done = () => false, waitMs = 10000, keep = () => true, beforeSend, deadline } = {}) {
+export function exchange(copilotHome, messages, { done = () => false, waitMs = 10000, keep = () => true, beforeSend, deadline, signal } = {}) {
+  const expired = () => deadline !== undefined && performance.now() >= deadline;
+  if (signal?.aborted || expired()) return Promise.resolve(beforeWrite([]));
   let url;
   try { url = socketUrl(copilotHome); } catch {
     return Promise.resolve(beforeWrite([{ type: 'socket_error', message: `no ws.port or ws.token in ${path.join(copilotHome, 'run')}: the app is not serving. Fix: ${APP_DOWN}.` }]));
@@ -74,23 +76,27 @@ export function exchange(copilotHome, messages, { done = () => false, waitMs = 1
       if (over) return;
       over = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
       try { ws.close(); } catch { /* closed */ }
       if (error) reject(error);
       else resolve(attempted ? got : beforeWrite(got));
     };
-    const timer = setTimeout(finish, waitMs);
+    const cancel = () => finish();
+    signal?.addEventListener('abort', cancel, { once: true });
+    const timer = setTimeout(finish, deadline === undefined ? waitMs : Math.min(waitMs, deadline - performance.now()));
     ws.addEventListener('open', async () => {
-      if (over) return;
+      if (over || expired()) return finish();
       try {
         if (beforeSend) {
           const allowed = beforeSend();
-          if (!(allowed?.then ? await allowed : allowed) || over) return finish();
+          if (!(allowed?.then ? await allowed : allowed) || over || expired()) return finish();
         }
         attempted = true;
         for (const m of messages) ws.send(JSON.stringify(m));
       } catch (error) { finish(error); }
     });
     ws.addEventListener('message', (e) => {
+      if (over || expired()) return finish();
       let j; try { j = JSON.parse(String(e.data)); } catch { return; }
       if (!keep(j)) return;
       got.push(j);
@@ -106,7 +112,20 @@ export function exchange(copilotHome, messages, { done = () => false, waitMs = 1
   });
 }
 
-export const appReady = async (deps) => (await deps.exchange([], { done: (j) => j.type === 'server_hello', keep: (j) => j.type === 'server_hello', waitMs: 3000 })).some((j) => j.type === 'server_hello');
+// The app greets a connection only once. A fresh ID checks that it still answers after sleep.
+export function readinessCheck(greeted) {
+  const request_id = greeted ? randomUUID() : null;
+  return {
+    message: request_id ? { type: 'list_workflows', request_id } : null,
+    answer: request_id ? (j) => j.request_id === request_id && j.type === 'workflow_list' : (j) => j.type === 'server_hello',
+    waitMs: 3000,
+  };
+}
+
+export async function appReady(deps) {
+  const { message, answer, waitMs } = readinessCheck(deps.exchange.greeted?.());
+  return (await deps.exchange(message ? [message] : [], { done: answer, keep: answer, waitMs })).some(answer);
+}
 
 // The app's own words for a send that failed: its message, else its error text, else which reply it gave. A success is null.
 export function sendError(last) {

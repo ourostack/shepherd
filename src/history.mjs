@@ -141,7 +141,7 @@ const AUTOMATIC_MESSAGE = new RegExp(`^(?:${[
 ].join('|')})`);
 
 // The app marks what autopilot, a skill or another agent sent.
-function fromPerson(data, isAutomatic) {
+export function fromPerson(data, isAutomatic) {
   if (data?.isAutopilotContinuation || data?.agentAuthored || (data?.source && data.source !== 'user')) return false;
   const text = typeof data?.content === 'string' ? data.content : '';
   return !AUTOMATIC_MESSAGE.test(text) && !text.includes('<!-- shepherd-wake: ') && !isAutomatic(text);
@@ -178,34 +178,50 @@ export function loopState(lines) {
   return { working, why };
 }
 
+// A sync wait can end because time ran out or a new message arrived.
+const RUNNING_SHELL = /(?:^|\n)<command with shellId:\s*([^\s>"\\]+) (?:moved to background for a new user message\. It )?is still running\b/g;
+
 // Keep shell commands local to the watch, out of public loop summaries.
 export function loopDetails(lines) {
   let last = null, lastMsg = null, running = 0, finished = false;
   let shells = new Map(), agents = new Map();
+  let overruns = new Set();
   const starts = new Map();
   for (const l of lines) {
     if (!l) continue;
     const e = parse(l);
     if (!e) continue;
     const d = e.data || {};
-    if (e.type === 'session.start' || e.type === 'session.resume') { shells = new Map(); agents = new Map(); running = 0; }
+    if (e.type === 'session.start' || e.type === 'session.resume') { shells = new Map(); agents = new Map(); overruns = new Set(); starts.clear(); running = 0; }
     if (e.type === 'tool.execution_start') starts.set(d.toolCallId, d);
     if (e.type === 'tool.execution_complete') {
       const s = starts.get(d.toolCallId);
+      starts.delete(d.toolCallId);
       const out = textOf(d.result);
-      if (s?.toolName === 'bash' && s.arguments?.mode === 'async') {
-        const id = (out.match(/shellId:\s*([^\s>"\\]+)/) || [])[1] || s.arguments?.shellId;
-        if (id && !/completed with exit code|has completed/i.test(out)) shells.set(String(id), {
-          name: `shell "${s.arguments.description || 'shell'}"`, command: s.arguments.command,
+      const terminal = /(?:^|\n)<shellId: ([^\s>"\\]+) completed with exit code -?\d+>\s*$/.exec(out)?.[1];
+      // A terminal receipt wins over similar text printed by the command.
+      const overrun = !terminal && s?.toolName === 'bash' && (s.arguments?.mode == null || s.arguments.mode === 'sync')
+        ? [...out.matchAll(RUNNING_SHELL)].at(-1)?.[1] : null;
+      if (s?.toolName === 'bash' && (s.arguments?.mode === 'async' || overrun)) {
+        const id = overrun || (out.match(/shellId:\s*([^\s>"\\]+)/) || [])[1] || s.arguments?.shellId;
+        if (id && (overrun || !/completed with exit code|has completed/i.test(out))) shells.set(String(id), {
+          name: `shell "${s.arguments?.description || 'shell'}"`, command: s.arguments?.command,
         });
+        if (overrun) overruns.add(String(id));
       }
       if (s && (s.toolName === 'read_bash' || s.toolName === 'stop_bash') && s.arguments?.shellId != null) {
-        if (s.toolName === 'stop_bash' || /completed with exit code|has completed|no (such )?shell|not found|stopped/i.test(out)) shells.delete(String(s.arguments.shellId));
+        const id = String(s.arguments.shellId);
+        const ended = overruns.has(id)
+          ? (s.toolName === 'stop_bash' && d.success === true) || terminal === id
+          : s.toolName === 'stop_bash' || /completed with exit code|has completed|no (such )?shell|not found|stopped/i.test(out);
+        if (ended) { shells.delete(id); overruns.delete(id); }
       }
     }
     if (e.type === 'system.notification') {
       const k = d.kind || {};
-      if (k.shellId != null) shells.delete(String(k.shellId));
+      if (k.shellId != null && (!overruns.has(String(k.shellId)) || k.type === 'shell_completed')) {
+        shells.delete(String(k.shellId)); overruns.delete(String(k.shellId));
+      }
       if (k.agentId) agents.delete(k.agentId);
     }
     if (e.type === 'subagent.started' && d.executionMode === 'background') { agents.set(e.agentId || d.toolCallId, d.agentDisplayName || d.agentName || 'agent'); continue; }
@@ -220,18 +236,21 @@ export function loopDetails(lines) {
     last = e.type;
   }
   if (last === 'abort') return { working: false, why: 'stopped by the person' };
-  if (last === 'session.task_complete' || (last === 'assistant.turn_end' && finished)) return { working: false, why: 'task complete' };
+  const openShells = shells.size ? { owed: [...shells.values()] } : {};
+  if (last === 'session.task_complete' || (last === 'assistant.turn_end' && finished)) return {
+    working: false, why: 'task complete', ...openShells,
+  };
   if (last === 'assistant.turn_end') {
     const asked = (lastMsg?.data?.toolRequests || []).length > 0;
-    if (asked) return { working: true, why: 'between turns (its last turn called tools and no next turn started)' };
-    if (running > 0) return { working: true, why: `${running} subagent(s) still running` };
+    if (asked) return { working: true, why: 'between turns (its last turn called tools and no next turn started)', ...openShells };
+    if (running > 0) return { working: true, why: `${running} subagent(s) still running`, ...openShells };
     if (shells.size || agents.size) {
       const owed = [...shells.values(), ...[...agents.values()].map((x) => ({ name: `background agent ${x}` }))];
       return { working: true, why: `waiting on ${owed.slice(0, 3).map((x) => x.name).join(', ')}`, owed };
     }
     return { working: false, why: 'its turn had ended' };
   }
-  return last ? { working: true, why: `mid-turn (last ${last})` } : { working: false, why: 'no agent activity' };
+  return last ? { working: true, why: `mid-turn (last ${last})`, ...openShells } : { working: false, why: 'no agent activity' };
 }
 
 // Did the last message to the session get no answer at all? An app that quits just after a message lands closes the turn it

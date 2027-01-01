@@ -3,7 +3,7 @@
 // too, when "successor to" or "successor of" opens the message and a session id follows close after it. Each history is read
 // forward at most FIRST_MESSAGE_SCAN_BYTES until its first message, then only for the successor's first finished turn.
 import fs from 'node:fs';
-import { readFrom } from './history.mjs';
+import { readFrom, readTail } from './history.mjs';
 import { readJson, sessionsRoot, statePath, writeJson } from './store.mjs';
 
 const STRUCTURED = /^[ \t>*_`]*Succeeds:[ \t*_`]*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/im;
@@ -311,6 +311,28 @@ export function successorOf(id, successions) {
     current = later;
   }
   return current === id ? null : current;
+}
+
+// Whether a predecessor that is still listed has let go of its job to `claimant`. A `Succeeds:` line is only the claimant's word:
+// a standby made ahead of time says it too. So the predecessor's own history decides: it has let go when nothing has happened in it
+// since the claim and it never names the claimant. A predecessor that made, answered or kept working beside its claimant is still
+// alive and keeps its wakes until it is archived (or outgrows the resume cap). No claim time or no readable history: it keeps them.
+export function releasedTo(d, id, claimant, successions) {
+  if (typeof d?.historyPath !== 'function') return false;
+  const claimedAt = Date.parse(String(successions?.[claimant]?.at));
+  if (!claimedAt) return false;
+  let lines;
+  try { lines = readTail(d.historyPath(id)); } catch { return false; }
+  let seen = false;
+  for (const line of lines) {
+    if (!line) continue;
+    if (line.includes(claimant) || line.includes(claimant.slice(0, 8))) return false;
+    let e;
+    try { e = JSON.parse(line); } catch { continue; }
+    seen = true;
+    if (Date.parse(e?.timestamp || '') > claimedAt) return false;
+  }
+  return seen;
 }
 
 // The live (unarchived) end of `id`'s hand-off chain among `liveIds`, or null when none is live.

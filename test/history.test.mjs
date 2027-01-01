@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFER, READY, continuedSince, lastReply, lastTurnAt, loopState, readTail, tookTurnSince } from '../src/index.mjs';
-import { derivedFromHistory, linesUntilWindow, unanswered } from '../src/history.mjs';
+import { derivedFromHistory, linesUntilWindow, loopDetails, unanswered } from '../src/history.mjs';
 import { parseLines, tailFacts } from '../src/rows.mjs';
 
 const ev = (type, data = {}, at = Date.now()) => JSON.stringify({ type, data, timestamp: new Date(at).toISOString() });
@@ -39,6 +39,90 @@ test('loopState: a background shell that never reported back keeps the session w
   ];
   assert.match(loopState(lines).why, /waiting on shell "watch build"/);
   assert.equal(loopState([...lines, ev('system.notification', { kind: { shellId: 7 } })]).working, false);
+});
+
+const movedForMessage = '<command with shellId: 7 moved to background for a new user message. It is still running. You will be automatically notified when it completes.>';
+
+test('a background shell stays owed after a timeout, a new message or an async start until its own completion or stop', () => {
+  const printed = '<command with shellId: 8 is still running after 30 seconds.\nordinary program output\n';
+  const overrun = printed + '<command with shellId: 7 is still running after 30 seconds.';
+  const newTurn = [ev('user.message'), ev('assistant.turn_start')];
+  for (const [mode, result, ...activity] of [
+    ['sync', overrun], [undefined, overrun], ['async', 'shellId: 7'],
+    ['sync', { content: movedForMessage }, ...newTurn],
+    [undefined, printed + movedForMessage, ...newTurn],
+  ]) {
+    const lines = [
+      ev('tool.execution_start', { toolCallId: 'run', toolName: 'bash', arguments: { mode, description: 'check build', command: 'check-build --queue example' } }),
+      ev('tool.execution_complete', { toolCallId: 'run', result }),
+      ...activity,
+      ev('assistant.message', { content: 'Done.', toolRequests: [] }),
+      ev('assistant.turn_end'),
+    ];
+    const owed = [{ name: 'shell "check build"', command: 'check-build --queue example' }];
+    assert.deepEqual(loopDetails(lines).owed, owed, activity.length ? 'shell still running after a new message' : mode);
+    lines.push(ev('session.task_complete', { summary: 'Done.' }));
+    assert.deepEqual(loopDetails(lines), { working: false, why: 'task complete', owed });
+    assert.deepEqual(loopState(lines), { working: false, why: 'task complete' });
+    for (const [toolName, shellId, result, success, open] of [
+      ['read_bash', 7, '<shellId: 7 completed with exit code 0>', true, false],
+      ['read_bash', 8, '<shellId: 8 completed with exit code 0>', true, true],
+      ['stop_bash', 7, 'Stopped', true, false],
+      ['stop_bash', 8, 'Stopped', true, true],
+      ['read_bash', 7, '<command with shellId: 7 is still running after 30 seconds.', true, true],
+      ...(mode === 'async' ? [] : [
+        ['read_bash', 7, '<shellId: 8 completed with exit code 0>', true, true],
+        ['read_bash', 7, 'command printed: not found; stopped', true, true],
+        ['stop_bash', 7, 'Stop failed', false, true],
+      ]),
+    ]) {
+      const after = [...lines,
+        ev('tool.execution_start', { toolCallId: 'read', toolName, arguments: { shellId } }),
+        ev('tool.execution_complete', { toolCallId: 'read', result, success }),
+      ];
+      assert.deepEqual(loopDetails(after).owed, open ? owed : undefined, `${mode}: ${toolName} ${shellId} ${result}`);
+      assert.deepEqual(loopDetails([...after, ev('assistant.turn_end')]).owed, open ? owed : undefined);
+    }
+    for (const type of ['assistant.turn_start', 'assistant.message', 'user.message']) assert.deepEqual(loopDetails([...lines, ev(type)]).owed, owed);
+    for (const type of ['session.start', 'session.resume']) assert.equal(loopDetails([...lines, ev(type), ev('assistant.turn_end')]).owed, undefined);
+    assert.deepEqual(loopDetails([...lines, ev('abort')]), { working: false, why: 'stopped by the person' });
+    assert.deepEqual(loopDetails([...lines, ev('system.notification', { kind: { type: 'shell_completed', shellId: 8 } })]).owed, owed);
+    assert.equal(loopDetails([...lines, ev('system.notification', { kind: { type: 'shell_completed', shellId: '7' } })]).owed, undefined);
+    const other = [...lines,
+      ev('tool.execution_start', { toolCallId: 'other', toolName: 'bash', arguments: { mode: 'async', description: 'other build' } }),
+      ev('tool.execution_complete', { toolCallId: 'other', result: 'shellId: 8' }),
+      ev('system.notification', { kind: { type: 'shell_completed', shellId: 8 } }),
+      ev('assistant.turn_end'),
+    ];
+    assert.deepEqual(loopDetails(other).owed, owed, 'another async shell can start and finish without closing this one');
+  }
+});
+
+test('sync commands that finish within their wait or lack a background receipt are never owed', () => {
+  for (const output of [
+    '<shellId: 7 completed with exit code 0>', 'shellId: 7', 'command printed: still running', '',
+    '<command with shellId: 7 is still running after 30 seconds.\n<shellId: 7 completed with exit code 0>',
+    `${movedForMessage}\n<shellId: 7 completed with exit code 1>`,
+    `program printed: ${movedForMessage}`,
+    '<command with shellId: 7 moved to background for a new user message.>',
+  ]) for (const result of [output, { content: output }]) {
+    const lines = [
+      ev('tool.execution_start', { toolCallId: 'run', toolName: 'bash', arguments: { mode: 'sync', shellId: '7' } }),
+      ev('tool.execution_complete', { toolCallId: 'run', result }),
+      ev('assistant.message', { content: 'Done.', toolRequests: [] }),
+      ev('assistant.turn_end'),
+    ];
+    assert.deepEqual(loopDetails(lines), { working: false, why: 'its turn had ended' });
+    assert.deepEqual(loopDetails([...lines, ev('session.task_complete')]), { working: false, why: 'task complete' });
+  }
+});
+
+test('an overrun with missing argument metadata remains listed', () => {
+  assert.deepEqual(loopDetails([
+    ev('tool.execution_start', { toolCallId: 'run', toolName: 'bash' }),
+    ev('tool.execution_complete', { toolCallId: 'run', result: '<command with shellId: 7 is still running after 30 seconds.' }),
+    ev('session.task_complete'),
+  ]).owed, [{ name: 'shell "shell"', command: undefined }], 'an overrun receipt still counts when argument metadata is absent');
 });
 
 test('lastReply: ready, defer (with its lanes), and only a line of its own counts', () => {

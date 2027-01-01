@@ -6,7 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { renderWatch, watchStatus } from '../src/health-watch.mjs';
-import { watchDuties } from '../src/resident.mjs';
+import { watchDeps, watchDuties } from '../src/resident.mjs';
 import { deps } from '../src/sessions.mjs';
 import { sendTo } from '../src/socket.mjs';
 import { deliver } from '../src/operate.mjs';
@@ -43,8 +43,10 @@ async function fixture(t, reply = () => null, { waitMs } = {}) {
   const config = path.join(home, 'create.json');
   const base = deps({ copilotHome: home, state: home });
   const exchange = waitMs ? (msgs, o) => base.exchange(msgs, { ...o, waitMs }) : base.exchange;
-  const makeDeps = () => ({ ...base, exchange, log: (line) => logs.push(line), createConfigFile: config, sql: async (q) => db.prepare(q).all() });
-  const duty = watchDuties({ copilotHome: home, makeDeps, log: (line) => logs.push(line) }).find((x) => x.name === 'model fallback');
+  const makeDeps = (d = { ...base, exchange }) => ({ ...d, log: (line) => logs.push(line), createConfigFile: config, sql: async (q) => db.prepare(q).all() });
+  const duties = watchDuties({ copilotHome: home, makeDeps: () => makeDeps(watchDeps({ copilotHome: home, state: home })), log: (line) => logs.push(line) });
+  t.after(() => duties.close());
+  const duty = duties.find((x) => x.name === 'model fallback');
   return { run: () => duty.run(), d: makeDeps(), app, logs, config, db, status: () => watchStatus(home, { signinCfg: { enabled: false } }) };
 }
 

@@ -5,14 +5,17 @@ import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { UNANSWERED, UNANSWERED_KEEP_MS, WAKE_HOLD_MS, explicitStopReason, formatWakeDecision, parseWakeOutput, planWakes, readWakeDecisions, readWakeStates, recordWakeDecisions, resolveWakeTarget, runCommand, runDueWakes, runWakeRunner, runWakeRunners, runnerDeps, stoppedReason, unansweredWakes, wakeDelivered, wakeSender, wakeStatusLines, wakesConfig, withdrawQueued } from '../src/wakes.mjs';
 import { resolveRoleSession, send as operateSend } from '../src/operate.mjs';
 import { deps as realDeps, stateDir } from '../src/sessions.mjs';
+import { heldExchange } from '../src/serve.mjs';
 import { drainsDir, drainTargets } from '../src/store.mjs';
 import { remoteFile } from '../src/remote-wakes.mjs';
+import { ISSUE_RECEIPT_SETTLE_MS } from '../src/issue-wake.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { fakeApp, NOW, row, sessionHistory, sparseHistory, testDeps, writeHistory } from './fake-sidebar.mjs';
 
@@ -801,6 +804,65 @@ test('issue delivery stays unknown across empty, unavailable, queued and ambiguo
   assert.ok(reports.every((argv) => argv.includes('--error')));
 });
 
+// A watch restart once cut off an issue send after its claim, and every later batch for that drain was held behind it for hours.
+function cutOffIssue(t, lost) {
+  const poll = capturedIssue(t, (m, n) => {
+    if (n <= lost) throw new Error('socket closed');
+    return poll.app.exchange([m]);
+  });
+  const exchange = poll.d.exchange;
+  poll.queue = { items: [] };
+  poll.d.exchange = async (frames, opts) => frames[0].type === 'get_session_queue'
+    ? [{ type: 'session_queue', request_id: frames[0].request_id, data: poll.queue }] : exchange(frames, opts);
+  const { go } = poll;
+  poll.go = (now = NOW) => {
+    poll.d.now = () => now;
+    return go(now);
+  };
+  return poll;
+}
+
+test('an issue send cut off before it reached the drain is offered again once its history shows it never arrived', async (t) => {
+  const { go, d, file, sends, reports, wake, queue } = cutOffIssue(t, 2);
+  await go();
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).data.phase, 'unknown');
+  assert.match((await go(NOW + 60_000)).lastError, /held: issue-delivery-unknown:/);
+  delete queue.items;
+  assert.match((await go(NOW + ISSUE_RECEIPT_SETTLE_MS + 60_000)).lastError, /held: issue-delivery-unknown:/, 'an unreadable queue keeps it held');
+  assert.equal(sends.length, 1);
+
+  queue.items = [];
+  await go(NOW + ISSUE_RECEIPT_SETTLE_MS + 120_000);
+  assert.equal(sends.length, 2, 'released after the bound and sent once more');
+  assert.equal(sends[1].prompt, sends[0].prompt);
+  assert.notEqual(sends[1].request_id, sends[0].request_id);
+
+  // The second try is cut off too: it settles the same way rather than holding for good.
+  assert.match((await go(NOW + ISSUE_RECEIPT_SETTLE_MS + 180_000)).lastError, /held: issue-delivery-unknown:/);
+  const delivered = await go(NOW + 2 * ISSUE_RECEIPT_SETTLE_MS + 180_000);
+  assert.equal(sends.length, 3);
+  assert.equal(delivered.lastError, undefined);
+  assert.equal(delivered.lastDelivered, 1);
+  assert.equal(readWakeDecisions(d.state).at(-1).decision, 'delivered');
+  assert.deepEqual(reports.filter((argv) => !argv.includes('--error')), [wake.done]);
+});
+
+test('an issue send cut off after it reached the drain is acknowledged from its history, never sent again', async (t) => {
+  const { go, d, sends, reports, wake, land, queue } = cutOffIssue(t, 1);
+  await go();
+  const [m] = sends;
+  queue.items = [{ id: 'pending', kind: 'message', source: 'user', display_text: m.prompt, request_id: m.request_id }];
+  assert.match((await go(NOW + ISSUE_RECEIPT_SETTLE_MS + 60_000)).lastError, /held: issue-delivery-unknown:/, 'still queued in the app');
+  queue.items = [];
+  land({}, { at: NOW + ISSUE_RECEIPT_SETTLE_MS + 90_000 });
+  const settled = await go(NOW + ISSUE_RECEIPT_SETTLE_MS + 120_000);
+  assert.equal(settled.lastError, undefined);
+  assert.equal(readWakeDecisions(d.state).at(-1).decision, 'acknowledged');
+  await go(NOW + 3 * ISSUE_RECEIPT_SETTLE_MS);
+  assert.equal(sends.length, 1);
+  assert.deepEqual(reports.filter((argv) => !argv.includes('--error')), [wake.done]);
+});
+
 for (const kind of ['plain', 'broken', 'edited']) test(`an issue claim with ${kind} data never authorizes an ack or resend`, async (t) => {
   const { file, go, land, sends, reports } = capturedIssue(t);
   await go();
@@ -827,8 +889,8 @@ test('only one concurrent poll can report the exact issue receipt, even while th
   assert.equal(reports.filter((argv) => !argv.includes('--error')).length, 1);
 });
 
-test('a changed Desk offer, route, callback or pending list cannot settle an earlier issue delivery', async (t) => {
-  const { go, land, sends, reports, wake, workspaces, state, runner } = capturedIssue(t);
+test('a changed batch, route or callback cannot settle an earlier issue delivery, but a Desk update can', async (t) => {
+  const { go, land, sends, reports, wake, workspaces, runner } = capturedIssue(t);
   workspaces[0].session.wasInterrupted = false;
   runner.fallback = OWNER;
   await go();
@@ -837,23 +899,95 @@ test('a changed Desk offer, route, callback or pending list cannot settle an ear
   for (const change of [
     () => { delete wake.id; },
     () => { wake.id = 'feedfeedfeedfeed'; },
-    () => { wake.message += ' Check first.'; },
     () => { wake.events[0].title = 'Different'; },
-    () => { wake.done[1] = '/other/mcp/scripts/drains.js'; },
     () => { wake.done[6] = 'other'; },
     () => { delete wake.done; },
-    () => { wake.replaces = 'Other:'; wake.message = 'Other prompt'; },
     () => { wake.session = OWNER; wake.done[7] = `--session=${OWNER}`; },
     () => { workspaces[0].session.hostId = 'elsewhere'; },
     () => { delete workspaces[0].session.hostId; workspaces[0].id = 'changed'; },
     () => { workspaces[0].archivedAt = new Date(NOW).toISOString(); },
-    () => { delete workspaces[0].archivedAt; workspaces[0].id = 'w-1111'; fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: [] } })); },
   ]) {
     Object.assign(wake, structuredClone(original));
     change();
     assert.match((await go()).lastError, /held:/);
   }
   assert.equal(reports.length, 1);
+  Object.assign(wake, structuredClone(original));
+  delete workspaces[0].archivedAt;
+  workspaces[0].id = 'w-1111';
+  wake.message += ' Check first.';
+  wake.done[1] = wake.done[1].replace('a'.repeat(40), 'b'.repeat(40));
+  assert.equal((await go()).lastError, undefined);
+  assert.deepEqual(reports[1], wake.done);
+  assert.equal(sends.length, 1);
+});
+
+for (const kind of ['newer activity', 'partial overlap', 'newer activity for another session']) test(`an unconfirmed issue send stays unconfirmed without holding a later batch: ${kind}`, async (t) => {
+  const poll = capturedIssue(t, (m, n) => {
+    if (n === 1) throw new Error('socket closed');
+    return poll.app.exchange([m]);
+  });
+  const { go, d, file, sends, reports, wake, workspaces, land, config, state } = poll;
+  workspaces.push(lane(DRAIN_2, 'Next worker'));
+  const original = structuredClone(wake);
+  await go();
+  const claim = fs.readFileSync(file, 'utf8');
+  assert.equal(JSON.parse(claim).data.phase, 'unknown');
+
+  const [event] = wake.events;
+  const later = { ...event, updatedAt: '2026-11-16T16:05:00Z', seenAt: '2026-11-16T16:06:00.000Z' };
+  wake.events = kind === 'partial overlap' ? [event, { ...later, number: 43 }] : [later];
+  wake.id = createHash('sha1').update(JSON.stringify([wake.repo, wake.events])).digest('hex').slice(0, 16);
+  wake.done[6] = wake.id;
+  if (kind === 'newer activity for another session') {
+    wake.session = DRAIN_2;
+    wake.done[7] = `--session=${DRAIN_2}`;
+    fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: DRAIN_2 }] }));
+  }
+  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events } }));
+  const delivered = await go(NOW + 60_000);
+  assert.equal(delivered.lastError, undefined);
+  assert.equal(delivered.lastDelivered, 1);
+  assert.deepEqual(sends.map((send) => send.session_id), [DRAIN_1, wake.session]);
+  assert.deepEqual(reports.slice(1), [wake.done]);
+  assert.equal(fs.readFileSync(file, 'utf8'), claim, 'the later delivery is no evidence about the first request');
+
+  land({ content: sends[0].prompt, requestId: sends[0].request_id }, { session: DRAIN_1, at: NOW + 120_000 });
+  workspaces[0].session.isRunning = true;
+  const confirmed = [...reports];
+  await go(NOW + 180_000);
+  assert.deepEqual(reports, confirmed, 'the first request\'s receipt gives the later batch no second callback');
+
+  poll.poll.wakes = [original];
+  fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: DRAIN_1 }] }));
+  await go(NOW + 240_000);
+  await go(NOW + 300_000);
+  assert.deepEqual(reports.filter((argv) => !argv.includes('--error')), [wake.done, original.done]);
+  assert.equal(readWakeDecisions(d.state).filter((entry) => entry.decision === 'acknowledged').length, 1);
+  assert.equal(sends.length, 2);
+});
+
+test('moving the same unconfirmed issue batch to another session neither resends nor clears it', async (t) => {
+  const { go, file, sends, reports, wake, workspaces, land, config, poll } = capturedIssue(t);
+  workspaces.push(lane(DRAIN_2, 'Next worker'));
+  await go();
+  const claim = fs.readFileSync(file, 'utf8');
+  const original = structuredClone(wake);
+  const serve = (session) => fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session }] }));
+  serve(DRAIN_2);
+  wake.session = DRAIN_2;
+  wake.done[7] = `--session=${DRAIN_2}`;
+  assert.match((await go(NOW + 60_000)).lastError, /held: issue-delivery-unknown:/);
+  land({}, { at: NOW + 120_000 });
+  workspaces[0].session.isRunning = true;
+  assert.match((await go(NOW + 180_000)).lastError, /held: issue-delivery-unknown:/);
+  assert.equal(fs.readFileSync(file, 'utf8'), claim);
+  assert.ok(reports.every((argv) => argv.includes('--error')));
+
+  poll.wakes = [original];
+  serve(DRAIN_1);
+  await go(NOW + 240_000);
+  assert.deepEqual(reports.filter((argv) => !argv.includes('--error')), [original.done]);
   assert.equal(sends.length, 1);
 });
 
@@ -919,14 +1053,13 @@ for (const [kind, error] of [
   assert.equal(sends.length, 1);
 });
 
-for (const change of ['retry workspace', 'fallback host', 'fallback workspace', 'pending', 'alias', 'broken routing']) {
+for (const change of ['retry workspace', 'fallback host', 'fallback workspace', 'alias', 'broken routing']) {
   test(`an issue ${change} change before dispatch preserves a late primary receipt`, async (t) => {
     const fallback = change !== 'retry workspace';
     const remote = remoteFile();
     fs.mkdirSync(path.dirname(remote), { recursive: true });
     t.after(() => fs.rmSync(remote, { force: true }));
-    const { d, runner, workspaces, state, wake, sends, go, land, reports } = capturedIssue(t, (m) => {
-      if (change === 'pending') fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: [] } }));
+    const { d, runner, workspaces, wake, sends, go, land, reports } = capturedIssue(t, (m) => {
       if (change === 'alias') fs.writeFileSync(remote, JSON.stringify({ sessions: { [OTHER]: { host: 'elsewhere' } } }));
       if (change === 'broken routing') fs.writeFileSync(remote, '{');
       return [{ type: 'error', request_id: m.request_id, code: 'session_not_found' }];
@@ -953,7 +1086,6 @@ for (const change of ['retry workspace', 'fallback host', 'fallback workspace', 
     // A rejected fallback is no longer relevant to checking the primary receipt.
     workspaces.pop();
     fs.rmSync(remote, { force: true });
-    fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events } }));
     land();
     for (const type of ['assistant.turn_start', 'assistant.turn_end']) {
       fs.appendFileSync(d.historyPath(DRAIN_1), `${JSON.stringify({ type, timestamp: new Date(NOW + 2000).toISOString(), data: {} })}\n`);
@@ -964,7 +1096,7 @@ for (const change of ['retry workspace', 'fallback host', 'fallback workspace', 
   });
 }
 
-test('an archived primary cannot send its initial fallback after Desk clears pending during queue lookup', async (t) => {
+test('an archived primary cannot send its initial fallback after its drain state disappears during queue lookup', async (t) => {
   const { d, runner, state, workspaces, go, sends, reports } = capturedIssue(t);
   runner.fallback = OWNER;
   workspaces[0].archivedAt = new Date(NOW).toISOString();
@@ -1004,15 +1136,14 @@ for (const change of ['workspace', 'workspace host', 'session host']) {
   });
 }
 
-for (const change of ['workspace', 'host', 'pending', 'fallback primary']) test(`a changed ${change} during issue retry acceptance blocks only the ack`, async (t) => {
-  const fallback = change === 'fallback primary';
-  const { go, state, home, runner, wake, workspaces, land, reports, sends } = capturedIssue(t, (m, count) => {
+for (const change of ['workspace', 'host', 'fallback primary']) test(`a changed ${change} during issue retry acceptance still tells Desk it was sent`, async (t) => {
+  const { go, home, runner, wake, workspaces, reports, sends } = capturedIssue(t, (m, count) => {
     if (count === 1) return [{ type: 'error', request_id: m.request_id, code: 'session_not_found' }];
-    if (change === 'pending') fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: [] } }));
-    else if (change === 'workspace') workspaces[0].id = 'changed';
+    if (change === 'workspace') workspaces[0].id = 'changed';
     else workspaces[0].session.hostId = 'elsewhere';
     return [{ type: 'session_message_sent', request_id: m.request_id }];
   });
+  const fallback = change === 'fallback primary';
   if (fallback) {
     runner.fallback = OWNER;
     sessionHistory(home, OWNER, 'First turn.', { turned: true });
@@ -1020,16 +1151,20 @@ for (const change of ['workspace', 'host', 'pending', 'fallback primary']) test(
   await go();
   if (!fallback) await go();
   assert.equal(sends.length, 2);
-  assert.ok(reports.every((argv) => argv.includes('--error')));
-  land();
-  assert.match((await go()).lastError, /held:/);
-  assert.ok(reports.every((argv) => argv.includes('--error')));
-  workspaces[0].id = 'w-1111';
-  delete workspaces[0].session.hostId;
-  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events } }));
-  await go();
   assert.deepEqual(reports.filter((argv) => !argv.includes('--error')), [wake.done]);
-  assert.equal(sends.length, 2);
+});
+
+test('an issue wake the app took is reported to Desk even when the session list then fails', async (t) => {
+  const { go, d, wake, reports, sends } = capturedIssue(t, (m) => [{ type: 'session_message_sent', request_id: m.request_id }]);
+  const exchange = d.exchange;
+  d.exchange = (frames, opts) => {
+    if (sends.length && frames[0].type === 'list_workspaces') throw new Error('the app did not answer');
+    return exchange(frames, opts);
+  };
+  const result = await go();
+  assert.equal(result.lastDelivered, 1, result.lastError);
+  assert.deepEqual(reports, [wake.done]);
+  assert.equal(sends.length, 1);
 });
 
 test('a busy issue lock still shows the original claim age without trusting a damaged timestamp', async (t) => {
@@ -1043,16 +1178,138 @@ test('a busy issue lock still shows the original claim age without trusting a da
   assert.equal(sends.length, 1);
 });
 
-test('a healthy Desk successor still acknowledges its initial handoff warning normally', async (t) => {
-  const { go, workspaces, state, wake, reports, app } = issuePoll(t);
-  workspaces.push(lane(DRAIN_2, 'Next worker'));
+function servingDrain(poll) {
+  const { workspaces, wake, state } = poll;
+  const worker = { ...lane(DRAIN_2, 'Next worker'), archivedAt: null };
+  workspaces.push(worker);
   wake.session = DRAIN_2;
   wake.done[7] = `--session=${DRAIN_2}`;
-  wake.message += ' Check which issues the earlier worker handled.';
-  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events, successor: { from: DRAIN_1, to: DRAIN_2 } } }));
-  assert.equal((await go()).lastDelivered, 1);
-  assert.deepEqual(app.sent, [{ id: DRAIN_2, text: wake.message }]);
+  const successor = { from: DRAIN_1, to: DRAIN_2, predecessor: DRAIN_1, unconfirmed: DRAIN_1, at: new Date(NOW - 3600_000).toISOString() };
+  const record = { pending: wake.events, successor };
+  const save = () => fs.writeFileSync(state, JSON.stringify({ [wake.repo]: record }));
+  save();
+  return { ...poll, worker, successor, record, save };
+}
+
+test('the exact healthy serving successor receives one unchanged issue wake', async (t) => {
+  const { go, wake, reports, app } = servingDrain(issuePoll(t));
+  wake.message += ' An earlier session may already have seen some of these.';
+  const result = await go();
+  assert.equal(result.lastDelivered, 1, result.lastError);
   assert.deepEqual(reports, [wake.done]);
+  assert.match((await go()).lastError, /already claimed/);
+  assert.deepEqual(app.sent, [{ id: DRAIN_2, text: wake.message }]);
+});
+
+test('an old hand-off record does not hold the drain Desk now configures', async (t) => {
+  const { go, wake, app, config, worker } = servingDrain(issuePoll(t));
+  worker.session.wasInterrupted = true;
+  fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: DRAIN_2 }] }));
+  const result = await go();
+  assert.equal(result.lastDelivered, 1, result.lastError);
+  assert.deepEqual(app.sent, [{ id: DRAIN_2, text: wake.message }]);
+});
+
+for (const [name, change] of [
+  ['interrupted by a restart', ({ worker }) => { worker.session.wasInterrupted = true; }],
+  ['on a quota hold', ({ record }) => { record.hold = 'waiting'; }],
+]) test(`a serving successor nobody stopped still gets its issue wake: ${name}`, async (t) => {
+  const poll = servingDrain(issuePoll(t));
+  change(poll);
+  poll.save();
+  const result = await poll.go();
+  assert.equal(result.lastDelivered, 1, result.lastError);
+  assert.deepEqual(poll.app.sent, [{ id: DRAIN_2, text: poll.wake.message }]);
+});
+
+for (const [name, change] of [
+  ['waiting for input', ({ home }) => { writeHistory(home, DRAIN_2, [{ type: 'tool.execution_start', data: { toolCallId: 'ask', toolName: 'ask_user' } }]); }],
+  ['person stopped', ({ home }) => { writeHistory(home, DRAIN_2, [{ type: 'abort', data: { reason: 'user_abort' } }]); }],
+  ['unconfirmed archive', ({ worker }) => { delete worker.archivedAt; }],
+  ['archived', ({ worker }) => { worker.archivedAt = new Date(NOW).toISOString(); }],
+  ['unknown host', ({ worker }) => { delete worker.session.executionLocation; }],
+  ['shared alias', ({ workspaces }) => { workspaces[0].sessionAliases = [DRAIN_2]; }],
+  ['alias only', ({ worker }) => { worker.session.sessionId = OTHER; worker.sessionAliases = [DRAIN_2]; }],
+  ['short original', ({ config, successor, wake }) => {
+    successor.from = DRAIN_1.slice(0, 8);
+    fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: successor.from }] }));
+  }],
+  ['wrong original', ({ successor }) => { successor.from = OTHER; }],
+  ['padded configured ID', ({ config, wake }) => {
+    fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: ` ${DRAIN_1}` }] }));
+  }],
+  ['original is the same row', ({ worker, workspaces }) => {
+    workspaces.shift();
+    worker.sessionAliases = [DRAIN_1];
+  }],
+  ['hidden predecessor alias', ({ worker, workspaces }) => {
+    workspaces.shift();
+    worker.aliases = [DRAIN_1];
+  }],
+  ['different destination', ({ successor }) => { successor.to = OTHER; }],
+  ['candidate', ({ record }) => { record.targetGone = { candidate: { session: DRAIN_2 } }; }],
+  ['stale predecessor', ({ successor }) => { successor.predecessor = DRAIN_2; }],
+  ['malformed unconfirmed ID', ({ successor }) => { successor.unconfirmed = 'short'; }],
+  ['pending recovery', ({ record }) => { record.recoverAt = new Date(NOW).toISOString(); }],
+]) test(`an unverified serving successor gets no issue wake: ${name}`, async (t) => {
+  const poll = servingDrain(issuePoll(t));
+  poll.runner.fallback = OWNER;
+  change(poll);
+  poll.save();
+  assert.equal((await poll.go()).lastDelivered, 0);
+  assert.deepEqual(poll.app.sent, []);
+  assert.ok(poll.reports.every((args) => args.includes('--error')));
+});
+
+for (const [name, change] of [
+  ['hidden predecessor alias', ({ worker, workspaces }) => {
+    workspaces.shift();
+    worker.session.sessionIds = [DRAIN_1];
+  }],
+  ['different route', ({ successor }) => { successor.from = OTHER; }],
+  ['replacement with the same destination', ({ successor }) => { successor.at = new Date(NOW).toISOString(); }],
+  ['pending target', ({ record }) => { record.targetGone = { candidate: { session: OTHER } }; }],
+  ['new host', ({ worker }) => { worker.session.hostId = 'other'; }],
+]) test(`the serving successor is verified again before queue withdrawal: ${name}`, async (t) => {
+  const poll = servingDrain(issuePoll(t));
+  const { d, app, wake } = poll;
+  const writes = [];
+  let checked = false;
+  d.exchange = async (messages, opts) => {
+    const [m] = messages;
+    if (m.type === 'get_session_queue') {
+      checked = true;
+      change(poll);
+      poll.save();
+      return [{ request_id: m.request_id, data: { items: [{ id: 'old', kind: 'message', source: 'user', display_text: wake.message }] } }];
+    }
+    if (m.type !== 'list_workspaces') writes.push(m.type);
+    return app.exchange(messages, opts);
+  };
+  assert.match((await poll.go()).lastError, /held: issue-/);
+  assert.equal(checked, true);
+  assert.deepEqual(writes, []);
+});
+
+test('an uncertain send to the serving successor cannot be repeated or redirected', async (t) => {
+  const { runner, go, sends, reports } = servingDrain(capturedIssue(t));
+  runner.fallback = OWNER;
+  assert.equal((await go()).lastDelivered, 0);
+  assert.match((await go()).lastError, /held: issue-delivery-unknown/);
+  assert.deepEqual(sends.map((m) => m.session_id), [DRAIN_2]);
+  assert.ok(reports.every((args) => args.includes('--error')));
+});
+
+test('a changed serving route after a send holds its acknowledgement and never sends again', async (t) => {
+  const poll = servingDrain(capturedIssue(t, (m) => {
+    poll.successor.from = OTHER;
+    poll.save();
+    return [{ type: 'session_message_sent', request_id: m.request_id }];
+  }));
+  assert.match((await poll.go()).lastError, /held: issue-delivery-unknown/);
+  assert.match((await poll.go()).lastError, /held: issue-delivery-unknown/);
+  assert.deepEqual(poll.sends.map((m) => m.session_id), [DRAIN_2]);
+  assert.deepEqual(poll.reports, []);
 });
 
 for (const reason of ['dispatch', 'unrelated', 'session', 'timeout', 'message ID']) test(`an issue error with ${reason} evidence cannot authorize a retry or fallback`, async (t) => {
@@ -1251,6 +1508,354 @@ test('an interrupted idle issue drain gets the actual Desk wake in one ordinary 
   assert.equal(readWakeDecisions(d.state)[0].decision, 'delivered');
 });
 
+test('an unanswered workspace lookup can use a fresh plain listing for the same issue drain', async (t) => {
+  const { home, d, go, wake, reports, workspaces } = issuePoll(t);
+  workspaces[0].archivedAt = null;
+  let listings = 0;
+  const app = await startFakeApp(home, { reply(m) {
+    if (m.type === 'list_workspaces') {
+      if (++listings === 2 || m.prefer_hydrated) return [];
+      return [{ type: 'workspace_list', request_id: m.request_id, workspaces, hydration_complete: false }];
+    }
+    if (m.type === 'list_general_chat_sessions') return [{ type: 'general_chat_sessions_list', request_id: m.request_id, sessions: [] }];
+    if (m.type === 'get_session_queue') return [{ type: 'session_queue', request_id: m.request_id, data: { items: [] } }];
+  } });
+  const held = heldExchange(home);
+  t.after(async () => { held.close(); await app.close(); });
+  d.exchange = (messages, opts) => held(messages, messages[0].type === 'list_workspaces' && listings === 1
+    ? { ...opts, waitMs: 100 } : opts);
+  d.exchange.supportsBeforeSend = true;
+  const result = await go();
+  assert.equal(result.lastDelivered, 1, result.lastError);
+  assert.deepEqual(reports, [wake.done]);
+  assert.deepEqual(app.received.filter((m) => m.type === 'send_message').map((m) => [m.session_id, m.prompt]), [[DRAIN_1, wake.message]]);
+  assert.ok(listings >= 4, 'routing, timeout, fresh lookup and dispatch check');
+});
+
+function plainDispatch(t) {
+  const poll = issuePoll(t);
+  const { d, app, workspaces, wake } = poll;
+  const [drain] = workspaces;
+  drain.archivedAt = null;
+  drain.session.isRunning = true;
+  drain.session.wasInterrupted = false;
+  const writes = [];
+  let listings = 0;
+  d.exchange = async (messages, opts) => {
+    const [m] = messages;
+    if (m.type === 'list_workspaces') {
+      const frames = await app.exchange(messages, opts);
+      if (++listings === 2) return [frames[1]];
+      if (listings === 3) frames[0].hydration_complete = false;
+      return frames;
+    }
+    if (m.type === 'get_session_queue') {
+      poll.onQueue?.();
+      return [{ request_id: m.request_id, data: { items: [{ id: 'old', kind: 'message', source: 'user', display_text: wake.message }] } }];
+    }
+    writes.push(m.type);
+    return app.exchange(messages, opts);
+  };
+  return Object.assign(poll, { drain, writes });
+}
+
+test('a plain dispatch reaches a drain with other IDs only once', async (t) => {
+  const { go, wake, app, reports, drain } = plainDispatch(t);
+  drain.projectSessionId = OTHER;
+  drain.sessionAliases = [SESSION];
+  const result = await go();
+  assert.equal(result.lastDelivered, 1, result.lastError);
+  assert.deepEqual(reports, [wake.done]);
+  assert.match((await go()).lastError, /already claimed/);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+});
+
+test('one poll distinguishes three lookup outcomes for the same drain', async (t) => {
+  const { go, wake, app, poll, state, config, d, workspaces } = issuePoll(t);
+  const [drain] = workspaces;
+  Object.assign(drain, { archivedAt: null, projectSessionId: OTHER });
+  for (const [repo, id] of [['example/paper', '43b59ce0f57f1e10'], ['example/ink', 'ab1635b625279b4e']]) {
+    poll.wakes.push({ ...wake, id, repo, message: wake.message.replace(wake.repo, repo), replaces: wake.replaces.replace(wake.repo, repo),
+      done: wake.done.map((part) => part === wake.repo ? repo : part === wake.id ? id : part) });
+  }
+  fs.writeFileSync(config, JSON.stringify({ drains: poll.wakes.map(({ repo, session }) => ({ repo, session })) }));
+  const states = Object.fromEntries(poll.wakes.map(({ repo, events }) => [repo, { pending: events }]));
+  states['example/ink'].pending = [...wake.events, { ...wake.events[0], number: 43, waitForRead: true }];
+  fs.writeFileSync(state, JSON.stringify(states));
+  let listings = 0;
+  d.exchange = async (messages, opts) => {
+    if (messages[0].type === 'list_workspaces') {
+      if (++listings === 2) throw new Error('private');
+      if ([3, 4, 5].includes(listings)) return [{ type: 'general_chat_sessions_list', sessions: [] }];
+    }
+    return app.exchange(messages, opts);
+  };
+  assert.equal((await go()).lastDelivered, 1);
+  const [failed, timeout, sent] = readWakeDecisions(d.state);
+  assert.match(failed.reason, /^held: issue-list-unavailable:/);
+  assert.match(timeout.reason, /^held: issue-list-timeout:/);
+  assert.equal(sent.decision, 'delivered');
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: poll.wakes[2].message }]);
+});
+
+test('a replaced claim stops a plain dispatch without touching its replacement or calling Desk', async (t) => {
+  const poll = plainDispatch(t);
+  const { d, wake, go, writes, reports } = poll;
+  const file = path.join(d.state, 'issue-wakes', wake.id);
+  poll.onQueue = () => fs.writeFileSync(file, 'private replacement');
+  assert.match((await go()).lastError, /held: issue-claim-changed:/);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'private replacement');
+  assert.deepEqual(writes, []);
+  assert.deepEqual(reports, []);
+});
+
+for (const [index, [reason, change]] of [
+  ['confirmation-missing', ({ drain }) => { delete drain.archivedAt; }],
+  ['destination-changed', ({ drain }) => { drain.id = 'private'; }],
+  ['destination-changed', ({ drain }) => { drain.projectSessionId = OTHER; }],
+  ['drain-changed', ({ config, wake }) => { fs.writeFileSync(config, JSON.stringify({ drains: [{ repo: wake.repo, session: OTHER }] })); }],
+].entries()) test(`a plain dispatch distinguishes issue-${reason} from a changed claim (case ${index + 1})`, async (t) => {
+  const poll = plainDispatch(t);
+  poll.onQueue = () => change(poll);
+  const result = await poll.go();
+  assert.deepEqual(poll.writes, []);
+  checkIssueReason(poll, result, 'held', reason);
+});
+
+for (const missing of ['archivedAt', 'isRunning', 'host']) {
+  test(`a complete list after a plain one still needs the drain's ${missing}`, async (t) => {
+    const poll = issuePoll(t);
+    const { d, app, workspaces } = poll;
+    const [drain] = workspaces;
+    drain.archivedAt = null;
+    let lists = 0;
+    d.exchange = async (messages, opts) => {
+      const frames = await app.exchange(messages, opts);
+      if (messages[0].type === 'list_workspaces') {
+        frames[0].hydration_complete = ++lists > 1;
+        if (lists > 1) {
+          if (missing === 'archivedAt') delete drain.archivedAt;
+          if (missing === 'isRunning') delete drain.session.isRunning;
+          if (missing === 'host') delete drain.session.executionLocation;
+        }
+      }
+      return frames;
+    };
+    checkIssueReason(poll, await poll.go(), 'held', 'confirmation-missing');
+  });
+}
+
+test('an idle drain gets a message Shepherd has never seen, even after Desk’s saved issues move on', async (t) => {
+  const { go, wake, reports, app, state } = issuePoll(t);
+  wake.replaces = `Issues waiting in ${wake.repo}:`;
+  wake.message = `${wake.replaces} #42. Carry on first: finish what you claimed. Review the ended hold before resuming: café.`;
+  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: [], claimOwner: 'other', hold: 'waiting', wakeWatch: { messageSha256: 'a'.repeat(64) } } }));
+  const result = await go();
+  assert.equal(result.lastDelivered, 1, result.lastError);
+  assert.deepEqual(reports, [wake.done]);
+  assert.match((await go()).lastError, /already claimed/);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+});
+
+for (const [problem, change] of [
+  ['missing host', ([w]) => { delete w.session.executionLocation; }],
+  ['conflicting host', ([w]) => { w.hostId = 'other'; }],
+  ['missing archive state', ([w]) => { delete w.archivedAt; }],
+  ['conflicting archive state', ([w]) => { w.session.isArchived = true; }],
+  ['archived target', ([w]) => { w.archivedAt = new Date(NOW).toISOString(); }],
+  ['conflicting session', ([w]) => { w.activeSessionId = OTHER; }],
+  ['conflicting project', ([w]) => { w.projectSessionId = OTHER; w.session.projectSessionId = OWNER; }],
+  ['unknown running state', ([w]) => { delete w.session.isRunning; }],
+  ['missing session', (ws) => { ws.shift(); }],
+  ['prefix only', ([w]) => { w.session.sessionId += '-longer'; }],
+  ['shared alias', (ws, chats) => { chats.push({ id: OTHER, sessionAliases: [DRAIN_1] }); }],
+  ['incomplete chat list', (_ws, _chats, frame) => { frame.hasMore = true; }],
+]) test(`a plain drain listing holds without using the owner: ${problem}`, async (t) => {
+  const { d, runner, app, workspaces, go, reports } = issuePoll(t);
+  runner.fallback = OWNER;
+  const chats = [];
+  const chatList = { type: 'general_chat_sessions_list', sessions: chats };
+  workspaces[0].archivedAt = null;
+  Object.assign(workspaces[0].session, { wasInterrupted: false, isRunning: true });
+  change(workspaces, chats, chatList);
+  const writes = [];
+  d.exchange = async (messages, opts) => {
+    const [m] = messages;
+    if (m.type === 'list_workspaces') return [{ type: 'workspace_list', workspaces, hydration_complete: false }, chatList];
+    if (m.type !== 'get_session_queue') writes.push(m.type);
+    return app.exchange(messages, opts);
+  };
+  const result = await go();
+  assert.match(result.lastError, /held: issue-/);
+  assert.deepEqual(writes, []);
+  assert.equal(reports[0].at(-2), '--error');
+});
+
+test('a malformed offer cannot reach a running drain or call an unverified callback', async (t) => {
+  const poll = issuePoll(t);
+  const { wake, workspaces, runner, app, go, reports } = poll;
+  workspaces[0].archivedAt = null;
+  Object.assign(workspaces[0].session, { isRunning: true, wasInterrupted: false });
+  runner.fallback = OWNER;
+  wake.done[6] = 'private';
+  assert.match((await go()).lastError, /held: issue-ack-batch:/);
+  assert.deepEqual(app.sent, []);
+  assert.deepEqual(reports, []);
+});
+
+for (const confirmed of [true, false]) test(`a refusal on a plain list checks the fallback before spending a retry (confirmed: ${confirmed})`, async (t) => {
+  const poll = capturedIssue(t, (m, count) => count === 1 ? [{ type: 'error', request_id: m.request_id, message: 'session not found' }]
+    : [{ type: 'session_message_sent', request_id: m.request_id }]);
+  const { go, workspaces, runner, sends, reports, file, wake } = poll;
+  workspaces[0].archivedAt = null;
+  if (confirmed) workspaces[1].archivedAt = null;
+  const { exchange } = poll.d;
+  poll.d.exchange = async (messages, opts) => {
+    const frames = await exchange(messages, opts);
+    if (messages[0].type === 'list_workspaces') frames[0].hydration_complete = false;
+    return frames;
+  };
+  runner.fallback = OWNER;
+  const result = await go();
+  assert.deepEqual(sends.map((m) => m.session_id), confirmed ? [DRAIN_1, OWNER] : [DRAIN_1]);
+  if (confirmed) assert.deepEqual(reports, [wake.done]);
+  else {
+    assert.match(result.lastError, /issue-confirmation-missing/);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).data.attempt, 1);
+  }
+});
+
+test('a drain retries a silent workspace request only once and needs both lists again', async (t) => {
+  const { go, app, d, workspaces } = issuePoll(t);
+  workspaces[0].archivedAt = null;
+  let lists = 0;
+  d.exchange = async (messages, opts) => {
+    if (messages[0].type !== 'list_workspaces') return app.exchange(messages, opts);
+    return ++lists === 1 ? [{ type: 'general_chat_sessions_list', sessions: [] }] : [{ type: 'workspace_list', workspaces }];
+  };
+  assert.match((await go()).lastError, /held: issue-list-timeout: .*chat/);
+  assert.equal(lists, 2);
+  assert.deepEqual(app.sent, []);
+});
+
+test('a second listing cannot erase a chat that also claimed the drain ID', async (t) => {
+  const { go, app, d, workspaces } = issuePoll(t);
+  workspaces[0].archivedAt = null;
+  let first = true;
+  d.exchange = async (messages, opts) => {
+    if (!first) return app.exchange(messages, opts);
+    first = false;
+    return [{ type: 'general_chat_sessions_list', sessions: [{ id: OTHER, sessionAliases: [DRAIN_1] }] }];
+  };
+  assert.match((await go()).lastError, /held: issue-/);
+  assert.deepEqual(app.sent, []);
+});
+
+for (const prior of ['same', 'shared', 'remote', 'archived', 'different owner']) {
+  test(`a retry checks the earlier chat evidence for a chat drain: ${prior}`, async (t) => {
+    const { go, app, d, wake } = issuePoll(t);
+    const chat = { id: DRAIN_1, executionLocation: 'local', archivedAt: null, isRunning: false };
+    const earlier = [{ ...chat }];
+    if (prior === 'shared') earlier.push({ id: OTHER, sessionAliases: [DRAIN_1] });
+    if (prior === 'remote') earlier[0].executionLocation = 'remote';
+    if (prior === 'archived') earlier[0].archivedAt = new Date(NOW).toISOString();
+    if (prior === 'different owner') earlier[0] = { ...chat, id: OTHER, sessionAliases: [DRAIN_1] };
+    let lists = 0;
+    d.exchange = async (messages, opts) => {
+      if (messages[0].type !== 'list_workspaces') return app.exchange(messages, opts);
+      if (++lists === 1) return [{ type: 'general_chat_sessions_list', sessions: earlier }];
+      return [{ type: 'workspace_list', workspaces: [] }, { type: 'general_chat_sessions_list', sessions: [chat] }];
+    };
+    const result = await go();
+    if (prior === 'same') assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+    else {
+      assert.match(result.lastError, /held: issue-/);
+      assert.deepEqual(app.sent, []);
+    }
+  });
+}
+
+test('an unfinished workspace cannot hide a verified drain or share its address', async (t) => {
+  const { go, wake, workspaces, app, reports } = issuePoll(t);
+  workspaces[0].archivedAt = null;
+  const unfinished = { id: 'building', session: {}, sessionAliases: [DRAIN_1] };
+  workspaces.push(unfinished);
+  assert.match((await go()).lastError, /held: issue-identity-shared/);
+  unfinished.sessionAliases = [OTHER];
+  unfinished.session.isRunning = true;
+  assert.match((await go()).lastError, /held: issue-list-running/);
+  delete unfinished.session;
+  assert.equal((await go()).lastDelivered, 1);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }]);
+  assert.deepEqual(reports.at(-1), wake.done);
+});
+
+for (const change of ['remote', 'unknown archive state', 'moved']) {
+  test(`a running drain verified on a plain list is checked again before writing: ${change}`, async (t) => {
+    const { go, workspaces, app, d, wake } = issuePoll(t);
+    const [drain] = workspaces;
+    drain.archivedAt = null;
+    Object.assign(drain.session, { isRunning: true, wasInterrupted: false });
+    const writes = [];
+    let changed = false;
+    d.exchange = async (messages, opts) => {
+      const [m] = messages;
+      if (m.type === 'get_session_queue') {
+        changed = true;
+        if (change === 'remote') drain.session.hostId = 'other';
+        if (change === 'unknown archive state') delete drain.archivedAt;
+        if (change === 'moved') drain.id = 'moved';
+        return [{ request_id: m.request_id, data: { items: [{ id: 'old', kind: 'message', source: 'user', display_text: wake.message }] } }];
+      }
+      if (m.type !== 'list_workspaces') writes.push(m.type);
+      const frames = await app.exchange(messages, opts);
+      if (!changed) frames[0].hydration_complete = false;
+      return frames;
+    };
+    assert.match((await go()).lastError, /held: issue-/);
+    assert.equal(changed, true);
+    assert.deepEqual(writes, []);
+  });
+}
+
+test('a mixed poll keeps the drain lookup separate from ordinary wakes', async (t) => {
+  const { go, workspaces, app, poll, wake } = issuePoll(t);
+  workspaces[0].archivedAt = null;
+  workspaces.push({ id: 'building' });
+  poll.wakes.push({ session: OWNER, message: 'Ordinary wake' });
+  assert.equal((await go()).lastDelivered, 2);
+  assert.deepEqual(app.sent, [{ id: DRAIN_1, text: wake.message }, { id: OWNER, text: 'Ordinary wake' }]);
+});
+
+test('a stopped plain drain keeps its name and ID out of the hold reason', async (t) => {
+  const poll = issuePoll(t);
+  poll.workspaces[0].archivedAt = null;
+  poll.workspaces.push({ id: 'building' });
+  poll.d.historySize = () => 501 * 1024 * 1024;
+  checkIssueReason(poll, await poll.go(), 'held', 'stopped');
+});
+
+for (const [index, [reason, responses]] of [
+  ['list-refused', ([w]) => [{ type: 'error', request_id: w.request_id, message: 'private' }]],
+  ['list-refused', (_messages, [w, c]) => [{ ...w, ok: false, error: 'private' }, c]],
+  ['list-unavailable', () => [{ type: 'socket_error', message: 'private' }]],
+  ['list-multiple', (_messages, [w, c]) => [w, w, c]],
+  ['list-mismatch', ([w], [ws, c]) => [ws, { ...c, request_id: w.request_id }]],
+  ['list-incomplete', (_messages, [w]) => [{ ...w, partial: true }]],
+].entries()) test(`a drain lookup reports issue-${reason} without retrying or exposing the reply (case ${index + 1})`, async (t) => {
+  const poll = issuePoll(t);
+  const { d, app, runner } = poll;
+  runner.fallback = OWNER;
+  let lists = 0;
+  d.exchange = async (messages, opts) => {
+    const frames = await app.exchange(messages, opts);
+    if (messages[0].type === 'list_workspaces' && ++lists === 2) return responses(messages, frames);
+    return frames;
+  };
+  checkIssueReason(poll, await poll.go(), 'held', reason);
+  assert.equal(lists, 2);
+});
+
 for (const interrupted of [false, true]) test(`a mixed Desk receipt poll sends the named batch only once (interrupted: ${interrupted})`, async (t) => {
   const { runner, config, state, workspaces, poll, go, wake, reports, app } = issuePoll(t, () => ({ ok: false, error: 'ack unavailable' }));
   workspaces[0].session.wasInterrupted = interrupted;
@@ -1346,15 +1951,18 @@ test('a selected row absent from the verified session IDs has its own hold reaso
   assert.match(result.reason, /^issue-identity-missing: /);
 });
 
-test('an ordinary issue wake can still queue behind a running drain', async (t) => {
+for (const late of [false, true]) test(`an ordinary issue wake can still queue behind a running drain${late ? ' that was idle when listed' : ''}`, async (t) => {
   const { workspaces, wake, runner, d, app, go } = issuePoll(t);
   workspaces[0].session.wasInterrupted = false;
-  workspaces[0].session.isRunning = true;
+  workspaces[0].session.isRunning = !late;
   workspaces.push(remoteWorkspace());
   runner.delivery = 'enqueue';
   const modes = [];
   d.exchange = async (messages, opts) => {
-    for (const m of messages) if (m.type === 'send_message') modes.push(m.delivery_mode);
+    for (const m of messages) {
+      if (m.type === 'send_message') modes.push(m.delivery_mode);
+      if (m.type === 'get_session_queue') workspaces[0].session.isRunning = true;
+    }
     return app.exchange(messages, opts);
   };
   assert.equal((await go()).lastDelivered, 1);
@@ -1423,7 +2031,6 @@ for (const [token, change] of [
   ['number', (w) => { w.events[0].number = 1.5; }],
   ['number-range', (w) => { w.events[0].number = 0; }],
   ['title', (w) => { delete w.events[0].title; }],
-  ['prefix', (w) => { w.replaces = 'private'; }],
   ['digest', (w) => { w.id = w.done[6] = 'feedfeedfeedfeed'; }],
   ['poll-missing', (_, argv) => { argv.length = 1; }],
   ['poll-node', (_, argv) => { argv[0] = 'other'; }],
@@ -1450,7 +2057,6 @@ for (const [token, change] of [
   ['ack-session', (w) => { w.done[7] = `--session=${OWNER}`; }],
   ['ack-config', (w) => { w.done[9] += '.old'; }],
   ['ack-state', (w) => { w.done[11] += '.old'; }],
-  ['message', (w) => { w.message = `${w.replaces} #42 Unrelated task. Drain them.`; }],
 ]) test(`an interrupted drain reports issue-${token} without lifting the stop`, async (t) => {
   const poll = issuePoll(t);
   change(poll.wake, poll.runner.command);
@@ -1459,19 +2065,22 @@ for (const [token, change] of [
   checkIssueReason(poll, result, 'undeliverable', token);
 });
 
-test('an interrupted successor stays stopped even when Desk names it directly in the poll and ack', async (t) => {
+test('an interrupted successor gets the issue wake only once Desk names it in the poll, the ack and its hand-off record', async (t) => {
   const { go, wake, state, workspaces, home, app, d } = issuePoll(t);
   fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events, successor: { from: DRAIN_1, to: DRAIN_2 } } }));
   assert.match((await go()).lastError, /interrupted/);
-  workspaces.push(lane(DRAIN_2, 'Next worker', { wasInterrupted: true }));
-  sessionHistory(home, DRAIN_2, `Succeeds: ${DRAIN_1}`, { turned: true });
+  workspaces.push({ ...lane(DRAIN_2, 'Next worker', { wasInterrupted: true }), archivedAt: null });
+  sessionHistory(home, DRAIN_2, `Succeeds: ${DRAIN_1}`, { turned: true, at: NOW - 600_000 });
   assert.match((await go()).lastError, /issue-handoff: .*interrupted/);
   assert.equal(readWakeDecisions(d.state).at(-1).resolvedSession, DRAIN_2);
   wake.session = DRAIN_2;
   wake.done[7] = `--session=${DRAIN_2}`;
-  assert.match((await go()).lastError, /issue-drain-changed: .*interrupted/);
-  assert.equal(readWakeDecisions(d.state).at(-1).resolvedSession, DRAIN_2);
+  assert.match((await go()).lastError, /issue-drain-changed/);
   assert.deepEqual(app.sent, []);
+  fs.writeFileSync(state, JSON.stringify({ [wake.repo]: { pending: wake.events, successor: { from: DRAIN_1, to: DRAIN_2, predecessor: DRAIN_1 } } }));
+  const result = await go();
+  assert.equal(result.lastDelivered, 1, result.lastError);
+  assert.deepEqual(app.sent, [{ id: DRAIN_2, text: wake.message }]);
 });
 
 test('an interrupted remote drain cannot use the local issue exception', async (t) => {
@@ -1493,7 +2102,7 @@ test('a Desk successor warning cannot bypass the previous issue batch reservatio
   assert.match((await go()).lastError, /held:/);
   assert.match((await go()).lastError, /held:/);
   workspaces.at(-1).session.wasInterrupted = true;
-  assert.match((await go()).lastError, /interrupted/);
+  assert.match((await go()).lastError, /held:/);
   assert.deepEqual(app.sent.map((send) => send.id), [DRAIN_1]);
 });
 
@@ -1552,9 +2161,8 @@ for (const [index, [reason, alter]] of [
   }],
   ['redirected', ({ workspaces, home }) => {
     workspaces.push(lane(DRAIN_2, 'Next worker'));
-    sessionHistory(home, DRAIN_2, `Succeeds: ${DRAIN_1}`, { turned: true });
+    sessionHistory(home, DRAIN_2, `Succeeds: ${DRAIN_1}`, { turned: true, at: NOW - 600_000 });
   }],
-  ['running', ({ workspaces }) => { workspaces[0].session.isRunning = true; }],
   ['not-idle', ({ home }) => { writeHistory(home, DRAIN_1, [{ type: 'assistant.turn_start', at: NOW - 600_000 }]); }],
   ['alias-changed', ({ workspaces }) => { delete workspaces[0].sessionAliases; }],
   ['routing-unavailable', () => { fs.writeFileSync(remoteFile(), 'private'); }],
@@ -1569,9 +2177,7 @@ for (const [index, [reason, alter]] of [
   ['state-unavailable', ({ state }) => { fs.rmSync(state); }],
   ['state-missing', ({ state }) => { fs.writeFileSync(state, '{}'); }],
   ['successor-from', ({ setState }) => setState({ successor: { from: DRAIN_1, to: DRAIN_2 } })],
-  ['successor-to', ({ setState }) => setState({ successor: { from: DRAIN_2, to: DRAIN_1 } })],
   ['target-gone', ({ setState }) => setState({ targetGone: { candidate: DRAIN_2 } })],
-  ['pending-changed', ({ setState }) => setState({ pending: [] })],
 ].entries()) test(`a changed issue drain reports issue-${reason} before any write (case ${index + 1})`, async (t) => {
   const poll = issuePoll(t);
   const { go, app, workspaces, d, config, state, wake, runner } = poll;
@@ -2492,7 +3098,7 @@ test('confirmed scoped cutover routes outstanding, new, and challenge wakes over
   sessionHistory(home, CUT_A, 'Original work.', { turned: true });
   sessionHistory(home, CUT_B, `Succeeds: ${CUT_A}\n\nTaking over.`, { turned: true });
   sessionHistory(home, CUT_D, 'Drain original.', { turned: true });
-  sessionHistory(home, CUT_C, `Succeeds: ${CUT_D}\n\nDrain takeover.`, { turned: true });
+  sessionHistory(home, CUT_C, `Succeeds: ${CUT_D}\n\nDrain takeover.`, { turned: true, at: NOW - 600_000 });
   fs.writeFileSync(path.join(drainsDir, 'config.json'), JSON.stringify({ drains: [{ repo: 'example/widget', session: CUT_D }] }));
 
   // Queued user messages on predecessor A: one stale watchdog wake matching `replaces`, plus one unrelated user message.

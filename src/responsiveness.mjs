@@ -1,8 +1,8 @@
 // The responsiveness bar: is this Mac still answering while agents load it? Each pass takes counts-only readings:
 // the load average, the memory pressure level and pages swapped in per second, how long `git rev-parse HEAD` takes in a
-// few session worktrees, how long the app's socket takes to say hello, and, every LIST_EVERY_MS, how a listing of the app's
+// few session worktrees, how long the app takes to answer, and, every LIST_EVERY_MS, how a listing of the app's
 // sessions ended: completed (with its time), timed out on an open socket, or unavailable (no socket, or one that failed).
-// A reading without one was not sampled. A hello is cheap for the app even when a listing is slow, so each has its own bar.
+// A reading without one was not sampled. The readiness check and the session listing have separate targets.
 // Readings are kept for a day in
 // responsiveness.jsonl (numbers only: no names, paths or session ids) and judged at the 95th percentile against a
 // target: the app under 2 s, a listing under the 30 s a send waits for one, git under 1 s, memory pressure below critical,
@@ -133,7 +133,7 @@ export function render(v) {
   const of = (n) => `${n} of ${l.sampled} listing${l.sampled === 1 ? '' : 's'}`;
   return [
     `responsiveness: ${v.misses.length ? 'OVER TARGET' : v.ok ? 'on target' : 'NOT KNOWN'} (${v.samples} readings, p95; listings: ${l.completed} completed, ${l.timedOut} timed out, ${l.unavailable} unavailable)`,
-    `  app answers  ${show(v.appP95Ms, ' ms')}  (target under ${t.appMs} ms; a hello, not a listing)`,
+    `  app answers  ${show(v.appP95Ms, ' ms')}  (target under ${t.appMs} ms; greeting or workflow list)`,
     `  app lists    ${v.listP95Ms === null ? 'no completed listing' : `${v.listP95Ms} ms`}  (p95 of completed listings; target under ${t.listMs} ms${t.listMs === LIST_WAIT_MS ? ', the wait a send allows' : ''}; one every ${LIST_EVERY_MS / 60000} min)`,
     `  timed out    ${of(l.timedOut)}  (each one is a miss)`,
     `  unavailable  ${of(l.unavailable)}  (no usable answer, so not known)`,

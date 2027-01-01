@@ -74,6 +74,18 @@ const stamp = (at) => typeof at === 'string' && Number.isFinite(Date.parse(at)) 
 const fields = ['occurrence', 'runner', 'name', 'offerId', 'generation', 'manifest', 'session', 'host', 'delivery', 'message', 'digest', 'done',
   'firstAt', 'phase', 'attempts', 'wakeId', 'dispatched', 'lastError'];
 
+// A follow-up is printed once. Neither a later copy nor an attempted receipt can authorize this recovery.
+export function unreportedFinding(slot, offerId) {
+  const pin = slot?.pin;
+  if (!pin || !scheduleReceipt(pin) || !only(slot, ['version', 'occurrence', 'owner', 'claimed', 'observation', 'pin', 'held']) ||
+      !only(pin, [...fields, 'landedAt', 'lastTriedAt']) || !UUID.test(slot.observation) || slot.held.length ||
+      slot.claimed !== true || pin.generation !== 1 || pin.offerId !== offerId || pin.phase !== 'landed' ||
+      !pin.host || !scheduleAck(pin) || !RELEASE.test(pin.done[1]) || (pin.dispatched !== undefined && pin.dispatched !== true) ||
+      ![pin.firstAt, pin.landedAt, pin.lastTriedAt].every(stamp) || pin.firstAt > pin.landedAt || pin.landedAt > pin.lastTriedAt ||
+      !stamp(pin.manifest.nextAt) || pin.manifest.seenAt !== pin.manifest.nextAt) return false;
+  return slot.occurrence === createHash('sha1').update(JSON.stringify([pin.name, pin.manifest.nextAt])).digest('hex').slice(0, 16);
+}
+
 // A legacy producer cannot authorize a receipt. The only operation allowed here is giving up this exact debt.
 // Reject unknown fields too: a newer producer may use one of them to record an attempt or a settlement.
 export function legacyLanding(slot, offerId) {

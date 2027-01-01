@@ -18,7 +18,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** The generator's version, written into every generated file; it is core's version. */
-export const ACTIONS_VERSION = "1.17.8";
+export const ACTIONS_VERSION = "1.18.38";
 const GENERATOR = `ouro-actions ${ACTIONS_VERSION}`;
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -116,8 +116,13 @@ export interface StringField extends FieldBase {
 export interface NumberField extends FieldBase {
   kind: "number" | "integer";
   min?: number;
+  /**
+   * The value must be more than this: `exclusiveMinimum: 0` for a scale factor, which can be 0.5 and never 0. Use it in
+   * place of `min`. The JSON Schemas carry it as `exclusiveMinimum`, and the Swift refuses an input outside it.
+   */
+  exclusiveMinimum?: number;
   max?: number;
-  /** Input only, and optional: the value left out takes; within `min` and `max`, and a whole number for an integer. */
+  /** Input only, and optional: the value left out takes; within the field's limits, and a whole number for an integer. */
   default?: number;
 }
 export interface BooleanField extends FieldBase {
@@ -173,6 +178,37 @@ export const field = Object.freeze({
 });
 const KINDS = Object.freeze(["string", "number", "integer", "boolean", "enum", "list", "group", "one-of"]);
 const STRUCTURED = Object.freeze(["list", "group", "one-of"]);
+/** The options only some kinds take; `checkField` says where the rest belong, with a reason of their own. */
+const KIND_OPTIONS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  maxLength: ["string"], pattern: ["string"], format: ["string"], min: ["number", "integer"], max: ["number", "integer"], const: ["boolean"], values: ["enum"],
+  of: ["list"], minItems: ["list"], maxItems: ["list"], fields: ["group"], options: ["one-of"], combinator: ["one-of"],
+});
+const FIELD_OPTIONS = ["kind", "label", "description", "optional", "ask", "protocolOnly", "returned", "flag", "nullable", "wire", "arg", "entity", "multiline", "shownAs", "default", "exclusiveMinimum", ...Object.keys(KIND_OPTIONS)];
+const ACTION_OPTIONS = ["id", "consent", "label", "description", "agent", "when", "errors", "confirm", "input", "output", "personOnly", "reaches", "source", "cli", "opensApp", "destructive", "idempotent", "openInput", "names", "cliWords"];
+
+function optionDistance(a: string, b: string): number {
+  const rows = Array.from({ length: a.length + 1 }, (_, i) => Array<number>(b.length + 1).fill(0));
+  for (let i = 0; i <= a.length; i++) rows[i]![0] = i;
+  for (let j = 0; j <= b.length; j++) rows[0]![j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      rows[i]![j] = Math.min(rows[i - 1]![j]! + 1, rows[i]![j - 1]! + 1, rows[i - 1]![j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) rows[i]![j] = Math.min(rows[i]![j]!, rows[i - 2]![j - 2]! + 1);
+    }
+  }
+  return rows[a.length]![b.length]!;
+}
+
+/** Refuses an option nothing reads, naming the one it looks like: a misspelled `confirm` would ask the person something else. */
+function checkOptions(at: string, value: object, options: readonly string[]): void {
+  for (const key of Object.keys(value)) {
+    if (options.includes(key)) continue;
+    const nearest = options.map((option) => ({ option, distance: optionDistance(key, option) })).reduce((best, next) => (next.distance < best.distance ? next : best));
+    // A longer word for an option, such as maximum for max, is too far to count as a misspelling.
+    const near = nearest.distance <= key.length / 2 ? nearest.option : options.find((option) => key.startsWith(option));
+    throw new Error(`${at}: ${key} is not an option. Fix: ${near ? `did you mean ${near}?` : `drop ${key}, or use one of ${options.join(", ")}.`}`);
+  }
+}
 const isStructured = (f: Field) => STRUCTURED.includes(f.kind);
 /** A positional CLI word: a string or enum input field declared `arg: true`. */
 const isArg = (f: Field) => "arg" in f && Boolean(f.arg);
@@ -205,7 +241,10 @@ export interface ActionError {
   fix: string;
 }
 
-/** Why only the person does it, said to the agent, and how the person does it. One line each. */
+/**
+ * Why only the person does it, said to the agent, and how the person does it. One line each. `how` finishes the words
+ * "Ask the person, who does it", so it starts in lower case: `with Pay in Account`.
+ */
 export interface PersonOnly {
   reason: string;
   how: string;
@@ -346,7 +385,7 @@ export function isGateSource(value: unknown): value is string {
 }
 
 // ---- Ouro HX's accessible-name rule (standard/hx/accessible-names.md). src/accessible-name.mts is its source, and
-// ---- pnpm hx:names copies it into src/actions.mts, src/composed.mts and src/chat-choice.mts byte for byte. Begin.
+// ---- pnpm hx:names copies it into src/actions.mts, src/composed.mts, src/chat-choice.mts and src/ideas.mts byte for byte. Begin.
 
 /** What can be wrong with an accessible name, in the order the rule checks it. */
 export type NameProblem = "empty" | "not-one-line" | "no-letter-or-number" | "machine-id" | "visible-words-missing";
@@ -490,6 +529,7 @@ function checkDefault(at: string, f: Field, input: boolean): void {
     const whole = f.kind === "integer";
     if (typeof v !== "number" || !Number.isFinite(v) || (whole && !Number.isInteger(v))) throw new Error(`${at}: default ${JSON.stringify(v)} is not ${whole ? "a whole number" : "a number"}. Fix: ${whole ? "a whole number" : "a number"} within min and max, or drop default.`);
     if (f.min !== undefined && v < f.min) throw new Error(`${at}: default ${v} is below min ${f.min}. Fix: a default of ${f.min} or more, or a lower min.`);
+    if (f.exclusiveMinimum !== undefined && v <= f.exclusiveMinimum) throw new Error(`${at}: default ${v} is not more than exclusiveMinimum ${f.exclusiveMinimum}. Fix: a default above ${f.exclusiveMinimum}, or a lower exclusiveMinimum.`);
     if (f.max !== undefined && v > f.max) throw new Error(`${at}: default ${v} is above max ${f.max}. Fix: a default of ${f.max} or less, or a higher max.`);
   }
 }
@@ -497,6 +537,10 @@ function checkDefault(at: string, f: Field, input: boolean): void {
 /** Checks one field, wherever it sits: `top` is an action's input or output field; otherwise it is inside a list, group or one-of. */
 function checkField(at: string, f: Field, input: boolean, top: boolean): void {
   if (!KINDS.includes(f?.kind)) throw new Error(`${at}: has no kind. Fix: build it with field.string, field.number, field.integer, field.boolean, field.enum, field.list, field.group or field.oneOf.`);
+  checkOptions(at, f, FIELD_OPTIONS);
+  for (const [key, kinds] of Object.entries(KIND_OPTIONS)) {
+    if ((f as unknown as Record<string, unknown>)[key] !== undefined && !kinds.includes(f.kind)) throw new Error(`${at}: ${key} is only for a ${kinds.join(" or ")} field, and this is ${f.kind === "integer" || f.kind === "enum" ? "an" : "a"} ${f.kind}. Fix: drop ${key}.`);
+  }
   if (!oneLine(f.label)) throw new Error(`${at}: label is empty or more than one line. Fix: the person's word for it, such as "Quantity".`);
   // A field's label names its input on every door a person meets: the form, the App Intent's parameter, the confirm sheet.
   const fieldNameFault = nameFault(f.label);
@@ -546,6 +590,13 @@ function checkField(at: string, f: Field, input: boolean, top: boolean): void {
       }
     }
     if (f.format !== undefined && !(STRING_FORMATS as readonly string[]).includes(f.format)) throw new Error(`${at}: format is ${JSON.stringify(f.format)}. Fix: one of ${STRING_FORMATS.join(", ")}, or leave it out.`);
+  }
+  if ("exclusiveMinimum" in f && f.exclusiveMinimum !== undefined) {
+    const limit: unknown = f.exclusiveMinimum;
+    if (f.kind !== "number" && f.kind !== "integer") throw new Error(`${at}: exclusiveMinimum is only for a number or integer field. Fix: drop exclusiveMinimum.`);
+    if (typeof limit !== "number" || !Number.isFinite(limit) || (f.kind === "integer" && !Number.isSafeInteger(limit))) throw new Error(`${at}: exclusiveMinimum is ${JSON.stringify(limit)}. Fix: ${f.kind === "integer" ? "a whole number" : "a number"} the value must be more than, such as 0.`);
+    if (f.min !== undefined) throw new Error(`${at}: has both min and exclusiveMinimum, two lower limits. Fix: min for "at least", or exclusiveMinimum for "more than".`);
+    if (f.max !== undefined && (f.kind === "integer" ? Math.floor(f.max) : f.max) <= limit) throw new Error(`${at}: max ${f.max} leaves no value more than exclusiveMinimum ${limit}. Fix: a higher max, or a lower exclusiveMinimum.`);
   }
   if (f.kind === "boolean" && f.const !== undefined && f.const !== true) throw new Error(`${at}: const is ${JSON.stringify(f.const)}. Fix: const: true, for a confirmation a program must send, or leave it out.`);
   if (f.kind === "boolean" && f.const !== undefined && f.nullable) throw new Error(`${at}: a const field can't be nullable, since const: true takes only true. Fix: drop nullable.`);
@@ -655,6 +706,7 @@ function checkErrors(at: string, errors: unknown): void {
     if (code === "person-only") throw new Error(`${at}: error code "person-only" is the person-only refusal's own, which core writes. Fix: another code, or consent "person-only".`);
     if (seen.has(code)) throw new Error(`${at}: error code "${code}" is listed twice. Fix: list each code once.`);
     seen.add(code);
+    checkOptions(`${at}: error "${code}"`, e, ["code", "means", "fix"]);
     for (const key of ["means", "fix"]) if (!oneLine(e[key])) throw new Error(`${at}: error "${code}": ${key} is empty or more than one line. Fix: write it in one line.`);
   }
 }
@@ -664,6 +716,7 @@ export function defineAction<const I extends Fields, const O extends Fields>(def
   const id = typeof def.id === "string" ? def.id : String(def.id);
   if (!ID.test(id)) throw new Error(`action ${JSON.stringify(id)}: the id is not snake_case. Fix: lowercase words joined by _, such as "add_shopping_list_item".`);
   const at = `action "${id}"`;
+  checkOptions(at, def, ACTION_OPTIONS);
   if (!(CONSENTS as readonly string[]).includes(def.consent)) throw new Error(`${at}: consent is ${JSON.stringify(def.consent)}. Fix: one of ${CONSENTS.join(", ")}.`);
   for (const key of ["label", "description", "agent"] as const) {
     if (!oneLine(def[key])) throw new Error(`${at}: ${key} is empty or more than one line. Fix: write it in one line.`);
@@ -678,8 +731,10 @@ export function defineAction<const I extends Fields, const O extends Fields>(def
   }
   if (def.consent === "person-only") {
     if (!def.personOnly || !oneLine(def.personOnly.reason) || !oneLine(def.personOnly.how)) {
-      throw new Error(`${at}: a person-only action needs personOnly, its reason and how, one line each. Fix: personOnly: { reason: "You can't <do it> for the person; only they can.", how: "<where the person does it>" }.`);
+      throw new Error(`${at}: a person-only action needs personOnly, its reason and how, one line each. Fix: how completes "who does it", such as "with Pay in Account".`);
     }
+    checkOptions(`${at} personOnly`, def.personOnly, ["reason", "how"]);
+    if (/^\p{Lu}/u.test(def.personOnly.how.trim())) throw new Error(`${at}: personOnly's how starts a new sentence, and the agent is told "Ask the person, who does it ${sentence(def.personOnly.how)}". Fix: finish those words, such as "with Pay in Account".`);
   } else {
     if (def.personOnly !== undefined) throw new Error(`${at}: personOnly is only for consent "person-only". Fix: drop personOnly, or make the consent "person-only".`);
     if (def.reaches !== undefined && def.consent !== "write") throw new Error(`${at}: reaches is only for consent "write" or "person-only"; a consequential action reaches others already and a read reaches nobody. Fix: drop reaches.`);
@@ -710,6 +765,7 @@ export function defineAction<const I extends Fields, const O extends Fields>(def
 /** The set an app generates from. Ids, CLI words and derived names must be unique, so no two surfaces collide. */
 export function defineActions(name: string, actions: readonly Action[], options: { tool?: string } = {}): ActionSet {
   if (!/^[a-z][a-z0-9-]*$/.test(name)) throw new Error(`action set ${JSON.stringify(name)}: the set name is lowercase words joined by -. Fix: such as "shopping".`);
+  checkOptions(`action set "${name}"`, options, ["tool"]);
   const tool = options.tool ?? name;
   if (!/^[a-z][a-z0-9-]*$/.test(tool)) throw new Error(`action set "${name}": tool is ${JSON.stringify(tool)}. Fix: the CLI's name, such as "shop".`);
   const seen = new Map<string, string>();
@@ -869,6 +925,7 @@ function fieldSchema(f: Field): Record<string, Json> {
   const s: Record<string, Json> = { type: f.nullable ? [type, "null"] : type, description: describe(f) };
   if (f.kind === "enum") s["enum"] = [...f.values];
   if ((f.kind === "number" || f.kind === "integer") && f.min !== undefined) s["minimum"] = f.min;
+  if ((f.kind === "number" || f.kind === "integer") && f.exclusiveMinimum !== undefined) s["exclusiveMinimum"] = f.exclusiveMinimum;
   if ((f.kind === "number" || f.kind === "integer") && f.max !== undefined) s["maximum"] = f.max;
   if (f.kind === "string" && f.maxLength !== undefined) s["maxLength"] = f.maxLength;
   if (f.kind === "string" && f.pattern !== undefined) s["pattern"] = f.pattern;
@@ -931,6 +988,7 @@ function flagSpec(f: Field): Record<string, Json> {
   if (f.kind === "enum") s["values"] = [...f.values];
   if (f.kind === "number" || f.kind === "integer") {
     if (f.min !== undefined) s["min"] = f.min;
+    if (f.exclusiveMinimum !== undefined) s["exclusiveMinimum"] = f.exclusiveMinimum;
     if (f.max !== undefined) s["max"] = f.max;
   }
   if (f.default !== undefined) s["default"] = f.default;
@@ -1120,6 +1178,10 @@ function swiftEnums(a: Action, intent: boolean): string[] {
   return out;
 }
 
+/** The checks the Swift input must pass before the handler runs: one per field with an exclusiveMinimum. */
+const swiftLimits = (a: Action) =>
+  Object.entries(a.input).flatMap(([n, f]) => ((f.kind === "number" || f.kind === "integer") && f.exclusiveMinimum !== undefined ? [{ n, f, limit: String(f.exclusiveMinimum) }] : []));
+
 function renderSwift(set: ActionSet): string {
   const L: string[] = [
     `// Generated by ${GENERATOR} from the "${set.name}" action set. Don't edit; run generate.`,
@@ -1200,6 +1262,21 @@ function renderSwift(set: ActionSet): string {
     "    public let action: String",
     "}",
     "",
+    // Only a set that declares such a limit gets the type, so no other app's file changes.
+    ...(set.actions.some((a) => swiftLimits(a).length)
+      ? [
+          "/// An input value outside its field's declared limit, refused before the handler runs. Siri and Shortcuts show",
+          "/// the person `message`.",
+          "public struct OuroActionOutOfRange: Error, Sendable, Equatable, CustomLocalizedStringResourceConvertible {",
+          "    public let action: String",
+          "    public let field: String",
+          "    public let message: String",
+          "",
+          '    public var localizedStringResource: LocalizedStringResource { "\\(message)" }',
+          "}",
+          "",
+        ]
+      : []),
     `/// The "${set.name}" action set.`,
     "public enum OuroActions {",
     "    public static let consent: [String: OuroActionConsent] = [",
@@ -1225,6 +1302,7 @@ function renderSwift(set: ActionSet): string {
   for (const a of set.actions) {
     const P = a.names.pascal;
     const agentDoor = a.consent !== "person-only";
+    const limits = swiftLimits(a);
     L.push(`// MARK: ${a.id} (${a.consent})`, "");
     L.push(...swiftEnums(a, agentDoor));
     L.push(...swiftStruct(a, `${P}Input`, a.input), "");
@@ -1260,7 +1338,18 @@ function renderSwift(set: ActionSet): string {
     L.push("    /// The handler alone, with no door and no record: what Reins, the test door, calls.");
     L.push(`    public static func run(_ input: ${P}Input) async throws -> ${P}Output {`);
     L.push(`        guard let perform else { throw OuroActionNotBound(action: id) }`);
-    L.push("        return try await perform(input)", "    }", "}", "");
+    if (limits.length) L.push("        try check(input)");
+    L.push("        return try await perform(input)", "    }");
+    if (limits.length) {
+      L.push("", "    /// Throws OuroActionOutOfRange for a value outside its field's declared limit. A value left out passes.");
+      L.push(`    public static func check(_ input: ${P}Input) throws {`);
+      for (const { n, f, limit } of limits) {
+        const refuse = `throw OuroActionOutOfRange(action: id, field: ${swiftLit(n)}, message: ${swiftLit(`${f.label} must be more than ${limit}.`)})`;
+        L.push(swiftOptional(f) ? `        if let value = input.${swiftId(n)}, !(value > ${limit}) {` : `        if !(input.${swiftId(n)} > ${limit}) {`, `            ${refuse}`, "        }");
+      }
+      L.push("    }");
+    }
+    L.push("}", "");
     const fields = personFields(a);
     if (agentDoor) {
       L.push(`public struct ${P}Intent: AppIntent {`);
@@ -1295,6 +1384,7 @@ function renderSwift(set: ActionSet): string {
         // doesn't warn about an #available else that can't run at the app's deployment target, so from those versions
         // the file builds with no warning. Below them, the else warns once. scripts/apple-check.sh builds both.
         const question = `IntentDialog(${P}Action.confirmation)`;
+        if (limits.length) L.push("        // Refused before the person is asked, since a yes couldn't run it.", `        try ${P}Action.check(self.input)`);
         L.push(
           "        // Consequential: the person says yes before it acts.",
           `        if let confirm = ${P}Action.confirm {`,

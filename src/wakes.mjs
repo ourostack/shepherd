@@ -47,19 +47,21 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { ShepherdError } from './error.mjs';
 import { allSuccessions, successorOf, verifySuccessionChain } from './handoff.mjs';
-import { loopState, promptHash, readTail } from './history.mjs';
+import { loopState, readTail } from './history.mjs';
 import { sendOnce, sendTo } from './socket.mjs';
 import { isIssuePoll, issueWakeCheck, reserveIssueBatch } from './issue-wake.mjs';
 import { deliverPickups, pickupLines, pickupSource, savePickups } from './pickups.mjs';
 import { hostOverload } from './place.mjs';
 import { followSession, resolveListed, resolveRoleSession } from './operate.mjs';
-import { listedForDrain, lookupSessionIds, rowMatchesId, rowsForWakes, rowsWithArchivedMeta } from './rows.mjs';
-import { SEND_WAIT_MS, isOversizeSession, readJson, writeJson } from './store.mjs';
+import { DrainListError, listedForDrain, lookupSessionIds, rowMatchesId, rowsForWakes, rowsWithArchivedMeta } from './rows.mjs';
+import { stateDir } from './sessions.mjs';
+import { SEND_WAIT_MS, drainsDir, isOversizeSession, readJson, writeJson } from './store.mjs';
 import { bindScheduleOccurrence, callRemote, judgeRemote, payloadDigest, readRecord, readRecords, remoteConfig, scheduleBound, updateRecord, wakeId, wireOccurrence } from './remote-wakes.mjs';
-import { OLD_SCHEDULE, conflictingSchedules, missingScheduleProof, oldSchedule, sameScheduleSend, scheduleHold, scheduleReceipt } from './schedule-receipt.mjs';
+import { OLD_SCHEDULE, conflictingSchedules, missingScheduleProof, oldSchedule, sameScheduleSend, scheduleHold, scheduleReceipt, unreportedFinding } from './schedule-receipt.mjs';
+import { verifyExclusiveSchedule } from './schedule-retirement.mjs';
 
 export const WAKE_DEFAULT_SECONDS = 300;
 export const WAKE_TIMEOUT_MS = 2 * 60000;
@@ -787,10 +789,20 @@ export function resolveWakeTarget(d, listed, spec, options) {
 }
 
 const SHARED_DRAIN_ID = 'issue-identity-shared: another entry shares a drain ID';
+const UNVERIFIED_DRAIN = 'issue-list-incomplete: the plain list did not confirm the exact local, unarchived drain';
+const CLAIM_CHANGED = 'issue-claim-changed: the saved issue claim changed or became unavailable before dispatch';
+const CONFIRMATION_MISSING = 'issue-confirmation-missing: the app did not confirm the drain identity, local host and unarchived state';
 const drainListing = (listed) => listedForDrain(listed) ?? { reason: 'issue-list-incomplete: the app did not provide a complete, consistent session list' };
-function drainIdentityProblem(facts, session) {
+function successorProblem(facts, session, successor) {
+  if (!successor) return null;
+  const prior = [successor.from, successor.predecessor, successor.unconfirmed].filter(Boolean).map((id) => id.toLowerCase());
+  return facts.folders.get(session).some((id) => prior.includes(id.toLowerCase())) ? SHARED_DRAIN_ID : null;
+}
+function drainIdentityProblem(facts, session, requireProof = facts.plain) {
   const ids = facts.folders.get(session);
   if (!ids) return 'issue-identity-missing: the listed drain has no matching session entry';
+  if (requireProof && !facts.confirmed?.has(session)) return facts.unfinished
+    ? 'issue-list-unidentified: the app listed an unfinished workspace and did not confirm the drain' : CONFIRMATION_MISSING;
   return ids.some((id) => facts.shared.has(id.toLowerCase())) ? SHARED_DRAIN_ID : null;
 }
 
@@ -812,6 +824,15 @@ function resolveListedWake(d, listed, spec, { write = false, now = d?.now?.() ??
   const checkLiveRow = (row, target, targetKind, extra = {}) => {
     const conflict = facts && drainIdentityProblem(facts, row.id);
     if (conflict) return hold(conflict);
+    const strict = facts && (facts.plain || issue.successor);
+    if (strict) {
+      if (extra.from || !rowMatchesId(row, spec.session, { exactOnly: true })) return hold(UNVERIFIED_DRAIN);
+      const changed = issue.current(row);
+      if (changed) return { ...hold(changed), session: row.id };
+      if (!facts.confirmed?.has(row.id)) return hold(CONFIRMATION_MISSING);
+      const unsafe = successorProblem(facts, row.id, issue.successor);
+      if (unsafe) return hold(unsafe);
+    }
     const check = targetKind === 'session' && !extra.from ? issue?.check : null;
     const blocked = issue?.check && extra.from
       ? 'issue-handoff: the drain was handed off to a successor'
@@ -821,6 +842,7 @@ function resolveListedWake(d, listed, spec, { write = false, now = d?.now?.() ??
     if (why) {
       const prefix = targetKind === 'role' ? `role "${target}" -> ` : '';
       const reason = blocked && why === INTERRUPTED ? `${blocked}; the session is interrupted` : `${prefix}session "${row.name}" (${shortId(row.id)}) ${why}`;
+      if (strict) return hold('issue-stopped: the drain cannot receive this wake');
       return { ok: false, code: 'stopped', row, session: row.id, name: row.name, target, targetKind, reason };
     }
     const stillCurrent = (current) => {
@@ -845,6 +867,7 @@ function resolveListedWake(d, listed, spec, { write = false, now = d?.now?.() ??
       const found = followSession(d, live, spec.session, { archived: archivedRows, write });
       return checkLiveRow(found.row, spec.session, 'session', found.from ? { from: found.from, note: found.note } : {});
     } catch (error) {
+      if (facts && (facts.plain || issue.successor)) return hold(UNVERIFIED_DRAIN);
       const archived = archivedRows.find((r) => rowMatchesId(r, spec.session));
       const trimmed = spec.session.trim().toLowerCase();
       const isCopilotMatch = Boolean(archived) && (archived.id.toLowerCase() === trimmed || (trimmed.length >= 8 && archived.id.toLowerCase().startsWith(trimmed)));
@@ -897,12 +920,15 @@ function isDefiniteSendRefusal(sent) {
 
 // Sends one wake. A wake that names what it replaces takes the older queued ones back first, and still goes out when that fails.
 export const wakeSender = (d) => async (session, message, delivery, replaces, opts = null) => {
+  const issue = opts?.issue;
+  const guardIssue = opts?.issueBatch || issue;
+  const drain = Boolean(issue || opts?.issueBatch?.direct || opts?.issueBatch?.requireProof);
   // Resolves Copilot session ids, project-session ids, aliases and hand-off chains to the live Copilot session id;
   // falls back to sending as named when the sidebar has no match (for example in unit tests with an empty fake sidebar).
   const lookup = async () => {
     let listing;
     try {
-      listing = await rowsWithArchivedMeta(d);
+      listing = await rowsWithArchivedMeta(d, d.now(), { drain, saved: true });
       return await resolveListed(d, session, listing, opts?.resolved !== true);
     } catch (error) {
       return { listed: listing?.live, error };
@@ -910,22 +936,21 @@ export const wakeSender = (d) => async (session, message, delivery, replaces, op
   };
   const found = await lookup();
   const target = found.row?.id ?? session;
-  const issue = opts?.issue;
   // Every issue batch needs a unique destination. Only a verified idle drain may bypass interruption.
-  const guardIssue = opts?.issueBatch || issue;
   const checkDrain = ({ listed, row, from, error }) => {
     // The display row omits some host and archive fields. Require a complete listing checked at both levels.
-    if (!listed) return 'issue-list-unavailable: the drain lookup failed';
+    if (!listed) return error instanceof DrainListError ? error.message : 'issue-list-unavailable: the drain lookup failed';
     const facts = drainListing(listed);
     if (facts.reason) return facts.reason;
     if (!row) return error?.code === 'no-session' ? 'issue-session-missing: the drain session is no longer listed' : 'issue-list-unavailable: the drain lookup failed';
-    if (issue && from) return 'issue-redirected: the app resolved the drain to a successor';
+    if (drain && from) return 'issue-redirected: the app resolved the drain to a successor';
     if (row.id !== session) return 'issue-session-changed: the drain ID now resolves to another session';
     const conflict = drainIdentityProblem(facts, row.id);
     if (conflict) return conflict;
-    if (opts?.issueBatch && !opts.issueBatch.current(row)) return 'issue-claim-changed: the issue batch changed before dispatch';
+    if (drain && facts.remote.has(session)) return 'issue-host-remote: the app marked the drain host as remote';
+    const problem = opts?.issueBatch?.dispatchProblem(row, facts);
+    if (problem) return problem;
     if (!issue) return stoppedReason(d, row);
-    if (facts.remote.has(session)) return 'issue-host-remote: the app marked the drain host as remote';
     return issue(row) ?? stoppedReason(d, { ...row, wasInterrupted: false });
   };
   let blocked = guardIssue && checkDrain(found);
@@ -1038,7 +1063,7 @@ export const runnerDeps = (d, now, run = runCommand, { remote, ssh = ['ssh'], re
   remote: { ...(remote ? { config: remote } : { ...remoteConfigOrError(), refresh: remoteConfigOrError }), state: d.state, ssh, ...(remoteTimeoutMs ? { timeoutMs: remoteTimeoutMs } : {}) },
   send: wakeSender(d),
   delivered: (session, message, sinceMs) => wakeDelivered(d, session, message, sinceMs),
-  listSessions: () => rowsForWakes(d, now),
+  listSessions: (options) => rowsForWakes(d, now, options),
   resolveTarget: (listed, spec, issue) => resolveWakeTargetWithDb(d, listed, spec, { write: true, now, issue }),
   now,
 });
@@ -1220,27 +1245,36 @@ export async function runWakeRunner(runner, deps, previous = {}) {
   })));
 
   remote.prepare(output.wakes);
-  let listed = null;
-  let listError = null;
-  if (output.wakes.length > 0 && typeof deps.listSessions === 'function') {
-    try {
-      listed = await deps.listSessions();
-    } catch (error) {
-      listError = error instanceof Error ? error.message : String(error);
+  // Keep listing between reservation and dispatch, with separate snapshots for mixed polls.
+  const targets = output.wakes.map((wake) => {
+    const spec = targetSpecOf(wake, runner);
+    const issue = spec && !hasCutoverSpec(spec) ? issueWakeCheck(runner, wake, deps.remote) : null;
+    return { wake, spec, issue };
+  });
+  const listings = new Map();
+  if (typeof deps.listSessions === 'function') {
+    for (const { issue } of targets) {
+      const drain = Boolean(issue?.check);
+      if (listings.has(drain)) continue;
+      try { listings.set(drain, { listed: await deps.listSessions({ drain }) }); }
+      catch (error) { listings.set(drain, { error }); }
     }
   }
-  const resolveTarget = (spec, issue = null) => {
+  const resolveTarget = (spec, issue = null, drain = Boolean(issue?.check)) => {
     const cutoverRequired = hasCutoverSpec(spec);
     if (typeof deps.listSessions === 'function') {
-      if (listError) {
-        if (issue?.check) return { ok: false, hold: true, target: spec.session, targetKind: 'session', reason: 'issue-list-failed: the app could not list the drain sessions' };
+      const snapshot = listings.get(drain);
+      if ('error' in snapshot) {
+        const { error } = snapshot;
+        if (issue?.check) return { ok: false, hold: true, target: spec.session, targetKind: 'session', reason: error instanceof DrainListError ? error.message : 'issue-list-failed: the app could not list the drain sessions' };
+        const listError = error instanceof Error ? error.message : String(error);
         if (cutoverRequired) {
           return { ok: false, hold: true, code: 'cutover-unverified', target: spec.session ?? spec.role ?? spec.stringTarget, targetKind: spec.session ? 'session' : 'role', reason: `cannot verify cutover because session listing failed: ${listError}` };
         }
         if (!spec.role && spec.session) return { ok: true, session: spec.session, target: spec.session, targetKind: 'session' };
         return { ok: false, code: 'sidebar-unlisted', target: spec.role ?? spec.stringTarget ?? spec.session, targetKind: spec.role ? 'role' : 'session', reason: `could not list sessions: ${listError}` };
       }
-      return typeof deps.resolveTarget === 'function' ? deps.resolveTarget(listed, spec, issue) : resolveWakeTarget(null, listed, spec, { now: deps.now });
+      return typeof deps.resolveTarget === 'function' ? deps.resolveTarget(snapshot.listed, spec, issue) : resolveWakeTarget(null, snapshot.listed, spec, { now: deps.now });
     }
     if (cutoverRequired) {
       return { ok: false, hold: true, code: 'cutover-unverified', target: spec.session ?? spec.role ?? spec.stringTarget, targetKind: spec.session ? 'session' : 'role', reason: 'cannot verify cutover: session listing is unavailable' };
@@ -1260,19 +1294,28 @@ export async function runWakeRunner(runner, deps, previous = {}) {
   };
 
   const deliverLocal = async (wake, primarySpec, issue, batch) => {
-    const fallbackSpec = fallbackSpecOf(wake, runner);
+    const fallbackSpec = issue?.successor ? null : fallbackSpecOf(wake, runner);
     const primary = primarySpec && await resolveTarget(primarySpec, issue);
-    const holdIssue = async (report = false) => {
-      const age = deps.now - batch.since;
+    const drain = Boolean(issue?.check);
+    const listed = listings.get(drain)?.listed;
+    const resolveFallback = () => resolveTarget(fallbackSpec, null, drain);
+    // Once a lookup needed explicit proof, keep requiring it through dispatch and acknowledgement.
+    let requireProof = listedForDrain(listed)?.plain || issue?.successor;
+    const holdIssue = async (report = false, problem = null) => {
+      const age = deps.now - batch?.since;
       const elapsed = age >= WAKE_HOLD_MS ? ` ${ageLabel(age)} ago` : '';
       const stopped = primary?.reason?.includes('interrupted') ? '; the session is interrupted' : '';
-      const reason = `held: issue-delivery-unknown: this issue batch was already claimed${elapsed}${stopped}. Leave it pending while Shepherd checks for a receipt`;
+      const reason = problem ? `held: ${problem}` : `held: issue-delivery-unknown: this issue batch was already claimed${elapsed}${stopped}. Leave it pending while Shepherd checks for a receipt`;
       decisions.push(makeDecision({ at: nowIso, runner: runner.name, decision: 'held', repo: wake.repo, target: wake.session,
-        resolvedSession: batch.prior?.check.session_id, seenAt: wake.seenAt, reason }));
+        resolvedSession: batch?.prior?.check.session_id, seenAt: wake.seenAt, reason }));
       if (report) await finishWake(wake, reason);
       else problems.push(`could not deliver a wake: ${reason}`);
     };
     if (batch?.held) return holdIssue();
+    // A malformed issue offer must not fall through to an ordinary send, prefix match or owner callback.
+    if (primary?.ok || fallbackSpec) {
+      if (issue?.reason) return holdIssue(false, issue.reason);
+    }
     if (!primarySpec) {
       const reason = 'the wake names no session and the runner has none';
       decisions.push(makeDecision({ at: nowIso, runner: runner.name, decision: 'undeliverable', repo: wake.repo, seenAt: wake.seenAt, reason }));
@@ -1282,12 +1325,13 @@ export async function runWakeRunner(runner, deps, previous = {}) {
 
     const matches = (listing, target, route) => {
       const facts = drainListing(listing);
+      requireProof ||= facts.plain;
       return !facts.reason && !route.hold && !facts.remote.has(route.session) && !facts.remote.has(target.session)
-        && !drainIdentityProblem(facts, target.session) && batch.matches(target, batch.fallback && route);
+        && !drainIdentityProblem(facts, target.session, requireProof) && !batch.mismatch(target, batch.fallback && route);
     };
     const freshTarget = async () => {
       try {
-        const fresh = await deps.listSessions();
+        const fresh = await deps.listSessions({ drain: requireProof || (!batch.fallback && !primary.from) });
         const route = await deps.resolveTarget(fresh, primarySpec, issue);
         const target = batch.fallback ? await deps.resolveTarget(fresh, fallbackSpec) : route;
         if (matches(fresh, target, route) && batch.current() && remote.authorized(wake)) return target;
@@ -1315,11 +1359,11 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     };
     const prior = batch?.prior;
     if (prior) {
-      const target = prior.fallback && fallbackSpec ? await resolveTarget(fallbackSpec) : primary;
+      const target = prior.fallback && fallbackSpec ? await resolveFallback() : primary;
       if (!matches(listed, target, primary)) return holdIssue();
       let observed;
       try { observed = await batch.observe(); } catch { return holdIssue(); }
-      // The queue lookup can overlap a handoff, a changed pending list or a different claim.
+      // The queue lookup can overlap a handoff or a different claim.
       const current = await freshTarget();
       if (!current) return holdIssue();
       if (observed === 'received') {
@@ -1343,22 +1387,37 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     const sendLocal = async (target, message, options, fallback = false) => {
       if (!batch) return confirmed(await remote.sendLocal(wake, target.session, message, options));
       const from = fallback && primary;
-      if (prior && (!batch.matches(target, from) || prior.check.hash !== promptHash(message))) return holdIssue();
+      if (prior && batch.mismatch(target, from)) return holdIssue();
+      if (fallback && requireProof && !listedForDrain(listed)?.confirmed?.has(target.session)) return holdIssue(false, CONFIRMATION_MISSING);
       const requestId = batch.begin(target, message, from);
       if (!requestId) return holdIssue();
-      const current = (row) => batch.current() && (!(batch.retry || fallback) || batch.matches({ ...target, row }, from));
+      const dispatchProblem = (row, facts) => {
+        if (!batch.current()) return CLAIM_CHANGED;
+        requireProof ||= facts.plain;
+        if (requireProof && !facts.confirmed?.has(row.id)) return CONFIRMATION_MISSING;
+        const unsafe = successorProblem(facts, row.id, issue.successor);
+        if (unsafe) return unsafe;
+        // Idle drains have their own stillCurrent check. A running drain must also be rechecked before writing.
+        if (batch.retry || fallback || requireProof || (!target.from && !options?.issue)) {
+          return batch.mismatch({ ...target, row }, from);
+        }
+        return null;
+      };
       // Read history again after the queue and route lookups: either can outlive the first send.
       const beforeRetry = (batch.retry || fallback) && (async () => {
         if (batch.retry && !await batch.retryClear()) return false;
         const destination = await freshTarget();
-        return destination && (!batch.retry || batch.historyClear()) && current(destination.row);
+        return destination && (!batch.retry || batch.historyClear()) && batch.current() && !batch.mismatch({ ...target, row: destination.row }, from);
       });
-      const issueBatch = { requestId, current, beforeRetry, retrySession: batch.retry?.session_id };
+      const issueBatch = { requestId, dispatchProblem, beforeRetry, requireProof, direct: !fallback && !target.from, retrySession: batch.retry?.session_id };
       const sent = confirmed(await remote.sendLocal(wake, target.session, message, { ...options, issueBatch }));
-      if (!batch.finish(sent, refused(sent))) return holdIssue();
+      if (!batch.finish(sent, refused(sent))) {
+        const lostClaim = sent?.held && sent.notSent && !batch.current();
+        return holdIssue(false, lostClaim ? CLAIM_CHANGED : null);
+      }
       if (sent?.held && issueBatch.beforeRetry) return holdIssue();
-      // A normal handoff warning can be sent and acknowledged, but never authorizes recovery.
-      if (sent?.ok && (batch.trusted || batch.retry) && !await freshTarget()) return holdIssue();
+      // Desk's own files say whether it moved the drain again; the app's slow list must not decide what was delivered.
+      if (sent?.ok && issue.successor && issue.current(target.row)) return holdIssue();
       return sent;
     };
     let fallbackReason = null;
@@ -1444,7 +1503,7 @@ export async function runWakeRunner(runner, deps, previous = {}) {
       return;
     }
 
-    const fb = await resolveTarget(fallbackSpec);
+    const fb = await resolveFallback();
     if (!fb.ok) {
       const reason = `${fallbackReason}; fallback unavailable (${fb.reason})`;
       decisions.push(makeDecision({
@@ -1504,11 +1563,9 @@ export async function runWakeRunner(runner, deps, previous = {}) {
     }
   };
 
-  for (const wake of output.wakes) {
+  for (const { wake, spec, issue } of targets) {
     if (await remote.deliver(wake, resolveTarget)) continue;
-    const spec = targetSpecOf(wake, runner);
-    const issue = spec && !hasCutoverSpec(spec) ? issueWakeCheck(runner, wake, deps.remote) : null;
-    const batch = (issue || wake.events) && reserveIssueBatch(deps.state ?? deps.remote?.state, runner, wake, issue, deps.issueApp, deps.now);
+    const batch = (issue || wake.events) && reserveIssueBatch(deps.state ?? deps.remote?.state, wake, issue, deps.issueApp, deps.now);
     try { await deliverLocal(wake, spec, issue, batch); }
     finally { batch?.close?.(); }
   }
@@ -1638,6 +1695,93 @@ function receiptError(reported, rec, refused) {
   return null;
 }
 
+function confirmationOrigin(slot) {
+  const { pin } = slot;
+  const config = wakesConfig();
+  const runner = config.runners.find((r) => r.name === slot.owner);
+  const remote = remoteConfig();
+  const host = remote.sessions.get(pin.session)?.host;
+  if (!config.enabled || !runner || scheduleHold(slot, [], runner, host)) throw new Error(STALE_OFFER);
+  const [node, script, ...args] = runner.command;
+  const dir = drainsDir();
+  const { values, positionals } = parseArgs({
+    args, allowPositionals: true,
+    options: { config: { type: 'string' }, state: { type: 'string' }, json: { type: 'boolean' } },
+  });
+  const done = [process.execPath, pin.done[1], 'schedule', 'ack', ...(values.config ? ['--config', path.resolve(values.config)] : []),
+    '--name', pin.name, '--wake', pin.manifest.id, ...(values.state ? ['--state', path.resolve(values.state)] : [])];
+  if (pin.done.at(-1) === '--json') done.push('--json');
+  if (!isDeepStrictEqual(positionals, ['schedule', 'poll']) || !isDeepStrictEqual(done, pin.done) ||
+      (node !== 'node' && fs.realpathSync(node) !== fs.realpathSync(process.execPath)) ||
+      script !== path.join(dir, 'run.mjs') || !pin.done[1].startsWith(path.join(dir, 'releases') + path.sep)) throw new Error(STALE_OFFER);
+  const callback = fs.lstatSync(pin.done[1], { bigint: true });
+  if (!callback.isFile() || fs.realpathSync(pin.done[1]) !== path.join(fs.realpathSync(dir), path.relative(dir, pin.done[1]))) {
+    throw new Error(STALE_OFFER);
+  }
+  return { runner, endpoint: remote.hosts[host], callback: [callback.dev, callback.ino, callback.ctimeNs, callback.size] };
+}
+
+// This path must never enter poll/reserve: losing a pin or binding is not permission to create another.
+export async function confirmScheduleReceipt({ occurrence, offerId, authorize }) {
+  if (typeof occurrence !== 'string' || !/^[0-9a-f]{16}$/.test(occurrence) || typeof offerId !== 'string' ||
+      typeof authorize !== 'function') throw new Error('the original occurrence, offer ID and Desk authorization are required');
+  const state = stateDir();
+  const original = readRecord(state, occurrence);
+  if (!unreportedFinding(original, offerId) || original.pin.lastError !== NO_OFFER) throw new Error(STALE_OFFER);
+  const { pin } = original;
+  const { id } = pin.manifest;
+  const origin = confirmationOrigin(original);
+  const verify = (slot, expected) => {
+    if (!isDeepStrictEqual(slot, expected) || !isDeepStrictEqual(confirmationOrigin(slot), origin)) throw new Error(STALE_OFFER);
+    verifyExclusiveSchedule(state, slot);
+  };
+  const update = (change) => updateRecord(state, occurrence, change, { existing: true });
+  const authorized = (slot, expected) => {
+    verify(slot, expected);
+    if (authorize(structuredClone(pin)) !== true) throw new Error(NO_OFFER);
+    verify(readRecord(state, occurrence), expected);
+  };
+  // A later observation supersedes this one even if its check never confirms the landing.
+  const observed = update((slot) => {
+    authorized(slot, original);
+    slot.observation = randomUUID();
+    return slot;
+  });
+  const ran = await callRemote(['ssh'], pin, { [pin.host]: origin.endpoint }, { check: true });
+  let answer;
+  try { answer = JSON.parse(ran.stdout); } catch { throw new Error('expected one check-only answer; the receipt stays held'); }
+  const verdict = judgeRemote({ ...ran, stdout: JSON.stringify(answer) }, pin, { check: true });
+  if (verdict.state !== 'present') throw new Error('the original landing was not confirmed; the receipt stays held');
+
+  const claimed = update((slot) => {
+    authorized(slot, observed);
+    slot.reporting = randomUUID();
+    slot.confirming = slot.reporting;
+    slot.scheduleReport = payloadDigest(JSON.stringify(pin.done));
+    slot.pin.lastError = 'the original schedule receipt was requested but has not been confirmed';
+    return slot;
+  });
+  const result = await runCommand(pin.done, WAKE_TIMEOUT_MS);
+  const error = receiptError(result, pin, false);
+  update((slot) => {
+    verify(slot, claimed);
+    delete slot.reporting;
+    delete slot.confirming;
+    if (error) {
+      slot.pin.rejected = true;
+      slot.pin.lastError = error;
+    } else {
+      slot.scheduleSettlement = { id, retired: [] };
+      slot.pin.phase = 'acked';
+      slot.pin.ackedAt = new Date().toISOString();
+      delete slot.pin.lastError;
+    }
+    return slot;
+  });
+  if (error) throw new Error(error);
+  return { ok: true, changed: true, id, offerId, occurrence };
+}
+
 // A stable occurrence guards one possible effect. A different offer can be recorded behind it, never substituted for it.
 function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
   const remote = deps.remote;
@@ -1696,6 +1840,8 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
           throw new Error('another runner owns this occurrence');
         }
         if (collision && prior) return revoke(slot, CONFLICTING_SCHEDULE);
+        // An omitted finding cannot withdraw Desk's separate, already claimed authorization.
+        if (!batch && slot.reporting && slot.confirming === slot.reporting) return;
         const hadPin = !!slot.pin;
         const session = wake && sessionOf(wake);
         const host = remote.configError ? undefined : hostOf(session);
@@ -1776,7 +1922,11 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
       const claimed = updateRecord(remote.state, occurrence, (slot) => {
         if (!currentOffer(slot)) throw new Error(STALE_OFFER);
         if (scheduleChanged(slot, reserved)) throw new Error(STALE_OFFER);
-        if (slot.claimed !== false || !rec.offerId || rec.phase !== 'pending' || rec.attempts || rec.dispatched) return;
+        if (slot.claimed !== false || !rec.offerId || rec.phase !== 'pending' || rec.attempts || rec.dispatched) {
+          // Once a try has answered, ask for the same offer again. The far Mac reads its log, journal and queue before it sends.
+          if (!rejection && rec.host !== null && rec.phase === 'pending' && rec.attempts) check = false;
+          return;
+        }
         if (rejection) throw new Error(rejection);
         slot.claimed = true;
         slot.sendOwner = token;
@@ -1834,7 +1984,7 @@ function remoteWakes(runner, deps, state, nowIso, decisions, problems) {
         if (verdict.dispatched || legacyDispatch(pin.lastError)) pin.dispatched = true;
         if (!refused && verdict.state !== 'present') {
           pin.lastError = verdict.state === 'absent'
-            ? 'the far Mac has no record of the earlier dispatch; checking only'
+            ? 'the far Mac has no record of the earlier dispatch'
             : verdict.reason ?? verdict.state;
           rejection = rejection && rejection !== NO_OFFER ? `${rejection}; ${pin.lastError}` : pin.lastError;
           return slot;

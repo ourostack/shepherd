@@ -6,23 +6,29 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ShepherdError, SidebarTimeout } from './error.mjs';
+import { cliProblem, cliSessionId, leaveMail, mailText } from './cli-mail.mjs';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
-import { canSendNow, checkDelivery, checkpoint, dispatchIds, observeDelivery, saveCheck, stillIdle } from './delivery.mjs';
-import { allSuccessions, claimants, liveRivalClaimants, liveSuccessorOf, mergeSuccessions, refreshSuccessions, succeedsAny } from './handoff.mjs';
+import { cloudSendProblem } from './cloud-followup.mjs';
+import { canSendNow, checkDelivery, checkpoint, dispatchIds, observeDelivery, saveCheck, sessionActivity, stillIdle } from './delivery.mjs';
+import { allSuccessions, claimants, liveRivalClaimants, liveSuccessorOf, mergeSuccessions, refreshSuccessions, releasedTo, succeedsAny } from './handoff.mjs';
 import { messagesIn, promptHash, readFrom, readTail, readTailFrom, TAIL_BYTES } from './history.mjs';
 import { restoreHistory } from './compress.mjs';
 import { prepareSend } from './model-fallback.mjs';
+import { kickoffLines, kickoffStamp } from './retire-inventory.mjs';
 import { landedGate } from './landed.mjs';
 import { SEND_WAIT_MS, addProbe, drainTargets, isDrainProtected, isOversizeSession, logArchive, readJson, readPending, removeProbe, writeJson } from './store.mjs';
 import { archive } from './socket.mjs';
 import { formatForApp } from './format.mjs';
+import { execFileGroup as execFile } from './group-exec.mjs';
 import { SLOW_SEND_MS, agentLabel, callingRuntime, callingSession, forwardedSession, recordedSend, replayConflict, sendVia, slowSendNotice } from './sender.mjs';
-import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsForWakes, rowsWithArchivedMeta, STATUS_TAIL_BYTES, tailFacts } from './rows.mjs';
+import { lookupSessionIds, parseLines, rowIds, rowMatchesId, rows, rowsForWakes, rowsWithArchivedMeta, STATUS_TAIL_BYTES, suppliedIds, tailFacts, usableList } from './rows.mjs';
 
 const REQUEST_WAIT_MS = 30000;
 const CREATE_WAIT_MS = 300000;
 // A repeated create has one question to answer before it can finish. On a busy Mac the app can take longer than a read allows.
 const RECOVER_WAIT_MS = 120000;
+// Setting the mode of a session that has gone idle makes the app start it again before it answers.
+const MODE_WAIT_MS = CREATE_WAIT_MS;
 const ARCHIVE_WAIT_MS = 60000;
 const ANSWER_WAIT_MS = 15000;
 // With --wait and no --timeout, how long the session has to answer once the app has taken the message.
@@ -151,6 +157,25 @@ function followChain(from, listed, successions) {
   return { row, from, note };
 }
 
+// followChain from a session that is still listed, stopping at the first listed hop that has not let go of its job: one under
+// the resume cap whose own history shows it still at work beside its claimant (releasedTo). Null when `from` itself keeps it.
+function followHandedOff(d, from, listed, successions) {
+  const live = new Set(listed.map((r) => r.id));
+  let at = from;
+  for (const seen = new Set([from]); ;) {
+    const next = claimants(at, successions)[0]?.id;
+    if (!next || seen.has(next)) break;
+    if (live.has(at) && !isOversizeSession(d, at) && !releasedTo(d, at, next, successions)) {
+      if (at === from) return null;
+      const row = listed.find((r) => r.id === at);
+      return { row, from, note: `${from.slice(0, 8)} has been handed off: delivered to its successor ${row.name} (${at.slice(0, 8)})` };
+    }
+    seen.add(next);
+    at = next;
+  }
+  return followChain(from, listed, successions);
+}
+
 // A session by id like findSession, and when a hand-off chain leads from it to a listed successor:
 // - when the named id is no longer listed (archived or gone), follows the chain to the live successor;
 // - when the named id is still listed but is an oversize session or an issue-drain target with a verified live successor,
@@ -174,7 +199,7 @@ export function followSession(d, listed, value, { archived = [], write = true } 
       }
     }
     if (shouldFollow) {
-      const redirected = followChain(direct.id, listed, allSuccessions(d, liveIds, { write }));
+      const redirected = followHandedOff(d, direct.id, listed, allSuccessions(d, liveIds, { write }));
       if (redirected) return redirected;
     }
     return { row: direct };
@@ -192,7 +217,7 @@ export function followSession(d, listed, value, { archived = [], write = true } 
       successions = allSuccessions(d, liveIds, { write });
     } catch {
       if (archivedHit.status === 'hit') {
-        throw knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) });
+        throw Object.assign(knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) }), { inApp: true });
       }
       throw error;
     }
@@ -211,7 +236,7 @@ export function followSession(d, listed, value, { archived = [], write = true } 
       }
     }
     if (archivedHit.status === 'hit') {
-      throw knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) });
+      throw Object.assign(knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) }), { inApp: true });
     }
     throw error;
   }
@@ -397,11 +422,11 @@ export async function resolveListed(d, value, { live: listed, archived }, follow
           throw new ShepherdError({ code: 'ambiguous-session', problem: `'${raw}' matches ${followedHits.length} sessions`, fix: 'give more of the id, from shepherd sessions' });
         }
       }
-      if (dbMatches.length === 1) throw knownSessionError(raw, dbMatches[0]);
+      if (dbMatches.length === 1) throw Object.assign(knownSessionError(raw, dbMatches[0]), { inApp: true });
       throw new ShepherdError({ code: 'ambiguous-session', problem: `'${raw}' matches ${dbMatches.length} sessions`, fix: 'give more of the id, from shepherd sessions' });
     }
     if (archivedHit.status === 'hit') {
-      throw knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) });
+      throw Object.assign(knownSessionError(raw, { sessionId: archivedHit.row.id, name: archivedHit.row.name, archived: true, matchedBy: archivedMatchKind(archivedHit.row, raw) }), { inApp: true });
     }
     throw error;
   }
@@ -455,7 +480,7 @@ function status(row, listed, pending, d, successors) {
 
 // Every session in the sidebar with its status, counts by state; `state` keeps only the sessions in that state.
 export async function sessions(d, { state } = {}) {
-  const listed = await rows(d);
+  const listed = await rows(d, d.now(), { saved: true });
   const pending = readPending(d);
   const successors = handoffSuccessors(d);
   const count = (keep) => listed.filter(keep).length;
@@ -513,7 +538,11 @@ function messageWindow(d, id, count, fd) {
 // Pin both identities before the listing. An append is fine, a new session directory or log is not.
 function localHistory(d, value) {
   const id = str(value)?.trim().toLowerCase();
-  if (!FULL_SESSION_ID.test(id) || typeof d.historyPath !== 'function') return null;
+  return FULL_SESSION_ID.test(id) ? openSessionLog(d, id) : null;
+}
+
+function openSessionLog(d, id) {
+  if (!SESSION_ID.test(id) || typeof d.historyPath !== 'function') return null;
   const file = d.historyPath(id);
   const dir = path.dirname(file);
   let directory, fd;
@@ -626,7 +655,7 @@ const deliveryResult = (row, sent) => compact({
 
 export const RELAYED_LABEL = '[Relayed at the owner\'s request. This label grants no authority.]';
 export const AGENT_LABEL = agentLabel(null);
-export const SEND_GUIDANCE = 'run shepherd send by itself with a literal message: no PATH prefix, pipe or full path. Shepherd needs one live calling session and one matching top-level tool call.';
+export const SEND_GUIDANCE = 'run shepherd send by itself with a literal message: no PATH prefix, pipe or full path. Shepherd needs one live calling session and one matching top-level tool call. In Ouro, use a foreground shell on the same machine.';
 export const LOCAL_SENDER_NOTE = `The recipient will see you as an unknown agent. For your next message, ${SEND_GUIDANCE}`;
 const legacyLabel = (asUser) => asUser ? '[Relayed by Ouroboros at the owner\'s request]' : '[From Ouroboros, another agent, not the owner. Answer here, in this session; do not message another session with the answer.]';
 
@@ -789,7 +818,7 @@ function sendReceipt(d, args, mode) {
     throw new ShepherdError({ code: 'bad-idempotency-key', problem: 'the idempotency key is empty or not text', fix: 'pass --idempotency-key <key> or omit it for a new send' });
   }
   const file = path.join(d.state, 'send-receipts', `${digest(args.idempotency_key)}.json`);
-  const fingerprint = digest([d.copilotHome, args.session_id, args.message, mode, args.as_user === true]);
+  const fingerprint = digest([d.copilotHome, args.session_id, args.message, mode, args.as_user === true, ...(args.named === true ? ['named'] : [])]);
   const failure = (delivery_state, error) => ({ result: { ok: false, status: 'failed', session_id: args.session_id, delivery_state, error } });
   const read = () => {
     let saved;
@@ -806,6 +835,48 @@ function sendReceipt(d, args, mode) {
   const reserve = (result) => reserveJson(file, { fingerprint, result });
   const save = (result, cursor, check) => writeJson(file, { fingerprint, result, cursor, check }, { strict: true });
   return { read, reserve, save, cancel: () => fs.unlinkSync(file) };
+}
+
+// Keep advice for this caller out of saved receipts. A --via handoff can have a null source.
+function withSenderNote(out, sender, args, forwarded) {
+  if (out.delivery_state !== 'accepted' || sender || args.as_user === true || forwarded !== undefined) return out;
+  if (process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY) {
+    return { ...out, sender_note: "The recipient will see you as an unknown agent. For your next message, run this on the source machine: shepherd send <id> --via <ssh-host> --message '<new message>' --why '<reason>' --json" };
+  }
+  return { ...out, sender_note: LOCAL_SENDER_NOTE };
+}
+
+// A command-line session, which the app does not list: its own hook hands the message over (cli-mail.mjs).
+async function sendToCli(d, args, { id, message, wait, forwarded, receipt, finish }) {
+  const refused = (error) => ({ ok: false, status: 'failed', delivery_state: 'not_sent', session_id: id, error: `not sent: ${error}` });
+  const problem = await cliProblem(d, id);
+  if (problem) return refused(problem);
+  if (wait) return refused(`session ${id} is running on the command line, and --wait works only for the app's sessions. Send without --wait, then run the next command it returns to see whether the message was read`);
+  const runtime = args.as_user === true || forwarded !== undefined ? null : await callingRuntime(d, undefined, args);
+  const sender = forwarded ?? callingSession(d, runtime, args);
+  const ref = randomUUID();
+  const { text, over } = mailText(labelled(message, args.as_user === true, args.as_user === true ? RELAYED_LABEL : agentLabel(sender)), ref);
+  if (over) return refused(`the message is ${over} bytes too long. A command-line session takes 10,240 bytes with Shepherd's label, and Copilot cuts off the rest. Put it in a file that session can open and send the path`);
+  const sent_at = new Date(d.now()).toISOString();
+  const hash = promptHash(text);
+  const result = { ok: true, status: 'queued', delivery_state: 'accepted', session_id: id, request_id: ref, sent_at, ...(sender ? { sender, prompt_sha256: hash } : {}) };
+  const check = { session_id: id, request_id: ref, status: 'queued', delivery_state: 'accepted', sent_at, hash, cli: true, cursor: checkpoint(d, id) };
+  try { receipt?.reserve({ ...result, ok: false, status: 'failed', delivery_state: 'unknown', error: `delivery is unknown: Shepherd stopped while leaving the message. Run shepherd messages ${id} --request-id ${ref}` }); }
+  catch (error) {
+    const concurrent = error.code === 'EEXIST' ? receipt.read() : null;
+    if (concurrent) return finish(concurrent, forwarded ?? runtime);
+    return refused(`could not save the receipt (${error.code ?? error.message})`);
+  }
+  try {
+    saveCheck(d, check);
+    leaveMail(d, { id, ref, text });
+  } catch (error) {
+    receipt?.cancel();
+    return refused(`could not leave the message in Shepherd's state folder (${error.code ?? error.message})`);
+  }
+  try { receipt?.save(result, undefined, check); }
+  catch (error) { result.receipt_error = `Could not save the receipt (${error.code ?? error.message}). Do not resend.`; }
+  return withSenderNote(await finish({ result, check }), sender, args, forwarded);
 }
 
 export async function send(d, args) {
@@ -828,7 +899,7 @@ export async function send(d, args) {
     // Keep the old fingerprint for pre-attribution receipts. Check the caller
     // before replaying any result, including a concurrent reservation.
     if (result.reused && result.sender) {
-      const current = caller === undefined ? await callingRuntime(d) : caller;
+      const current = caller === undefined ? await callingRuntime(d, undefined, args) : caller;
       const conflict = replayConflict(result, current, args);
       if (conflict) return conflict;
     }
@@ -856,19 +927,35 @@ export async function send(d, args) {
   let found;
   try { found = await resolved(d, args.session_id); }
   catch (error) {
+    let cli = error?.code === 'no-session' && !error.inApp ? cliSessionId(d, args.session_id) : null;
+    // With no list from the app, a session is a command-line one when the app's database answers and does not know it. With no
+    // database, only one that can read a message now is, so the app's own reason is not replaced by a guess.
+    if (error?.code === 'sidebar-unlisted') {
+      cli = cliSessionId(d, args.session_id);
+      const known = cli && await lookupSessionIds(d, cli, { exactOnly: true, strict: true })
+        .then((ids) => ids.length > 0, async (e) => e.code !== 'no-database' || await cliProblem(d, cli) !== null);
+      if (known) cli = null;
+    }
+    if (cli) return sendToCli(d, args, { id: cli, message, wait, forwarded, receipt, finish });
     if (!(error instanceof ShepherdError) || error.code !== 'sidebar-unlisted') throw error;
     const reason = error instanceof SidebarTimeout ? `${error.problem}. It is safe to retry this send.` : error.message;
     return { ok: false, status: 'failed', delivery_state: 'not_sent', session_id: args.session_id, error: `not sent: ${error.code}: ${reason}` };
   }
   let row = found.row;
   let via = followed(found);
-  // The agent's own message goes to whoever holds the job now, so the busy check and the reply wait follow the hand-off too.
-  const heir = args.as_user !== true && found.listed ? followChain(row.id, found.listed, allSuccessions(d)) : null;
+  // An agent message normally follows the hand-off; --named leaves a listed predecessor's retained work there.
+  const heir = args.as_user !== true && args.named !== true && found.listed ? followChain(row.id, found.listed, allSuccessions(d)) : null;
   if (heir) {
     via = followed({ ...heir, from: found.from ?? row.id });
+    if (!found.from) via.note += '; for a new message about work the listed predecessor kept, use --named (do not resend this message blindly)';
     row = heir.row;
   }
-  const runtime = args.as_user === true || forwarded !== undefined ? null : await callingRuntime(d, found.listed);
+  const original = via.followed_from && found.listed?.find((r) => r.id === via.followed_from);
+  for (const target of original ? [original, row] : [row]) {
+    const problem = await cloudSendProblem(d, target);
+    if (problem) return { ok: false, status: 'failed', delivery_state: 'not_sent', session_id: target.id, ...(wait ? { reply_state: 'unavailable' } : {}), error: `not sent: ${problem}` };
+  }
+  const runtime = args.as_user === true || forwarded !== undefined ? null : await callingRuntime(d, found.listed, args);
   const sender = forwarded ?? callingSession(d, runtime, args);
   const enqueue = mode === 'enqueue';
   const ref = enqueue ? randomUUID() : undefined;
@@ -950,14 +1037,7 @@ export async function send(d, args) {
     try { saveCheck(d, check); }
     catch (error) { result.receipt_error = `Could not save the delivery check (${error.code ?? 'storage unavailable'}). Do not resend.`; }
   }
-  // Keep advice for this caller out of saved receipts. A --via handoff can have a null source.
-  const forCaller = (out) => {
-    if (out.delivery_state !== 'accepted' || sender || args.as_user === true || forwarded !== undefined) return out;
-    if (process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY) {
-      return { ...out, sender_note: "The recipient will see you as an unknown agent. For your next message, run this on the source machine: shepherd send <id> --via <ssh-host> --message '<new message>' --why '<reason>' --json" };
-    }
-    return { ...out, sender_note: LOCAL_SENDER_NOTE };
-  };
+  const forCaller = (out) => withSenderNote(out, sender, args, forwarded);
   if (receipt && requestId) {
     try { receipt.save(result, cursor, check); }
     catch (error) { return forCaller({ ...result, ok: false, error: `delivery is ${result.delivery_state}; could not save the receipt (${error.message}). Run shepherd messages ${row.id} to look for it. Not finding it there does not make sending again safe` }); }
@@ -1055,9 +1135,14 @@ function repositoryLabel(repo, index) {
   return name ? `repository '${name}'` : `repository entry ${index + 1}`;
 }
 
+// The app keeps a GitHub-only registration beside a checkout of the same repository, with an empty checkout path and no sidebar
+// row (ourostack/ouro-ui twice on 2026-12-31). It can host no local session, so it never competes with a checkout that matches.
+const remoteOnly = (repo) => isRecord(repo) && repo.mainRepoPath === '' && repo.showInSidebar === false;
+
 // A partial list can identify a checkout, but cannot establish that one is missing.
 function repositoryMatches(frame, source) {
   const matches = [];
+  const remote = [];
   const seen = new Set();
   const duplicates = new Set();
   let invalid, invalidMatch;
@@ -1076,12 +1161,19 @@ function repositoryMatches(frame, source) {
       if (!(error instanceof ShepherdError) || error.code !== 'bad-repository') throw error;
       problem = error.problem;
     }
+    if (match && !badScope && (source.path || !badHost) && remoteOnly(repo)) { remote.push([repo, `${repositoryLabel(repo, index)}: ${problem}`]); continue; }
     if (match && !badScope && (source.path || !badHost)) matches.push(repo);
     if (problem) {
       const detail = `${repositoryLabel(repo, index)}: ${problem}`;
       invalid ??= detail;
       if (match) invalidMatch ??= detail;
     }
+  }
+  // With no checkout to prefer, a remote-only match is refused as before.
+  if (!matches.length && remote.length) {
+    matches.push(...remote.map(([repo]) => repo));
+    invalid ??= remote[0][1];
+    invalidMatch ??= remote[0][1];
   }
   const duplicate = matches.length ? matches.find((repo) => duplicates.has(repo.id))?.id : duplicates.values().next().value;
   if (duplicate) throw new ShepherdError({ code: 'projects-unlisted', problem: `the app listed duplicate repository id '${duplicate}'`, fix: 'resolve the duplicate in the app before retrying the same shepherd create command; only use a unique repository id with --project, without --add' });
@@ -1094,11 +1186,52 @@ function repositoryMatches(frame, source) {
   return matches;
 }
 
+// owner/repo from a GitHub.com remote URL, or null for any other remote.
+function githubRemote(url) {
+  const match = /^(?:(?:https?|git):\/\/(?:[^/@]*@)?(?:www\.)?github\.com(?::\d+)?\/|ssh:\/\/(?:[^/@]*@)?(?:ssh\.)?github\.com(?::\d+)?\/|(?:[^/@:]*@)?github\.com:\/?)([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(url);
+  return match && githubSelector(`${match[1]}/${match[2]}`) ? { githubHost: 'github.com', githubOwner: match[1], githubRepo: match[2] } : null;
+}
+
+// The checkout's own origin. --git-dir keeps Git from answering for a repository around the checkout.
+const checkoutOrigin = (root) => new Promise((resolve, reject) => {
+  execFile('git', [`--git-dir=${path.join(root, '.git')}`, 'remote', 'get-url', 'origin'], { timeout: REQUEST_WAIT_MS }, (error, stdout) => {
+    if (!error) resolve(stdout.trim());
+    // Git's own exit code means there is no usable checkout or no origin. Without one, Git never answered.
+    else if (typeof error.code === 'number') resolve(null);
+    else reject(unlisted(`could not read the origin of the checkout at ${root} (${error.code ?? 'git did not answer in time'})`));
+  });
+});
+
+// The app leaves GitHub identity out of a list it has not hydrated. Read what is missing from every checkout, so a second match still shows.
+async function identifyRepositories(repositories) {
+  const identified = [...repositories];
+  const missing = [...repositories.entries()].filter(([, repo]) => !repositoryProblem(repo) && !(repo.githubOwner && repo.githubRepo)
+    && path.isAbsolute(repo.mainRepoPath) && rootScope(repo.workingDirectory) && (repo.containerKind ?? 'repository') === 'repository');
+  const next = async () => {
+    for (let entry = missing.shift(); entry; entry = missing.shift()) {
+      const [index, repo] = entry;
+      const url = await checkoutOrigin(repo.mainRepoPath);
+      identified[index] = { ...repo, ...(url ? githubRemote(url) : null) };
+    }
+  };
+  await Promise.all(Array.from({ length: 6 }, next));
+  return identified;
+}
+
 // Ask for GitHub identity, and never use a broadcast to decide a checkout is missing.
 async function listTargets(d, source) {
-  let listed = await ask(d, { type: 'list_repositories', ...(source ? { prefer_hydrated: true } : {}) }, (reply, requestId) => (
+  const list = (options) => ask(d, { type: 'list_repositories', ...options }, (reply, requestId) => (
     reply.type === 'repository_list' && ((!source && !reply.request_id) || reply.request_id === requestId) ? 'ok' : 'ignore'
   ), REQUEST_WAIT_MS);
+  let listed = await list(source ? { prefer_hydrated: true } : {});
+  // An app that never finishes hydrating never answers that. The list it can give may show a checkout, never that one is missing.
+  if (source && !listed.ok && !listed.frame) {
+    listed = await list({});
+    if (listed.ok) listed.frame = { ...listed.frame, hydration_complete: false };
+  }
+  if (source?.github_owner && listed.ok && listed.frame.hydration_complete === false && Array.isArray(listed.frame.repositories)) {
+    listed.frame = { ...listed.frame, repositories: await identifyRepositories(listed.frame.repositories) };
+  }
   let key = 'repository_id';
   // Only old builds answer with singular project_list. Today's projects_list contains persistent Projects.
   if (!listed.ok && /unknown variant .?list_repositories/i.test(listed.error ?? '')) {
@@ -1284,6 +1417,54 @@ function createOptions(d, args, kickoff) {
   };
 }
 
+// A tail can hide the first message. Only a complete, stable log belonging to the
+// original session can establish that it stopped without taking any message.
+function kickoffEvidence(d, id, { at, cursor }) {
+  const log = openSessionLog(d, id);
+  if (!log) return false;
+  try {
+    const before = fs.fstatSync(log.fd);
+    if (!Number.isFinite(at) || at <= 0 || cursor === null || (cursor?.identity && cursor.identity !== historyIdentity(before))
+      || fs.existsSync(`${d.historyPath(id)}.gz`)) return false;
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    let offset = 0, stopped = false, valid = true;
+    const now = d.now();
+    for (const line of kickoffLines(log.fd, before.size)) {
+      const start = offset;
+      offset += line.length + 1;
+      // A bad event rules out a retry, but a subsequent message still counts.
+      let event;
+      try { event = JSON.parse(decoder.decode(line)); }
+      catch { event = null; }
+      if (!start && (event?.type !== 'session.start' || event.agentId !== undefined || event.data?.sessionId !== id)) return false;
+      if (!isRecord(event)) { valid = false; continue; }
+      const { type, data, timestamp, agentId } = event;
+      if ([event.sessionId, event.session_id, data?.sessionId, data?.session_id].some((owner) => owner != null && owner !== id)) {
+        if (type === 'session.start' || type === 'session.resume') return false;
+        valid = false;
+        continue;
+      }
+      if (type === 'user.message') return { message: true };
+      const time = typeof timestamp === 'string' ? Date.parse(timestamp) : NaN;
+      if (!str(type)?.trim() || !Number.isFinite(time) || time > now) valid = false;
+      if (agentId !== undefined) {
+        if (!str(agentId)?.trim() || !agentId.isWellFormed() || agentId.includes('\uFFFD')) valid = false;
+        continue;
+      }
+      if (start && type === 'session.start') valid = false;
+      stopped = type === 'session.shutdown' && time > at && start >= (cursor?.offset ?? 0);
+    }
+    const stamp = kickoffStamp(before);
+    return valid && stopped && log.matches() && stamp === kickoffStamp(fs.fstatSync(log.fd)) && { stamp };
+  } catch (error) {
+    d.log?.(`could not verify kickoff history (${error.code ?? 'incomplete history'})`);
+    return false;
+  } finally { log.close(); }
+}
+
+const CHECK_KICKOFF = 'Repeat shepherd create with the same inputs and --idempotency-key to check again. Do not send separately or create another session';
+const unknownKickoff = (id) => `Kickoff delivery is unknown. Run shepherd messages ${id} to look for it. ${CHECK_KICKOFF}`;
+
 // Each irreversible step has a separate exclusive claim. A late reply or overlapping retry cannot
 // overwrite a later step. Bind the inputs without storing the brief or caller's key.
 function createReceipt(d, args, key) {
@@ -1300,7 +1481,7 @@ function createReceipt(d, args, key) {
   try { home = fs.realpathSync.native(d.copilotHome); }
   catch (error) { throw failure(error); }
   const fingerprint = digest([home, relative ? process.cwd() : null, ordered(inputs), ordered(kickoff ?? {})]);
-  function read(stage) {
+  function read(stage, includeDispatch = false) {
     let record;
     try {
       record = JSON.parse(fs.readFileSync(file(stage), 'utf8'));
@@ -1310,7 +1491,9 @@ function createReceipt(d, args, key) {
       throw failure(error);
     }
     if (record.fingerprint !== fingerprint) throw new ShepherdError({ code: 'create-key-conflict', problem: 'this key belongs to a different create request', fix: 'repeat the original inputs and app home, or use a new key for a new session' });
-    return record.data;
+    if (includeDispatch || record.data.delivery_state !== 'unknown') return record.data;
+    const { dispatch, ...result } = record.data;
+    return { ...result, error: unknownKickoff(result.session_id) };
   }
   function claim(stage, data) {
     try { reserveJson(file(stage), { fingerprint, data, check: digest([fingerprint, stage, data]) }); }
@@ -1325,13 +1508,70 @@ function createReceipt(d, args, key) {
   }
   // Racing callers compete for the same decision. Only a later call, seeing proof
   // that nothing was sent, can start the next attempt.
-  let kickoffStage = 'kickoff';
-  let previous = read('result') ?? read(kickoffStage);
-  for (let n = 1; previous?.delivery_state === 'not_sent'; n++) {
-    kickoffStage = `kickoff-${n}`;
+  let kickoffStage, recovery;
+  let previous = read('result');
+  for (let n = 0; !previous; n++) {
+    kickoffStage = n ? `kickoff-${n}` : 'kickoff';
     previous = read(kickoffStage);
+    if (!previous) break;
+    if (previous.delivery_state === 'unknown') {
+      recovery = { stage: kickoffStage, original: previous };
+      if (read(`${kickoffStage}-missed`)?.delivery_state !== 'not_sent') {
+        kickoffStage = `kickoff-${n + 1}`;
+        break;
+      }
+    } else if (previous.delivery_state !== 'not_sent') break;
+    previous = null;
   }
-  return { read, claim, kickoffStage, previous };
+  function attempt(stage) {
+    const { dispatch } = read(stage, true);
+    // Old senders recorded no PID or completion. Their socket could still
+    // be waiting for its acknowledgement until the original timeout.
+    if (!dispatch) {
+      const at = fs.statSync(file(stage)).mtimeMs;
+      return d.now() - at >= SEND_WAIT_MS ? { at } : null;
+    }
+    if (!read(`${stage}-ended`)) {
+      // The first caller may still receive an acknowledgement. A crashed
+      // writer cannot leave an end marker, so only a missing process counts.
+      try { process.kill(dispatch.pid, 0); return null; }
+      catch (error) { if (error.code !== 'ESRCH') return null; }
+    }
+    return dispatch;
+  }
+  return { read, claim, kickoffStage, previous, recovery, attempt, current: () => createReceipt(d, args, key).previous };
+}
+
+// Choose the next exclusive stage before any await. A caller delayed by a
+// lookup must share that stage's decision, even when it was a refusal.
+function kickoffRetry(d, receipt) {
+  const { read, claim, kickoffStage, recovery: { stage, original } } = receipt;
+  const session = read('session');
+  const id = original.session_id;
+  const attempt = receipt.attempt(stage);
+  if (!attempt || original.created !== true || !str(id) || session?.session_id !== id ||
+    session.workspace_id !== original.workspace_id || !read('request')) return null;
+  const evidence = () => {
+    if (read('message')) return;
+    const observed = kickoffEvidence(d, id, attempt);
+    // A later truncation must never turn observed delivery into permission to send.
+    if (observed.message) claim('message', { session_id: id });
+    return observed.stamp;
+  };
+  const stamp = evidence();
+  if (!stamp) return null;
+  const current = () => {
+    const decision = read(kickoffStage);
+    return decision ? receipt.current() ?? decision : read('result');
+  };
+  const held = () => ({ ...(current() ?? original), reused: true });
+  const empty = async () => (await sessionActivity(d, id, REQUEST_WAIT_MS)).items?.length === 0;
+  const release = () => {
+    if (stamp !== evidence() || current()) return false;
+    claim(`${stage}-missed`, { delivery_state: 'not_sent', session_id: id });
+    return true;
+  };
+  return { current, held, empty, release };
 }
 
 // Whether this key's receipts still name the session it made.
@@ -1377,15 +1617,17 @@ function sessionEvidence(w) {
   const s = w.session;
   const current = [s?.copilotSessionId, s?.sessionId, w.activeSessionId, w.sessionId].filter((v) => v != null);
   const related = [w.id, w.projectSessionId, s?.projectSessionId,
-    ...[w.sessionAliases, s?.sessionAliases, s?.aliases].filter(Array.isArray).flat()].filter(str);
+    ...[w.sessionAliases, w.aliases, s?.sessionAliases, s?.aliases].filter(Array.isArray).flat()].filter(str);
   const nested = s?.copilotSessionId ?? s?.sessionId;
   if (nested && s?.id && s.id !== nested) related.push(s.id);
-  const id = s?.copilotSessionId ?? current.find((v) => !related.includes(v));
+  // The app also lists a workspace's current session among its aliases. It is still the session when no other current ID is named.
+  const project = [w.id, w.projectSessionId, s?.projectSessionId];
+  const only = new Set(current).size === 1 && !project.includes(current[0]) ? current[0] : undefined;
+  const id = s?.copilotSessionId ?? current.find((v) => !related.includes(v)) ?? only;
   const disagrees = (value) => value !== id && !related.includes(value);
   const conflict = current.length > 0 && ((s !== undefined && !isRecord(s)) || !str(id) || !SESSION_ID.test(id)
     || current.some(disagrees) || (s?.id != null && disagrees(s.id)));
-  const ids = [...current, ...related, s?.id, ...(Array.isArray(w.sessionIds) ? w.sessionIds : [])].filter(str);
-  return { id, conflict, ids };
+  return { id, conflict: conflict || [w.copilotSessionId, s?.activeSessionId].some((v) => v != null && disagrees(v)) };
 }
 
 // A workspace can exist before it has a session, so it is not necessarily in rows() yet. When ownership cannot be confirmed,
@@ -1414,15 +1656,17 @@ async function lateWorkspace(d, request, workspaceId) {
   const others = new Set();
   let unreadable = false;
   for (const row of listed.frame.workspaces) {
-    if (row === workspace) continue;
     if (!isRecord(row)) { unreadable = true; continue; }
+    const outer = suppliedIds(row), nested = suppliedIds(row.session ?? {});
+    if (!outer.valid || !nested.valid || (row.session != null && !isRecord(row.session))) unreadable = true;
+    if (row === workspace) continue;
     if (row.id === workspace.id) return { problem: `the app lists more than one entry for workspace ${workspace.id}` };
-    for (const id of sessionEvidence(row).ids) others.add(id.toLowerCase());
+    for (const id of [...outer.ids, ...nested.ids]) others.add(id.toLowerCase());
   }
   if (evidence.id && others.has(evidence.id.toLowerCase())) return { problem: 'another workspace reports the same session id' };
   const candidate = SESSION_ID.test(evidence.id ?? '') && matchesCreate(workspace, request, true) ? evidence.id : undefined;
-  if (listed.frame.partial || listed.frame.has_more || listed.frame.next_cursor) return { candidate, problem: "the app's list is incomplete, so another workspace could claim the same session" };
   if (unreadable) return { candidate, problem: "the app's list has an unreadable entry, so another workspace could claim the same session" };
+  if (!usableList(listed.frame, 'workspaces') || listed.frame.hasMore || listed.frame.nextCursor) return { candidate, problem: "the app's list is incomplete, so another workspace could claim the same session" };
   return { workspace, evidence, others };
 }
 
@@ -1456,7 +1700,13 @@ export async function create(d, args, first = null) {
   const chat = args.session_kind === 'chat' || (!project && args.session_kind === undefined);
   if (chat && args.add === true) throw badRepository('a standalone chat cannot add a repository');
   if (!chat && !project) throw new ShepherdError({ code: 'no-project', problem: 'a session needs a project (its id or name; shepherd sessions shows project_id on its sessions)', fix: 'pass --project <id or name>, or --session-kind chat for a standalone chat' });
-  const receipt = args.idempotency_key === undefined ? null : createReceipt(d, args, args.idempotency_key);
+  let receipt = args.idempotency_key === undefined ? null : createReceipt(d, args, args.idempotency_key);
+  let retry;
+  if (receipt?.recovery && (!receipt.previous || receipt.previous.delivery_state === 'unknown')) {
+    retry = !first && kickoffRetry(d, receipt);
+    if (!retry) return { ...(receipt.current() ?? receipt.recovery.original), reused: true };
+    receipt = { ...receipt, previous: null, current: retry.current };
+  }
   if (receipt?.previous) return { ...receipt.previous, reused: true };
   let session = receipt?.read('session');
   let open = receipt?.read('open');
@@ -1488,7 +1738,7 @@ export async function create(d, args, first = null) {
   // Every caller of this stops before the kickoff is reserved, so the first message was not sent.
   const unknown = (reason, candidate) => {
     // An overlapping call may have reached the kickoff while this one waited for the app.
-    const done = receipt && createReceipt(d, args, args.idempotency_key).previous;
+    const done = receipt?.current();
     if (done) return { ...done, reused: true };
     const canFind = knownWorkspace || recoverableBranch(request);
     let key, warning;
@@ -1535,7 +1785,16 @@ export async function create(d, args, first = null) {
         error: `Creation request not sent (${reply.error}). After fixing the error, ${retry}` });
     }
     if (reply.frame?.request_id === requestId && /^(error|session_creation_failed|workspace_creation_failed)$/.test(reply.frame.type)) {
-      return finish({ ok: false, created: false, ...request.registration, error: reply.error });
+      const refused = { ok: false, created: false, ...request.registration, error: reply.error };
+      if (!receipt) return refused;
+      // Refusal and kickoff compete for the same durable decision, even across processes.
+      while (true) {
+        const latest = createReceipt(d, args, args.idempotency_key);
+        if (latest.recovery) return { ...(latest.previous ?? latest.recovery.original), reused: true };
+        const existing = latest.previous ?? latest.claim(latest.kickoffStage, refused);
+        if (!existing) return reused ? { ...refused, reused: true } : refused;
+        if (existing.delivery_state !== 'not_sent') return { ...(receipt.current() ?? existing), reused: true };
+      }
     }
     return unknown(reply.error ?? 'the app did not confirm the requested session');
   };
@@ -1545,7 +1804,9 @@ export async function create(d, args, first = null) {
   if (dispatched && !chat) {
     recovered = await lateWorkspace(d, request, knownWorkspace);
     workspace = recovered?.workspace;
+    if (retry && (workspace?.isRunning || workspace?.session?.isRunning)) return retry.held();
     if (session && (!workspace || !matchesCreate(workspace, request, true) || workspace.id !== session.workspace_id || recovered.evidence.id !== session.session_id)) {
+      if (retry) return retry.held();
       const blocked = { ok: false, created: true, ...request.registration, ...session, error: `The app did not confirm which workspace owns session ${session.session_id}${recovered?.problem ? ` (${recovered.problem})` : ''}.${kickoff.prompt ? ' It still needs its first message, which was not sent.' : ''} Check shepherd sessions before retrying with the same --idempotency-key; do not create another session` };
       return kickoff.prompt ? finish({ ...blocked, delivery_state: 'not_sent' }) : { ...blocked, reused: true };
     }
@@ -1568,6 +1829,8 @@ export async function create(d, args, first = null) {
     if (!made.ok) return failed(made, request.request_id);
     workspace = made.frame.workspace;
   }
+  const completed = receipt?.current();
+  if (completed) return { ...completed, reused: true };
   if (!session) {
     let id, cwd;
     if (!chat) {
@@ -1597,6 +1860,8 @@ export async function create(d, args, first = null) {
         ...(chat ? compact({ cwd: os.homedir(), session_type: 'general_chat', permission_mode: str(kickoff.permission_mode) })
           : { workspace_id: knownWorkspace, cwd, permission_mode: permissionMode }),
       }, 'session_created', chat ? REQUEST_WAIT_MS : CREATE_WAIT_MS, () => {
+        const completed = receipt?.current();
+        if (completed) return completed;
         if (chat) return receipt?.claim('request', request);
         open = { workspace_id: knownWorkspace, request_id };
         return receipt?.claim('open', open);
@@ -1610,11 +1875,12 @@ export async function create(d, args, first = null) {
     session = compact({ session_id: id, workspace_id: knownWorkspace });
     if (receipt?.claim('session', session)) return create(d, args, first);
   }
-  const result = await finishCreate(d, args, session, request.registration, receipt, first);
+  const result = await finishCreate(d, args, session, request.registration, receipt, first, retry);
+  if (retry && !result.reused && result.delivery_state === 'not_sent' && (!await retry.empty() || !retry.release())) return retry.held();
   return finish(result);
 }
 
-async function finishCreate(d, args, session, registration, receipt, first) {
+async function finishCreate(d, args, session, registration, receipt, first, retry) {
   const { session_id: id } = session;
   const name = str(args.name);
   const prompt = str(args.kickoff?.prompt);
@@ -1627,13 +1893,21 @@ async function finishCreate(d, args, session, registration, receipt, first) {
   if (name) setup.push(['name', 'rename_session', 'session_title_updated', 'title', name]);
   if (mode && (receipt || mode !== 'interactive')) setup.push(['mode', 'set_session_mode', 'session_mode_result', 'mode', mode]);
   for (const [step, type, confirmation, field, value] of setup) {
+    let completed = receipt?.current();
+    if (completed) return { ...completed, reused: true };
     if (receipt?.read(step)?.session_id === id) continue;
-    const answer = await ask(d, { type, session_id: id, [field]: value }, (reply, requestId) => {
+    const checking = receipt ? { exchange: (frames, options) => guardedExchange(d, frames, options, () => {
+      completed = receipt.current();
+      return !completed;
+    }) } : d;
+    const answer = await ask(checking, { type, session_id: id, [field]: value }, (reply, requestId) => {
       if (reply.type !== confirmation || reply.session_id !== id || (reply.request_id && reply.request_id !== requestId)) return 'ignore';
       if (reply.error || reply.ok === false || reply.success === false) return 'fail';
       return reply[field] === value || (step === 'mode' && reply.mode === undefined) ? 'ok' : 'fail';
-    }, REQUEST_WAIT_MS);
+    }, step === 'mode' ? MODE_WAIT_MS : REQUEST_WAIT_MS);
     if (!receipt) continue;
+    completed ??= receipt.current();
+    if (completed) return { ...completed, reused: true };
     if (!answer.ok) {
       const reason = answer.error === confirmation ? `unexpected ${step} reply` : answer.error;
       return {
@@ -1646,14 +1920,24 @@ async function finishCreate(d, args, session, registration, receipt, first) {
   let sent = null;
   if (prompt) {
     const text = first ? prompt : labelled(prompt, args.as_user === true);
-    let concurrent, refused, reserved = false;
+    let concurrent, refused, reserved = false, finished = false;
     const claim = () => {
-      concurrent = receipt.claim(receipt.kickoffStage, { ...result, ok: false, delivery_state: 'unknown', error: `Kickoff delivery is unknown. Run shepherd messages ${id} to look for it. Not finding it there does not make sending again safe; do not create another session` });
+      concurrent = receipt.current();
+      if (!concurrent && retry && !retry.release()) concurrent = retry.held();
+      concurrent ??= receipt.claim(receipt.kickoffStage, { ...result, ok: false, delivery_state: 'unknown',
+        dispatch: { at: d.now(), pid: process.pid, cursor: checkpoint(d, id) },
+        error: unknownKickoff(id) });
       reserved = !concurrent;
       return reserved;
     };
-    const reserve = first ? async () => {
-      refused = await first.beforeSend(id, text);
+    const reserve = first || retry ? async () => {
+      if (first) refused = await first.beforeSend(id, text);
+      if (retry && !await retry.empty()) {
+        concurrent = retry.held();
+        return false;
+      }
+      // The send socket may have closed while the queue check was pending.
+      if (finished) return false;
       return refused ? false : claim();
     } : claim;
     const sending = receipt ? { ...d, exchange(frames, options) {
@@ -1666,13 +1950,16 @@ async function finishCreate(d, args, session, registration, receipt, first) {
     catch (error) {
       if (error.code === 'create-receipt') throw error;
       sent = { ok: false, delivery_state: 'unknown', error: `kickoff failed (${error.code ?? error.message}); dispatch could not be confirmed` };
-    }
+    } finally { finished = true; }
     if (concurrent) return { ...(receipt.read('result') ?? concurrent), reused: true };
+    if (retry && !reserved && sent.delivery_state !== 'not_sent') return retry.held();
+    if (reserved && sent.delivery_state === 'unknown') receipt.claim(`${receipt.kickoffStage}-ended`, { session_id: id });
     if (receipt && !reserved && sent.delivery_state !== 'not_sent') {
       sent = { ok: false, delivery_state: 'not_sent', error: refused ?? sent.frame?.message ?? 'the app socket did not open' };
     }
   }
   let next = `Run shepherd messages ${id} to look for the kickoff; do not create another session`;
+  if (receipt && sent?.delivery_state === 'unknown') next = CHECK_KICKOFF;
   if (sent?.delivery_state === 'not_sent') {
     next = receipt ? 'After fixing the error, repeat shepherd create with the same inputs and the same --idempotency-key; do not create another session'
       : `Run shepherd send ${id} --message <text> --why <reason> after fixing the reported error; do not create another session`;
@@ -1724,7 +2011,7 @@ export async function archiveSession(d, args) {
     checkRunning((await resolveSession(d, row.id, { follow: false })).row);
   }
   const refreshListed = async () => {
-    const all = await rowsForWakes(d, d.now());
+    const all = await rowsForWakes(d, d.now(), { saved: false });
     const current = all.find(r => !r.archived && r.id === row.id);
     if (!current || current.workspaceId !== row.workspaceId) {
       throw new ShepherdError({ code: 'session-changed', problem: 'the archive target is no longer listed in the same workspace', fix: 'check shepherd sessions and retry the preview' });

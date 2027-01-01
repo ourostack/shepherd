@@ -63,6 +63,55 @@ test('compressHistory refuses a live session, an open file, a failed lsof, an ex
   });
 });
 
+const countingSql = () => {
+  const calls = [];
+  return { calls, sql: async (q) => { calls.push(q); return ARCHIVED; } };
+};
+
+test('compressHistory asks the app\'s database nothing when there is no events.jsonl', async () => {
+  await withHome(async ({ home, file }) => {
+    fs.rmSync(file);
+    const { calls, sql } = countingSql();
+    const r = await compressHistory(fakeHistoryDeps(home, { sql }), ID);
+    assert.equal(r.ok, false);
+    assert.match(r.why, /no events\.jsonl/);
+    assert.equal(calls.length, 0, 'no events.jsonl: no database query');
+  });
+});
+
+test('compressHistory asks the app\'s database nothing when the history is already compressed', async () => {
+  await withHome(async ({ home, file, gz }) => {
+    fs.writeFileSync(gz, 'old');
+    const { calls, sql } = countingSql();
+    const r = await compressHistory(fakeHistoryDeps(home, { sql }), ID);
+    assert.equal(r.ok, false);
+    assert.match(r.why, /already compressed/);
+    assert.equal(calls.length, 0, 'already compressed: no database query');
+    assert.equal(fs.readFileSync(file, 'utf8'), BODY);
+    assert.equal(fs.readFileSync(gz, 'utf8'), 'old');
+  });
+});
+
+test('compressHistory still refuses a live session with a history before it checks open files or gzips', async () => {
+  await withHome(async ({ home, file, gz }) => {
+    let sqlCalls = 0, openCalls = 0, gzipCalls = 0;
+    const deps = fakeHistoryDeps(home, {
+      sql: async () => { sqlCalls++; return LIVE; },
+      openBy: async () => { openCalls++; return []; },
+    });
+    const gzip = deps.gzip;
+    deps.gzip = async (f) => { gzipCalls++; return gzip(f); };
+    const r = await compressHistory(deps, ID);
+    assert.equal(r.ok, false);
+    assert.match(r.why, /lists it as live/);
+    assert.equal(sqlCalls, 1);
+    assert.equal(openCalls, 0, 'no open-file check for a live session');
+    assert.equal(gzipCalls, 0, 'no gzip for a live session');
+    assert.equal(fs.readFileSync(file, 'utf8'), BODY);
+    assert.equal(fs.existsSync(gz), false);
+  });
+});
+
 test('compressHistory compresses a session the app does not list at all', async () => {
   await withHome(async ({ home, gz }) => {
     const r = await compressHistory(fakeHistoryDeps(home), ID);

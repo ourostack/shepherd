@@ -64,6 +64,15 @@ test('diagnose keeps the 90-minute boundary mid-turn, even with an earlier watch
   assert.match(check(mid, live, 91).why, /no step.*91 min/);
 });
 
+test('diagnose recognizes a sync overrun without changing its mid-turn timeout', () => {
+  const events = watcher(command);
+  events[1][1].arguments.mode = 'sync';
+  events[2][1].result = '<command with shellId: 7 is still running after 30 seconds.';
+  assert.deepEqual(check(events, live), { kind: 'waiting', why: 'waiting on shell "watch build"' });
+  assert.deepEqual(check(events, dead, 1), { kind: 'stuck', why: 'waiting on shell "watch build", whose process is gone' });
+  assert.equal(check([...events, ev('assistant.turn_start')], live, 90), null);
+});
+
 test('diagnose falls back to history age for unmatchable commands, unavailable ps and background agents', () => {
   for (const [events, ps] of [
     [watcher('sleep 1'), dead], [watcher(command), null], [watcher(command), ''],
@@ -91,6 +100,41 @@ function watchDeps(w, rows) {
 }
 
 const writeRoster = (w, o) => { fs.mkdirSync(w.state, { recursive: true }); fs.writeFileSync(path.join(w.state, 'resume-last.json'), JSON.stringify(o)); };
+
+test('watch status leaves retired waiting-job evidence alone and keeps health and stuck diagnostics', () => {
+  const w = world();
+  const now = Date.parse('2026-12-29T08:00:00Z');
+  try {
+    const d = watchDeps(w, []);
+    d.writeState({ roster: { since: now - MIN, until: new Date(now + 6 * 3600000).toISOString(), why: 'restart', sessions: {
+      [A]: { title: 'resumed work', status: 'pending', problem: 'has not yet taken a turn' },
+    } } });
+    const file = path.join(w.state, 'job-watch.json');
+    const saved = JSON.stringify({ checked: new Date(now).toISOString(), sessions: [
+      { id: 'retired-job', source: 'cli', state: 'needs review', waits: [] },
+    ], told: {} });
+    fs.writeFileSync(file, saved);
+    const modified = fs.statSync(file).mtimeMs;
+    fs.writeFileSync(path.join(w.state, 'stuck-resume.json'), JSON.stringify({
+      checked: new Date(now).toISOString(),
+      left: [{ id: B, name: 'stopped work', why: 'no reply', since: new Date(now - MIN).toISOString() }],
+    }));
+
+    const status = watchStatus(w.state, { now });
+    assert.equal(Object.hasOwn(status, 'jobs'), false);
+    assert.equal(status.counts.pending, 1);
+    const text = renderWatch(status, now);
+    assert.match(text, /health watch: 1 session\(s\) resumed after restart/);
+    assert.match(text, /pending aaaaaaaa resumed work: has not yet taken a turn/);
+    assert.match(text, /stuck resume: 1 session\(s\) STILL STOPPED/);
+    assert.match(text, /bbbbbbbb stopped work: no reply/);
+    assert.doesNotMatch(text, /job watch:|retired-job/);
+    assert.equal(fs.readFileSync(file, 'utf8'), saved);
+    assert.equal(fs.statSync(file).mtimeMs, modified);
+  } finally {
+    w.cleanup();
+  }
+});
 
 test('a live watcher clears a stale broken report without a resend or notice', async () => {
   const w = world();
@@ -197,6 +241,34 @@ test('a session busy with no step for 90 minutes is stuck; after the six hours t
     assert.equal(app.received.length, 1, 'nothing is sent after the six hours');
   } finally {
     await app.close();
+    w.cleanup();
+  }
+});
+
+test('while the app is away no session is asked again or called broken; when it is back, each still gets its second message', async () => {
+  const w = world();
+  const since = Date.now() - 30 * MIN;
+  let app;
+  try {
+    writeHistory(w.home, A, [ev('user.message', {}, since + MIN)]);
+    writeHistory(w.home, B, [ev('user.message', {}, since + MIN)]);
+    writeRoster(w, { at: new Date(since).toISOString(), why: null, since: new Date(since).toISOString(), resumed: [A, B], results: [] });
+    const d = watchDeps(w, [A, B].map((id) => ({ id, title: id, running: 0, interrupted: 0, loc: 'local' })));
+    await pass({ t: { deliver: 3000 } }, d);
+    const st = d.readState();
+    st.roster.sessions[B].resent = new Date(Date.now() - 11 * MIN).toISOString(); // asked again before the app went away
+    d.writeState(st);
+    const away = await pass({ t: { deliver: 3000 } }, d);
+    assert.deepEqual(Object.values(away.roster.sessions).map((s) => [s.status, s.problem]), [['pending', 'the app is not running'], ['pending', 'the app is not running']]);
+    assert.equal(away.roster.sessions[A].resent, undefined);
+    assert.deepEqual(w.told, []);
+    app = await startFakeApp(w.home);
+    const back = await pass({ t: { deliver: 3000 } }, d);
+    assert.deepEqual(app.received.map((m) => m.session_id), [A]);
+    assert.equal(back.roster.sessions[B].status, 'asked-again');
+    assert.deepEqual(w.told, []);
+  } finally {
+    await app?.close();
     w.cleanup();
   }
 });

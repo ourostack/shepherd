@@ -6,14 +6,17 @@ import { ShepherdError } from './error.mjs';
 import { formatForApp } from './format.mjs';
 import { promptHash, readTail } from './history.mjs';
 import { READY, SSH_OPTIONS, farCommand, refusal, remoteShepherd } from './far.mjs';
+import { OURO_SOURCE, activeOuroCall, ouroBundles, savedOuroCall } from './ouro-history.mjs';
 import { listedForAttribution, parseLines, rows } from './rows.mjs';
 
 const HOST = /^[a-z0-9][a-z0-9._-]*$/i;
 const ID = /^[a-z0-9][a-z0-9-]*$/i;
 const CALL = /^[a-z0-9][a-z0-9_-]*$/i;
 const isRecord = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+const wholeReply = (reply) => isRecord(reply) && reply.role === 'assistant' && typeof reply.text === 'string' && reply.text.trim() !== ''
+  && typeof reply.at === 'string' && Number.isFinite(Date.parse(reply.at));
 const machine = (d) => (d.hostname ?? os.hostname)();
-const valid = (sender) => typeof sender?.session_id === 'string' && ID.test(sender.session_id)
+const valid = (sender) => typeof sender?.session_id === 'string' && (ID.test(sender.session_id) || OURO_SOURCE.test(sender.session_id))
   && typeof sender.send_id === 'string' && CALL.test(sender.send_id)
   && typeof sender.name === 'string' && sender.name.trim() && typeof sender.machine === 'string' && HOST.test(sender.machine);
 
@@ -27,7 +30,7 @@ export function agentLabel(sender) {
 
 // A unique runtime can rule out a conflicting receipt even when the tool
 // command is opaque. It cannot by itself establish who sent a message.
-export async function callingRuntime(d, listed) {
+export async function callingRuntime(d, listed, direct) {
   if (!listed) {
     try { listed = await rows(d); }
     catch (error) {
@@ -48,7 +51,8 @@ export async function callingRuntime(d, listed) {
   // local whatever the listing says.
   const lockPids = (id) => readInuseLockPids(d.copilotHome, id, { strict: true });
   const everyFolder = (f) => [...[...f.folders.values()].flat(), ...f.elsewhere];
-  try { if (!everyFolder(facts).some((id) => lockPids(id).length)) return null; }
+  const bundles = direct && ouroBundles(d);
+  try { if (!bundles && !everyFolder(facts).some((id) => lockPids(id).length)) return null; }
   catch (error) {
     d.log?.(`could not list the session locks (${error.code ?? 'unreadable'}); caller unknown`);
     return null;
@@ -121,14 +125,23 @@ export async function callingRuntime(d, listed) {
   const { live } = first;
   const held = freshLocks(listed, facts, first);
   if (!held) return null;
+  // The process name only selects a candidate. A direct foreground command either replaces
+  // the daemon's shell or runs immediately under it. Never fall back from a conflicting lock.
+  const chain = [...first.parents].map((pid) => live.get(pid));
+  const ouro = bundles ? chain.filter((p) => path.basename(p.command ?? '') === 'ouro-v2') : [];
+  const [daemon] = ouro;
+  if (daemon && (ouro.length !== 1 || held.size || (chain[0] !== daemon
+    && (chain[1] !== daemon || path.basename(chain[0].command ?? '') !== 'sh')))) return null;
   // One identity read per process for this decision, shared by every session row it locks.
   const identities = new Map();
+  if (daemon) identities.set(daemon.pid, runtimeIdentity(d, daemon, 'ouro-v2'));
   for (const { pid } of held.values()) {
     const proc = live.get(pid);
     if (!/^(node|copilot|copilot-cli)$/i.test(path.basename(proc.command ?? '')) && !identities.has(pid)) identities.set(pid, runtimeIdentity(d, proc));
   }
   const answers = new Map();
   for (const [pid, read] of identities) answers.set(pid, await read);
+  if (daemon && answers.get(daemon.pid) !== 'yes') return null;
   // A fresh lock on an ancestor that cannot be ruled out leaves the caller unknown, whoever else matches.
   if ([...answers.values()].includes('unknown')) return null;
   // While those reads ran, a lock may have gone, been replaced or appeared, a session may have been listed and a process
@@ -155,6 +168,16 @@ export async function callingRuntime(d, listed) {
       d.log?.('the calling session locks changed while they were checked; caller unknown');
       return null;
     }
+    if (daemon) {
+      if (again.parents.size !== chain.length || chain.some((p) => !again.parents.has(p.pid)
+        || again.live.get(p.pid).ppid !== p.ppid || !same(p, again.live.get(p.pid)))) return null;
+      const source = activeOuroCall(d, bundles, daemon, (command) => {
+        const call = literalSend(command, { ouro: true });
+        return call ? matchesSend(call, direct) && call.timeout === direct.timeout_ms : null;
+      });
+      const sender = source && { ...source, machine: machine(d) };
+      return valid(sender) ? sender : null;
+    }
   }
   const matches = [...held.values()].filter(({ pid }) => !answers.has(pid) || answers.get(pid) === 'yes');
   if (matches.length !== 1) return null;
@@ -162,12 +185,12 @@ export async function callingRuntime(d, listed) {
   return { session_id: row.id, name: row.name, machine: machine(d), start };
 }
 
-// Whether a process is the app's own runtime, copilot-runtime, by its executable: 'yes', 'no' or 'unknown'. The process
+// Whether a process is the expected runtime by its executable: 'yes', 'no' or 'unknown'. The process
 // table cannot say: its name column is argv[0] on macOS, cut to 15 characters on Linux, and has any space before it
 // absorbed. So the executable is read by its path on disk (readProcessExe), and ps is asked when the process started:
 // a start that differs from the table's, a read that fails, a path that is not absolute or a binary deleted since it
-// started is 'unknown'. Only an absolute path whose last part is exactly copilot-runtime is 'yes'.
-async function runtimeIdentity(d, proc) {
+// started is 'unknown'. Only an absolute path whose last part is exactly the expected name is 'yes'.
+async function runtimeIdentity(d, proc, expected = 'copilot-runtime') {
   if (typeof proc.processStartRaw !== 'string') return 'unknown';
   const { readProcessExe, readProcessField } = await import('./abrupt-recovery.mjs');
   let exe, lstart;
@@ -180,15 +203,18 @@ async function runtimeIdentity(d, proc) {
   }
   if (typeof lstart !== 'string' || lstart.replace(/\s+/g, ' ').trim() !== proc.processStartRaw) return 'unknown';
   if (typeof exe !== 'string' || !exe.startsWith('/') || / \(deleted\)$/.test(exe)) return 'unknown';
-  return exe.split('/').pop() === 'copilot-runtime' ? 'yes' : 'no';
+  return exe.split('/').pop() === expected ? 'yes' : 'no';
 }
+
+const matchesSend = (call, args) => call && call.id === args.session_id
+  && call.message === args.message && call.via === args.via && call.key === args.idempotency_key
+  && call.wait === (args.wait === true) && call.named === (args.named === true) && call.delivery === (args.delivery_mode ?? 'immediate');
 
 export function callingSession(d, runtime, args) {
   if (!runtime) return null;
+  if (runtime.send_id) return runtime;
   const { session_id, name, machine, start } = runtime;
-  const calls = sourceCalls(d, session_id).filter(({ call, at, done, ended }) => !done && !ended && at >= start && call.id === args.session_id
-    && call.message === args.message && call.via === args.via && call.key === args.idempotency_key
-    && call.wait === (args.wait === true) && call.delivery === (args.delivery_mode ?? 'immediate'));
+  const calls = sourceCalls(d, session_id).filter(({ call, at, done, ended }) => !done && !ended && at >= start && matchesSend(call, args));
   if (calls.length !== 1 || calls[0].nested) return null;
   const sender = { session_id, name, machine, send_id: calls[0].ref };
   return valid(sender) ? sender : null;
@@ -326,8 +352,7 @@ export async function sendVia(d, args, timeoutMs) {
     const replied = result.reply_state === 'replied';
     const reply = result.reply;
     // As send builds one: the assistant's nonblank text and a time that parses. The text is passed on as it came.
-    const whole = isRecord(reply) && reply.role === 'assistant' && typeof reply.text === 'string' && reply.text.trim() !== ''
-      && typeof reply.at === 'string' && Number.isFinite(Date.parse(reply.at));
+    const whole = wholeReply(reply);
     // send's own results exit 0 or 1 with a string error; exit 2 and an error object are the CLI's usage refusal. A success
     // has no error. A not_sent comes before dispatch, so it has none of the fields only a dispatched message gets.
     if (typeof result.ok !== 'boolean' || result.ok !== (exit === 0) || exit === 2 || (result.error !== undefined && typeof result.error !== 'string') || (result.ok && !accepted)
@@ -347,7 +372,7 @@ export async function sendVia(d, args, timeoutMs) {
     }
     const conflict = replayConflict(result, runtime, args);
     if (conflict) return { ...conflict, via };
-    const check = args.delivery_mode === 'enqueue' && result.receipt_state && !result.receipt_error && ID.test(result.request_id ?? '');
+    const check = result.receipt_state && !result.receipt_error && ID.test(result.request_id ?? '');
     const next = read(result.session_id ?? args.session_id, check ? ` --request-id ${result.request_id}` : '');
     // The far side's own commands run there, the same way, and its reads show their JSON fields.
     if (typeof result.error === 'string') result.error = farText(result.error);
@@ -359,7 +384,7 @@ export async function sendVia(d, args, timeoutMs) {
 
 // Only a simple, literal send can be checked without running a shell. Never
 // interpret a script, an expansion, stdin or text quoted in another command.
-function literalSend(command) {
+function literalSend(command, { ouro = false } = {}) {
   if (typeof command !== 'string') return null;
   const word = /(?:^|[ \t]+)(?:(--[a-z-]+)=)?(?:'([^']*)'|"([^"$`\\]*)"|([a-z0-9_./:@+=-]+))/iy;
   const words = [];
@@ -382,7 +407,7 @@ function literalSend(command) {
     const flag = eq < 0 ? flags[i] : flags[i].slice(0, eq);
     const inline = eq < 0 ? undefined : flags[i].slice(eq + 1);
     if (options.has(flag)) return null;
-    if (['--json', '--help', '--wait', '--as-user', '--dry-run'].includes(flag)) {
+    if (['--json', '--help', '--wait', '--as-user', '--named', '--dry-run'].includes(flag)) {
       if (inline !== undefined && inline !== 'true' && inline !== 'false') return null;
       options.set(flag, inline !== 'false');
     } else if (['--message', '--why', '--via', '--delivery', '--timeout', '--idempotency-key'].includes(flag)) {
@@ -391,10 +416,23 @@ function literalSend(command) {
       options.set(flag, value);
     } else return null;
   }
-  if (!options.get('--message') || !options.get('--why') || options.get('--help') || options.get('--as-user') || options.get('--dry-run')) return null;
+  if (!options.get('--message') || (!ouro && !options.get('--why')) || options.get('--help') || options.get('--as-user') || options.get('--dry-run')) return null;
   const via = options.get('--via');
+  const delivery = options.get('--delivery') ?? 'immediate';
+  let timeout;
+  if (ouro) {
+    if (via !== undefined || !['immediate', 'enqueue'].includes(delivery) || !options.get('--message').trim()
+      || (options.has('--idempotency-key') && !options.get('--idempotency-key').trim())) return null;
+    if (options.has('--timeout')) {
+      // Match AX's duration syntax without importing the TypeScript CLI into the JS library.
+      const duration = /^\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h)?\s*$/.exec(options.get('--timeout'));
+      if (!duration || !options.get('--wait')) return null;
+      timeout = Math.round(Number(duration[1]) * { ms: 1, s: 1000, m: 60000, h: 3600000 }[duration[2] ?? 's']);
+      if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2147483647) return null;
+    }
+  }
   if (via !== undefined && !HOST.test(via)) return null;
-  return { id, via, message: options.get('--message'), wait: options.get('--wait') ?? false, key: options.get('--idempotency-key'), delivery: options.get('--delivery') ?? 'immediate' };
+  return { id, via, message: options.get('--message'), wait: options.get('--wait') ?? false, named: options.get('--named') ?? false, key: options.get('--idempotency-key'), delivery, timeout };
 }
 
 const resultText = (data) => {
@@ -452,25 +490,45 @@ function sourceCalls(d, id) {
   return [...calls.values()];
 }
 
+function matchesOuroResult(result, call, sender, success) {
+  if (result.sender.unverified !== undefined || result.sender.name !== sender.name || success !== result.ok
+    || (result.message_id !== undefined && (typeof result.message_id !== 'string' || !CALL.test(result.message_id)))) return false;
+  // Only enqueue reports the effective mode. An idle recipient can take it immediately.
+  if (call.delivery === 'enqueue' ? !['immediate', 'enqueue'].includes(result.effective_delivery_mode)
+    : result.effective_delivery_mode !== undefined) return false;
+  if (success && result.error !== undefined) return false;
+  if (!call.wait) return result.reply_state === undefined && result.reply === undefined;
+  if (success) return result.reply_state === 'replied' && wholeReply(result.reply);
+  return result.reply === undefined && typeof result.error === 'string' && result.error.trim() !== '';
+}
+
 // The app records the tool call before dispatch. Looking up that call while
 // --wait is outstanding must not depend on the very reply the recipient owes.
 export async function recordedSend(d, id, ref) {
-  if (typeof id !== 'string' || !ID.test(id) || typeof ref !== 'string' || !CALL.test(ref)) {
+  const ouro = typeof id === 'string' && OURO_SOURCE.exec(id);
+  if (typeof id !== 'string' || (!ouro && !ID.test(id)) || typeof ref !== 'string' || !CALL.test(ref)) {
     throw new ShepherdError({ code: 'bad-send-lookup', problem: 'a send lookup needs the original session and send IDs', fix: 'shepherd messages <full-source-session-id> --sent <send-id>' });
   }
   const unknown = { ok: false, evidence: 'unverifiable', session_id: id, send_id: ref,
     error: 'No matching send in the recent local log. Check the full session and send IDs on the trusted source machine. Do not infer permission or resend.' };
-  const entry = sourceCalls(d, id).find((e) => e.ref === ref);
-  if (!entry || entry.nested || !Number.isFinite(entry.at)) return unknown;
-  const { call, done } = entry;
-  let row;
-  try { row = (await rows(d)).find((r) => r.id === id && !r.remote); }
-  catch (error) {
-    if (error.code === 'sidebar-unlisted') return unknown;
-    throw error;
+  let entry, name;
+  if (ouro) {
+    const saved = savedOuroCall(d, ouro, ref);
+    const call = literalSend(saved?.command, { ouro: true });
+    if (!call) return unknown;
+    entry = { call, done: saved.done };
+    name = saved.name;
+  } else {
+    entry = sourceCalls(d, id).find((e) => e.ref === ref);
+    if (!entry || entry.nested || !Number.isFinite(entry.at)) return unknown;
+    try { name = (await rows(d)).find((r) => r.id === id && !r.remote)?.name; }
+    catch (error) {
+      if (error.code === 'sidebar-unlisted') return unknown;
+      throw error;
+    }
   }
-  if (!row) return unknown;
-  const sender = { session_id: id, name: row.name, machine: machine(d), send_id: ref, unverified: Boolean(call.via) };
+  const { call, done } = entry;
+  const sender = { session_id: id, name, machine: machine(d), send_id: ref, unverified: Boolean(call.via) };
   if (!valid(sender)) return unknown;
   const prompt_sha256 = promptHash(`${agentLabel(sender)}\n${formatForApp(call.message)}`);
   const evidence = { ok: true, session_id: id, send_id: ref, name: sender.name, machine: sender.machine, requested_session_id: call.id, to: call.id, via: call.via, prompt_sha256,
@@ -478,7 +536,7 @@ export async function recordedSend(d, id, ref) {
   if (!done) return { ...evidence, evidence: 'recorded_intent', delivery_state: 'unknown' };
   const text = resultText(done);
   if (typeof text !== 'string') return unknown;
-  const exit = /\s*<shellId: ([\w-]+) completed with exit code ([01])>\s*$/.exec(text);
+  const exit = !ouro && /\s*<shellId: ([\w-]+) completed with exit code ([01])>\s*$/.exec(text);
   if (exit && entry.shell && exit[1] !== entry.shell) return unknown;
   let result;
   try { result = JSON.parse(exit ? text.slice(0, exit.index) : text); }
@@ -490,6 +548,7 @@ export async function recordedSend(d, id, ref) {
     && address !== call.id && typeof address === 'string' && ID.test(address);
   if ((!failedWait && (result?.ok !== true || done.success === false)) || (exit && exit[2] !== (failedWait ? '1' : '0'))
     || result.reused || result.sender?.send_id !== ref || result.sender.session_id !== id
+    || (ouro && !matchesOuroResult(result, call, sender, done.success))
     || result.sender.machine !== sender.machine || result.via !== call.via || result.prompt_sha256 !== prompt_sha256
     || result.delivery_state !== 'accepted' || !['accepted', 'queued'].includes(result.status)
     || !matches

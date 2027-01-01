@@ -3,9 +3,11 @@
 import './setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { archiveRow, statePath, writeJson } from '../src/store.mjs';
 import { FINISHED_IDLE_MS, HANDOFF_QUIET_MS, childrenNote, clearAutomationSupersession, drainTargets, readAutomationSupersessions, renderRetire, retireSessions, retireSupersessionsFile, supersedeAutomation, supersedeCurrentAutomation, watchRetire } from '../src/retire.mjs';
 import { fakeApp, iso, NOW, row, sessionHistory, sparseHistory, testDeps, working, writeHistory } from './fake-sidebar.mjs';
@@ -13,6 +15,7 @@ import { activityReply, nativeRetirementDb, retirementDb } from './fake-retire.m
 import { startFakeApp } from './fake-app.mjs';
 import { deps } from '../src/sessions.mjs';
 import { TAIL_BYTES } from '../src/history.mjs';
+import { readOversize } from '../src/size-watch.mjs';
 
 const P = 'aaaaaaaa-0000-4000-8000-000000000001';
 const S = 'bbbbbbbb-0000-4000-8000-000000000002';
@@ -274,6 +277,23 @@ test('a clean worktree with a confirmed archived coordinator can retire, even wi
   assert.deepEqual(app.archived, ['workspace']);
   assert.equal(d.calls.filter((line) => line.startsWith('gh pr list')).length, 1);
   assert.equal(frames.filter((m) => m.type === 'probe_session_liveness').length, 2);
+});
+
+test('a finished session is archived when a history in a live hand-off chain was packed, and held when that history is gone or damaged', async (t) => {
+  for (const [state, archived] of [['packed', ['workspace']], ['gone', []], ['damaged', []]]) await t.test(state, async (t) => {
+    const { home, db, d, app, add } = inventory(t);
+    add(S, null, `Succeeds: ${CHILD}`);
+    db.prepare('INSERT INTO sessions(id, archived_at) VALUES (?, ?)').run(CHILD, day.updatedAt);
+    const file = sessionHistory(home, CHILD, 'Earlier job.', { turned: true });
+    // Longer than the part that gets unpacked, and it doesn't compress.
+    fs.appendFileSync(file, historyEvent('session.info', { text: randomBytes(200_000).toString('base64') }));
+    if (state === 'packed') fs.writeFileSync(`${file}.gz`, zlib.gzipSync(fs.readFileSync(file)));
+    if (state === 'damaged') fs.writeFileSync(`${file}.gz`, 'not a gzip file');
+    fs.rmSync(file);
+    const r = await watchRetire(d, { retire: true, apply: true });
+    assert.deepEqual(app.archived, archived);
+    if (!archived.length) assert.match(JSON.stringify(r.retire), /cannot verify the first message of session cccccccc/);
+  });
 });
 
 test('the inline creator flag cannot replace a missing workspace coordinator column', async (t) => {
@@ -1249,6 +1269,19 @@ test('preview reads only the first chunk of a 100 MiB history and rechecks its i
   assert.equal(bytes, first);
   sessionHistory(home, S, `Succeeds: ${CHILD}`, { turned: true });
   assert.equal(kickoff(S), `Succeeds: ${CHILD}`);
+});
+
+test('preview reads a packed first message, and reports no log when it is too far in to reach', async (t) => {
+  const { kickoffCause, kickoffReader } = await import('../src/retire-inventory.mjs');
+  const { home, d } = previewFixture(t);
+  const pack = (file) => { fs.writeFileSync(`${file}.gz`, zlib.gzipSync(fs.readFileSync(file))); fs.rmSync(file); };
+  const kickoff = kickoffReader(d, { preview: true });
+  pack(sessionHistory(home, S, `Succeeds: ${P}`, { turned: true }));
+  assert.equal(kickoff(S), `Succeeds: ${P}`);
+  const file = sessionHistory(home, CHILD, null);
+  fs.appendFileSync(file, historyEvent('session.info', { text: randomBytes(200_000).toString('base64') }) + historyEvent('user.message', { content: 'Work.' }));
+  pack(file);
+  assert.throws(() => kickoff(CHILD), (e) => kickoffCause(e) === 'no-log');
 });
 
 test('preview rejects a log replaced while reading a multi-chunk kickoff', async (t) => {
@@ -2516,6 +2549,63 @@ test('legacy claims resolve archived predecessors recorded only as lineage value
   }
 });
 
+test('a running session over 300 MB receives one handover ask through the verified fake socket', async (t) => {
+  for (const type of ['command_result', 'session_queue']) {
+    await t.test(type, async (t) => {
+      const { home, db, d } = inventory(t);
+      db.prepare('UPDATE sessions SET is_running = 1 WHERE id = ?').run(P);
+      const tail = fs.readFileSync(d.historyPath(P), 'utf8');
+      sparseHistory(home, P, 301 * 1024 * 1024, `\n${tail}`);
+      const app = await startFakeApp(home, { turns: true, drop: [P], reply: (m) => {
+        if (m.type === 'get_session_queue') return [{ type, request_id: m.request_id,
+          data: { items: [], in_flight_steering_count: 0, steering_messages: [] } }];
+        return m.type === 'send_message' ? null : activityReply(m, { is_running: true });
+      } });
+      t.after(() => app.close());
+      // Sends use the fake app's default acknowledgement and synthetic history write.
+      d.exchange = deps({ copilotHome: home }).exchange;
+      const first = await watchRetire(d, { apply: true });
+      assert.deepEqual(first.errors, []);
+      assert.deepEqual(first.size.map((e) => [e.what, e.id, e.done]), [['soft-ask', P, true]]);
+      const [ask] = app.received.filter((m) => m.type === 'send_message');
+      assert.equal(ask.session_id, P);
+      assert.match(ask.prompt, /301 MB/);
+      assert.ok(d.history(P).lines.some((line) => line.includes(JSON.stringify(ask.prompt))));
+      assert.equal(readOversize(d)[P].softNudgedAt, new Date(NOW).toISOString());
+      assert.deepEqual((await watchRetire(d, { apply: true })).size, []);
+      assert.equal(app.received.filter((m) => m.type === 'send_message').length, 1);
+      assert.ok(app.received.some((m) => m.type === 'get_session_queue' && m.session_id === P));
+      assert.ok(app.received.some((m) => m.type === 'probe_session_liveness' && m.session_id === P));
+      assert.ok(app.received.every((m) => !m.type.startsWith('archive_')));
+    });
+  }
+});
+
+test('steering, concurrent activity and failed sends do not record a 300 MB handover ask', async (t) => {
+  for (const scenario of ['steering count', 'steering message', 'runtime changed', 'inventory changed', 'send failed']) {
+    await t.test(scenario, async (t) => {
+      const { home, db, d, frames } = inventory(t, { reply: (m, db) => {
+        if (m.type === 'get_session_queue') {
+          if (scenario === 'inventory changed') db.prepare('UPDATE sessions SET was_interrupted = 1 WHERE id = ?').run(P);
+          return [{ type: 'command_result', request_id: m.request_id, session_id: m.session_id,
+            data: { items: [], in_flight_steering_count: scenario === 'steering count' ? 1 : 0,
+              steering_messages: scenario === 'steering message' ? [{ text: 'Continue work' }] : [] } }];
+        }
+        if (m.type === 'send_message') return [{ type: 'error', request_id: m.request_id, message: 'send refused' }];
+        return activityReply(m, { is_running: true, awaiting_user_input: scenario === 'runtime changed' });
+      } });
+      db.prepare('UPDATE sessions SET is_running = 1 WHERE id = ?').run(P);
+      sparseHistory(home, P, 301 * 1024 * 1024, '\n');
+      const result = await watchRetire(d, { apply: true });
+      assert.deepEqual(result.errors, []);
+      assert.deepEqual(result.size, []);
+      assert.equal(readOversize(d)[P]?.softNudgedAt, undefined);
+      assert.equal(frames.filter((m) => m.type === 'send_message').length, scenario === 'send failed' ? 1 : 0);
+      assert.ok(frames.every((m) => !m.type.startsWith('archive_')));
+    });
+  }
+});
+
 test('an oversized session whose runtime started before the history tail is reported without an automatic archive', async (t) => {
   const { d, home, app } = inventory(t);
   const at = NOW - 2 * 86400_000;
@@ -2541,6 +2631,80 @@ test('an oversized session whose runtime started before the history tail is repo
   assert.equal(notices.length, 1);
   assert.deepEqual(app.archived, []);
   assert.deepEqual(app.sent, []);
+});
+
+test('the owner still learns where the history went when retirement archives a size hand-off first', async (t) => {
+  const { d, add } = inventory(t);
+  add(S, null, `Succeeds: ${P}`);
+  writeJson(statePath(d, 'oversize'), { sessions: { [P]: { successorId: GONE, handedOffAt: quiet.updatedAt, to: 'handoff' } } });
+  d.archive = async () => {
+    // A resident pass no longer sees the compressed history while retirement is still running.
+    const overlap = await watchRetire(d, { apply: true, autoHandoff: true });
+    assert.deepEqual(overlap.errors, []);
+    return true;
+  };
+  const told = [];
+  d.tell = async (text) => { told.push(text); return { ok: true }; };
+  const run = (apply) => watchRetire(d, { retire: true, apply });
+  await run(false);
+  assert.deepEqual(told, []);
+  const result = await run(true);
+  assert.ok(result.retire.some((a) => a.what === 'archive' && a.id === P && a.done));
+  assert.equal(told.length, 1);
+  assert.ok(told[0].includes(S), 'report the successor retirement verified, not the one in the old size record');
+  assert.ok(told[0].includes(`shepherd restore-history ${P}`));
+});
+
+test('retirement saves the archive notice before the first size flag or a later size check can fail', async (t) => {
+  const { d, add } = inventory(t);
+  add(S, null, `Succeeds: ${P}`);
+  let archived = false;
+  d.historySize = (id) => {
+    if (archived) throw new Error('size check failed');
+    return id === P ? 501 * 1024 * 1024 : 1;
+  };
+  d.archive = async () => { archived = true; return true; };
+  const told = [];
+  d.tell = async (text) => { told.push(text); return { ok: true }; };
+  const result = await watchRetire(d, { retire: true, apply: true });
+  assert.ok(result.retire.some((a) => a.what === 'archive' && a.id === P && a.done));
+  assert.match(result.errors[0], /size check failed/);
+  d.historySize = () => 0;
+  await watchRetire(d, { apply: true, autoHandoff: true });
+  assert.equal(told.length, 1);
+  assert.ok(told[0].includes(`shepherd restore-history ${P}`));
+});
+
+test('a failed owner notice write does not erase a confirmed archive', async (t) => {
+  const { d, add } = inventory(t);
+  add(S, null, `Succeeds: ${P}`);
+  writeJson(statePath(d, 'oversize'), { sessions: { [P]: { successorId: S, handedOffAt: quiet.updatedAt } } });
+  fs.writeFileSync(path.join(d.state, 'archive-notices'), 'not a directory');
+  const result = await watchRetire(d, { retire: true, apply: true });
+  assert.ok(result.retire.some((a) => a.what === 'archive' && a.id === P && a.done));
+  assert.ok(result.retire.some((a) => a.what === 'owner' && a.id === P && !a.done && a.error));
+});
+
+test('an unavailable notice lock leaves size-watch archives visible for the next delivery attempt', async (t) => {
+  const { d, add } = inventory(t);
+  add(S, null, `Succeeds: ${P}`);
+  d.historySize = (id) => id === P ? 501 * 1024 * 1024 : 1;
+  writeJson(statePath(d, 'oversize'), { sessions: { [P]: { successorId: S, handedOffAt: quiet.updatedAt } } });
+  const mkdir = fs.mkdirSync;
+  const mock = t.mock.method(fs, 'mkdirSync', (dir, ...args) => {
+    if (dir === path.join(d.state, 'archive-notices', 'sending.lock')) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    return mkdir(dir, ...args);
+  });
+  const told = [];
+  d.tell = async (text) => { told.push(text); return { ok: true }; };
+  const run = () => watchRetire(d, { apply: true, autoHandoff: true });
+  const result = await run();
+  assert.match(result.errors[0], /permission denied/);
+  assert.ok(result.size.some((a) => a.what === 'archive' && a.id === P && a.done));
+  mock.mock.restore();
+  d.historySize = () => 0;
+  await run();
+  assert.equal(told.length, 1);
 });
 
 test('the size watch rechecks the original work, successor and liveness before an automatic archive', async (t) => {

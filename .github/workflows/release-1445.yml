@@ -1,0 +1,47 @@
+name: Release comparison 1445
+on:
+  push:
+    paths:
+      - scripts/release-1445.mjs
+      - .github/workflows/release-1445.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.event_name == 'workflow_dispatch' || github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [0.22.119, 0.22.120, 0.22.121]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Download the published tag into a release folder
+        env:
+          VERSION: ${{ matrix.version }}
+        run: |
+          curl --fail --silent --show-error --location \
+            "https://codeload.github.com/ourostack/shepherd/tar.gz/refs/tags/v${VERSION}" \
+            --output "$RUNNER_TEMP/release.tgz"
+          mkdir "$RUNNER_TEMP/release"
+          tar -xzf "$RUNNER_TEMP/release.tgz" --strip-components=1 -C "$RUNNER_TEMP/release"
+          node --version
+      - name: Exercise the installed release with disposable fixtures
+        env:
+          PROBE_OUTPUT: comparison.json
+        run: node scripts/release-1445.mjs "$RUNNER_TEMP/release"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-comparison-${{ matrix.version }}
+          path: comparison.json
+          if-no-files-found: warn

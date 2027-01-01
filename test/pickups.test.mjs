@@ -61,7 +61,8 @@ async function world(fn, { workspace = {}, drains = [{ repo: REPO, pickupJournal
   if (require_model) fs.writeFileSync(w.createConfigFile, JSON.stringify({ require_model }));
   let clock = Date.now();
   const start = clock;
-  w.d = { ...deps({ copilotHome: home, state: path.join(root, 'state') }), createConfigFile: w.createConfigFile, sendWaitMs: 400, now: () => clock, sql: async () => [] };
+  // Real milliseconds for the pretend app to answer over its real socket, however busy the machine.
+  w.d = { ...deps({ copilotHome: home, state: path.join(root, 'state') }), createConfigFile: w.createConfigFile, sendWaitMs: 5000, now: () => clock, sql: async () => [] };
   w.runner = { name: 'pickups', command: [process.execPath, launcher, 'poll', '--pickup-receipts', '--config', config, '--state', state], everySeconds: 300, delivery: 'immediate', pickups: {}, ...over };
   const run = async (argv) => {
     const kind = argv[2] === 'ack' ? 'ack' : argv.includes('--resume') ? 'resume' : 'poll';
@@ -166,6 +167,13 @@ test('anything but the exact saved offer holds the worker, and it stays recovera
     assert.match(w.lines(), /no worker has it yet.*Shepherd tries again after 20/);
     w.resume = resume;
     assert.equal((await w.go(24 * HOUR)).lastPickupsDelivered, 1);
+  });
+});
+
+test('a refused recheck shows the code Desk gave for it', async () => {
+  await world(async (w) => {
+    w.resume = () => ok({ errors: [{ error: 'No pickup was verified', code: 'quota-hold' }], pickupState: {} });
+    assert.match((await w.go()).lastError, /Desk could not check it again \(No pickup was verified; quota-hold\)/);
   });
 });
 
