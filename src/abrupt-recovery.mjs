@@ -2568,7 +2568,11 @@ function resolveScopeSettings(opts) {
   const authorityRepo = str(opts.authorityRepo ?? inlineScope?.authorityRepo ?? cfgScope?.authorityRepo);
   const selectedWorkerId = str(opts.selectedWorkerId ?? opts.selectedWorker ?? inlineScope?.selectedWorkerId ?? cfgScope?.selectedWorkerId);
 
-  const histories = [cfgScope?.previousCards, inlineScope?.previousCards].filter((names) => names !== undefined);
+  const aliases = cfg && isRecord(cfg.scopes)
+    ? Object.values(cfg.scopes).filter((entry) => isRecord(entry) && entry.card === card)
+    : [];
+  const histories = [cfgScope?.previousCards, inlineScope?.previousCards, ...aliases.map((entry) => entry.previousCards)]
+    .filter((names) => names !== undefined);
   const previousCards = histories.every((names) => validPreviousCards(names, card)) ? [...new Set(histories.flat())] : null;
   return { scopeKey, sessionId, armed, disarmed, disarmReason, maxAttempts, card, previousCards, leaseToken, schedule, authorityMode, authorityRepo, selectedWorkerId };
 }
@@ -3160,15 +3164,27 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   }
   const stopBefore = stopOnWork();
   if (stopBefore?.code === 'explicit-stop') return heldFor(stopBefore);
-  if (scope.previousCards.length && !stopBefore && !receiptHold) {
-    try { ({ budget } = recoveryFacts(stateDir, scope, { apply, link: true })); }
-    catch (error) { return unavailable(error); }
-  }
+  let candidates;
+  try {
+    ({ budget, candidates } = recoveryFacts(stateDir, scope, {
+      apply, link: !stopBefore && !receiptHold, predecessorId: effectiveSessionId,
+    }));
+  } catch (error) { return unavailable(error); }
   let existingSuccessorId = null;
   let existingSuccessorRow = null;
   if (liveRows) {
     const liveIds = liveRows.map((r) => r.id);
     const successions = allSuccessions(d, liveIds, { write: false });
+    for (const candidate of candidates) {
+      if (!liveIds.includes(candidate)) continue;
+      if (successions[candidate]?.predecessor && successions[candidate].predecessor !== effectiveSessionId) {
+        return held('authority-conflict', 'the recorded candidate names a different predecessor; keep recovery off and inspect shepherd sessions');
+      }
+      successions[candidate] = { ...successions[candidate], predecessor: effectiveSessionId };
+    }
+    if (liveIds.filter((id) => successions[id]?.predecessor === effectiveSessionId).length > 1) {
+      return held('authority-conflict', 'multiple live candidates name this predecessor; keep recovery off and inspect shepherd sessions');
+    }
     existingSuccessorId = liveSuccessorOf(effectiveSessionId, liveIds, successions);
     if (existingSuccessorId) existingSuccessorRow = liveRows.find((r) => r.id === existingSuccessorId) ?? null;
   }
@@ -3176,6 +3192,10 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   const outstandingEvent = isRecord(opts.outstandingEvent) ? opts.outstandingEvent : cp.outstandingEvent;
 
   if (existingSuccessorId) {
+    if (apply && !stopBefore && !receiptHold) {
+      try { recordRecoveryLineage(d, stateDir, effectiveSessionId, existingSuccessorId); }
+      catch (error) { return unavailable(error, { successor_id: existingSuccessorId }); }
+    }
     return {
       ok: true,
       admitted: true,

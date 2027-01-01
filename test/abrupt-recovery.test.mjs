@@ -1167,6 +1167,123 @@ test('a configured scope cannot drop an inline move or apply its moves to a diff
   assert.equal(conflict.code, 'unarmed', conflict.why);
 });
 
+for (const order of [['plain', 'moved'], ['moved', 'plain']]) {
+  test(`configured aliases share a former card's exhausted budget in ${order.join(' then ')} order`, async (t) => {
+    const c = await candidateCase(t);
+    let creates = 0;
+    const createSession = async () => { creates++; return { ok: false, error: 'refused' }; };
+    const first = await applyAbruptRecovery(c.d, { ...candidateOptions(c), createSession });
+    assert.equal(first.code, 'spawn-failed');
+    const { provenance, ...payload } = c.receipt;
+    const moved = candidateOptions({ ...c, receipt: signTestReceipt(c.state, { ...payload, card: CARD_2 }) });
+    const config = { enabled: true, scopes: {
+      plain: { ...moved.scope },
+      moved: { ...moved.scope, previousCards: [CARD_1] },
+      unrelated: { card: 'unrelated/work', previousCards: ['unrelated/former'] },
+    } };
+    for (const name of order) {
+      const opts = { ...moved, scope: { ...moved.scope, name }, config, createSession };
+      const plan = await planAbruptRecovery(c.d, opts);
+      const result = await applyAbruptRecovery(c.d, opts);
+      assert.equal(creates, 1, `alias ${name} must not start a second creation: ${result.why}`);
+      assert.equal(plan.code, 'budget-exhausted', plan.why);
+      assert.equal(result.code, 'budget-exhausted', result.why);
+      assert.deepEqual(result.budget, { attempts: 1, maxAttempts: 1, remaining: 0 });
+    }
+    assert.equal(creates, 1, 'neither alias may start a second creation');
+    const unrelated = candidateOptions({ ...c, receipt: signTestReceipt(c.state, { ...payload, card: 'unrelated/work' }) });
+    const result = await applyAbruptRecovery(c.d, { ...unrelated, config, createSession });
+    assert.equal(result.code, 'spawn-failed', result.why);
+    assert.equal(result.budget.attempts, 1, 'unrelated work retains its own allowance');
+  });
+}
+
+for (const interrupted of [false, true]) {
+  test(`a live recorded candidate with unreadable history is retained ${interrupted ? 'after a lineage interruption' : 'without interruption'}`, async (t) => {
+    const c = await candidateCase(t);
+    const opts = candidateOptions(c, 2);
+    let creates = 0;
+    const createSession = async () => { creates++; return { ok: true, session_id: SESSION_C }; };
+    const lineage = path.join(c.state, 'lineage.json');
+    if (interrupted) fs.mkdirSync(lineage);
+    if (interrupted) {
+      await assert.rejects(applyAbruptRecovery(c.d, { ...opts, createSession }), /lineage|EISDIR|EPERM/);
+      fs.rmdirSync(lineage);
+    } else {
+      assert.equal((await applyAbruptRecovery(c.d, { ...opts, createSession })).code, 'recovered');
+    }
+    const saved = readAbruptRecoveryState(c.state).scopes.worker;
+    assert.equal(saved.records[0].successorId, SESSION_C);
+    assert.equal(saved.records[0].outcome, 'recovered');
+    assert.equal(fs.existsSync(c.d.historyPath(SESSION_C)), false);
+    const retryOpts = { ...opts, scope: { ...opts.scope, name: 'replacement' }, listed: [row(SESSION_C)],
+      createSession: async () => { creates++; return { ok: true, session_id: SESSION_D }; } };
+    const before = fs.readFileSync(path.join(c.state, 'recovery.sqlite'));
+    const plan = await planAbruptRecovery(c.d, retryOpts);
+    assert.deepEqual(fs.readFileSync(path.join(c.state, 'recovery.sqlite')), before, 'plan does not change the ledger');
+    const retry = await applyAbruptRecovery(c.d, retryOpts);
+    assert.equal(creates, 1, `must retain C instead of creating D: ${retry.why}`);
+    assert.equal(plan.code, 'already-recovered', plan.why);
+    assert.equal(plan.successor_id, SESSION_C);
+    assert.equal(retry.code, 'already-recovered', retry.why);
+    assert.equal(retry.successor_id, SESSION_C);
+    assert.equal(retry.applied, false);
+    assert.equal(creates, 1);
+    assert.equal(retry.budget.attempts, 1);
+    assert.equal(readLineage(c.d)[SESSION_C].predecessor, SESSION_B);
+    assert.equal(readSuccessions(c.d)[SESSION_C].predecessor, SESSION_B);
+  });
+}
+
+test('a definite candidate creation failure permits only the remaining bounded retry', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c, 2);
+  let creates = 0;
+  const createSession = async () => { creates++; return { ok: false, error: 'creation refused' }; };
+  for (const attempts of [1, 2]) {
+    const result = await applyAbruptRecovery(c.d, { ...opts, createSession });
+    assert.equal(result.code, 'spawn-failed');
+    assert.equal(result.budget.attempts, attempts);
+  }
+  assert.equal((await applyAbruptRecovery(c.d, { ...opts, createSession })).code, 'budget-exhausted');
+  assert.equal(creates, 2);
+});
+
+test('retaining a recorded candidate refuses conflicting lineage and failed repair without another creation', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c, 2);
+  const first = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => ({ ok: true, session_id: SESSION_C }) });
+  assert.equal(first.code, 'recovered');
+  const lineage = path.join(c.state, 'lineage.json');
+  const saved = fs.readFileSync(lineage);
+  fs.writeFileSync(lineage, JSON.stringify({ sessions: { [SESSION_C]: { predecessor: SESSION_A } } }));
+  const retryOpts = { ...opts, listed: [row(SESSION_C)], createSession: async () => assert.fail('duplicate creation') };
+  const conflict = await applyAbruptRecovery(c.d, retryOpts);
+  assert.equal(conflict.code, 'delivery-state-unavailable', conflict.why);
+  assert.match(conflict.why, /different predecessor/);
+  assert.deepEqual(readLineage(c.d)[SESSION_C], { predecessor: SESSION_A });
+  fs.writeFileSync(lineage, saved);
+  const successions = path.join(c.state, 'successions.json');
+  fs.unlinkSync(successions);
+  fs.mkdirSync(successions);
+  const unavailable = await applyAbruptRecovery(c.d, retryOpts);
+  assert.equal(unavailable.code, 'delivery-state-unavailable', unavailable.why);
+  assert.equal(unavailable.successor_id, SESSION_C);
+  assert.equal(unavailable.budget.attempts, 1);
+});
+
+test('a recorded candidate that is no longer live permits only the remaining bounded retry', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c, 2);
+  const first = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => ({ ok: true, session_id: SESSION_C }) });
+  assert.equal(first.code, 'recovered');
+  const retry = await applyAbruptRecovery(c.d, { ...opts, listed: [],
+    createSession: async () => ({ ok: true, session_id: SESSION_D }) });
+  assert.equal(retry.code, 'recovered', retry.why);
+  assert.equal(retry.successor_id, SESSION_D);
+  assert.equal(retry.budget.attempts, 2);
+});
+
 test('lossy card identifiers never give back a recovery attempt', async (t) => {
   const c = await candidateCase(t);
   for (const name of ['track/\ud800', 'track/\0task']) {
