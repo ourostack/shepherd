@@ -151,3 +151,43 @@ test('a multi-hop drain chain (A -> B -> C) follows cleanly to C whether predece
   fs.rmSync(ctx.home, { recursive: true, force: true });
   fs.rmSync(drainsDir, { recursive: true, force: true });
 });
+
+// Caught by: a standby made ahead of a hand-off stole a live drain's wakes (its kickoff said `Succeeds:` while the drain kept working).
+test('a standby that claims a listed drain does not take its wakes while the drain is still at work', async () => {
+  const ctx = setup([[A, 'Drain'], [B, 'Drain standby']]);
+  ctx.d.drainTargets = () => new Set([A]);
+  const claimAt = NOW - 600_000;
+  // The drain made its standby, heard back from it and carried on working after the claim.
+  writeHistory(ctx.home, A, [
+    { type: 'user.message', data: { content: 'Drain the issues.' }, at: NOW - 7200_000 },
+    { type: 'tool.execution_start', data: { toolName: 'create_session', arguments: { kickoff: { prompt: `Succeeds: ${A}` } } }, at: claimAt - 60_000 },
+    { type: 'tool.execution_complete', data: { result: { session_id: B } }, at: claimAt - 30_000 },
+    { type: 'assistant.turn_start', data: {}, at: claimAt + 2_000 },
+    { type: 'user.message', data: { content: 'Another message for the drain.' }, at: claimAt + 60_000 },
+    { type: 'assistant.turn_end', data: {}, at: claimAt + 90_000 },
+  ]);
+  sessionHistory(ctx.home, B, `Succeeds: ${A}\n\nStandby only: wait for the owner before acting.`, { at: claimAt - 1000, turned: true });
+  const wake = await wakeSender(ctx.d)(A, 'wake', 'immediate');
+  assert.equal(wake.ok, true);
+  assert.equal(ctx.app.sent.at(-1).id, A, 'the wake stays with the working drain');
+  // Once the drain is archived, the hand-off is real and the wake follows.
+  ctx.workspaces.splice(0, 1);
+  const after = await sendTo(ctx, A);
+  assert.equal(after.session_id, B);
+  assert.equal(after.followed_from, A);
+  fs.rmSync(ctx.home, { recursive: true, force: true });
+});
+
+test('a listed drain whose history stopped before its successor claimed it still hands its wakes on', async () => {
+  const ctx = setup([[A, 'Drain'], [B, 'Drain (2)']]);
+  ctx.d.drainTargets = () => new Set([A]);
+  writeHistory(ctx.home, A, [
+    { type: 'user.message', data: { content: 'Drain the issues.' }, at: NOW - 7200_000 },
+    { type: 'assistant.turn_end', data: {}, at: NOW - 7100_000 },
+  ]);
+  sessionHistory(ctx.home, B, `Succeeds: ${A}`, { at: NOW - 600_000, turned: true });
+  const wake = await wakeSender(ctx.d)(A, 'wake', 'immediate');
+  assert.equal(wake.ok, true);
+  assert.equal(ctx.app.sent.at(-1).id, B);
+  fs.rmSync(ctx.home, { recursive: true, force: true });
+});
