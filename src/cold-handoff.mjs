@@ -196,7 +196,7 @@ function recordHandoffLineage(d, predecessorId, successorId) {
 
 // Hands off an oversize session to a fresh `Succeeds:` successor without loading its full log.
 // Idempotent: if a live successor already exists, returns it without creating a duplicate.
-export async function coldHandoff(d, id, { row = null, why = null, name = null, bytes = null, archive = true, listed = null, createSession = create, archivePredecessor = archiveRow } = {}) {
+export async function coldHandoff(d, id, { row = null, why = null, name = null, bytes = null, archive = true, listed = null, beforeWrite, createSession = create, archivePredecessor = archiveRow } = {}) {
   if (!SAFE_ID.test(String(id || ''))) return { ok: false, error: `invalid session id: ${id}` };
   // The size watch's inventory is not evidence of current sidebar permissions.
   let roster;
@@ -284,6 +284,10 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
     const beforeSend = async () => {
       blocked ??= await checkSchedules();
       if (blocked) return false;
+      if (beforeWrite && !await beforeWrite(frames)) {
+        blocked = { code: 'handoff-unverified', error: 'The size watch could not recheck this hand-off.' };
+        return false;
+      }
       return allow?.() ?? true;
     };
     if (d.exchange.supportsBeforeSend) return d.exchange(frames, { ...options, beforeSend });
@@ -297,6 +301,11 @@ export async function coldHandoff(d, id, { row = null, why = null, name = null, 
   }
   if (blocked) {
     const partial = created?.session_id ?? created?.workspace_id;
+    if (blocked.code === 'handoff-unverified') {
+      const outcome = partial ? `The app created ${partial}, but the kickoff was not sent. Check shepherd sessions before retrying; do not create a duplicate.`
+        : 'No successor was created. Check the links in shepherd retire plan.';
+      return { ok: false, predecessor_id: sessionId, archived: false, ...blocked, partial, error: `${blocked.error} ${outcome}` };
+    }
     const note = partial ? ` The app already created ${partial}. Check shepherd sessions before retrying; do not create a duplicate.` : '';
     return { ok: false, predecessor_id: sessionId, archived: false, ...blocked, error: blocked.error + note };
   }

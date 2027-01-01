@@ -526,6 +526,19 @@ function previewQuery(planQuery, relations) {
     FROM roster`;
 }
 
+// Model selection and opening the socket can both wait. Check the address
+// again before either changing its model or sending the message.
+export function guardedMessages(d, check) {
+  const exchange = async (frames, options = {}) => {
+    if (!frames.some((m) => m.type === 'send_message' || m.type === 'set_session_model')) return d.exchange(frames, options);
+    const beforeSend = async () => (!options.beforeSend || await options.beforeSend()) && check(frames);
+    if (d.exchange.supportsBeforeSend) return d.exchange(frames, { ...options, beforeSend });
+    return await beforeSend() ? d.exchange(frames, options) : [];
+  };
+  exchange.supportsBeforeSend = true;
+  return { ...d, exchange };
+}
+
 export async function retirementInventory(d, plan = null) {
   const { query, planQuery, timerLinks, hasAliases, hasFlag, missingAuthority, relations, version } = await inventoryQuery(d);
   const read = plan?.preview && hasAliases ? previewQuery(planQuery, relations) : planQuery;
@@ -585,18 +598,22 @@ export async function retirementInventory(d, plan = null) {
   const listed = [...sessions.values()];
   const kickoff = kickoffReader(d);
   let unresolvedOwnership = null;
-  // A single workspace binding proves presence even if a different alias
-  // is disputed. It never supplies an address or authorizes dispatch.
-  const liveWorkspaces = new Set();
+  // Equivalent parent references can prove presence even if another alias
+  // is disputed. Never add the disputed row to the actionable owners.
+  const parentNames = new Map();
   for (const group of Map.groupBy(rows, (row) => identityKey(row.id)).values()) {
-    if (group.length === 1 && group[0].workspaceId) liveWorkspaces.add(identityKey(group[0].workspaceId));
+    const id = identityKey(group[0].id), workspace = identityKey(group[0].workspaceId);
+    const conflict = conflicts.get(id);
+    if (group.length === 1 && workspace && conflict && !conflict.keys.includes(workspace) && !conflict.keys.includes(id)) parentNames.set(workspace, id);
   }
   for (const row of listed) {
     if (row.identityHold) continue;
     const record = row.inventory;
-    const canonical = (id) => owners.get(identityKey(id))?.id ?? (conflicts.has(identityKey(id)) ? identityKey(id) : id);
+    const canonical = (id) => {
+      const key = identityKey(id);
+      return owners.get(key)?.id ?? parentNames.get(key) ?? (conflicts.has(key) ? key : id);
+    };
     row.coordinatingCreatorSessionId = canonical(record.coordinator);
-    row.liveCoordinatorWorkspace = liveWorkspaces.has(identityKey(record.coordinator));
     row.relatedParents = new Set(parentFields.map((field) => record[field]).filter((id) => id !== null).map(canonical));
     if (record.parent_workspace && owners.has(identityKey(record.parent_workspace))) row.relatedParents.add(canonical(record.parent_workspace));
     const flagConflict = hasFlag && row.workspaceId && record.coordinate_flag !== Number(Boolean(record.coordinator));

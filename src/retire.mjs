@@ -19,7 +19,7 @@ import { scheduleHold, scheduleWarning } from './desk-schedules.mjs';
 import { liveRivalClaimants, liveSuccessorOf, mergeSuccessions, readLineage, refreshSuccessions, succeedsAny, successorOf, verifySuccessionChain } from './handoff.mjs';
 import { plain } from './notice.mjs';
 import { rowIds } from './rows.mjs';
-import { identityHold, retirementInventory, timerFingerprint } from './retire-inventory.mjs';
+import { guardedMessages, identityHold, retirementInventory, timerFingerprint } from './retire-inventory.mjs';
 import { childReason, failedPlan, planReport, primaryClassifier, reportLines } from './retire-report.mjs';
 import { SEND_WAIT_MS, archiveRow, drainTargets, drainsDir, isDrainProtected, isOversizeSession, readJson, statePath, writeJson } from './store.mjs';
 import { deps } from './sessions.mjs';
@@ -363,7 +363,13 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
     gone.add(row.id);
     entries.push({ what: 'archive', id: row.id, name: row.name, successorId: successor, reason, done: apply, why });
     const orphans = childrenOf(row.id).filter((child) => child.id !== direct && child.id !== successor);
-    if (apply && orphans.length && heir) await doSend(d, successor, childrenNote(row, orphans)).catch(() => undefined);
+    if (apply && orphans.length && heir) {
+      const checked = verify ? guardedMessages(d, async () => {
+        const current = (await retirementInventory(d)).listed.find((item) => item.id === successor);
+        return current && !current.identityHold && current.workspaceId === heir.workspaceId && !current.remote;
+      }) : d;
+      await doSend(checked, successor, childrenNote(row, orphans)).catch(() => undefined);
+    }
   }
 
   if (oversize) return entries;
@@ -380,7 +386,7 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
     const coordinator = recordedCoordinator(row);
     // A coordinator archived in this pass may have a live successor. Resolve
     // newly orphaned children against the next inventory, never a half-updated one.
-    const present = row.liveCoordinatorWorkspace || (coordinator && liveKeys.has(coordinator.toLowerCase()));
+    const present = coordinator && liveKeys.has(coordinator.toLowerCase());
     if (!coordinator || present || now - quietSince(row) < FINISHED_IDLE_MS) {
       if (coordinator) plan?.excluded.set(row.id, present ? 'live-coordinator' : 'recent-activity');
       continue;

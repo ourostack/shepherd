@@ -2241,7 +2241,9 @@ function disputedCoordinator(t, running = false) {
 test('a verified hand-off does not need either session’s disputed coordinator', async (t) => {
   for (const retire of [false, true]) for (const apply of [false, true]) {
     const { db, d, add, home, app } = disputedCoordinator(t);
-    db.prepare('UPDATE workspaces SET creator_session_id=? WHERE session_id=?').run(CHILD.toUpperCase(), P);
+    const parent = retire ? ORPHAN : CHILD;
+    db.prepare('UPDATE workspaces SET creator_session_id=?, coordinating_creator_session_id=? WHERE session_id=?')
+      .run(parent.toUpperCase(), retire ? `w-${parent}` : parent, P);
     add(S, true);
     db.prepare('INSERT INTO chat_parent_links(session_id,coordinating_creator_session_id) VALUES (?,?)').run(S, CHILD);
     sessionHistory(home, S, `Succeeds: ${P}`, { turned: true });
@@ -2253,6 +2255,29 @@ test('a verified hand-off does not need either session’s disputed coordinator'
     assert.deepEqual(actions.filter((e) => e.reason === 'ambiguous-identity').map((e) => e.id).sort(), [CHILD, ORPHAN]);
     assert.deepEqual(actions.filter((e) => e.what === 'archive').map((e) => [e.id, e.successorId, e.done]), [[P, S, apply]]);
     assert.deepEqual(app.archived, apply ? [`w-${P}`] : []);
+  }
+});
+
+test('a new dispute after archive withholds the child list from the successor', async (t) => {
+  for (const collide of [false, true]) {
+    const { db, d, home, add, app } = disputedCoordinator(t);
+    add(S, true);
+    add('idle', true);
+    db.prepare("INSERT INTO chat_parent_links(session_id,coordinating_creator_session_id) VALUES ('idle',?)").run(P);
+    sessionHistory(home, S, `Succeeds: ${P}`, { turned: true });
+    const { sql, exchange } = d;
+    d.sql = async (query) => {
+      if (query.includes('s.model IS NOT NULL')) {
+        if (collide) db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(S, `w-${ORPHAN}`);
+        return [];
+      }
+      return sql(query);
+    };
+    d.exchange = (frames, options) => frames[0].type === 'send_message' ? app.exchange(frames) : exchange(frames, options);
+    const result = await watchRetire(d, { retire: true, apply: true });
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(app.archived, [`w-${P}`]);
+    assert.deepEqual(app.sent.map((m) => m.id), collide ? [] : [S]);
   }
 });
 
@@ -2377,10 +2402,11 @@ test('the watch rechecks after model selection and before each cold hand-off wri
       return sql(query);
     };
     const writes = [];
+    let repaired = false;
     const reply = copilotReplies({ chats: [{ id: P, permissionMode: 'manual' }] });
     d.historySize = (id) => id === P ? 501 * 1024 * 1024 : 1;
     d.exchange = async (frames, options) => {
-      if (frames[0].type === boundary) collide(P);
+      if (!repaired && frames[0].type === boundary) collide(P);
       if (options?.beforeSend && !await options.beforeSend()) return [];
       for (const frame of frames) if (['create_session', 'send_message'].includes(frame.type)) writes.push(frame.type);
       return frames.flatMap((m) => reply(m) ?? activityReply(m, { is_running: running }));
@@ -2390,6 +2416,15 @@ test('the watch rechecks after model selection and before each cold hand-off wri
     assert.deepEqual(result.errors, []);
     assert.deepEqual(writes, boundary === 'unchanged' ? ['create_session', 'send_message'] : boundary === 'send_message' ? ['create_session'] : []);
     assert.equal(result.size.some((e) => e.what === 'handoff' && e.done), boundary === 'unchanged');
+    if (boundary === 'create_session' || boundary === 'send_message') {
+      const error = result.size.find((e) => e.what === 'handoff').error;
+      assert.doesNotMatch(error, /unknown|timed out/);
+      assert.match(error, boundary === 'create_session' ? /no successor was created/i : /chat-session-.*kickoff was not sent/i);
+      repaired = true;
+      db.exec('DELETE FROM workspace_session_aliases');
+      await watchRetire(d, { apply: true, autoHandoff: true });
+      assert.deepEqual(writes, boundary === 'create_session' ? ['create_session', 'send_message'] : ['create_session']);
+    }
   });
 });
 

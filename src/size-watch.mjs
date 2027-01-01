@@ -13,6 +13,7 @@ import path from 'node:path';
 import { coordinatorOf, handoffSuccessors } from './coordinator.mjs';
 import { changedScheduleWarning, deskSchedules, scheduleHold, scheduleKey, schedulesChanged, scheduleWarning } from './desk-schedules.mjs';
 import { retireSessions } from './retire.mjs';
+import { guardedMessages } from './retire-inventory.mjs';
 import { readTail } from './history.mjs';
 import { MAX_HISTORY_BYTES } from './sessions.mjs';
 import { mb, plain } from './notice.mjs';
@@ -186,31 +187,19 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     if (lane.coordinatorHold) return undefined;
     return row && (row.isRunning || !next[row.id]) ? row : undefined;
   };
-  // Model selection, schedule checks and opening the socket can all wait.
-  // Keep the app's existing checks and recheck identity at the actual write.
-  const guarded = (row, checkpointOnly = false) => {
-    if (!verify) return d;
-    const exchange = async (frames, options = {}) => {
-      if (!frames.some((m) => /^(create_|set_session_|rename_session|send_message)/.test(m.type))) return d.exchange(frames, options);
-      const beforeSend = async () => {
-        const config = deskSchedules();
-        if (options.beforeSend && !await options.beforeSend()) return false;
-        const destinations = frames.flatMap((m) => [m.session_id, m.workspace_id]).filter(Boolean);
-        return await verify(row, { destinations }) && (checkpointOnly || !row.coordinatorHold) && !schedulesChanged(config);
-      };
-      if (d.exchange.supportsBeforeSend) return d.exchange(frames, { ...options, beforeSend });
-      return await beforeSend() ? d.exchange(frames, options) : [];
-    };
-    exchange.supportsBeforeSend = true;
-    return { ...d, exchange };
+  const beforeWrite = (row, checkpointOnly = false) => async (frames) => {
+    const config = deskSchedules();
+    const destinations = frames.flatMap((m) => [m.session_id, m.workspace_id]).filter(Boolean);
+    return await verify(row, { destinations }) && (checkpointOnly || !row.coordinatorHold) && !schedulesChanged(config);
   };
   const ask = async (row, to, text, checkpointOnly = false) => {
+    const checked = verify ? guardedMessages(d, beforeWrite(row, checkpointOnly)) : d;
     const reached = [];
     const misses = [];
     for (const [index, id] of to.entries()) {
       // Sending to the coordinator can take long enough for a binding to change.
       if (index && verify && (!await verify(row).catch(() => false) || row.coordinatorHold)) break;
-      const res = await send(guarded(row, checkpointOnly), id, text).catch(failed);
+      const res = await send(checked, id, text).catch(failed);
       if (res?.ok) reached.push(id);
       else misses.push(`${id.slice(0, 8)}: ${res?.error || res?.reply || 'no reply'}`);
     }
@@ -304,7 +293,12 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     if (entry.handedOffAt) continue;
     if (heir) {
       delete entry.lapsedSuccessorId;
+      delete entry.partialHandoff;
       Object.assign(entry, { to: 'successor', successorId: heir });
+      continue;
+    }
+    if (entry.partialHandoff) {
+      actions.push({ what: 'hold', id: row.id, reason: 'unverified', done: false, why: entry.handoffError });
       continue;
     }
     const due = row.isRunning ? entry.nudgedBytes === undefined || entry.bytes >= entry.nudgedBytes * RENUDGE_GROWTH : !entry.nudgedAt;
@@ -348,7 +342,8 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
   const leftBehind = new Map();
   if (ownerRows.length && autoHandoff) {
     // The predecessor is not archived here: the pass below archives it once its successor is listed and has taken its first turn.
-    const runHandoff = handoff ?? d.handoff ?? ((r, bytes) => coldHandoff(guarded(r), r.id, { row: r, name: r.name, bytes, why: 'the size watch', listed, archive: false }));
+    const runHandoff = handoff ?? d.handoff ?? ((r, bytes) => coldHandoff(d, r.id, { row: r, name: r.name, bytes, why: 'the size watch', listed,
+      archive: false, beforeWrite: verify ? beforeWrite(r) : undefined }));
     for (const row of ownerRows) {
       const entry = next[row.id];
       const currentWarning = await checkSchedules(row);
@@ -391,6 +386,11 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
         if (res?.code === 'desk-schedules') ownerWarnings.set(row.id, res);
         const error = res?.code === 'desk-schedules' ? res.error : plain(res?.error || 'the hand-off returned no successor', 300);
         entry.handoffError = error;
+        if (res?.code === 'handoff-unverified') {
+          if (res.partial) entry.partialHandoff = res.partial;
+          actions.push({ what: 'handoff', id: row.id, name: row.name, done: false, error, why: error });
+          continue;
+        }
         actions.push({ what: 'handoff', id: row.id, name: row.name, done: false, error, why: `could not hand off (${error}); the owner is told` });
         fallbackOwnerRows.push(row);
       }
