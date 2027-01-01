@@ -5,10 +5,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runResident, watchDuties } from '../src/resident.mjs';
+import { runResident, watchDeps, watchDuties } from '../src/resident.mjs';
+import { cloudHook } from '../src/cloud-hook.mjs';
+import { SESSIONS } from '../src/cloud-followup.mjs';
+import { blockCloud, cloudStatus, place, watchBilling } from '../src/place.mjs';
+import { readPending } from '../src/store.mjs';
 import { readViaWatch } from '../src/serve.mjs';
-import { startFakeApp } from './fake-app.mjs';
+import { startFakeApp, writeHistory } from './fake-app.mjs';
 import { copilotReplies } from './fake-copilot.mjs';
+import { nativeRetirementDb } from './fake-retire.mjs';
 
 test('the watch and its read server ask 20 questions across passes on one connection', async (t) => {
   const copilotHome = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-questions-'));
@@ -40,6 +45,265 @@ function fakeClock() {
   let t = 0;
   return { now: () => t, advance: (ms) => { t += ms; }, sleep: async (ms) => { t += ms; } };
 }
+
+function fakeBill(state, amount) {
+  const gh = path.join(state, 'fake-gh.cjs');
+  fs.writeFileSync(gh, `#!${process.execPath}
+    require('node:fs').appendFileSync(__dirname + '/reads', 'x');
+    if (${amount === null} || process.argv.at(-1) !== 'organizations/example/settings/billing/usage?year=2030&month=1') process.exit(1);
+    console.log(JSON.stringify([{ usageItems: [{ product: 'sandbox', organizationName: 'example', date: '2030-01-10', grossAmount: ${amount} }] }]));
+  `, { mode: 0o755 });
+  return { gh, includedCents: 1000, reserveCents: 150 };
+}
+
+const settle = { timeout: 15000 };
+
+test('the resident closes cloud and warns a running coordinator within half an hour without a placement ask', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const c = fakeClock();
+  const start = Date.parse('2030-01-10T12:00:00Z');
+  c.advance(start);
+  const state = path.join(os.tmpdir(), 'billing');
+  const app = await startFakeApp(state);
+  t.after(() => app.close());
+  const db = nativeRetirementDb(t);
+  db.exec(`
+    ALTER TABLE sessions ADD COLUMN model TEXT;
+    ALTER TABLE sessions ADD COLUMN reasoning_effort TEXT;
+    ALTER TABLE sessions ADD COLUMN context_tier TEXT;
+    CREATE TABLE projects (id TEXT, github_owner TEXT, github_repo TEXT);
+    CREATE TABLE remote_environments (id TEXT, kind_json TEXT);
+    INSERT INTO projects VALUES ('p', 'example', 'project'), ('q', 'other', 'project');
+    INSERT INTO remote_environments VALUES ('cloud', '{"envKind":"managed-sandbox"}');
+    INSERT INTO sessions (id, execution_location, is_running) VALUES
+      ('coordinator', 'local', 1), ('worker', 'local', 0), ('project-lead', 'local', 1), ('another-worker', 'local', 0),
+      ('replacement', 'local', 1), ('reporting-worker', 'remote', 0), ('unrelated', 'local', 1), ('detached', 'local', 0),
+      ('chat-lead', 'local', 1), ('chat', 'local', 0);
+    INSERT INTO workspaces (id, session_id, project_id, host_id, coordinating_creator_session_id) VALUES
+      ('a', 'worker', 'p', 'local', 'coordinator'), ('b', 'project-lead', 'p', 'local', NULL),
+      ('c', 'another-worker', 'q', 'local', 'project-lead'), ('d', 'reporting-worker', 'p', 'cloud', 'archived'),
+      ('e', 'unrelated', 'q', 'local', NULL), ('f', 'detached', 'p', 'local', NULL), ('g', 'chat-lead', 'p', 'local', NULL);
+    INSERT INTO chat_parent_links (session_id, coordinating_creator_session_id) VALUES ('chat', 'chat-lead');`);
+  const d = { ...watchDeps({ copilotHome: state, state }), now: c.now, sendWaitMs: settle.timeout, sql: async (query) => db.prepare(query).all() };
+  writeHistory(state, 'reporting-worker', [['assistant.message', { toolRequests: [{ name: 'send_session_message', arguments: { session_id: 'replacement' } }] }]]);
+  const logged = [];
+  const watch = watchDuties({ makeDeps: () => d, now: c.now, quiet: true, log: (line) => logged.push(line) });
+  t.after(() => watch.close());
+  const billing = watch.find((duty) => duty.name === 'cloud billing');
+  const context = () => cloudHook(d, 'postToolUse', { sessionId: 'coordinator', toolName: 'list_repositories' });
+  const notices = () => app.received.filter((m) => m.type === 'send_message');
+  fs.writeFileSync(path.join(state, 'place.json'), JSON.stringify({ billing: { Example: fakeBill(state, 8.49) } }));
+  const stop = [{ repo: null, owner: 'example', reason: 'spent', usage: true, at: start + 30 * 60000, until: Date.parse('2030-02-01T00:00:00Z') }];
+  const advance = (minutes) => { c.advance(minutes * 60000); t.mock.timers.tick(minutes * 60000); };
+  await billing.run();
+  assert.deepEqual(await context(), {});
+  fakeBill(state, 8.50);
+  advance(20);
+  await billing.run();
+  assert.deepEqual(cloudStatus(d), []);
+  advance(10);
+  await t.waitFor(() => assert.equal(notices().length, 4), settle);
+  assert.deepEqual(cloudStatus(d), stop);
+  assert.deepEqual(notices().map((m) => m.session_id).sort(), ['chat-lead', 'coordinator', 'project-lead', 'replacement']);
+  assert.match(notices().find((m) => m.session_id === 'coordinator').prompt, /example.*2030-02-01/);
+  assert.match((await context()).additionalContext, /example's repositories until 2030-02-01.*local session/);
+  fakeBill(state, null);
+  advance(30);
+  await t.waitFor(() => assert.match(logged.join('\n'), /could not read monthly usage for example/), settle);
+  assert.deepEqual(cloudStatus(d), stop, 'a failed read must leave the same stop and deadline');
+  blockCloud(d, { owner: 'example', minutes: 120 });
+  fakeBill(state, 8);
+  advance(30);
+  await t.waitFor(() => assert.equal(cloudStatus(d).length, 1), settle);
+  assert.deepEqual(cloudStatus(d).map((b) => b.reason), ['manual']);
+  assert.match((await context()).additionalContext, /closure you were told about is over/);
+  assert.equal(notices().length, 4);
+  assert.equal(fs.readFileSync(path.join(state, 'reads'), 'utf8'), 'xxxx');
+  assert.equal(fs.existsSync(path.join(state, 'place-log.jsonl')), false);
+});
+
+test('a cached ask and a slow second bill do not hide the first owner’s warning or delay startup prompts', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const state = path.join(os.tmpdir(), 'billing-overlap');
+  const app = await startFakeApp(state);
+  t.after(() => app.close());
+  const d = { ...watchDeps({ copilotHome: state, state }), now: () => Date.parse('2030-01-10T12:00:00Z'), sendWaitMs: settle.timeout, sql: async () => [
+    { id: 'coordinator', location: 'local' },
+    { id: 'worker', env: 'managed-sandbox', repo: 'example/project', coordinatingCreatorSessionId: 'coordinator' },
+  ] };
+  const cfg = fakeBill(state, 9);
+  const config = path.join(state, 'place.json');
+  fs.writeFileSync(config, JSON.stringify({ billing: { example: { ...cfg, reserveCents: 100 } } }));
+  const repo = { repo: 'example/project' };
+  await place(d, repo, { usage: async () => ({ usedCents: 800, complete: true }) });
+  fs.writeFileSync(config, JSON.stringify({ billing: { example: cfg, other: cfg } }));
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const readUsage = (owner) => {
+    if (owner === 'example') { started.resolve(); return first.promise; }
+    return second.promise;
+  };
+  const watch = watchDuties({ makeDeps: () => d, now: d.now, readUsage });
+  const duties = watch.filter((duty) => ['prompt tracker', 'cloud billing'].includes(duty.name));
+  let done = false;
+  const running = runResident({ duties, everyMs: 60000, stop: () => done, sleep: async () => { done = true; } });
+  try {
+    await Promise.race([started.promise, running]);
+    await t.waitFor(() => assert.equal(app.active, 1), settle);
+    app.push({ type: 'user_input_request', session_id: 'question', request_id: 'q' });
+    app.push({ type: 'exit_plan_mode_request', session_id: 'plan', request_id: 'p' });
+    await t.waitFor(() => assert.deepEqual(Object.keys(readPending(d)).sort(), ['plan', 'question']), settle);
+    const cached = await place(d, repo, { usage: async () => null });
+    assert.equal(cached.place, 'cloud');
+    first.resolve({ usedCents: 850, complete: true });
+    await t.waitFor(() => assert.deepEqual(app.received.filter((m) => m.type === 'send_message').map((m) => m.session_id), ['coordinator']), settle);
+    assert.deepEqual(cloudStatus(d).map((b) => b.owner), ['example']);
+  } finally {
+    first.resolve(null);
+    second.resolve(null);
+    await running;
+    await watch.close();
+  }
+});
+
+test('a temporarily unreadable chat link does not consume the only coordinator warning', async (t) => {
+  const state = path.join(os.tmpdir(), 'billing-chat');
+  fs.mkdirSync(state);
+  fs.writeFileSync(path.join(state, 'place.json'), JSON.stringify({ billing: { example: fakeBill(state, 9) } }));
+  const db = nativeRetirementDb(t);
+  db.exec("INSERT INTO chat_parent_links (session_id, coordinating_creator_session_id) VALUES ('chat', 'lead')");
+  const sent = [];
+  let busy = true;
+  const d = { state, now: () => Date.parse('2030-01-10T12:00:00Z'), sql: async (query) => {
+    if (query === SESSIONS) return [{ id: 'lead', location: 'local', running: 1, repo: 'example/project' }, { id: 'chat' }];
+    if (!query.includes('chat_parent_links')) return [];
+    if (busy) throw new Error('SQLITE_BUSY');
+    return db.prepare(query).all();
+  }, exchange: async ([message]) => {
+    sent.push(message.session_id);
+    return [{ ...message, type: 'session_message_sent' }];
+  } };
+  const check = () => watchBilling(d, async () => ({ usedCents: 900, complete: true }));
+  await check();
+  assert.equal(cloudStatus(d)[0].reason, 'spent');
+  busy = false;
+  await check();
+  await check();
+  assert.deepEqual(sent, ['lead']);
+});
+
+test('the watch checks every configured owner even if another bill fails or a recent ask cached a lower total', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const state = path.join(os.tmpdir(), 'billing-owners');
+  fs.mkdirSync(state);
+  const c = fakeClock();
+  c.advance(Date.parse('2030-01-10T12:00:00Z'));
+  const d = { state, now: c.now, exchange: async () => [] };
+  const logged = [];
+  const watch = watchDuties({ makeDeps: () => d, now: c.now, log: (line) => logged.push(line) });
+  t.after(() => watch.close());
+  const duty = watch.find((duty) => duty.name === 'cloud billing');
+  await duty.run();
+  assert.deepEqual(fs.readdirSync(state), []);
+  const cfg = fakeBill(state, 9);
+  fs.writeFileSync(path.join(state, 'place.json'), JSON.stringify({ billing: { other: cfg, example: cfg } }));
+  c.advance(29 * 60000);
+  const ask = await place(d, { repo: 'example/project' }, { usage: async () => ({ usedCents: 800, complete: true }) });
+  assert.equal(ask.place, 'cloud');
+  c.advance(60000);
+  t.mock.timers.tick(30 * 60000);
+  await t.waitFor(() => assert.match(logged.join('\n'), /could not read monthly usage for other/), settle);
+  assert.deepEqual(cloudStatus(d).map((b) => b.owner), ['example']);
+});
+
+test('a cached owner whose reading expires during another owner’s check can still record a newer bill', async () => {
+  const state = path.join(os.tmpdir(), 'billing-expiry');
+  fs.mkdirSync(state);
+  const c = fakeClock();
+  c.advance(Date.parse('2030-01-10T12:00:00Z'));
+  const d = { state, now: c.now };
+  const cfg = fakeBill(state, 8);
+  fs.writeFileSync(path.join(state, 'place.json'), JSON.stringify({ billing: { other: cfg, example: cfg } }));
+  const below = { usedCents: 800, complete: true };
+  await place(d, { repo: 'example/project' }, { usage: async () => below });
+  c.advance(299000);
+  const pending = Promise.withResolvers();
+  const refresh = watchBilling(d, (owner) => owner === 'example' ? pending.promise : null);
+  const ask = place(d, {}, { usage: async (owner) => {
+    if (owner === 'example') return { usedCents: 850, complete: true };
+    c.advance(2000);
+    pending.resolve(below);
+    await refresh;
+    return below;
+  } });
+  assert.equal((await ask).cloud.blocked, true);
+  assert.deepEqual(cloudStatus(d).map((b) => b.owner), ['example']);
+});
+
+test('pending coordinator notices do not postpone the next bill or repeat a send', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const state = path.join(os.tmpdir(), 'billing-notices');
+  fs.mkdirSync(state);
+  const cfg = fakeBill(state, 9);
+  fs.writeFileSync(path.join(state, 'place.json'), JSON.stringify({ billing: { first: cfg, second: cfg } }));
+  const pending = Promise.withResolvers();
+  const sent = [];
+  const d = { state, now: () => Date.parse('2030-01-10T12:00:00Z'), sql: async () => ['first', 'second'].flatMap((owner) => [
+    { id: owner, location: 'local' },
+    { id: `${owner}-worker`, env: 'managed-sandbox', repo: `${owner}/project`, coordinatingCreatorSessionId: owner },
+  ]), exchange: async ([message]) => {
+    sent.push(message.session_id);
+    if (message.session_id === 'first') await pending.promise;
+    return [{ ...message, type: 'session_message_sent' }];
+  } };
+  let later = false;
+  const readUsage = async (owner) => ({ usedCents: owner === 'first' || later ? 900 : 800, complete: true });
+  const watch = watchDuties({ makeDeps: () => d, readUsage });
+  const watching = watch.find((duty) => duty.name === 'cloud billing').run();
+  try {
+    await t.waitFor(() => assert.deepEqual(sent, ['first']), settle);
+    later = true;
+    t.mock.timers.tick(30 * 60000);
+    await t.waitFor(() => assert.deepEqual(sent, ['first', 'second']), settle);
+  } finally {
+    pending.resolve();
+    await watching;
+    await watch.close();
+  }
+});
+
+test('a session listing cannot consume a warning for an owner that crossed the stop after it started', async (t) => {
+  for (const reverse of [false, true]) {
+    const state = path.join(os.tmpdir(), `billing-listing-${reverse}`);
+    fs.mkdirSync(state);
+    const cfg = fakeBill(state, 9);
+    fs.writeFileSync(path.join(state, 'place.json'), JSON.stringify({ billing: { first: cfg, second: cfg } }));
+    const second = Promise.withResolvers(), listings = [], sent = [];
+    const d = { state, now: () => Date.parse('2030-01-10T12:00:00Z'), sql: (query) => {
+      if (query !== SESSIONS) return [];
+      const listing = Promise.withResolvers();
+      listings.push(listing);
+      return listing.promise;
+    }, exchange: async ([message]) => {
+      sent.push(message.session_id);
+      return [{ ...message, type: 'session_message_sent' }];
+    } };
+    const reached = { usedCents: 900, complete: true };
+    const checking = watchBilling(d, (owner) => owner === 'first' ? reached : second.promise);
+    await t.waitFor(() => assert.equal(listings.length, 1), settle);
+    second.resolve(reached);
+    await t.waitFor(() => assert.equal(listings.length, 2), settle);
+    for (const i of reverse ? [1, 0] : [0, 1]) {
+      listings[i].resolve(['first', 'second'].flatMap((owner) => [
+        { id: owner, location: 'local', running: owner === 'first' || i === 1 },
+        { id: `${owner}-worker`, repo: `${owner}/project`, coordinatingCreatorSessionId: owner },
+      ]));
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    await checking;
+    assert.deepEqual(sent.sort(), ['first', 'second']);
+  }
+});
 
 test('passes start a full interval apart, and a slow pass pushes the next one back instead of overlapping it', async () => {
   const c = fakeClock();

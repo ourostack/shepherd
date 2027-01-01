@@ -18,7 +18,7 @@ export const FOLLOW_UP = 'Messaging a finished cloud session restarts its box an
 // A remote workspace can also be an SSH host. Only a managed sandbox is a cloud box.
 export const SESSIONS = `SELECT s.id, w.id AS workspaceId, coalesce(w.name, s.title) AS name, w.branch,
   p.github_owner || '/' || p.github_repo AS repo, w.coordinating_creator_session_id AS coordinatingCreatorSessionId,
-  s.execution_location AS location, w.host_id AS host, json_extract(re.kind_json, '$.envKind') AS env
+  s.execution_location AS location, s.is_running AS running, w.host_id AS host, json_extract(re.kind_json, '$.envKind') AS env
 FROM sessions s LEFT JOIN workspaces w ON w.session_id = s.id
 LEFT JOIN projects p ON p.id = w.project_id
 LEFT JOIN remote_environments re ON re.id = coalesce(
@@ -42,34 +42,56 @@ export async function cloudSendProblem(d, row) {
 }
 
 export async function warnCoordinators(d, reserve) {
-  if (!d.sql || !d.exchange || !cloudBlocks(d).some((b) => b.reason === 'spent' && !b.notified)) return null;
+  if (!d.sql || !d.exchange) return null;
+  const pending = cloudBlocks(d).filter((b) => b.reason === 'spent' && !b.notified);
+  if (!pending.length) return null;
   let listed;
   try { listed = await d.sql(SESSIONS); } catch {
     return 'could not check cloud workers to warn their coordinators; retry shepherd place when the app database is available';
   }
-  const blocks = reserve();
+  if (pending.some((b) => b.usage)) {
+    try {
+      const chats = await d.sql('SELECT session_id, coordinating_creator_session_id FROM chat_parent_links WHERE coordinating_creator_session_id IS NOT NULL');
+      const parents = new Map(chats.map((c) => [c.session_id, c.coordinating_creator_session_id]));
+      listed = listed.map((w) => !w.workspaceId && parents.has(w.id)
+        ? { ...w, coordinatingCreatorSessionId: parents.get(w.id) } : w);
+    } catch (error) {
+      // Older databases have no chat links. A failed read, though, must leave the notice unclaimed.
+      if (!/no such table: chat_parent_links\b/i.test(error.message)) {
+        return 'could not check chat coordinators; retry shepherd place when the app database is available';
+      }
+    }
+  }
+  const blocks = reserve(pending);
+  if (!blocks.length) return null;
+  const calculated = blocks.filter((b) => b.usage);
   const groups = new Map();
   const successorOf = handoffSuccessors(d);
   for (const w of listed) {
-    if (w.env !== 'managed-sandbox') continue;
-    const block = blocks.find((b) => holds(b, w.repo));
-    if (!block) continue;
-    const coordinator = coordinatorOf(w, listed, { successorOf });
+    const block = w.env === 'managed-sandbox' && blocks.find((b) => holds(b, w.repo));
+    if (!block && !calculated.length) continue;
+    const coordinator = coordinatorOf(w, listed, { successorOf, d: d.historyPath ? d : undefined });
     if (!coordinator?.id) continue;
     // The notice must not itself restart an idle cloud coordinator.
     const target = listed.find((r) => r.id === coordinator.id);
     if (target.location !== 'local' || (target.host ?? 'local') !== 'local') continue;
-    const group = groups.get(target.id) ?? [];
-    group.push(`${JSON.stringify(w.name || w.id)} (${w.id}): cloud closed until ${new Date(block.until).toISOString()}`);
-    groups.set(target.id, group);
+    const group = groups.get(target.id) ?? new Set();
+    if (block) group.add(`${JSON.stringify(w.name || w.id)} (${w.id}): cloud closed until ${new Date(block.until).toISOString()}`);
+    // A running coordinator may be about to start its first cloud worker for this owner.
+    if (target.running) for (const b of calculated) {
+      if (b !== block && [target.repo, w.repo].some((repo) => repo && holds(b, repo))) {
+        group.add(`${b.owner}'s repositories: cloud closed until ${new Date(b.until).toISOString()}`);
+      }
+    }
+    if (group.size) groups.set(target.id, group);
   }
   let failed = 0;
-  for (const [id, sessions] of groups) {
-    const prompt = `Shepherd: cloud is closed for compute costs. ${FOLLOW_UP}\n${sessions.join('\n')}`;
+  await Promise.all([...groups].map(async ([id, sessions]) => {
+    const prompt = `Shepherd: cloud is closed for compute costs. ${FOLLOW_UP}\n${[...sessions].join('\n')}`;
     try {
       const sent = await sendOnce(d, id, prompt, d.sendWaitMs ?? SEND_WAIT_MS, 'immediate', { deliveryEvidence: true });
       if (!sent.ok) failed++;
     } catch { failed++; }
-  }
+  }));
   return failed ? `could not confirm ${failed} coordinator ${failed === 1 ? 'notice' : 'notices'}; check the coordinator histories before sending another notice` : null;
 }

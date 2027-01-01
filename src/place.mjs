@@ -151,12 +151,15 @@ const covers = (b, scope) => scope.repo ? holds(b, scope.repo) : !b.repo && (!b.
 
 // Reserve before sending. A concurrent placement or an uncertain reply must never repeat a notice.
 export function notifySpent(d) {
-  return warnCoordinators(d, () => updateBlocks(d, () => {
+  return warnCoordinators(d, (before) => updateBlocks(d, () => {
     const blocks = cloudBlocks(d);
     const spent = blocks.filter((b) => b.reason === 'spent');
-    const fresh = spent.filter((b) => !b.notified && !spent.some((prior) => prior.notified && covers(prior, b)));
-    if (spent.some((b) => !b.notified)) {
-      for (const b of spent) b.notified = true;
+    // A listing started before another owner's stop cannot reserve that owner's notice.
+    const pending = spent.filter((b) => !b.notified && before.some((p) =>
+      sameScope(p, b) && p.at === b.at && p.until === b.until && p.usage === b.usage && p.start === b.start));
+    const fresh = pending.filter((b) => !spent.some((prior) => prior.notified && covers(prior, b)));
+    if (pending.length) {
+      for (const b of pending) b.notified = true;
       writeJson(d, BLOCKS, blocks);
     }
     return fresh.sort(longestFirst);
@@ -625,18 +628,33 @@ const calculatedBlock = (b, owner, until) => b.usage === true && !b.start && b.r
 const matchesBlock = (bill, blocks, owner, until) =>
   (bill.usedCents >= bill.stopCents) === blocks.some((b) => calculatedBlock(b, owner, until));
 
-function beginUsageReads(d, owners) {
-  if (!owners.length) return new Map();
+function billingStop(cfg) {
+  const { includedCents, reserveCents, gh } = cfg ?? {};
+  if (!Number.isSafeInteger(includedCents) || !Number.isSafeInteger(reserveCents) || reserveCents <= 0 || reserveCents >= includedCents
+      || (gh !== undefined && (typeof gh !== 'string' || !gh))) return null;
+  return includedCents - reserveCents;
+}
+
+function beginUsageReads(d, owners, refresh) {
+  if (!owners.size) return new Map();
   return updateBlocks(d, () => {
     const record = startsRecord(d);
     const cache = readJson(at(d, BILLING_CACHE), {});
     const now = d.now(), blocks = cloudBlocks(d, now), until = nextReset(now);
-    const pending = new Map(owners.map((owner) => {
-      const saved = cache?.[owner];
+    const pending = new Map([...owners].map(([owner, cfg]) => {
+      const entry = cache?.[owner];
+      const saved = entry?.readId && entry.readId === record.usageCommitted[owner]
+        && matchesBlock(entry, blocks, owner, until) ? entry : null;
+      const stop = billingStop(cfg);
+      const prior = record.usageReads[owner];
       const id = randomUUID();
-      record.usageReads[owner] = { id, pending: true };
-      return [owner, { id, saved: saved?.readId && saved.readId === record.usageCommitted[owner]
-        && matchesBlock(saved, blocks, owner, until) ? saved : null }];
+      // Reapplying a cached bill at the watch's stop must not supersede its in-flight reading.
+      if (!refresh && stop !== null && prior?.pending && prior.refreshStop === stop
+          && freshUsage(saved, new Date(now).toISOString().slice(0, 7), now)) {
+        return [owner, { id, saved, refreshId: prior.id }];
+      }
+      record.usageReads[owner] = { id, pending: true, ...(refresh ? { refreshStop: stop } : {}) };
+      return [owner, { id, saved }];
     }));
     writeJson(d, STARTS, record);
     return pending;
@@ -652,10 +670,11 @@ function finishUsageRead(d, owner, id) {
   });
 }
 
-function recordUsage(d, { owner, month, checkedAt, usedCents, stopCents, uncertain, now, until, readId }) {
+function recordUsage(d, { owner, month, checkedAt, usedCents, stopCents, uncertain, now, until, readId, refreshId }) {
   return updateBlocks(d, () => {
     const record = startsRecord(d);
-    if (record.usageReads[owner]?.id !== readId) return;
+    const latest = record.usageReads[owner];
+    if (latest?.id !== (refreshId ?? readId) || (refreshId && !latest.pending)) return;
     const cache = readJson(at(d, BILLING_CACHE), {});
     const next = isRecord(cache) ? { ...cache } : {};
     try {
@@ -678,7 +697,7 @@ function recordUsage(d, { owner, month, checkedAt, usedCents, stopCents, uncerta
       try { writeJson(d, BILLING_CACHE, cache); } catch { /* an uncommitted cache entry cannot be used */ }
       return false;
     }
-    record.usageReads[owner].pending = false;
+    if (!refreshId) latest.pending = false;
     record.usageCommitted[owner] = readId;
     writeJson(d, STARTS, record);
 
@@ -708,7 +727,7 @@ function confirmUsage(d, result) {
     if (!read) return row;
     const latest = Object.hasOwn(usageReads, owner) ? usageReads[owner] : null;
     const saved = cache?.[owner];
-    if (latest?.id === read.id) {
+    if (latest?.id === read.id || (latest?.pending && latest.id === read.refreshId)) {
       if (read.note) notes.push(read.note);
       if (read.wait) wait = true;
       if (read.note) unavailable = true;
@@ -729,14 +748,13 @@ function confirmUsage(d, result) {
   return { ...result, usage, unavailable, wait, note: notes.length ? notes.join('; ') : undefined };
 }
 
-async function checkUsage(d, repo, read) {
-  const billing = placeConfig(d)?.billing;
+async function checkUsage(d, repo, read, { billing = placeConfig(d)?.billing, refresh = false } = {}) {
   if (billing === undefined) return {};
   if (!isRecord(billing)) return { note: 'could not read billing settings; check billing in place.json', unavailable: true };
   const usage = [], notes = [];
   const entries = Object.entries(billing).map(([key, cfg]) => [key.toLowerCase(), cfg]);
-  const readings = beginUsageReads(d, [...new Set(entries.map(([owner]) => owner)
-    .filter((owner) => validOwner(owner) && (!repo || ownerOf(repo) === owner)))]);
+  const readings = beginUsageReads(d, new Map(entries.filter(([owner]) =>
+    validOwner(owner) && (!repo || ownerOf(repo) === owner))), refresh);
   const until = nextReset(d.now());
   let unavailable = false, checked = false;
   for (const [owner, cfg] of entries) {
@@ -750,9 +768,8 @@ async function checkUsage(d, repo, read) {
     const askedAt = d.now();
     const month = new Date(askedAt).toISOString().slice(0, 7);
     readState.month = month;
-    const { includedCents, reserveCents, gh } = cfg ?? {};
-    if (!Number.isSafeInteger(includedCents) || !Number.isSafeInteger(reserveCents) || reserveCents <= 0 || reserveCents >= includedCents
-        || (gh !== undefined && (typeof gh !== 'string' || !gh))) {
+    const stopCents = billingStop(cfg);
+    if (stopCents === null) {
       usage.push({ owner, status: 'unavailable' });
       readState.note = `could not read usage for ${owner}; check includedCents, reserveCents and gh in place.json`;
       finishUsageRead(d, owner, readState.id);
@@ -764,15 +781,21 @@ async function checkUsage(d, repo, read) {
       continue;
     }
     let bill;
-    const { saved, id: readId } = readState;
-    const cached = freshUsage(saved, month, askedAt);
+    const { saved, id: readId, refreshId } = readState;
+    const cached = !refresh && freshUsage(saved, month, askedAt);
     if (cached) bill = { ...saved, complete: true };
     else {
-      try { bill = await read(owner, askedAt, gh); } catch { bill = null; }
+      // The cache can expire while an unscoped ask is checking an earlier owner.
+      if (refreshId) updateBlocks(d, () => {
+        const record = startsRecord(d);
+        if (record.usageReads[owner]?.id !== refreshId) return;
+        record.usageReads[owner] = { id: readId, pending: true };
+        writeJson(d, STARTS, record);
+      });
+      try { bill = await read(owner, askedAt, cfg.gh); } catch { bill = null; }
     }
     const now = d.now();
     const usedCents = bill?.usedCents;
-    const stopCents = includedCents - reserveCents;
     const current = Number.isSafeInteger(usedCents) && usedCents >= 0 && now < until;
     // An uncertain total is the most that can have been used, so it only matters once it reaches the stop.
     if (!current || bill.complete !== true || (bill.uncertain && usedCents >= stopCents)) {
@@ -789,7 +812,7 @@ async function checkUsage(d, repo, read) {
       finishUsageRead(d, owner, readId);
       continue;
     }
-    const recorded = recordUsage(d, { owner, month, checkedAt: cached ? saved.checkedAt : askedAt, usedCents, stopCents, uncertain: bill.uncertain, now, until, readId });
+    const recorded = recordUsage(d, { owner, month, checkedAt: cached ? saved.checkedAt : askedAt, usedCents, stopCents, uncertain: bill.uncertain, now, until, readId, refreshId: cached ? refreshId : undefined });
     if (recorded === false) {
       readState.wait = true;
       readState.note = `could not save monthly usage for ${owner}; check that Shepherd state is writable, then retry shepherd place`;
@@ -801,6 +824,21 @@ async function checkUsage(d, repo, read) {
   }
   return { readings, notes, ...(usage.length ? { usage } : {}), note: notes.length ? notes.join('; ') : undefined,
     unavailable, ...(checked ? { until } : {}) };
+}
+
+export async function watchBilling(d, read = monthlyUsage) {
+  const settings = placeConfig(d)?.billing;
+  if (settings === undefined) return;
+  // A slow bill must not hold up another owner's stop or notice.
+  const owners = isRecord(settings) ? Object.entries(settings).map(([owner, cfg]) => ({ [owner]: cfg })) : [settings];
+  const notes = await Promise.all(owners.map(async (billing) => {
+    const result = await checkUsage(d, null, read, { billing, refresh: true });
+    if (!result.readings?.size) return result.note;
+    const notice = await notifySpent(d);
+    const { note } = updateBlocks(d, () => confirmUsage(d, result));
+    return [note, notice].filter(Boolean).join('; ');
+  }));
+  return notes.filter(Boolean).join('; ');
 }
 
 async function readHosts(d, probes, miniOnly) {
