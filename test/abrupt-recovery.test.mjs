@@ -1284,6 +1284,77 @@ test('a recorded candidate that is no longer live permits only the remaining bou
   assert.equal(retry.budget.attempts, 2);
 });
 
+test('an unresolved candidate creation holds with attempts remaining instead of creating another live worker', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c, 2);
+  const sender = recoveryCaller(t, c, opts, SESSION_C);
+  assert.equal(await sender.ready, 'read');
+  assert.equal(await sender.next('go'), 'create');
+  const exited = await sender.next('exit');
+  assert.equal(exited.exit, 82, exited.stderr);
+  const retryOpts = { ...opts, listed: [row(SESSION_C)],
+    createSession: async () => assert.fail('must not create D after an unresolved creation') };
+  for (const run of [planAbruptRecovery, applyAbruptRecovery]) {
+    const result = await run(c.d, retryOpts);
+    assert.equal(result.code, 'delivery-uncertain', result.why);
+    assert.equal(result.deliveryState, 'unknown');
+    assert.match(result.why, /check shepherd sessions/);
+    assert.deepEqual(result.budget, { attempts: 1, maxAttempts: 2, remaining: 1 });
+  }
+  assert.equal(readAbruptRecoveryState(c.state).scopes.worker.attempts, 1);
+});
+
+test('two candidate callers cannot reserve a second creation while the first result is unresolved', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c, 2);
+  const a = recoveryCaller(t, c, opts, SESSION_C);
+  const b = recoveryCaller(t, c, { ...opts, scope: { ...opts.scope, name: 'replacement' } }, SESSION_D);
+  assert.deepEqual(await Promise.all([a.ready, b.ready]), ['read', 'read']);
+  assert.equal(await a.next('go'), 'create');
+  const held = await b.next('go');
+  assert.equal(held.code, 'delivery-uncertain', JSON.stringify(held));
+  assert.deepEqual(held.budget, { attempts: 1, maxAttempts: 2, remaining: 1 });
+  assert.equal((await a.next('finish')).code, 'recovered');
+  assert.equal(readAbruptRecoveryState(c.state).scopes.worker.attempts, 1);
+});
+
+for (const seal of ['missing', 'malformed', 'mismatched']) {
+  test(`a ${seal} authority refuses a crashed transaction without resetting committed attempts`, async (t) => {
+    const c = await candidateCase(t);
+    const opts = candidateOptions(c);
+    assert.equal((await applyAbruptRecovery(c.d, { ...opts, createSession: async () => ({ ok: false }) })).code, 'spawn-failed');
+    const file = path.join(c.state, 'recovery.sqlite');
+    const authority = path.join(c.state, 'abrupt-recovery.json', 'authority');
+    const original = fs.readFileSync(authority);
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import { DatabaseSync } from 'node:sqlite';
+      const db = new DatabaseSync(process.argv[1]);
+      db.exec("PRAGMA cache_size=1; BEGIN IMMEDIATE; UPDATE attempts SET record=json_set(record,'$.error',hex(zeroblob(65536)))");
+      process.exit(75);
+    `, file], { encoding: 'utf8', timeout: 10_000 });
+    assert.equal(child.status, 75, child.stderr);
+    if (seal === 'missing') fs.unlinkSync(authority);
+    else fs.writeFileSync(authority, seal === 'malformed' ? 'damaged-authority' : `shepherd-recovery-v1:${crypto.randomUUID()}`);
+    const ledger = fs.readFileSync(file);
+    const journal = fs.readFileSync(`${file}-journal`);
+    const plan = await planAbruptRecovery(c.d, opts);
+    assert.equal(plan.code, 'delivery-state-unavailable', plan.why);
+    assert.deepEqual(fs.readFileSync(file), ledger);
+    assert.deepEqual(fs.readFileSync(`${file}-journal`), journal);
+    const result = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => assert.fail('invalid authority must not create') });
+    assert.equal(result.code, 'delivery-state-unavailable', result.why);
+    assert.equal(result.budget, null);
+    if (seal !== 'mismatched') {
+      assert.deepEqual(fs.readFileSync(file), ledger, 'invalid seal refuses before SQLite recovery');
+      assert.deepEqual(fs.readFileSync(`${file}-journal`), journal);
+    }
+    fs.writeFileSync(authority, original);
+    const verified = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => assert.fail('committed allowance is exhausted') });
+    assert.equal(verified.code, 'budget-exhausted', verified.why);
+    assert.equal(readAbruptRecoveryState(c.state).scopes.worker.attempts, 1);
+  });
+}
+
 test('lossy card identifiers never give back a recovery attempt', async (t) => {
   const c = await candidateCase(t);
   for (const name of ['track/\ud800', 'track/\0task']) {

@@ -8,6 +8,7 @@ import path from 'node:path';
 export const abruptRecoveryStateFile = (dir) => path.join(dir, 'abrupt-recovery.json');
 const ledgerFile = (dir) => path.join(dir, 'recovery.sqlite');
 const stat = (file) => fs.lstatSync(file, { throwIfNoEntry: false });
+const authorityFormat = /^shepherd-recovery-v1:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 export const deliveryStateKey = (card, token, worker) => `${card}|${token}|${worker}`;
 export const continuationProbe = (card, token, worker) => `shepherd-recovery:${card}:${token.slice(0, 12)}:${worker.slice(0, 8)}`;
@@ -152,6 +153,7 @@ function withLedger(dir, mode, work) {
   }
   if (!fresh) {
     if (!stat(marker)?.isFile()) throw new Error(`missing recovery authority in ${dir}`);
+    if (!authorityFormat.test(fs.readFileSync(marker, 'utf8'))) throw new Error(`invalid recovery authority in ${dir}`);
     checkJournalFormat(file);
   }
   // After a process dies inside a transaction SQLite must roll it back before
@@ -168,7 +170,7 @@ function withLedger(dir, mode, work) {
     const rows = db.prepare('SELECT CAST(id AS BLOB) AS id FROM authority').all();
     const seal = stat(marker)?.isFile() ? fs.readFileSync(marker) : null;
     if (!checkPaths(dir) || rows.length !== 1 || !seal?.equals(rows[0].id)
-      || !/^shepherd-recovery-v1:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(seal.toString())) {
+      || !authorityFormat.test(seal.toString())) {
       throw new Error(`missing or inconsistent recovery authority in ${dir}`);
     }
     checkAttemptKeys(db);
@@ -200,6 +202,24 @@ function prior(db, key) {
   return entry.outcome === 'failed' ? null : { id: row.id, entry };
 }
 
+function candidateFacts(db, scope, predecessorId) {
+  const records = db && predecessorId ? db.prepare(`
+    WITH RECURSIVE family(name) AS (
+      SELECT value FROM json_each(?)
+      UNION SELECT previous FROM links JOIN family ON card = name
+      UNION SELECT card FROM links JOIN family ON previous = name
+    )
+    SELECT record ->> 'successorId' AS id, record ->> 'outcome' AS outcome FROM attempts
+    WHERE card IN family AND record ->> 'predecessorId' = ?
+      AND record ->> 'authorityMode' = 'read-only-candidate'
+      AND record ->> 'outcome' IN ('recovered', 'uncertain')
+  `).all(JSON.stringify([scope.card, ...scope.previousCards]), predecessorId) : [];
+  return {
+    candidates: [...new Set(records.filter((row) => row.outcome === 'recovered' && row.id).map((row) => row.id))],
+    pending: records.some((row) => row.outcome === 'uncertain'),
+  };
+}
+
 export function recoveryFacts(dir, scope, { key = null, apply, link = false, predecessorId = null }) {
   const join = apply && link && scope.previousCards.length > 0;
   return withLedger(dir, join ? 'link' : apply ? 'inspect' : 'read', (db) => {
@@ -207,18 +227,7 @@ export function recoveryFacts(dir, scope, { key = null, apply, link = false, pre
       const link = db.prepare('INSERT INTO links VALUES (?, ?) ON CONFLICT DO NOTHING');
       for (const previous of scope.previousCards) link.run(scope.card, previous);
     }
-    const candidates = db && predecessorId ? db.prepare(`
-      WITH RECURSIVE family(name) AS (
-        SELECT value FROM json_each(?)
-        UNION SELECT previous FROM links JOIN family ON card = name
-        UNION SELECT card FROM links JOIN family ON previous = name
-      )
-      SELECT DISTINCT record ->> 'successorId' AS id FROM attempts
-      WHERE card IN family AND record ->> 'predecessorId' = ?
-        AND record ->> 'authorityMode' = 'read-only-candidate'
-        AND record ->> 'outcome' = 'recovered' AND record ->> 'successorId' IS NOT NULL
-    `).all(JSON.stringify([scope.card, ...scope.previousCards]), predecessorId).map((row) => row.id) : [];
-    return { budget: budget(db, scope), prior: prior(db, key), candidates };
+    return { budget: budget(db, scope), prior: prior(db, key), ...candidateFacts(db, scope, predecessorId) };
   });
 }
 
@@ -227,6 +236,7 @@ export function reserveAttempt(dir, scope, record, key = null, delivery = null) 
     const existing = prior(db, key);
     const before = budget(db, scope);
     if (existing || !before.remaining) return { prior: existing, budget: before };
+    if (!key && candidateFacts(db, scope, record.predecessorId).pending) return { pending: true, budget: before };
     const id = randomUUID();
     db.prepare(`
       INSERT INTO attempts (id, card, scope, maximum, record, deliveryKey, delivery) VALUES (?, ?, ?, ?, ?, ?, ?)

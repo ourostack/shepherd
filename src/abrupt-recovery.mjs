@@ -3165,8 +3165,9 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   const stopBefore = stopOnWork();
   if (stopBefore?.code === 'explicit-stop') return heldFor(stopBefore);
   let candidates;
+  let pending;
   try {
-    ({ budget, candidates } = recoveryFacts(stateDir, scope, {
+    ({ budget, candidates, pending } = recoveryFacts(stateDir, scope, {
       apply, link: !stopBefore && !receiptHold, predecessorId: effectiveSessionId,
     }));
   } catch (error) { return unavailable(error); }
@@ -3232,6 +3233,10 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     { receipt, receiptPath, ...(diagnostics ? { diagnostics } : {}) },
   );
   if (!budget.remaining) return exhausted();
+  const pendingCreation = () => held('delivery-uncertain',
+    'read-only candidate creation is unconfirmed; keep recovery off and check shepherd sessions before retrying',
+    { receipt, receiptPath, deliveryState: 'unknown' });
+  if (pending) return pendingCreation();
 
   if (!apply) {
     return {
@@ -3328,7 +3333,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     reservation = reserveAttempt(stateDir, scope, record);
     budget = reservation.budget;
   } catch (error) { return unavailable(error, { deliveryState: 'not_sent' }); }
-  if (!reservation.id) return exhausted();
+  if (!reservation.id) return reservation.pending ? pendingCreation() : exhausted();
 
   let created;
   try {
