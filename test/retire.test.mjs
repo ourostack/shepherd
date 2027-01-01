@@ -2226,14 +2226,21 @@ test('a disputed child protects its live coordinator without blocking a sibling 
   }
 });
 
+function disputedCoordinator(t, running = false) {
+  const fixture = linkedInventory(t);
+  const { db, add } = fixture;
+  add(CHILD, true);
+  add(ORPHAN);
+  db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(CHILD, `w-${ORPHAN}`);
+  db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(CHILD, P);
+  if (running) db.prepare('UPDATE sessions SET is_running=1 WHERE id=?').run(P);
+  return fixture;
+}
+
 test('a verified hand-off does not need either session’s disputed coordinator', async (t) => {
   for (const retire of [false, true]) for (const apply of [false, true]) {
-    const { db, d, add, home, app } = linkedInventory(t);
-    add(CHILD, true);
-    add(ORPHAN);
+    const { db, d, add, home, app } = disputedCoordinator(t);
     add(S, true);
-    db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(CHILD, `w-${ORPHAN}`);
-    db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(CHILD, P);
     db.prepare('INSERT INTO chat_parent_links(session_id,coordinating_creator_session_id) VALUES (?,?)').run(S, CHILD);
     sessionHistory(home, S, `Succeeds: ${P}`, { turned: true });
     d.historySize = (id) => id === P ? 501 * 1024 * 1024 : 1;
@@ -2248,13 +2255,8 @@ test('a verified hand-off does not need either session’s disputed coordinator'
 });
 
 test('a running child can checkpoint and receive reports while its coordinator is disputed', async (t) => {
-  const { db, d, add } = linkedInventory(t);
-  add(CHILD, true);
-  add(ORPHAN);
+  const { db, d, add } = disputedCoordinator(t, true);
   add(S, true, true);
-  db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(CHILD, `w-${ORPHAN}`);
-  db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(CHILD, P);
-  db.prepare('UPDATE sessions SET is_running=1 WHERE id=?').run(P);
   db.prepare('INSERT INTO chat_parent_links(session_id,coordinating_creator_session_id) VALUES (?,?)').run(S, P);
   d.exchange = async (frames) => frames.flatMap((m) => activityReply(m, { is_running: true }));
   d.historySize = (id) => (id === S ? 401 : id === P ? 501 : 1) * 1024 * 1024;
@@ -2279,19 +2281,69 @@ test('a running child can checkpoint and receive reports while its coordinator i
   assert.deepEqual(sent.slice(3).map((m) => m.id), [CHILD, P]);
 });
 
+test('a checkpoint below the cap never authorizes retirement of a drain', async (t) => {
+  for (const ok of [false, true]) {
+    const { db, d, add, home, app } = disputedCoordinator(t, true);
+    d.drainTargets = () => new Set([P]);
+    d.historySize = (id) => id === P ? 401 * 1024 * 1024 : 1;
+    const { exchange } = d;
+    d.exchange = async (frames) => frames.flatMap((m) => activityReply(m, { is_running: true }));
+    d.send = async () => ({ ok });
+    const reminder = await watchRetire(d, { apply: true });
+    assert.equal(reminder.size.find((e) => e.what === 'soft-ask')?.done, ok);
+    d.exchange = exchange;
+    db.prepare('UPDATE sessions SET is_running=0 WHERE id=?').run(P);
+    add(S, true);
+    sessionHistory(home, S, `Succeeds: ${P}`, { turned: true });
+    const result = await watchRetire(d, { apply: true, retire: true });
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.retire.find((e) => e.id === P)?.reason, 'drain-target');
+    assert.deepEqual(app.archived, []);
+  }
+});
+
+test('an unanswered probe under a disputed coordinator alerts the owner without messaging the child', async (t) => {
+  const { d } = disputedCoordinator(t, true);
+  d.historySize = (id) => id === P ? 501 * 1024 * 1024 : 1;
+  d.exchange = async () => [];
+  const told = [], sent = [];
+  d.tell = async (text) => { told.push(text); return { ok: true }; };
+  d.send = async (id) => { sent.push(id); return { ok: true }; };
+  const result = await watchRetire(d, { apply: true, autoHandoff: true });
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(sent, []);
+  assert.match(told[0], /check its activity/);
+  assert.equal(readOversize(d)[P].to, 'owner');
+});
+
+test('a live coordinator keeps its child out of orphan retirement in either case', async (t) => {
+  const { db, d } = disputedCoordinator(t);
+  for (const id of [CHILD, CHILD.toUpperCase()]) {
+    db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(id, P);
+    const result = await watchRetire(d, { retire: true });
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.report.workspaces.find((r) => r.sessionId === P).reason, 'live-coordinator');
+    assert.deepEqual(result.retire.map((e) => e.id).sort(), [CHILD, ORPHAN]);
+  }
+});
+
 test('only a disputed coordinator, not a structural parent, prevents a cold hand-off', async (t) => {
-  for (const relation of ['creator', 'coordinator', 'new coordinator binding', 'replacement']) await t.test(relation, async (t) => {
+  for (const relation of ['creator', 'coordinator', 'late coordinator', 'replacement', 'late replacement', 'late report']) await t.test(relation, async (t) => {
+    let added = false;
     const collide = () => {
+      if (added) return;
+      added = true;
       add(CHILD, true);
       add(ORPHAN);
       db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(CHILD, `w-${ORPHAN}`);
+      if (relation.endsWith('replacement')) sessionHistory(home, CHILD, `Succeeds: ${GONE}`, { turned: true });
     };
-    const late = relation === 'new coordinator binding';
+    const late = relation.startsWith('late');
     const { home, db, d, add, app } = linkedInventory(t, late ? collide : undefined);
     if (!late) collide();
     if (relation === 'creator') db.prepare('UPDATE workspaces SET creator_session_id=?, coordinating_creator_session_id=NULL WHERE session_id=?').run(CHILD, P);
-    else if (relation === 'replacement') sessionHistory(home, CHILD, `Succeeds: ${GONE}`, { turned: true });
-    else db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(CHILD.toUpperCase(), P);
+    if (relation === 'late report') reportedTo(home, CHILD);
+    if (relation.endsWith('coordinator')) db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(CHILD.toUpperCase(), P);
     d.historySize = (id) => id === P ? 501 * 1024 * 1024 : 1;
     const handedOff = [], sent = [];
     d.handoff = async (row) => { handedOff.push(row.id); return { ok: true, successor_id: S }; };
@@ -2343,32 +2395,74 @@ test('a shared archived parent with older lineage does not spread a collision be
   assert.deepEqual(result.retire.filter((e) => e.reason === 'ambiguous-identity').map((e) => e.id).sort(), [CHILD, ORPHAN]);
 });
 
+function reportedTo(home, id) {
+  writeHistory(home, P, [
+    { type: 'session.start', data: { sessionId: P } },
+    { type: 'user.message', data: { content: 'Report back.' } },
+    { type: 'assistant.turn_start' },
+    { type: 'assistant.message', data: { toolRequests: [{ name: 'send_session_message', arguments: { session_id: id } }] } },
+    { type: 'assistant.turn_end' },
+    { type: 'assistant.turn_start' },
+    { type: 'assistant.message', data: { content: 'Reported.' } },
+    { type: 'assistant.turn_end' },
+  ]);
+}
+
 test('the size watch cannot treat a disputed reporting target as a missing coordinator', async (t) => {
-  for (const late of [false, true]) {
+  for (const [late, running, mb] of [[false, false, 501], [true, false, 501], [true, true, 401], [true, true, 501]]) {
     const { home, db, d, add } = linkedInventory(t);
     add(S, true);
     add(CHILD);
     const collide = () => db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(S, `w-${CHILD}`);
     if (!late) collide();
-    writeHistory(home, P, [
-      { type: 'session.start', data: { sessionId: P } },
-      { type: 'user.message', data: { content: 'Report back.' } },
-      { type: 'assistant.turn_start' },
-      { type: 'assistant.message', data: { toolRequests: [{ name: 'send_session_message', arguments: { session_id: S } }] } },
-      { type: 'assistant.turn_end' },
-      { type: 'assistant.turn_start' },
-      { type: 'assistant.message', data: { content: 'Reported.' } },
-      { type: 'assistant.turn_end' },
-    ]);
-    d.historySize = (id) => id === P ? 501 * 1024 * 1024 : 1;
+    reportedTo(home, S);
+    if (running) {
+      db.prepare('UPDATE sessions SET is_running=1 WHERE id=?').run(P);
+      d.exchange = async (frames) => frames.flatMap((m) => activityReply(m, { is_running: true }));
+    }
+    d.historySize = (id) => id === P ? mb * 1024 * 1024 : 1;
     const handoffs = [], sent = [];
-    d.send = async (id) => { sent.push(id); collide(); return { ok: false, error: 'unreachable' }; };
+    d.send = async (id) => { sent.push(id); collide(); return { ok: running, error: 'unreachable' }; };
     d.handoff = async (row) => { handoffs.push(row.id); return { ok: true, successor_id: ORPHAN }; };
     const result = await watchRetire(d, { apply: true, autoHandoff: true });
     assert.deepEqual(result.errors, []);
     assert.deepEqual(handoffs, []);
     assert.deepEqual(sent, late ? [S] : []);
-    assert.ok(result.size.some((e) => e.id === P && e.reason === 'ambiguous-identity'));
+    if (!running) assert.ok(result.size.some((e) => e.id === P && e.reason === 'ambiguous-identity'));
+    assert.doesNotMatch(renderRetire(result), /handed off instead/);
+  }
+});
+
+test('the size watch checks identities after the schedule lookup', async (t) => {
+  for (const [running, mb, target] of [[true, 401, S], [true, 501, S], [false, 501, P]]) {
+    const { home, db, d, add } = linkedInventory(t);
+    process.env.DESK_DRAINS_DIR = home;
+    t.after(() => { delete process.env.DESK_DRAINS_DIR; });
+    writeJson(path.join(home, 'schedules.json'), { schedules: [{ name: 'Builds', session: 'unlisted' }] });
+    add(CHILD);
+    if (running) {
+      add(S, true);
+      db.prepare('UPDATE sessions SET is_running=1 WHERE id=?').run(P);
+      db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(S, P);
+      d.exchange = async (frames) => frames.flatMap((m) => activityReply(m, { is_running: true }));
+    }
+    const { sql } = d;
+    let lookups = 0;
+    d.sql = async (query) => {
+      if (query.includes('AS alias_id') && query.includes('unlisted') && ++lookups === (running ? 1 : 2)) {
+        db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(target, `w-${CHILD}`);
+      }
+      return sql(query);
+    };
+    d.historySize = (id) => id === P ? mb * 1024 * 1024 : 1;
+    const handedOff = [], sent = [];
+    d.handoff = async (row) => { handedOff.push(row.id); return { ok: true, successor_id: S }; };
+    d.send = async (id) => { sent.push(id); return { ok: true }; };
+    const result = await watchRetire(d, { apply: true, autoHandoff: true });
+    assert.deepEqual(result.errors, []);
+    assert.ok(lookups >= (running ? 1 : 2));
+    assert.deepEqual(sent, running ? [P] : []);
+    assert.deepEqual(handedOff, []);
   }
 });
 

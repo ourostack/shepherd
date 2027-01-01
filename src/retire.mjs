@@ -368,6 +368,7 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
 
   if (oversize) return entries;
   const classify = plan && primaryClassifier(fullSuccessions);
+  const liveKeys = new Set([...liveIds].map((id) => id.toLowerCase()));
   for (const row of listed) {
     if (gone.has(row.id) || gated.has(row.id)) continue;
     if (plan && !plan.excluded.has(row.id)) {
@@ -379,8 +380,9 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
     const coordinator = recordedCoordinator(row);
     // A coordinator archived in this pass may have a live successor. Resolve
     // newly orphaned children against the next inventory, never a half-updated one.
-    if (!coordinator || byId.has(coordinator) || now - quietSince(row) < FINISHED_IDLE_MS) {
-      if (coordinator) plan?.excluded.set(row.id, byId.has(coordinator) ? 'live-coordinator' : 'recent-activity');
+    const present = coordinator && liveKeys.has(coordinator.toLowerCase());
+    if (!coordinator || present || now - quietSince(row) < FINISHED_IDLE_MS) {
+      if (coordinator) plan?.excluded.set(row.id, present ? 'live-coordinator' : 'recent-activity');
       continue;
     }
     if (liveRivalClaimants(coordinator, '', liveIds, fullSuccessions).length) {

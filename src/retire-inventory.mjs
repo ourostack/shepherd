@@ -1,8 +1,9 @@
 // The database selects possible retirees. Only the app can confirm what a session is doing now.
 import fs from 'node:fs';
 import zlib from 'node:zlib';
+import { coordinatorOf } from './coordinator.mjs';
 import { checkpoint, recentHistoryFacts, sessionActivity, stillIdle } from './delivery.mjs';
-import { FIRST_MESSAGE_SCAN_BYTES, MESSAGE_HEAD_CHARS, hydrateLiveAncestors, mergeSuccessions, namedPredecessor, refreshSuccessions } from './handoff.mjs';
+import { FIRST_MESSAGE_SCAN_BYTES, MESSAGE_HEAD_CHARS, hydrateLiveAncestors, mergeSuccessions, namedPredecessor, refreshSuccessions, successorOf } from './handoff.mjs';
 import { MAX_LINE_BYTES, loopState, promptHash, readFrom } from './history.mjs';
 import { parseLines, rowIds } from './rows.mjs';
 import { readPending, statePath } from './store.mjs';
@@ -670,8 +671,21 @@ export async function retirementInventory(d, plan = null) {
       if (!validId(id) || (workspaceId !== null && !validId(workspaceId)) || !Array.isArray(aliases) || !aliases.every(validId)) throw new Error('incomplete live session identity');
       return { id, workspaceId, aliases, parents };
     });
-    const disputed = identityConflicts(rosterRows, () => mergeSuccessions(claims(), claimRecords(d, seen)), snapshot.timers);
-    if (disputed.size) for (const item of listed) item.identityHold ??= disputed.get(identityKey(item.id));
+    let liveClaims;
+    const disputed = identityConflicts(rosterRows, () => {
+      // A restored session can claim a hand-off before the next regular pass.
+      const added = rosterRows.filter((item) => !signatures.has(signature(item))).map((item) => item.id);
+      const current = added.length ? mergeSuccessions(claims(), refreshSuccessions(d, added, { write: false })) : claims();
+      liveClaims = mergeSuccessions(current, claimRecords(d, seen));
+      return liveClaims;
+    }, snapshot.timers);
+    if (disputed.size) {
+      for (const item of listed) item.identityHold ??= disputed.get(identityKey(item.id));
+      if (!successor && coordinator) {
+        const target = coordinatorOf(row, rosterRows, { d, successorOf: (id) => successorOf(id, liveClaims) });
+        if (target?.id) row.coordinatorHold ??= disputed.get(identityKey(target.id));
+      }
+    }
     if (blockedByCoordinator(disputed)) return false;
     if (row.identityHold || [...related].some((item) => item.identityHold) || chain.some((id) => disputed.has(identityKey(id)))) return false;
     // The initial hand-off check cannot see a rival added while the app

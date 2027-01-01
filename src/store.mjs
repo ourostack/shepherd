@@ -94,7 +94,8 @@ export function drainTargets(dir = drainsDir()) {
 
 // Whether `id` is flagged oversize in state or its local history exceeds the resume cap.
 export function isOversizeSession(d, id) {
-  if (d?.state && readJson(statePath(d, 'oversize'), { sessions: {} }).sessions?.[id]) return true;
+  const flag = d?.state && readJson(statePath(d, 'oversize'), { sessions: {} }).sessions?.[id];
+  if (flag && !flag.softOnly) return true;
   if (typeof d?.historySize === 'function') {
     try { return d.historySize(id) > MAX_HISTORY_BYTES; } catch { return false; }
   }
