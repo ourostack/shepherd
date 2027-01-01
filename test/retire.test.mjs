@@ -2260,6 +2260,23 @@ test('a verified hand-off does not need either session’s disputed coordinator'
   }
 });
 
+test('structural links still protect a hand-off when either workspace ID changes case', async (t) => {
+  for (const child of [`w-${P}`, `W-${P.toUpperCase()}`]) for (const parent of [`W-${ORPHAN.toUpperCase()}`, 'missing', `w-${S}`]) {
+    const { db, d, add, home, app } = disputedCoordinator(t);
+    add(S);
+    sessionHistory(home, S, `Succeeds: ${P}`, { turned: true });
+    db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(ORPHAN, P);
+    db.prepare('INSERT INTO workspace_parent_links(child_workspace_id,parent_workspace_id) VALUES (?,?)').run(child, parent);
+    const eligible = parent === `W-${ORPHAN.toUpperCase()}`;
+    for (const apply of [false, true]) {
+      const result = await watchRetire(d, { retire: true, apply });
+      assert.deepEqual(result.errors, []);
+      assert.equal(result.retire.some((e) => e.what === 'archive' && e.id === P), eligible, `${child} to ${parent}`);
+      assert.deepEqual(app.archived, apply && eligible ? [`w-${P}`] : []);
+    }
+  }
+});
+
 test('a new dispute after archive withholds the child list from the successor', async (t) => {
   for (const collide of [false, true]) {
     const { db, d, home, add, app } = disputedCoordinator(t);

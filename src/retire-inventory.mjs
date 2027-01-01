@@ -183,7 +183,7 @@ async function inventoryQuery(d) {
   for (const [table, , key, , ...fields] of relations) {
     if (![key, ...fields].every((name) => columns.has(`${table}.${name}`))) throw new Error(`incomplete ${table} relationships in data.db`);
   }
-  const joins = relations.map(([table, alias, key, target]) => `LEFT JOIN ${table} ${alias} ON ${alias}.${key} = ${target}`);
+  const joins = relations.map(([table, alias, key, target]) => `LEFT JOIN ${table} ${alias} ON ${alias}.${key} COLLATE NOCASE = ${target}`);
   if (hasTable('workspace_parent_links')) joins.push('LEFT JOIN workspaces pw ON pw.id COLLATE NOCASE = wp.parent_workspace_id');
   const worktrees = columns.has('worktrees.id') && columns.has('worktrees.path');
   if (worktrees) joins.push('LEFT JOIN worktrees t ON t.id = w.worktree_id');
@@ -504,7 +504,7 @@ function previewGuard(d, query) {
 function previewQuery(planQuery, relations) {
   const dangling = relations.flatMap(([table, , key, , ...fields]) => fields.map((field) =>
     `SELECT 'child' AS kind, l.${field} AS id FROM ${table} l
-      LEFT JOIN ${key === 'session_id' ? 'sessions' : 'workspaces'} c ON c.id = l.${key}
+      LEFT JOIN ${key === 'session_id' ? 'sessions' : 'workspaces'} c ON c.id COLLATE NOCASE = l.${key}
       WHERE c.id IS NULL AND l.${field} IS NOT NULL`));
   const evidence = [`SELECT 'alias' AS kind, a.session_id AS id FROM workspace_session_aliases a
     LEFT JOIN workspaces w ON w.id = a.workspace_id WHERE w.id IS NULL`, ...dangling,
@@ -677,7 +677,7 @@ export async function retirementInventory(d, plan = null) {
     // A dangling link cannot prove its child idle. Use the same snapshot as
     // the final identity check, including links that appeared during Git I/O.
     const missingChild = relations.map(([table, , key, , ...fields]) =>
-      `EXISTS (SELECT 1 FROM ${table} l LEFT JOIN ${key === 'session_id' ? 'sessions' : 'workspaces'} child ON child.id = l.${key}
+      `EXISTS (SELECT 1 FROM ${table} l LEFT JOIN ${key === 'session_id' ? 'sessions' : 'workspaces'} child ON child.id COLLATE NOCASE = l.${key}
         WHERE child.id IS NULL AND (${fields.map((field) => `l.${field} COLLATE NOCASE IN (${names})`).join(' OR ')}))`).join(' OR ');
     const childCheck = checkChildren && missingChild ? `, (${missingChild}) AS missing_child` : '';
     // A restored session or new alias can collide without changing the
