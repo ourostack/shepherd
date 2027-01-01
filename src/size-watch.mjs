@@ -186,13 +186,31 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     if (lane.coordinatorHold) return undefined;
     return row && (row.isRunning || !next[row.id]) ? row : undefined;
   };
-  const ask = async (row, to, text) => {
+  // Model selection, schedule checks and opening the socket can all wait.
+  // Keep the app's existing checks and recheck identity at the actual write.
+  const guarded = (row, checkpointOnly = false) => {
+    if (!verify) return d;
+    const exchange = async (frames, options = {}) => {
+      if (!frames.some((m) => /^(create_|set_session_|rename_session|send_message)/.test(m.type))) return d.exchange(frames, options);
+      const beforeSend = async () => {
+        const config = deskSchedules();
+        if (options.beforeSend && !await options.beforeSend()) return false;
+        const destinations = frames.flatMap((m) => [m.session_id, m.workspace_id]).filter(Boolean);
+        return await verify(row, { destinations }) && (checkpointOnly || !row.coordinatorHold) && !schedulesChanged(config);
+      };
+      if (d.exchange.supportsBeforeSend) return d.exchange(frames, { ...options, beforeSend });
+      return await beforeSend() ? d.exchange(frames, options) : [];
+    };
+    exchange.supportsBeforeSend = true;
+    return { ...d, exchange };
+  };
+  const ask = async (row, to, text, checkpointOnly = false) => {
     const reached = [];
     const misses = [];
     for (const [index, id] of to.entries()) {
       // Sending to the coordinator can take long enough for a binding to change.
       if (index && verify && (!await verify(row).catch(() => false) || row.coordinatorHold)) break;
-      const res = await send(d, id, text).catch(failed);
+      const res = await send(guarded(row, checkpointOnly), id, text).catch(failed);
       if (res?.ok) reached.push(id);
       else misses.push(`${id.slice(0, 8)}: ${res?.error || res?.reply || 'no reply'}`);
     }
@@ -228,7 +246,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     const why = 'only this session to save a checkpoint because its coordinator is disputed';
     if (!apply) { actions.push({ ...action, why: `asks ${why}` }); return; }
     const text = `Your history has reached ${mb(bytes)}. Save a checkpoint of open work. Shepherd could not identify your coordinator. Check the conflicting links in \`shepherd retire plan\` before starting a successor.`;
-    const { reached, misses } = await ask(row, action.to, text);
+    const { reached, misses } = await ask(row, action.to, text, true);
     if (!reached.length) {
       entry.to = 'unreached';
       const error = plain(misses.join('; '), 300);
@@ -330,7 +348,7 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
   const leftBehind = new Map();
   if (ownerRows.length && autoHandoff) {
     // The predecessor is not archived here: the pass below archives it once its successor is listed and has taken its first turn.
-    const runHandoff = handoff ?? d.handoff ?? ((r, bytes) => coldHandoff(d, r.id, { row: r, name: r.name, bytes, why: 'the size watch', listed, archive: false }));
+    const runHandoff = handoff ?? d.handoff ?? ((r, bytes) => coldHandoff(guarded(r), r.id, { row: r, name: r.name, bytes, why: 'the size watch', listed, archive: false }));
     for (const row of ownerRows) {
       const entry = next[row.id];
       const currentWarning = await checkSchedules(row);
@@ -387,10 +405,12 @@ export async function noticeOversizedSessions(listed, d, { apply = true, autoHan
     for (const row of fallbackOwnerRows) {
       // A stopped session can reach the owner before hand-off verification succeeds.
       const advice = handoffAdvice(row, ownerWarnings.get(row.id) ?? await scheduleWarning(d, row, listed));
-      const notice = advice && createHash('sha256').update(advice).digest('hex');
+      const notice = advice ? createHash('sha256').update(advice).digest('hex') : row.coordinatorHold ? 'disputed-coordinator' : null;
       if (notice && next[row.id].scheduleNotice === notice) continue;
       pending.set(row, notice);
-      lines.push(`- "${plain(row.name, 60)}" (${mb(next[row.id].bytes)})${unverified.has(row.id) ? ': check its activity before handing it off' : ''}${advice}`);
+      const check = row.coordinatorHold ? ': check its activity and resolve the disputed coordinator in shepherd retire plan before handing it off'
+        : unverified.has(row.id) ? ': check its activity before handing it off' : '';
+      lines.push(`- "${plain(row.name, 60)}" (${mb(next[row.id].bytes)})${check}${advice}`);
     }
     const text = `These sessions have histories over ${mb(OVERSIZE_BYTES)} and cannot be nudged without reloading them. They need a hand-off to a fresh successor session (checkpoint, tail, archive); keep images out of chat:\n${lines.join('\n')}`;
     const error = apply && pending.size ? await tellOwner(d, text) : null;

@@ -585,11 +585,18 @@ export async function retirementInventory(d, plan = null) {
   const listed = [...sessions.values()];
   const kickoff = kickoffReader(d);
   let unresolvedOwnership = null;
+  // A single workspace binding proves presence even if a different alias
+  // is disputed. It never supplies an address or authorizes dispatch.
+  const liveWorkspaces = new Set();
+  for (const group of Map.groupBy(rows, (row) => identityKey(row.id)).values()) {
+    if (group.length === 1 && group[0].workspaceId) liveWorkspaces.add(identityKey(group[0].workspaceId));
+  }
   for (const row of listed) {
     if (row.identityHold) continue;
     const record = row.inventory;
-    const canonical = (id) => owners.get(identityKey(id))?.id ?? id;
+    const canonical = (id) => owners.get(identityKey(id))?.id ?? (conflicts.has(identityKey(id)) ? identityKey(id) : id);
     row.coordinatingCreatorSessionId = canonical(record.coordinator);
+    row.liveCoordinatorWorkspace = liveWorkspaces.has(identityKey(record.coordinator));
     row.relatedParents = new Set(parentFields.map((field) => record[field]).filter((id) => id !== null).map(canonical));
     if (record.parent_workspace && owners.has(identityKey(record.parent_workspace))) row.relatedParents.add(canonical(record.parent_workspace));
     const flagConflict = hasFlag && row.workspaceId && record.coordinate_flag !== Number(Boolean(record.coordinator));
@@ -603,7 +610,7 @@ export async function retirementInventory(d, plan = null) {
 
   // Check dependants first. The last probe is always the session about to leave.
   // Read its bindings again after the probes: a workspace can switch sessions while git runs.
-  async function verify(row, { successor, chain = [], children = [], quietBefore = d.now(), orphan = false, authorization, checkWork, explain } = {}) {
+  async function verify(row, { successor, chain = [], children = [], destinations = [], quietBefore = d.now(), orphan = false, authorization, checkWork, explain } = {}) {
     const keep = (why) => { explain?.(why); return false; };
     if (row.identityHold) return false;
     // Only orphan checks and size requests need to resolve the coordinator.
@@ -673,9 +680,10 @@ export async function retirementInventory(d, plan = null) {
     });
     let liveClaims;
     const disputed = identityConflicts(rosterRows, () => {
-      // A restored session can claim a hand-off before the next regular pass.
-      const added = rosterRows.filter((item) => !signatures.has(signature(item))).map((item) => item.id);
-      const current = added.length ? mergeSuccessions(claims(), refreshSuccessions(d, added, { write: false })) : claims();
+      // A restored session or a pending first message can claim a hand-off during a probe.
+      const previous = claims();
+      const changed = rosterRows.filter((item) => previous[item.id]?.pending || !signatures.has(signature(item))).map((item) => item.id);
+      const current = changed.length ? mergeSuccessions(previous, refreshSuccessions(d, changed, { write: false })) : previous;
       liveClaims = mergeSuccessions(current, claimRecords(d, seen));
       return liveClaims;
     }, snapshot.timers);
@@ -686,6 +694,7 @@ export async function retirementInventory(d, plan = null) {
         if (target?.id) row.coordinatorHold ??= disputed.get(identityKey(target.id));
       }
     }
+    if (destinations.some((id) => disputed.has(identityKey(id)))) return false;
     if (blockedByCoordinator(disputed)) return false;
     if (row.identityHold || [...related].some((item) => item.identityHold) || chain.some((id) => disputed.has(identityKey(id)))) return false;
     // The initial hand-off check cannot see a rival added while the app

@@ -380,7 +380,7 @@ export async function retireSessions(listed, d, { apply = false, superseded = nu
     const coordinator = recordedCoordinator(row);
     // A coordinator archived in this pass may have a live successor. Resolve
     // newly orphaned children against the next inventory, never a half-updated one.
-    const present = coordinator && liveKeys.has(coordinator.toLowerCase());
+    const present = row.liveCoordinatorWorkspace || (coordinator && liveKeys.has(coordinator.toLowerCase()));
     if (!coordinator || present || now - quietSince(row) < FINISHED_IDLE_MS) {
       if (coordinator) plan?.excluded.set(row.id, present ? 'live-coordinator' : 'recent-activity');
       continue;

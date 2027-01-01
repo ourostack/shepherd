@@ -12,6 +12,7 @@ import { archiveRow, statePath, writeJson } from '../src/store.mjs';
 import { FINISHED_IDLE_MS, HANDOFF_QUIET_MS, childrenNote, clearAutomationSupersession, drainTargets, readAutomationSupersessions, renderRetire, retireSessions, retireSupersessionsFile, supersedeAutomation, supersedeCurrentAutomation, watchRetire } from '../src/retire.mjs';
 import { fakeApp, iso, NOW, row, sessionHistory, sparseHistory, testDeps, working, writeHistory } from './fake-sidebar.mjs';
 import { activityReply, nativeRetirementDb, retirementDb } from './fake-retire.mjs';
+import { copilotReplies } from './fake-copilot.mjs';
 import { startFakeApp } from './fake-app.mjs';
 import { deps } from '../src/sessions.mjs';
 import { TAIL_BYTES } from '../src/history.mjs';
@@ -2240,6 +2241,7 @@ function disputedCoordinator(t, running = false) {
 test('a verified hand-off does not need either session’s disputed coordinator', async (t) => {
   for (const retire of [false, true]) for (const apply of [false, true]) {
     const { db, d, add, home, app } = disputedCoordinator(t);
+    db.prepare('UPDATE workspaces SET creator_session_id=? WHERE session_id=?').run(CHILD.toUpperCase(), P);
     add(S, true);
     db.prepare('INSERT INTO chat_parent_links(session_id,coordinating_creator_session_id) VALUES (?,?)').run(S, CHILD);
     sessionHistory(home, S, `Succeeds: ${P}`, { turned: true });
@@ -2303,7 +2305,7 @@ test('a checkpoint below the cap never authorizes retirement of a drain', async 
 });
 
 test('an unanswered probe under a disputed coordinator alerts the owner without messaging the child', async (t) => {
-  const { d } = disputedCoordinator(t, true);
+  const { db, d } = disputedCoordinator(t, true);
   d.historySize = (id) => id === P ? 501 * 1024 * 1024 : 1;
   d.exchange = async () => [];
   const told = [], sent = [];
@@ -2314,17 +2316,81 @@ test('an unanswered probe under a disputed coordinator alerts the owner without 
   assert.deepEqual(sent, []);
   assert.match(told[0], /check its activity/);
   assert.equal(readOversize(d)[P].to, 'owner');
+  await watchRetire(d, { apply: true });
+  assert.equal(told.length, 1);
+  d.exchange = async (frames) => frames.flatMap((m) => activityReply(m, { is_running: true }));
+  await watchRetire(d, { apply: true });
+  assert.deepEqual(sent, [P]);
+  db.exec('DELETE FROM workspace_session_aliases');
+  await watchRetire(d, { apply: true });
+  assert.deepEqual(sent, [P, CHILD, P]);
 });
 
 test('a live coordinator keeps its child out of orphan retirement in either case', async (t) => {
   const { db, d } = disputedCoordinator(t);
-  for (const id of [CHILD, CHILD.toUpperCase()]) {
+  for (const id of [CHILD, CHILD.toUpperCase(), ORPHAN, `w-${ORPHAN}`, `W-${ORPHAN.toUpperCase()}`]) {
     db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(id, P);
     const result = await watchRetire(d, { retire: true });
     assert.deepEqual(result.errors, []);
     assert.equal(result.report.workspaces.find((r) => r.sessionId === P).reason, 'live-coordinator');
     assert.deepEqual(result.retire.map((e) => e.id).sort(), [CHILD, ORPHAN]);
   }
+});
+
+test('an existing disputed session can first claim the coordinator during an activity probe', async (t) => {
+  for (const replacement of [false, true]) {
+    const { home, db, d, add } = linkedInventory(t, () => {
+      sessionHistory(home, CHILD, replacement ? `Succeeds: ${GONE}` : 'Other work.', { turned: true });
+    });
+    add(CHILD, true);
+    add(ORPHAN);
+    sessionHistory(home, CHILD, null);
+    db.prepare('INSERT INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(CHILD, `w-${ORPHAN}`);
+    d.historySize = (id) => id === P ? 501 * 1024 * 1024 : 1;
+    const handedOff = [];
+    d.handoff = async (row) => { handedOff.push(row.id); return { ok: true, successor_id: S }; };
+    const result = await watchRetire(d, { apply: true, autoHandoff: true });
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(handedOff, replacement ? [] : [P]);
+  }
+});
+
+test('the watch rechecks after model selection and before each cold hand-off write', async (t) => {
+  for (const boundary of ['model', 'create_session', 'send_message', 'unchanged']) await t.test(boundary, async (t) => {
+    const { db, d, add } = linkedInventory(t);
+    const running = boundary === 'model';
+    add(CHILD);
+    if (running) {
+      add(S, true);
+      db.prepare('UPDATE sessions SET is_running=1 WHERE id=?').run(P);
+      db.prepare('UPDATE workspaces SET coordinating_creator_session_id=? WHERE session_id=?').run(S, P);
+    } else {
+      db.prepare('DELETE FROM workspaces WHERE session_id=?').run(P);
+      db.prepare("UPDATE sessions SET session_type='general_chat' WHERE id=?").run(P);
+    }
+    const collide = (id) => db.prepare('INSERT OR IGNORE INTO workspace_session_aliases(session_id,workspace_id) VALUES (?,?)').run(id, `w-${CHILD}`);
+    const { sql } = d;
+    d.sql = async (query) => {
+      if (running && query.includes('s.model IS NOT NULL')) collide(S);
+      if (query.includes('s.permission_mode')) return [{ id: P, session_type: 'general_chat', permission_mode: 'manual' }];
+      if (query.includes('s.model IS NOT NULL')) return [];
+      return sql(query);
+    };
+    const writes = [];
+    const reply = copilotReplies({ chats: [{ id: P, permissionMode: 'manual' }] });
+    d.historySize = (id) => id === P ? 501 * 1024 * 1024 : 1;
+    d.exchange = async (frames, options) => {
+      if (frames[0].type === boundary) collide(P);
+      if (options?.beforeSend && !await options.beforeSend()) return [];
+      for (const frame of frames) if (['create_session', 'send_message'].includes(frame.type)) writes.push(frame.type);
+      return frames.flatMap((m) => reply(m) ?? activityReply(m, { is_running: running }));
+    };
+    d.exchange.supportsBeforeSend = true;
+    const result = await watchRetire(d, { apply: true, autoHandoff: true });
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(writes, boundary === 'unchanged' ? ['create_session', 'send_message'] : boundary === 'send_message' ? ['create_session'] : []);
+    assert.equal(result.size.some((e) => e.what === 'handoff' && e.done), boundary === 'unchanged');
+  });
 });
 
 test('only a disputed coordinator, not a structural parent, prevents a cold hand-off', async (t) => {
