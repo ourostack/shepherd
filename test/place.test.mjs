@@ -949,13 +949,15 @@ test('cloud-status only reads recorded blocks; cloud-blocked shows the effective
 test('shepherd place records spent compute from the app\'s own history, end to end: wait (exit 3) with the reason, then cloud-open', () => {
   const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'shepherd.mjs');
   const home = tmp('place-cli-');
-  const now = Date.now();
-  coordinator(home, 'coord', { starts: [{ call: 'c12', asked: now - 3 * MIN, end: failed('402 Payment Required: budget limit reached', now - 2 * MIN) }] });
+  const today = new Date();
+  // Just after midnight on the 1st, two minutes ago was last month, and that month's block is already over.
+  const refused = Math.max(today - 2 * MIN, Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 1));
+  coordinator(home, 'coord', { starts: [{ call: 'c12', asked: refused - MIN, end: failed('402 Payment Required: budget limit reached', refused) }] });
   const run = (...args) => spawnSync(process.execPath, [bin, 'place', ...args, '--copilot-home', home, '--json'], { encoding: 'utf8' });
   const first = run('--repo', 'example/project');
   assert.equal(first.status, 3, first.stderr);
   const answer = JSON.parse(first.stdout);
-  assert.deepEqual([answer.place, answer.reason, answer.cloud.reason, answer.cloud.until], ['wait', 'no-eligible-host', 'spent', nextReset(now - 2 * MIN)]);
+  assert.deepEqual([answer.place, answer.reason, answer.cloud.reason, answer.cloud.until], ['wait', 'no-eligible-host', 'spent', nextReset(refused)]);
   assert.match(answer.why, /^cloud's included compute is spent for example's repositories \(a cloud start was refused for it at \d{4}-\d\d-\d\d \d\d:\d\d UTC\), .*; mini unavailable: .*; laptop unavailable: no laptop heartbeat$/);
   assert.doesNotMatch(first.stdout, /Payment Required|limit reached/);
   assert.equal(run('cloud-blocked', '--spent', '--minutes', '5').status, 2, '--spent and --minutes do not go together');
