@@ -1252,6 +1252,47 @@ test('a completed candidate after a stale listing blocks the atomic reservation'
   assert.equal(result.budget.attempts, 1);
 });
 
+test('a candidate completed in another process after the sidebar read cannot be treated as archived', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c, 3);
+  let listed = false;
+  let completed = false;
+  let creates = 0;
+  const exchange = async (frames) => {
+    listed = true;
+    return frames.map((m) => m.type === 'list_workspaces'
+      ? { type: 'workspace_list', request_id: m.request_id, workspaces: [] }
+      : { type: 'general_chat_sessions_list', request_id: m.request_id, sessions: [] });
+  };
+  const historyPath = (id) => {
+    if (listed && !completed) {
+      completed = true;
+      const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+        import { applyAbruptRecovery } from './src/index.mjs';
+        import { testDeps } from './test/fake-sidebar.mjs';
+        const { home, state, opts, host, successor } = JSON.parse(process.argv[1]);
+        const d = { ...testDeps(home, { state }), hostname: () => host };
+        const result = await applyAbruptRecovery(d, { ...opts,
+          createSession: async () => ({ ok: true, session_id: successor }) });
+        console.log(JSON.stringify({ code: result.code, attempts: result.budget.attempts }));
+      `, JSON.stringify({ home: c.home, state: c.state, opts, host: LOCAL_HOST, successor: SESSION_C })],
+      { cwd: path.join(import.meta.dirname, '..'), encoding: 'utf8', timeout: 15_000 });
+      assert.equal(child.status, 0, child.stderr);
+      assert.deepEqual(JSON.parse(child.stdout), { code: 'recovered', attempts: 1 });
+      creates++;
+    }
+    return c.d.historyPath(id);
+  };
+  const result = await applyAbruptRecovery({ ...c.d, exchange, historyPath }, {
+    ...opts, listed: undefined, createSession: async () => { creates++; return { ok: true, session_id: SESSION_D }; },
+  });
+  assert.equal(completed, true);
+  assert.equal(creates, 1, result.why);
+  assert.equal(result.code, 'delivery-uncertain', result.why);
+  assert.equal(result.successor_id, SESSION_C);
+  assert.equal(result.budget.attempts, 1);
+});
+
 for (const listing of ['unavailable', 'exact alias']) {
   test(`a recorded candidate is not duplicated with an ${listing} listing`, async (t) => {
     const c = await candidateCase(t);
@@ -1317,6 +1358,12 @@ for (const interrupted of [false, true]) {
         assert.equal(result.code, 'already-recovered', result.why);
         assert.equal(result.successor_id, SESSION_D);
         assert.equal(result.budget.attempts, 2);
+        const bothLive = await run(c.d, { ...opts, listed: [row(SESSION_C), row(SESSION_D)],
+          createSession: async () => { creates++; return { ok: true, session_id: SESSION_A }; } });
+        assert.equal(bothLive.code, 'already-recovered', bothLive.why);
+        assert.equal(bothLive.successor_id, SESSION_D);
+        assert.equal(bothLive.budget.attempts, 2);
+        assert.equal(creates, 2);
       }
       assert.equal(readLineage(c.d)[SESSION_C].predecessor, SESSION_B);
       assert.equal(readLineage(c.d)[SESSION_D].predecessor, SESSION_C);
@@ -1424,6 +1471,23 @@ test('a definite candidate creation failure permits only the remaining bounded r
   }
   assert.equal((await applyAbruptRecovery(c.d, { ...opts, createSession })).code, 'budget-exhausted');
   assert.equal(creates, 2);
+});
+
+test('competing live candidate branches remain held rather than choosing an arbitrary worker', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c, 3);
+  for (const id of [SESSION_C, SESSION_D]) {
+    const result = await applyAbruptRecovery(c.d, { ...opts,
+      createSession: async () => ({ ok: true, session_id: id }) });
+    assert.equal(result.code, 'recovered', result.why);
+  }
+  for (const run of [planAbruptRecovery, applyAbruptRecovery]) {
+    const result = await run(c.d, { ...opts, listed: [row(SESSION_C), row(SESSION_D)],
+      createSession: async () => assert.fail('competing branches must not create another worker') });
+    assert.equal(result.code, 'authority-conflict', result.why);
+    assert.equal(result.successor_id, null);
+    assert.equal(result.budget.attempts, 2);
+  }
 });
 
 test('retaining a recorded candidate refuses conflicting lineage and failed repair without another creation', async (t) => {
@@ -4138,6 +4202,16 @@ test('recovery holds on a stop made while a read-only candidate is being created
       assert.match(r.why, /created but not started/);
       assert.equal(c.sent.at(-1), at, 'nothing leaves after the stop');
       assert.equal(r.budget.attempts, 1);
+      appendHistory(c.d, SESSION_B, { type: 'user.message', data: { content: 'Carry on' } }, { type: 'assistant.turn_start' });
+      let duplicates = 0;
+      const retry = await applyAbruptRecovery({ ...c.d, exchange }, {
+        ...c.opts, ...ROUTES['a read-only candidate'](c), listed: [row(SESSION_D)],
+        createSession: async () => { duplicates++; return { ok: true, session_id: SESSION_C }; },
+      });
+      assert.equal(duplicates, 0, retry.why);
+      assert.equal(retry.code, 'delivery-uncertain', retry.why);
+      assert.equal(retry.successor_id, SESSION_D);
+      assert.equal(retry.budget.attempts, 1);
     }
   }
 });

@@ -3183,21 +3183,24 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     return held(roAuth.code, roAuth.reason, { receipt, receiptPath, ...(diagnostics ? { diagnostics } : {}) });
   }
 
-  let liveRows = opts.listed ?? null;
-  if (!liveRows && apply && typeof d?.exchange === 'function') {
-    try { liveRows = await rows(d); } catch { liveRows = null; }
-  }
-  const stopBefore = stopOnWork();
+  let stopBefore = stopOnWork();
   if (stopBefore?.code === 'explicit-stop') return heldFor(stopBefore);
   let candidates;
   let candidateLinks;
   let pending;
   let pendingSuccessor;
+  // Only completions older than the listing can be classified as archived by it.
   try {
     ({ budget, candidates, candidateLinks, pending, pendingSuccessor } = recoveryFacts(stateDir, scope, {
       apply, link: !stopBefore && !receiptHold, predecessorId: effectiveSessionId,
     }));
   } catch (error) { return unavailable(error); }
+  let liveRows = opts.listed ?? null;
+  if (!liveRows && apply && typeof d?.exchange === 'function') {
+    try { liveRows = await rows(d); } catch { liveRows = null; }
+  }
+  stopBefore = stopOnWork();
+  if (stopBefore?.code === 'explicit-stop') return heldFor(stopBefore);
   let existingSuccessorId = null;
   let existingSuccessorRow = null;
   let existingChain = [];
@@ -3222,10 +3225,12 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       return chain.reverse();
     };
     const liveSuccessors = liveIds.filter((id) => chainTo(id).length);
-    if (liveSuccessors.length > 1) {
+    const liveEnds = liveSuccessors.filter((id) => !liveSuccessors.some((other) =>
+      chainTo(other).some((link) => link.predecessorId === id)));
+    if (liveEnds.length > 1) {
       return held('authority-conflict', 'multiple live candidates name this predecessor; keep recovery off and inspect shepherd sessions');
     }
-    existingSuccessorId = liveSuccessors[0] ?? null;
+    existingSuccessorId = liveEnds[0] ?? null;
     if (existingSuccessorId) {
       existingSuccessorRow = liveRows.find((r) => rowMatchesId(r, existingSuccessorId, { exactOnly: true })) ?? null;
       existingChain = chainTo(existingSuccessorId);
@@ -3391,7 +3396,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   const skipped = !written && !id && (stopAtSend || capacity);
   const uncertain = created?.created === 'unknown' || created?.delivery_state === 'unknown'
     || (!created?.ok && created?.created === true && id);
-  const outcome = skipped ? 'not-attempted' : stopAtSend ? 'held'
+  const outcome = skipped ? 'not-attempted' : stopAtSend ? 'uncertain'
     : uncertain ? 'uncertain' : created?.ok && id ? 'recovered' : 'failed';
   try {
     ({ budget } = finishAttempt(stateDir, scope, reservation.id, {
