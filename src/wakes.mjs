@@ -53,7 +53,7 @@ import { allSuccessions, successorOf, verifySuccessionChain } from './handoff.mj
 import { loopState, readTail } from './history.mjs';
 import { sendOnce, sendTo } from './socket.mjs';
 import { isIssuePoll, issueWakeCheck, reserveIssueBatch } from './issue-wake.mjs';
-import { deliverPickups, pickupLines, pickupSource, savePickups } from './pickups.mjs';
+import { deliverPickups, pickupLines, pickupSource, readPickupDecisions, savePickups } from './pickups.mjs';
 import { hostOverload } from './place.mjs';
 import { followSession, resolveListed, resolveRoleSession } from './operate.mjs';
 import { DrainListError, listedForDrain, lookupSessionIds, rowMatchesId, rowsForWakes, rowsWithArchivedMeta } from './rows.mjs';
@@ -1106,13 +1106,13 @@ export function recordWakeDecisions(stateDir, entries, max = MAX_WAKE_DECISIONS)
   } catch { /* decision log is best effort */ }
 }
 
-// Reads recent wake decisions from `<state>/wake-decisions.jsonl`, oldest to newest.
+// Reads recent decisions, including pickup retirements saved before the runner could finish its log.
 export function readWakeDecisions(stateDir, { runner = null, repo = null, limit = null } = {}) {
-  let text;
+  let text = '';
   try {
     text = fs.readFileSync(wakeDecisionsFile(stateDir), 'utf8');
   } catch {
-    return [];
+    // A pickup's durable retirement may precede the first decision log.
   }
   const out = [];
   for (const line of text.split('\n')) {
@@ -1120,13 +1120,16 @@ export function readWakeDecisions(stateDir, { runner = null, repo = null, limit 
     try {
       const parsed = JSON.parse(line);
       if (!isRecord(parsed)) continue;
-      if (runner && parsed.runner !== runner) continue;
-      if (repo && parsed.repo !== repo) continue;
       out.push(parsed);
     } catch { /* skip malformed line */ }
   }
-  if (Number.isInteger(limit) && limit >= 0) return limit === 0 ? [] : out.slice(-limit);
-  return out;
+  const retired = readPickupDecisions(stateDir);
+  for (const entry of retired) if (!out.some((other) => isDeepStrictEqual(other, entry))) out.push(entry);
+  if (retired.length) out.sort((a, b) => String(a.at ?? '').localeCompare(String(b.at ?? '')));
+  const filtered = (retired.length ? out.slice(-MAX_WAKE_DECISIONS) : out)
+    .filter((entry) => (!runner || entry.runner === runner) && (!repo || entry.repo === repo));
+  if (Number.isInteger(limit) && limit >= 0) return limit === 0 ? [] : filtered.slice(-limit);
+  return filtered;
 }
 
 // Formats one decision entry into a single plain-language line showing repo, target, seenAt, sentAt, delay, and reason.
