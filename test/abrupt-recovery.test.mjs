@@ -1716,6 +1716,38 @@ for (const [fault, sql] of [
   });
 }
 
+for (const outcome of ['recovered', 'uncertain']) {
+  test(`an incomplete ${outcome} candidate identity refuses rather than authorizing another worker`, async (t) => {
+    const c = await candidateCase(t);
+    const opts = candidateOptions(c, 3);
+    const first = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => outcome === 'recovered'
+      ? { ok: true, session_id: SESSION_C }
+      : { ok: false, created: true, session_id: SESSION_C, delivery_state: 'unknown', error: 'kickoff unconfirmed' } });
+    assert.equal(first.code, outcome === 'recovered' ? 'recovered' : 'delivery-uncertain', first.why);
+    for (const name of ['lineage', 'successions']) {
+      const file = path.join(c.state, `${name}.json`);
+      if (fs.existsSync(file)) fs.unlinkSync(file);
+    }
+    let creates = 0;
+    const retryOpts = { ...opts, listed: [row(SESSION_C)],
+      createSession: async () => { creates++; return { ok: true, session_id: SESSION_D }; } };
+    const control = await planAbruptRecovery(c.d, retryOpts);
+    assert.equal(control.code, outcome === 'recovered' ? 'already-recovered' : 'delivery-uncertain', control.why);
+    const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+    const db = new DatabaseSync(ledgerPath(c.state));
+    try { db.exec("UPDATE attempts SET record = json_remove(record, '$.predecessorId')"); }
+    finally { db.close(); }
+    const bytes = fs.readFileSync(ledgerPath(c.state));
+    for (const run of [applyAbruptRecovery, planAbruptRecovery]) {
+      const result = await run(c.d, retryOpts);
+      assert.equal(creates, 0, result.why);
+      assert.equal(result.code, 'delivery-state-unavailable', result.why);
+      assert.deepEqual(fs.readFileSync(ledgerPath(c.state)), bytes);
+    }
+    assert.throws(() => readAbruptRecoveryState(c.state), /recovery attempt/);
+  });
+}
+
 test('a changed delivery key or false cancellation cannot hide a send', async (t) => {
   const c = deliveryCase(t);
   let sends = 0;
