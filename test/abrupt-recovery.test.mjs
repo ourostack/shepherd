@@ -1716,8 +1716,11 @@ for (const [fault, sql] of [
   });
 }
 
-for (const outcome of ['recovered', 'uncertain']) {
-  test(`an incomplete ${outcome} candidate identity refuses rather than authorizing another worker`, async (t) => {
+for (const [outcome, field] of [
+  ['recovered', 'predecessorId'], ['uncertain', 'predecessorId'],
+  ['recovered', 'successorId'], ['uncertain', 'successorId'],
+]) {
+  test(`an incomplete ${outcome} candidate ${field} refuses rather than authorizing another worker`, async (t) => {
     const c = await candidateCase(t);
     const opts = candidateOptions(c, 3);
     const first = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => outcome === 'recovered'
@@ -1735,7 +1738,7 @@ for (const outcome of ['recovered', 'uncertain']) {
     assert.equal(control.code, outcome === 'recovered' ? 'already-recovered' : 'delivery-uncertain', control.why);
     const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
     const db = new DatabaseSync(ledgerPath(c.state));
-    try { db.exec("UPDATE attempts SET record = json_remove(record, '$.predecessorId')"); }
+    try { db.prepare("UPDATE attempts SET record = json_remove(record, ?)").run(`$.${field}`); }
     finally { db.close(); }
     const bytes = fs.readFileSync(ledgerPath(c.state));
     for (const run of [applyAbruptRecovery, planAbruptRecovery]) {

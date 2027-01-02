@@ -123,6 +123,9 @@ function checkAttemptKeys(db) {
       OR (record ->> 'authorityMode' = 'read-only-candidate' AND (
         json_type(record, '$.predecessorId') IS NOT 'text'
         OR length(trim(record ->> 'predecessorId')) = 0
+        OR (json_type(record, '$.successorId') IS NOT 'text' AND json_type(record, '$.successorId') IS NOT 'null')
+        OR length(trim(record ->> 'successorId')) = 0
+        OR (record ->> 'outcome' = 'recovered' AND json_type(record, '$.successorId') IS NOT 'text')
       ))
       OR (delivery IS NOT NULL AND (
         record ->> 'authorityMode' IS NOT 'write-resumption'
