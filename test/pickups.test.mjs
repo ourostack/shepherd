@@ -320,7 +320,21 @@ test('a session only the saved record names is left alone unless the app says it
     w.d.exchange = Object.assign(async (frames, options) => (frames[0].type === 'list_workspaces' && options.waitMs === 120_000 ? [] : exchange(frames, options)), { supportsBeforeSend: true });
     w.d.sql = sqlWorkspace();
     assert.equal((await w.go(HOUR)).lastPickupsDelivered, 0);
+    for (let i = 2; i < 8; i++) await w.go(i * HOUR);
     assert.deepEqual([w.count('rename_session'), w.count('set_session_mode'), w.count('send_message')], [0, 0, 0], String(location));
+    assert.equal(Date.parse(w.record().retryAt) - w.d.now(), (location ? 60 : 15) * 60_000);
+  });
+});
+
+test('a connection lost after the app set the mode does not stop the message', async () => {
+  await world(async (w) => {
+    w.reply = (m) => {
+      if (m.type !== 'set_session_mode') return null;
+      history(w, mode('autopilot'));
+      return [{ type: 'socket_error', message: 'closed' }];
+    };
+    assert.equal((await w.go()).lastPickupsDelivered, 1);
+    assert.equal(w.count('send_message'), 1);
   });
 });
 

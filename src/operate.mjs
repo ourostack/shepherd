@@ -1931,8 +1931,9 @@ async function finishCreate(d, args, session, registration, receipt, first, retr
     if (!receipt) continue;
     completed ??= receipt.current();
     if (completed) return { ...completed, reused: true };
-    // A refusal stands, whatever the history says. Only silence can hide a mode that was set.
-    if (!answer.ok && (answer.frame || !late())) {
+    // A refusal stands, whatever the history says. Only silence or a lost connection can hide a mode that was set.
+    const silent = !answer.frame || answer.frame.type === 'socket_error';
+    if (!answer.ok && !(silent && late())) {
       const reason = answer.error === confirmation ? `unexpected ${step} reply` : answer.error;
       return {
         ...result, ok: false, ...(prompt ? { delivery_state: 'not_sent' } : {}),

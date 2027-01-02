@@ -301,7 +301,7 @@ async function advance(file, record, { runner, output, deps, app, list }) {
   if (made.delivery_state === 'unknown') return hold(withoutAdvice(made.error), { ...settled, phase: 'sent' });
   // Everything below is proof that no first message went out.
   if (made.created === false) return later(withoutAdvice(made.error), { attempt: record.attempt + 1, args: undefined, check: undefined }, MAX_REFUSED_MINUTES);
-  return later(withoutAdvice(made.error), { ...session, check: undefined }, MAX_SLOW_MINUTES);
+  return later(withoutAdvice(made.error), { ...session, check: undefined }, made.error?.includes(ELSEWHERE) ? MAX_RETRY_MINUTES : MAX_SLOW_MINUTES);
 }
 
 const waitingText = (awaiting) => ({ permission: 'a permission prompt', input: 'an answer to its question', plan: 'approval of its plan' })[awaiting] ?? awaiting;
