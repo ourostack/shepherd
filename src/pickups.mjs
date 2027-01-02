@@ -283,11 +283,13 @@ async function advance(file, record, { runner, output, deps, app, list }) {
   // The app binds a create to its inputs, so a retry repeats the ones first used.
   if (!record.args) save({ args: { project_id: pickup.repo, name: label(pickup), kickoff: { prompt: firstMessage(pickup), ...(runner.pickups.model ? { model: runner.pickups.model } : {}) } } });
   const requestId = randomUUID();
-  let sending = false;
+  let sending = false, next;
   const first = {
     request_id: requestId,
     unmovedMs: UNMOVED_MS,
-    sending() { sending = true; },
+    again: Boolean(uncertain),
+    // Saved before the write, so a lost reply is looked up by this exact request.
+    sending() { sending = true; save({ check: next }); },
     async problem(id) {
       try { return workerProblem(await rowsForWakes(app, app.now()), id); } catch (error) { return `the app could not list its sessions (${reasonOf(error)})`; }
     },
@@ -297,8 +299,7 @@ async function advance(file, record, { runner, output, deps, app, list }) {
       if (moved) return moved.why;
       const problem = await first.problem(id);
       if (problem) return problem;
-      // Saved before the write, so a lost reply is looked up by this exact request and never sent again.
-      save({ check: { session_id: id, request_id: requestId, hash: promptHash(prompt), cursor: checkpoint(app, id), sent_at: new Date(app.now()).toISOString() } });
+      next = { session_id: id, request_id: requestId, hash: promptHash(prompt), cursor: checkpoint(app, id), sent_at: new Date(app.now()).toISOString() };
       return null;
     },
   };

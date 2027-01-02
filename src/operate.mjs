@@ -1430,7 +1430,7 @@ function kickoffEvidence(d, id, { at, cursor }, unmovedMs) {
     const decoder = new TextDecoder('utf-8', { fatal: true });
     let offset = 0, stopped = false, valid = true;
     const now = d.now();
-    const unmoved = unmovedMs !== undefined && Boolean(cursor?.identity) && cursor.offset === before.size && now - at >= unmovedMs;
+    const unmoved = unmovedMs !== undefined && Boolean(cursor?.identity) && cursor.offset === before.size && cursor.mtime === before.mtimeMs && now - at >= unmovedMs;
     for (const line of kickoffLines(log.fd, before.size)) {
       const start = offset;
       offset += line.length + 1;
@@ -1710,6 +1710,8 @@ export async function create(d, args, first = null) {
     receipt = { ...receipt, previous: null, current: retry.current };
   }
   if (receipt?.previous) return { ...receipt.previous, reused: true };
+  // `again` is for a first message that may have gone. Without the receipt that says so, nothing can show that it never arrived.
+  if (first?.again && !retry) return { ok: false, created: true, session_id: receipt?.read('session')?.session_id, delivery_state: 'unknown', reused: true, error: 'the receipt of the first message is missing; delivery is unknown' };
   let session = receipt?.read('session');
   let open = receipt?.read('open');
   let knownWorkspace = receipt?.read('workspace')?.workspace_id ?? open?.workspace_id;
@@ -1951,11 +1953,11 @@ async function finishCreate(d, args, session, registration, receipt, first, retr
     const claim = () => {
       concurrent = receipt.current();
       if (!concurrent && retry && !retry.release()) concurrent = retry.held();
+      if (!concurrent) first?.sending?.();
       concurrent ??= receipt.claim(receipt.kickoffStage, { ...result, ok: false, delivery_state: 'unknown',
         dispatch: { at: d.now(), pid: process.pid, cursor: checkpoint(d, id) },
         error: unknownKickoff(id) });
       reserved = !concurrent;
-      if (reserved) first?.sending?.();
       return reserved;
     };
     const reserve = first || retry ? async () => {

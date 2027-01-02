@@ -380,13 +380,14 @@ async function unconfirmed(w, { closed, before = false } = {}) {
   const at = (ms) => new Date(w.d.now() + ms).toISOString();
   const start = { type: 'session.start', timestamp: at(-9000), data: { sessionId: WORKSPACE_SESSION } };
   history(w, start, ...(before ? [{ type: 'session.shutdown', timestamp: at(-5000), data: {} }] : []));
-  w.reply = (m) => (m.type === 'send_message' ? [] : null);
+  // The two ways it happened: the app could not open a closed session, or never answered and opened it later.
+  w.reply = (m) => (m.type !== 'send_message' ? null : before ? [{ type: 'send_message_result', session_id: m.session_id, request_id: m.request_id, ok: false, error: 'history_preserved' }] : []);
   w.d.sendWaitMs = 1500;
   assert.match((await w.go()).lastError, /may have it, but Shepherd has no receipt/);
   w.reply = null;
   w.d.sendWaitMs = 5000;
   w.workspaces[0].session.isRunning = false;
-  if (closed) history(w, { type: 'session.shutdown', timestamp: at(closed), data: {} });
+  if (closed) history(w, { type: 'session.resume', timestamp: at(closed - 500), data: { sessionId: WORKSPACE_SESSION } }, { type: 'session.shutdown', timestamp: at(closed), data: {} });
 }
 
 test('a session that closed without its first message gets it, and no second session starts', async () => {
@@ -407,18 +408,28 @@ test('a session that closed without its first message gets it, and no second ses
   });
 });
 
-test('an unconfirmed first message is not sent again while it could have arrived or still could', async () => {
-  const queued = (items) => (w) => { w.reply = (m) => (m.type === 'get_session_queue' ? [{ type: 'command_result', request_id: m.request_id, session_id: m.session_id, data: { items } }] : null); };
-  for (const [name, change, how = { closed: 1000 }] of [
-    ['received', (w) => history(w, { type: 'user.message', data: { content: 'Something else' } }, { type: 'session.shutdown', data: {} })],
-    ['started again', (w) => history(w, { type: 'session.resume', data: { sessionId: WORKSPACE_SESSION } })],
-    ['started after a quiet log', (w) => history(w, { type: 'session.resume', data: { sessionId: WORKSPACE_SESSION } }), { before: true }],
-    ['never closed', () => {}, {}],
-    ['queued', queued([{ kind: 'message', text: 'Something else' }])],
-    ['queue unreadable', (w) => { w.reply = (m) => (m.type === 'get_session_queue' ? [{ type: 'socket_error' }] : null); }],
-    ['running', (w) => { w.workspaces[0].session.isRunning = true; }],
-    ['damaged log', (w) => fs.appendFileSync(w.d.historyPath(WORKSPACE_SESSION), '{"type":\n')],
-  ]) await world(async (w) => {
+const queued = (items) => (w) => { w.reply = (m) => (m.type === 'get_session_queue' ? [{ type: 'command_result', request_id: m.request_id, session_id: m.session_id, data: { items } }] : null); };
+for (const [name, change, how = { closed: 1000 }] of [
+  ['received', (w) => history(w, { type: 'user.message', data: { content: 'Something else' } }, { type: 'session.shutdown', data: {} })],
+  ['started again', (w) => history(w, { type: 'session.resume', data: { sessionId: WORKSPACE_SESSION } })],
+  ['started after a quiet log', (w) => history(w, { type: 'session.resume', data: { sessionId: WORKSPACE_SESSION } }), { before: true }],
+  ['never closed', () => {}, {}],
+  ['queued', queued([{ kind: 'message', text: 'Something else' }])],
+  ['queue unreadable', (w) => { w.reply = (m) => (m.type === 'get_session_queue' ? [{ type: 'socket_error' }] : null); }],
+  ['running', (w) => { w.workspaces[0].session.isRunning = true; }],
+  ['log rolled back', (w) => {
+    const file = w.d.historyPath(WORKSPACE_SESSION), size = fs.statSync(file).size;
+    history(w, { type: 'user.message', data: { content: 'It arrived' } }, { type: 'session.shutdown', data: {} });
+    fs.truncateSync(file, size);
+    fs.utimesSync(file, new Date(), new Date(Date.now() + 5000));
+  }, { before: true }],
+  ['first receipt lost', (w) => {
+    const dir = path.join(w.d.state, 'create-receipts');
+    for (const name of fs.readdirSync(dir, { recursive: true }).filter((item) => /kickoff|result/.test(item))) fs.renameSync(path.join(dir, name), path.join(w.root, path.basename(name)));
+  }],
+  ['damaged log', (w) => fs.appendFileSync(w.d.historyPath(WORKSPACE_SESSION), '{"type":\n')],
+]) test(`an unconfirmed first message is not sent again: ${name}`, async () => {
+  await world(async (w) => {
     await unconfirmed(w, how);
     change(w);
     const { check } = w.record();
