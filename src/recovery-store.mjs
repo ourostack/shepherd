@@ -120,6 +120,10 @@ function checkAttemptKeys(db) {
       OR charged IS NOT (record ->> 'outcome' IS NOT 'not-attempted')
       OR (charged = 0 AND (delivery IS NOT NULL OR record ->> 'successorId' IS NOT NULL))
       OR (delivery IS NULL AND record ->> 'authorityMode' IS NOT 'read-only-candidate')
+      OR (record ->> 'authorityMode' = 'read-only-candidate' AND (
+        json_type(record, '$.predecessorId') IS NOT 'text'
+        OR length(trim(record ->> 'predecessorId')) = 0
+      ))
       OR (delivery IS NOT NULL AND (
         record ->> 'authorityMode' IS NOT 'write-resumption'
         OR card IS NOT delivery ->> 'card'
