@@ -1418,8 +1418,9 @@ function createOptions(d, args, kickoff) {
 }
 
 // A tail can hide the first message. Only a complete, stable log belonging to the
-// original session can establish that it stopped without taking any message.
-function kickoffEvidence(d, id, { at, cursor }) {
+// original session can establish that it stopped without taking any message. With `unmovedMs`, a session already closed when the
+// message was sent counts too, once its log has not grown for that long: a session that starts again writes that down first.
+function kickoffEvidence(d, id, { at, cursor }, unmovedMs) {
   const log = openSessionLog(d, id);
   if (!log) return false;
   try {
@@ -1429,6 +1430,7 @@ function kickoffEvidence(d, id, { at, cursor }) {
     const decoder = new TextDecoder('utf-8', { fatal: true });
     let offset = 0, stopped = false, valid = true;
     const now = d.now();
+    const unmoved = unmovedMs !== undefined && Boolean(cursor?.identity) && cursor.offset === before.size && now - at >= unmovedMs;
     for (const line of kickoffLines(log.fd, before.size)) {
       const start = offset;
       offset += line.length + 1;
@@ -1452,7 +1454,7 @@ function kickoffEvidence(d, id, { at, cursor }) {
         continue;
       }
       if (start && type === 'session.start') valid = false;
-      stopped = type === 'session.shutdown' && time > at && start >= (cursor?.offset ?? 0);
+      stopped = type === 'session.shutdown' && (unmoved || (time > at && start >= (cursor?.offset ?? 0)));
     }
     const stamp = kickoffStamp(before);
     return valid && stopped && log.matches() && stamp === kickoffStamp(fs.fstatSync(log.fd)) && { stamp };
@@ -1544,7 +1546,7 @@ function createReceipt(d, args, key) {
 
 // Choose the next exclusive stage before any await. A caller delayed by a
 // lookup must share that stage's decision, even when it was a refusal.
-function kickoffRetry(d, receipt) {
+function kickoffRetry(d, receipt, unmovedMs) {
   const { read, claim, kickoffStage, recovery: { stage, original } } = receipt;
   const session = read('session');
   const id = original.session_id;
@@ -1553,7 +1555,7 @@ function kickoffRetry(d, receipt) {
     session.workspace_id !== original.workspace_id || !read('request')) return null;
   const evidence = () => {
     if (read('message')) return;
-    const observed = kickoffEvidence(d, id, attempt);
+    const observed = kickoffEvidence(d, id, attempt, unmovedMs);
     // A later truncation must never turn observed delivery into permission to send.
     if (observed.message) claim('message', { session_id: id });
     return observed.stamp;
@@ -1703,7 +1705,7 @@ export async function create(d, args, first = null) {
   let receipt = args.idempotency_key === undefined ? null : createReceipt(d, args, args.idempotency_key);
   let retry;
   if (receipt?.recovery && (!receipt.previous || receipt.previous.delivery_state === 'unknown')) {
-    retry = !first && kickoffRetry(d, receipt);
+    retry = kickoffRetry(d, receipt, first?.unmovedMs);
     if (!retry) return { ...(receipt.current() ?? receipt.recovery.original), reused: true };
     receipt = { ...receipt, previous: null, current: retry.current };
   }
@@ -1953,6 +1955,7 @@ async function finishCreate(d, args, session, registration, receipt, first, retr
         dispatch: { at: d.now(), pid: process.pid, cursor: checkpoint(d, id) },
         error: unknownKickoff(id) });
       reserved = !concurrent;
+      if (reserved) first?.sending?.();
       return reserved;
     };
     const reserve = first || retry ? async () => {

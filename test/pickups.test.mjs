@@ -375,6 +375,74 @@ test('Desk running out of time is tried again within 15 minutes, and a refusal w
   });
 });
 
+// A first message the app never confirmed. `closed` is when the session's log says it shut down, in ms after the send.
+async function unconfirmed(w, { closed, before = false } = {}) {
+  const at = (ms) => new Date(w.d.now() + ms).toISOString();
+  const start = { type: 'session.start', timestamp: at(-9000), data: { sessionId: WORKSPACE_SESSION } };
+  history(w, start, ...(before ? [{ type: 'session.shutdown', timestamp: at(-5000), data: {} }] : []));
+  w.reply = (m) => (m.type === 'send_message' ? [] : null);
+  w.d.sendWaitMs = 1500;
+  assert.match((await w.go()).lastError, /may have it, but Shepherd has no receipt/);
+  w.reply = null;
+  w.d.sendWaitMs = 5000;
+  w.workspaces[0].session.isRunning = false;
+  if (closed) history(w, { type: 'session.shutdown', timestamp: at(closed), data: {} });
+}
+
+test('a session that closed without its first message gets it, and no second session starts', async () => {
+  for (const [how, wait] of [[{ closed: 1000 }, HOUR / 4], [{ before: true }, HOUR]]) await world(async (w) => {
+    await unconfirmed(w, how);
+    if (how.before) {
+      for (const ms of [HOUR / 4, HOUR / 2, HOUR - 60_000]) await w.go(ms);
+      assert.equal(w.count('send_message'), 1, 'a log that has not moved yet is no proof');
+      // The pass just before the hour set the next try.
+      assert.equal((await w.go(wait + HOUR / 4)).lastPickupsDelivered, 1);
+    } else assert.equal((await w.go(wait)).lastPickupsDelivered, 1);
+    const sends = w.app.received.filter((m) => m.type === 'send_message');
+    assert.deepEqual(sends.map((m) => [m.session_id, m.prompt]), Array(2).fill([WORKSPACE_SESSION, sends[0].prompt]));
+    assert.deepEqual([w.count('create_worktree_workspace'), w.count('create_session')], [1, 1]);
+    assert.equal(w.record().check.request_id, sends[1].request_id);
+    await w.go(wait + 5 * HOUR);
+    assert.equal(w.count('send_message'), 2);
+  });
+});
+
+test('an unconfirmed first message is not sent again while it could have arrived or still could', async () => {
+  const queued = (items) => (w) => { w.reply = (m) => (m.type === 'get_session_queue' ? [{ type: 'command_result', request_id: m.request_id, session_id: m.session_id, data: { items } }] : null); };
+  for (const [name, change, how = { closed: 1000 }] of [
+    ['received', (w) => history(w, { type: 'user.message', data: { content: 'Something else' } }, { type: 'session.shutdown', data: {} })],
+    ['started again', (w) => history(w, { type: 'session.resume', data: { sessionId: WORKSPACE_SESSION } })],
+    ['started after a quiet log', (w) => history(w, { type: 'session.resume', data: { sessionId: WORKSPACE_SESSION } }), { before: true }],
+    ['never closed', () => {}, {}],
+    ['queued', queued([{ kind: 'message', text: 'Something else' }])],
+    ['queue unreadable', (w) => { w.reply = (m) => (m.type === 'get_session_queue' ? [{ type: 'socket_error' }] : null); }],
+    ['running', (w) => { w.workspaces[0].session.isRunning = true; }],
+    ['damaged log', (w) => fs.appendFileSync(w.d.historyPath(WORKSPACE_SESSION), '{"type":\n')],
+  ]) await world(async (w) => {
+    await unconfirmed(w, how);
+    change(w);
+    const { check } = w.record();
+    for (let i = 1; i < 4; i++) assert.match((await w.go(i * HOUR)).lastError, /may have it, but Shepherd has no receipt/, name);
+    assert.deepEqual([w.count('create_session'), w.count('send_message')], [1, 1], name);
+    assert.deepEqual(w.record().check, check, `${name}: still looks for the message it sent`);
+  });
+});
+
+test('a missed first message is not sent again once somebody else has claimed the issue', async () => {
+  await world(async (w) => {
+    await unconfirmed(w, { closed: 1000 });
+    const { resume } = w;
+    w.resume = () => ok({ errors: [{ error: 'Start no worker: somebody has claimed the issue since this news', code: 'drains_pickup_claimed' }] });
+    const { check } = w.record();
+    for (let i = 1; i < 4; i++) assert.match((await w.go(i * HOUR)).lastError, /may have it, but Shepherd has no receipt/);
+    assert.equal(w.count('send_message'), 1);
+    assert.deepEqual(w.record().check, check);
+    w.resume = resume;
+    assert.equal((await w.go(6 * HOUR)).lastPickupsDelivered, 1);
+    assert.deepEqual([w.count('create_session'), w.count('send_message')], [1, 2]);
+  });
+});
+
 test('a crash at each saved step resumes the same worker', async () => {
   for (const crash of ['create_worktree_workspace', 'create_session', 'set_session_mode', 'send_message']) {
     await world(async (w) => {
