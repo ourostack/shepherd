@@ -1,0 +1,39 @@
+name: Independent release comparison 1515
+on:
+  push:
+    branches: ['probe/1515-independent-comparison']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['0.22.150', '0.22.151', '0.22.152']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: v${{ matrix.version }}
+          path: disposable-release
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Identify the actual released copy
+        run: |
+          git -C disposable-release rev-parse HEAD
+          node --experimental-strip-types disposable-release/bin/shepherd.mjs --version
+      - name: Compare synthetic paths through the released engine
+        env:
+          PROBE_RELEASE: disposable-release
+        run: node scripts/probe-1515.mjs
+      - name: Preserve bounded synthetic receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.version }}-receipts
+          path: probe-evidence
+          retention-days: 7
