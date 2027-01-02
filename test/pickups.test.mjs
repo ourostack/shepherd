@@ -177,6 +177,100 @@ test('a refused recheck shows the code Desk gave for it', async () => {
   });
 });
 
+const obsolete = () => ok({ errors: [{ code: 'drains_pickup_obsolete', error: 'The issue is closed or gone, so there is nothing to dispatch' }], pickupState: {} });
+
+test('an obsolete pickup retires once before create or send, survives restart and allows a new offer', async () => {
+  for (const at of ['before create', 'before send']) await world(async (w) => {
+    const { resume } = w;
+    w.resume = () => ok({ errors: [{ code: 'drains_poll_timeout', error: 'Not verified' }] });
+    assert.match((await w.go()).lastError, /Not verified/);
+    let checks = 0;
+    w.resume = () => (++checks === (at === 'before create' ? 1 : 2) ? obsolete() : resume());
+    assert.equal((await w.go(HOUR)).lastError, undefined, at);
+    assert.deepEqual(w.status(), []);
+    assert.deepEqual([w.count('create_session'), w.count('send_message')], [at === 'before create' ? 0 : 1, 0]);
+    assert.equal(w.record().phase, 'obsolete');
+    assert.equal(w.record().retryAt, undefined);
+    const decisions = readWakeDecisions(w.d.state);
+    assert.equal(decisions.length, 2, 'one transient refusal and one terminal decision');
+    assert.equal(decisions[1].decision, 'undeliverable');
+    assert.match(decisions[1].reason, /closed or gone.*new pickup/i);
+    assert.doesNotMatch(w.lines(), /last error:|no worker has it yet|tries again/);
+    const calls = [...w.calls];
+    const record = w.record();
+    const { state, copilotHome } = w.d;
+    w.d = { ...w.d, ...deps({ copilotHome, state }), now: w.d.now, sql: async () => [] };
+    for (let i = 2; i < 5; i++) {
+      assert.equal((await w.go(i * HOUR)).lastError, undefined);
+      assert.deepEqual(w.status(), []);
+    }
+    assert.deepEqual(w.calls.slice(calls.length), ['poll', 'poll', 'poll'], 'never rechecks the retired pickup');
+    assert.deepEqual(w.record(), record, 'the terminal record is durable');
+    assert.deepEqual(readWakeDecisions(state), decisions, 'no repeated terminal decision');
+    w.offer = { ...w.offer, pickupId: `pickup-${'b2'.repeat(32)}`, updatedAt: '2026-11-17T15:58:00Z' };
+    w.offer.ack = [...w.offer.ack];
+    w.offer.ack[6] = w.offer.pickupId;
+    w.entry = { ...w.entry, updatedAt: w.offer.updatedAt, offeredAt: '2026-11-17T16:00:00Z', runnerSave: 'pending' };
+    w.resume = resume;
+    assert.equal((await w.go(5 * HOUR)).lastPickupsDelivered, 1);
+    await w.go(6 * HOUR);
+    assert.equal(w.count('send_message'), 1, 'the reopened issue reaches exactly one worker');
+    assert.equal(w.status().length, 1);
+    assert.equal(w.status()[0].pickup_id, w.offer.pickupId);
+  });
+});
+
+test('a late obsolete recheck retires even when the send socket has already timed out', async () => {
+  await world(async (w) => {
+    const { resume } = w;
+    let checks = 0;
+    w.d.sendWaitMs = 50;
+    w.resume = () => ++checks === 2 ? new Promise((resolve) => setTimeout(() => resolve(obsolete()), 150)) : resume();
+    assert.equal((await w.go()).lastError, undefined);
+    assert.deepEqual(w.status(), []);
+    assert.deepEqual([w.count('create_session'), w.count('send_message')], [1, 0]);
+    assert.equal(readWakeDecisions(w.d.state).length, 1);
+    await w.go(HOUR);
+    assert.equal(checks, 2);
+    assert.equal(readWakeDecisions(w.d.state).length, 1);
+  });
+});
+
+test('an interruption after retirement cannot lose or duplicate its decision', async () => {
+  await world(async (w) => {
+    w.resume = obsolete;
+    await assert.rejects(runWakeRunners(w.d.state, [w.runner], {
+      ...runnerDeps(w.d, w.d.now(), w.run),
+      onDecisions() { throw new Error('interrupted before decision log'); },
+    }), /interrupted before decision log/);
+    assert.equal(w.record().phase, 'obsolete');
+    const decisions = readWakeDecisions(w.d.state);
+    assert.equal(decisions.length, 1);
+    assert.equal(decisions[0].decision, 'undeliverable');
+    for (let i = 1; i < 4; i++) await w.go(i * HOUR);
+    assert.deepEqual(readWakeDecisions(w.d.state), decisions);
+    assert.deepEqual(w.status(), []);
+    assert.deepEqual(w.calls, ['poll', 'ack', 'resume', 'poll', 'poll', 'poll']);
+  });
+});
+
+test('malformed or ambiguous obsolete answers remain retryable', async () => {
+  for (const errors of [
+    { 0: { code: 'drains_pickup_obsolete' } },
+    'drains_pickup_obsolete',
+    [{ error: 'drains_pickup_obsolete' }],
+    [{ code: 'drains_pickup_obsolete' }, { code: 'drains_poll_timeout' }],
+  ]) await world(async (w) => {
+    w.resume = () => ok({ errors });
+    assert.match((await w.go()).lastError, /no worker has it yet/);
+    assert.equal(w.record().phase, 'acked');
+    assert.equal(w.status().length, 1);
+    await w.go(HOUR);
+    assert.equal(w.calls.filter((call) => call === 'resume').length, 2);
+    assert.equal(w.count('create_session'), 0);
+  });
+});
+
 test('an issue that changes while the session starts leaves that session without a message, then uses it', async () => {
   await world(async (w) => {
     const { resume } = w;
@@ -368,7 +462,7 @@ test('a late start sends nothing once somebody else has claimed the issue', asyn
 });
 
 test('Desk running out of time is tried again within 15 minutes, and a refusal within the hour', async () => {
-  for (const [code, minutes] of [['drains_poll_timeout', 15], ['drains_pickup_obsolete', 60], [null, 15]]) await world(async (w) => {
+  for (const [code, minutes] of [['drains_poll_timeout', 15], ['drains_pickup_claimed', 60], [null, 15]]) await world(async (w) => {
     w.resume = () => (code ? ok({ errors: [{ error: 'Not verified', code }] }) : 'not JSON');
     for (let i = 0; i < 6; i++) await w.go(i * 2 * HOUR);
     assert.equal(Date.parse(w.record().retryAt) - w.d.now(), minutes * 60_000);
@@ -451,6 +545,28 @@ test('a missed first message is not sent again once somebody else has claimed th
     w.resume = resume;
     assert.equal((await w.go(6 * HOUR)).lastPickupsDelivered, 1);
     assert.deepEqual([w.count('create_session'), w.count('send_message')], [1, 2]);
+  });
+});
+
+test('an obsolete refusal never retires a possibly delivered pickup, including a refused resend', async () => {
+  for (const phase of ['sent', 'delivered', 'interrupted', 'resend']) await world(async (w) => {
+    if (phase === 'interrupted') await killedWhileSending(w);
+    else if (phase === 'resend') await unconfirmed(w, { closed: 1000 });
+    else {
+      if (phase === 'sent') {
+        w.reply = (m) => m.type === 'send_message' ? [] : null;
+        w.d.sendWaitMs = 1500;
+      }
+      await w.go();
+    }
+    const { check } = w.record();
+    w.resume = obsolete;
+    for (let i = 1; i < 4; i++) await w.go(i * HOUR);
+    assert.equal(w.status().length, 1, phase);
+    assert.notEqual(w.record().phase, 'obsolete', phase);
+    assert.deepEqual(w.record().check, check, phase);
+    assert.deepEqual([w.count('create_session'), w.count('send_message')], [1, 1], phase);
+    assert.ok(!readWakeDecisions(w.d.state).some((entry) => /closed or gone/i.test(entry.reason)), phase);
   });
 });
 

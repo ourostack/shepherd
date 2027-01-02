@@ -97,6 +97,8 @@ function writeRecord(file, data, fresh = false) {
     fs.writeFileSync(staged, JSON.stringify({ data, checksum: digest(data) }), { flag: 'wx', mode: 0o600, flush: true });
     if (fresh) fs.linkSync(staged, file);
     else fs.renameSync(staged, file);
+    const dir = fs.openSync(path.dirname(file), 'r');
+    try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
   } finally { fs.rmSync(staged, { force: true }); }
 }
 
@@ -189,7 +191,7 @@ async function runJson(deps, argv) {
   } catch { return { error: 'the command did not print JSON' }; }
 }
 
-// Whether Desk still offers exactly this pickup to this machine. Any other answer means wait, not that the work is over.
+// Whether Desk still offers exactly this pickup to this machine. Only its explicit obsolete refusal can end unsent work.
 async function stillOffered(deps, { pickup }) {
   const [node, script] = pickup.ack;
   const { value, error } = await runJson(deps, [node, script, 'poll', '--pickup-receipts', '--resume', label(pickup), ...pickup.ack.slice(-4)]);
@@ -197,7 +199,8 @@ async function stillOffered(deps, { pickup }) {
   if (!Array.isArray(value.errors) || value.errors.length) {
     const refusal = value.errors?.[0];
     const why = [refusal?.error, refusal?.code].filter(text).map(oneLine).join('; ');
-    return { slow: refusal?.code === 'drains_poll_timeout', why: `Desk could not check it again${why ? ` (${why})` : ''}` };
+    return { obsolete: Array.isArray(value.errors) && value.errors.length === 1 && refusal?.code === 'drains_pickup_obsolete',
+      slow: refusal?.code === 'drains_poll_timeout', why: `Desk could not check it again${why ? ` (${why})` : ''}` };
   }
   if (!isDeepStrictEqual(value.resumed, pickup)) return { why: 'Desk no longer offers exactly this pickup here' };
   const entry = stateEntry(value.pickupState, pickup);
@@ -224,6 +227,8 @@ async function advance(file, record, { runner, output, deps, app, list }) {
   const clock = () => deps.clock?.() ?? deps.now;
   const save = (change) => { record = { ...record, ...change }; writeRecord(file, record); return record; };
   const hold = (note, change = {}) => save({ ...change, note: oneLine(note) });
+  const retire = () => save({ phase: 'obsolete', retiredAt: new Date(clock()).toISOString(),
+    note: 'Desk says the issue is closed or gone. If it reopens, Desk offers a new pickup', tries: undefined, retryAt: undefined, awaiting: undefined });
 
   // Only Desk's reading of the worker's marked comment ends a pickup.
   const entry = stateEntry(output.pickupState, pickup);
@@ -273,6 +278,7 @@ async function advance(file, record, { runner, output, deps, app, list }) {
   const waitOn = ({ check, note }) => save({ phase: 'sent', check, note, tries: (record.tries ?? 0) + 1, retryAt: retryAt(clock(), record.tries ?? 0, MAX_SLOW_MINUTES) });
 
   const changed = interrupted ? null : await stillOffered(deps, record);
+  if (changed?.obsolete) return retire();
   if (changed) return later(changed.why, {}, changed.slow ? MAX_SLOW_MINUTES : MAX_RETRY_MINUTES);
   if (record.session_id && !interrupted) {
     let problem;
@@ -283,7 +289,7 @@ async function advance(file, record, { runner, output, deps, app, list }) {
   // The app binds a create to its inputs, so a retry repeats the ones first used.
   if (!record.args) save({ args: { project_id: pickup.repo, name: label(pickup), kickoff: { prompt: firstMessage(pickup), ...(runner.pickups.model ? { model: runner.pickups.model } : {}) } } });
   const requestId = randomUUID();
-  let sending = false, next;
+  let sending = false, obsolete = false, next, checking;
   const first = {
     request_id: requestId,
     unmovedMs: UNMOVED_MS,
@@ -293,18 +299,26 @@ async function advance(file, record, { runner, output, deps, app, list }) {
     async problem(id) {
       try { return workerProblem(await rowsForWakes(app, app.now()), id); } catch (error) { return `the app could not list its sessions (${reasonOf(error)})`; }
     },
-    async beforeSend(id, prompt) {
-      if (record.session_id !== id) save({ session_id: id });
-      const moved = await stillOffered(deps, record);
-      if (moved) return moved.why;
-      const problem = await first.problem(id);
-      if (problem) return problem;
-      next = { session_id: id, request_id: requestId, hash: promptHash(prompt), cursor: checkpoint(app, id), sent_at: new Date(app.now()).toISOString() };
-      return null;
+    beforeSend(id, prompt) {
+      checking = (async () => {
+        if (record.session_id !== id) save({ session_id: id });
+        const moved = await stillOffered(deps, record);
+        obsolete = moved?.obsolete === true;
+        if (moved) return moved.why;
+        const problem = await first.problem(id);
+        if (problem) return problem;
+        next = { session_id: id, request_id: requestId, hash: promptHash(prompt), cursor: checkpoint(app, id), sent_at: new Date(app.now()).toISOString() };
+        return null;
+      })();
+      return checking;
     },
   };
   let made;
-  try { made = await create(app, { ...record.args, idempotency_key: key }, first); }
+  try {
+    try { made = await create(app, { ...record.args, idempotency_key: key }, first); }
+    // The socket can finish before its pending check. Keep its answer and the record's lock until the check ends.
+    finally { await checking; }
+  }
   catch (error) {
     if (uncertain && !sending) return waitOn(uncertain);
     return later(reasonOf(error), error?.code === 'missing-model' ? { args: undefined } : {}, error?.code === 'missing-model' ? MAX_RETRY_MINUTES : MAX_SLOW_MINUTES);
@@ -316,6 +330,7 @@ async function advance(file, record, { runner, output, deps, app, list }) {
   if (uncertain && made.delivery_state === 'unknown' && !sending) return waitOn(uncertain);
   if (made.delivery_state === 'unknown') return hold(withoutAdvice(made.error), { ...settled, phase: 'sent' });
   // Everything below is proof that no first message went out.
+  if (obsolete && !record.check && !sending && made.delivery_state === 'not_sent') return retire();
   if (made.created === false) return later(withoutAdvice(made.error), { attempt: record.attempt + 1, args: undefined, check: undefined }, MAX_REFUSED_MINUTES);
   return later(withoutAdvice(made.error), { ...session, phase: 'acked', check: undefined }, made.error?.includes(ELSEWHERE) ? MAX_RETRY_MINUTES : MAX_SLOW_MINUTES);
 }
@@ -373,6 +388,8 @@ export async function deliverPickups(runner, source, output, deps, stateDir) {
       decisions.push({ ...base, decision: 'delivered', sentAt: after.deliveredAt, reason: `shared pickup ${label(after.pickup)}, updated ${updatedAt}` });
     } else if (after.phase !== before.phase && after.phase === 'settled') {
       decisions.push({ ...base, decision: 'acknowledged', reason: `Desk reads shared pickup ${label(after.pickup)} as ${after.status}` });
+    } else if (after.phase !== before.phase && after.phase === 'obsolete') {
+      decisions.push(obsoleteDecision(after));
     } else if (after.phase !== before.phase && ['replaced', 'dropped'].includes(after.phase)) {
       decisions.push({ ...base, decision: after.check ? 'acknowledged' : 'undeliverable', reason: `shared pickup ${label(after.pickup)}: ${after.note}` });
     } else if (held && (after.phase !== before.phase || after.note !== before.note)) {
@@ -380,6 +397,21 @@ export async function deliverPickups(runner, source, output, deps, stateDir) {
     }
   }
   return { decisions, problems, delivered };
+}
+
+const obsoleteDecision = (record) => ({
+  runner: record.runner, at: record.retiredAt, repo: record.pickup.repo,
+  ...(record.session_id ? { resolvedSession: record.session_id } : {}),
+  targetKind: 'session', seenAt: record.savedAt, decision: 'undeliverable', reason: `shared pickup ${label(record.pickup)}: ${record.note}`,
+});
+
+// Retirement and its decision share one durable record, even if the runner dies before writing its best-effort log.
+export function readPickupDecisions(stateDir) {
+  return recordFiles(stateDir).flatMap((file) => {
+    let record;
+    try { record = readRecord(file); } catch { return []; } // Damaged records are reported by readPickups.
+    return record.phase === 'obsolete' ? [obsoleteDecision(record)] : [];
+  });
 }
 
 // The pickups that still need something, oldest first, without Desk's message or markers.
