@@ -9,6 +9,10 @@ import { READY, SSH_OPTIONS, farCommand, refusal, remoteShepherd } from './far.m
 import { OURO_SOURCE, activeOuroCall, ouroBundles, savedOuroCall } from './ouro-history.mjs';
 import { listedForAttribution, parseLines, rows } from './rows.mjs';
 
+// The Ouro daemon's program: installed as `ouro-v2` today and as `ouro` once it takes that name (ourostack/ouroboros#3238).
+// Today's `ouro` is a Node program, so its process is `node` and never matches.
+const OURO_PROGRAMS = ['ouro-v2', 'ouro'];
+
 const HOST = /^[a-z0-9][a-z0-9._-]*$/i;
 const ID = /^[a-z0-9][a-z0-9-]*$/i;
 const CALL = /^[a-z0-9][a-z0-9_-]*$/i;
@@ -128,13 +132,13 @@ export async function callingRuntime(d, listed, direct) {
   // The process name only selects a candidate. A direct foreground command either replaces
   // the daemon's shell or runs immediately under it. Never fall back from a conflicting lock.
   const chain = [...first.parents].map((pid) => live.get(pid));
-  const ouro = bundles ? chain.filter((p) => path.basename(p.command ?? '') === 'ouro-v2') : [];
+  const ouro = bundles ? chain.filter((p) => OURO_PROGRAMS.includes(path.basename(p.command ?? ''))) : [];
   const [daemon] = ouro;
   if (daemon && (ouro.length !== 1 || held.size || (chain[0] !== daemon
     && (chain[1] !== daemon || path.basename(chain[0].command ?? '') !== 'sh')))) return null;
   // One identity read per process for this decision, shared by every session row it locks.
   const identities = new Map();
-  if (daemon) identities.set(daemon.pid, runtimeIdentity(d, daemon, 'ouro-v2'));
+  if (daemon) identities.set(daemon.pid, runtimeIdentity(d, daemon, OURO_PROGRAMS));
   for (const { pid } of held.values()) {
     const proc = live.get(pid);
     if (!/^(node|copilot|copilot-cli)$/i.test(path.basename(proc.command ?? '')) && !identities.has(pid)) identities.set(pid, runtimeIdentity(d, proc));
@@ -189,8 +193,8 @@ export async function callingRuntime(d, listed, direct) {
 // table cannot say: its name column is argv[0] on macOS, cut to 15 characters on Linux, and has any space before it
 // absorbed. So the executable is read by its path on disk (readProcessExe), and ps is asked when the process started:
 // a start that differs from the table's, a read that fails, a path that is not absolute or a binary deleted since it
-// started is 'unknown'. Only an absolute path whose last part is exactly the expected name is 'yes'.
-async function runtimeIdentity(d, proc, expected = 'copilot-runtime') {
+// started is 'unknown'. Only an absolute path whose last part is exactly an expected name is 'yes'.
+async function runtimeIdentity(d, proc, expected = ['copilot-runtime']) {
   if (typeof proc.processStartRaw !== 'string') return 'unknown';
   const { readProcessExe, readProcessField } = await import('./abrupt-recovery.mjs');
   let exe, lstart;
@@ -203,7 +207,7 @@ async function runtimeIdentity(d, proc, expected = 'copilot-runtime') {
   }
   if (typeof lstart !== 'string' || lstart.replace(/\s+/g, ' ').trim() !== proc.processStartRaw) return 'unknown';
   if (typeof exe !== 'string' || !exe.startsWith('/') || / \(deleted\)$/.test(exe)) return 'unknown';
-  return exe.split('/').pop() === expected ? 'yes' : 'no';
+  return expected.includes(exe.split('/').pop()) ? 'yes' : 'no';
 }
 
 const matchesSend = (call, args) => call && call.id === args.session_id

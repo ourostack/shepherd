@@ -601,6 +601,17 @@ test('a direct Ouro shell send names its source and the recipient can check the 
   });
 });
 
+test('an Ouro daemon installed as `ouro` names its source as one installed as `ouro-v2` does', async () => {
+  for (const [command, exe] of [['ouro', '/opt/bin/ouro'], ['ouro-v2', '/opt/bin/ouro'], ['ouro', '/opt/bin/ouro-v2']]) {
+    await withCopilot({ workspaces: sidebar() }, async ({ d, root }) => {
+      const { args, tool, save, daemon, shell } = ouroCaller(d, root);
+      save([tool]);
+      const sent = await send({ ...d, listProcesses: async () => [shell, { ...daemon, command }], processExe: async (pid) => pid === daemon.pid ? exe : '/bin/sh' }, args);
+      assert.equal(sent.sender?.send_id, 'call_abc', `${command} running ${exe}`);
+    });
+  }
+});
+
 test('a typed name, script, background job or ambiguous evidence cannot name an Ouro sender', async () => {
   await withCopilot({ workspaces: sidebar() }, async ({ d, root, app }) => {
     const { args, command, tool, save, daemon, shell, state, descriptor } = ouroCaller(d, root);
@@ -651,6 +662,8 @@ test('a typed name, script, background job or ambiguous evidence cannot name an 
     await unknown();
     save([literal]);
     await unknown({ ...d, processExe: async () => '/opt/bin/ouro-v2-helper' });
+    await unknown({ ...d, processExe: async () => '/opt/bin/ouro-helper' });
+    await unknown({ ...d, listProcesses: async () => [shell, { ...daemon, command: 'node' }], processExe: async () => '/opt/bin/node' });
     await unknown({ ...d, processField: async () => 'another process' });
     await unknown({ ...d, listProcesses: async () => [shell, { ...daemon, zombie: true }] });
     await unknown({ ...d, listProcesses: async () => [{ ...shell, ppid: 1 }, daemon] });
