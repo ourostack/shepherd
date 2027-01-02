@@ -21,6 +21,9 @@ const MINUTE = 60000;
 const STUCK_LOCK_MS = 40 * MINUTE;
 const RETRY_MINUTES = 5;
 const MAX_RETRY_MINUTES = 60;
+// A start the app or Desk was only too slow for. Nobody else gets the issue meanwhile, so it's tried again sooner.
+const MAX_SLOW_MINUTES = 15;
+const ELSEWHERE = 'on another machine';
 // The app refused to make the session, so the next try is a new create. Each one can leave an empty checkout behind.
 const MAX_REFUSED_MINUTES = 24 * 60;
 const PICKUP_ID = /^pickup-[a-f0-9]{16,128}$/;
@@ -188,15 +191,15 @@ async function runJson(deps, argv) {
 async function stillOffered(deps, { pickup }) {
   const [node, script] = pickup.ack;
   const { value, error } = await runJson(deps, [node, script, 'poll', '--pickup-receipts', '--resume', label(pickup), ...pickup.ack.slice(-4)]);
-  if (error) return `Desk could not check it again (${error})`;
+  if (error) return { slow: true, why: `Desk could not check it again (${error})` };
   if (!Array.isArray(value.errors) || value.errors.length) {
     const refusal = value.errors?.[0];
     const why = [refusal?.error, refusal?.code].filter(text).map(oneLine).join('; ');
-    return `Desk could not check it again${why ? ` (${why})` : ''}`;
+    return { slow: refusal?.code === 'drains_poll_timeout', why: `Desk could not check it again${why ? ` (${why})` : ''}` };
   }
-  if (!isDeepStrictEqual(value.resumed, pickup)) return 'Desk no longer offers exactly this pickup here';
+  if (!isDeepStrictEqual(value.resumed, pickup)) return { why: 'Desk no longer offers exactly this pickup here' };
   const entry = stateEntry(value.pickupState, pickup);
-  if (entry?.runnerSave !== 'saved' || entry.updatedAt !== pickup.updatedAt || entry.status !== 'unconfirmed') return 'Desk does not show this pickup as saved and unconfirmed';
+  if (entry?.runnerSave !== 'saved' || entry.updatedAt !== pickup.updatedAt || entry.status !== 'unconfirmed') return { why: 'Desk does not show this pickup as saved and unconfirmed' };
   return null;
 }
 
@@ -204,7 +207,7 @@ async function stillOffered(deps, { pickup }) {
 function workerProblem(listed, id) {
   const facts = listedForDrain(listed);
   if (!facts || facts.reason) return `the app gave no complete session list${facts?.reason ? ` (${facts.reason})` : ''}`;
-  if (facts.remote.has(id)) return `the app runs session ${id} on another machine`;
+  if (facts.remote.has(id)) return `the app runs session ${id} ${ELSEWHERE}`;
   const ids = facts.folders.get(id);
   if (!ids) return `the app does not list session ${id}`;
   if (ids.some((other) => facts.shared.has(other.toLowerCase()))) return `another entry shares an ID with session ${id}`;
@@ -263,11 +266,11 @@ async function advance(file, record, { runner, output, deps, app, list }) {
   const later = (note, change = {}, most = MAX_RETRY_MINUTES) => hold(note, { ...change, tries: (record.tries ?? 0) + 1, retryAt: retryAt(clock(), record.tries ?? 0, most) });
 
   const changed = interrupted ? null : await stillOffered(deps, record);
-  if (changed) return later(changed);
+  if (changed) return later(changed.why, {}, changed.slow ? MAX_SLOW_MINUTES : MAX_RETRY_MINUTES);
   if (record.session_id && !interrupted) {
     let problem;
     try { problem = workerProblem(await list(), record.session_id); } catch (error) { problem = `the app could not list its sessions (${reasonOf(error)})`; }
-    if (problem) return later(`${problem}, so its first message was not sent`);
+    if (problem) return later(`${problem}, so its first message was not sent`, {}, problem.endsWith(ELSEWHERE) ? MAX_RETRY_MINUTES : MAX_SLOW_MINUTES);
   }
 
   // The app binds a create to its inputs, so a retry repeats the ones first used.
@@ -275,11 +278,14 @@ async function advance(file, record, { runner, output, deps, app, list }) {
   const requestId = randomUUID();
   const first = {
     request_id: requestId,
+    async problem(id) {
+      try { return workerProblem(await rowsForWakes(app, app.now()), id); } catch (error) { return `the app could not list its sessions (${reasonOf(error)})`; }
+    },
     async beforeSend(id, prompt) {
       if (record.session_id !== id) save({ session_id: id });
       const moved = await stillOffered(deps, record);
-      if (moved) return moved;
-      const problem = workerProblem(await rowsForWakes(app, app.now()), id);
+      if (moved) return moved.why;
+      const problem = await first.problem(id);
       if (problem) return problem;
       // Saved before the write, so a lost reply is looked up by this exact request and never sent again.
       save({ check: { session_id: id, request_id: requestId, hash: promptHash(prompt), cursor: checkpoint(app, id), sent_at: new Date(app.now()).toISOString() } });
@@ -288,14 +294,14 @@ async function advance(file, record, { runner, output, deps, app, list }) {
   };
   let made;
   try { made = await create(app, { ...record.args, idempotency_key: key }, first); }
-  catch (error) { return later(reasonOf(error), error?.code === 'missing-model' ? { args: undefined } : {}); }
+  catch (error) { return later(reasonOf(error), error?.code === 'missing-model' ? { args: undefined } : {}, error?.code === 'missing-model' ? MAX_RETRY_MINUTES : MAX_SLOW_MINUTES); }
   const session = made.session_id ? { session_id: made.session_id } : {};
   const settled = { ...session, tries: undefined, retryAt: undefined };
   if (made.delivery_state === 'accepted') return save({ ...settled, phase: 'delivered', deliveredAt: new Date(clock()).toISOString(), note: undefined });
   if (made.delivery_state === 'unknown') return hold(withoutAdvice(made.error), { ...settled, phase: 'sent' });
   // Everything below is proof that no first message went out.
   if (made.created === false) return later(withoutAdvice(made.error), { attempt: record.attempt + 1, args: undefined, check: undefined }, MAX_REFUSED_MINUTES);
-  return later(withoutAdvice(made.error), { ...session, check: undefined });
+  return later(withoutAdvice(made.error), { ...session, check: undefined }, made.error?.includes(ELSEWHERE) ? MAX_RETRY_MINUTES : MAX_SLOW_MINUTES);
 }
 
 const waitingText = (awaiting) => ({ permission: 'a permission prompt', input: 'an answer to its question', plan: 'approval of its plan' })[awaiting] ?? awaiting;

@@ -241,6 +241,140 @@ test('a lost session reply is recovered into the same session, never a second on
   });
 });
 
+// A busy app: it gets each request of these kinds, and answers none in time.
+function slow(w, ...types) {
+  const { exchange } = w.d;
+  w.d.exchange = Object.assign((frames, options) => exchange(frames, types.includes(frames[0].type) ? { ...options, waitMs: 50 } : options), { supportsBeforeSend: true });
+  w.reply = (m) => (types.includes(m.type) ? [] : null);
+}
+const history = (w, ...events) => {
+  const file = w.d.historyPath(WORKSPACE_SESSION);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, events.map((event) => `${JSON.stringify({ timestamp: new Date().toISOString(), ...event })}\n`).join(''));
+};
+const mode = (newMode, more) => ({ type: 'session.mode_changed', data: { newMode }, ...more });
+const sqlWorkspace = (row) => async (query) => (query.includes("LOWER(w.id) = 'w-new'") ? [{ project_session_id: 'w-new', session_id: WORKSPACE_SESSION, archived: 0, ...row }] : []);
+
+test('a mode the app set too late counts on the next try, which comes within 15 minutes', async () => {
+  await world(async (w) => {
+    slow(w, 'set_session_mode');
+    for (let i = 0; i < 6; i++) assert.match((await w.go(i * 15 * 60_000)).lastError, /did not confirm its mode.*first message was not sent/);
+    assert.equal(w.count('set_session_mode'), 6, 'tried at least every 15 minutes');
+    history(w, mode('interactive'), mode('autopilot', { agentId: 'helper' }));
+    assert.match((await w.go(90 * 60_000)).lastError, /did not confirm its mode/, 'neither another mode nor a helper agent\'s counts');
+    const asked = w.count('set_session_mode');
+    history(w, mode('autopilot'));
+    assert.equal((await w.go(105 * 60_000)).lastPickupsDelivered, 1);
+    assert.equal(w.count('set_session_mode'), asked, 'what the session already did is not asked for again');
+    assert.deepEqual([w.count('create_session'), w.count('send_message')], [1, 1]);
+  });
+});
+
+test('a mode that arrives while Shepherd waits for the answer is enough', async () => {
+  await world(async (w) => {
+    slow(w, 'set_session_mode');
+    const { reply } = w;
+    w.reply = (m) => { if (m.type === 'set_session_mode') history(w, mode('autopilot')); return reply(m); };
+    assert.equal((await w.go()).lastPickupsDelivered, 1);
+    assert.equal(w.count('send_message'), 1);
+  });
+});
+
+test('while the app cannot list its workspaces, its saved record of this workspace names the session', async () => {
+  for (const lost of ['create_session', 'set_session_mode']) await world(async (w) => {
+    slow(w, lost);
+    const { reply } = w;
+    w.reply = (m) => {
+      if (m.type === 'create_session' && lost === m.type) w.workspaces.push({ id: 'w-new', repositoryId: 'p1', workspaceType: 'worktree', session: { sessionId: WORKSPACE_SESSION, executionLocation: 'local' } });
+      return reply(m);
+    };
+    await w.go();
+    history(w, mode('autopilot'));
+    const { exchange } = w.d;
+    let unlisted = 0;
+    w.reply = null;
+    // Only the list this create asks for fails. The check just before sending reads the app's own list.
+    w.d.exchange = Object.assign(async (frames, options) => {
+      if (frames[0].type === 'list_workspaces' && options.waitMs === 120_000) { unlisted += 1; return []; }
+      return exchange(frames, options);
+    }, { supportsBeforeSend: true });
+    for (const [i, row] of [{ archived: 1 }, { session_id: null }, { session_id: 'another-session-2222' }].entries()) {
+      w.d.sql = sqlWorkspace(row);
+      if (row.session_id === 'another-session-2222' && lost === 'create_session') continue;
+      assert.equal((await w.go((i + 1) * HOUR)).lastPickupsDelivered, 0, JSON.stringify(row));
+    }
+    w.d.sql = sqlWorkspace();
+    assert.equal((await w.go(5 * HOUR)).lastPickupsDelivered, 1, lost);
+    assert.ok(unlisted);
+    assert.deepEqual([w.count('create_worktree_workspace'), w.count('create_session'), w.count('send_message')], [1, 1, 1]);
+  });
+});
+
+test('a session only the saved record names is left alone unless the app says it runs here', async () => {
+  for (const location of ['remote', null]) await world(async (w) => {
+    slow(w, 'create_session');
+    await w.go();
+    w.reply = null;
+    if (location) w.workspaces.push({ id: 'w-new', repositoryId: 'p1', workspaceType: 'worktree', session: { sessionId: WORKSPACE_SESSION, executionLocation: location } });
+    const { exchange } = w.d;
+    w.d.exchange = Object.assign(async (frames, options) => (frames[0].type === 'list_workspaces' && options.waitMs === 120_000 ? [] : exchange(frames, options)), { supportsBeforeSend: true });
+    w.d.sql = sqlWorkspace();
+    assert.equal((await w.go(HOUR)).lastPickupsDelivered, 0);
+    for (let i = 2; i < 8; i++) await w.go(i * HOUR);
+    assert.deepEqual([w.count('rename_session'), w.count('set_session_mode'), w.count('send_message')], [0, 0, 0], String(location));
+    assert.equal(Date.parse(w.record().retryAt) - w.d.now(), (location ? 60 : 15) * 60_000);
+  });
+});
+
+test('a connection lost after the app set the mode does not stop the message', async () => {
+  await world(async (w) => {
+    w.reply = (m) => {
+      if (m.type !== 'set_session_mode') return null;
+      history(w, mode('autopilot'));
+      return [{ type: 'socket_error', message: 'closed' }];
+    };
+    assert.equal((await w.go()).lastPickupsDelivered, 1);
+    assert.equal(w.count('send_message'), 1);
+  });
+});
+
+test('a refused mode stops the message, even when the history shows that mode', async () => {
+  await world(async (w) => {
+    w.reply = (m) => {
+      if (m.type !== 'set_session_mode') return null;
+      history(w, mode('autopilot'));
+      return [{ type: 'session_mode_result', session_id: m.session_id, request_id: m.request_id, ok: false, error: 'refused' }];
+    };
+    assert.match((await w.go()).lastError, /did not confirm its mode \(refused\)/);
+    assert.equal(w.count('send_message'), 0);
+  });
+});
+
+test('a late start sends nothing once somebody else has claimed the issue', async () => {
+  await world(async (w) => {
+    slow(w, 'set_session_mode');
+    await w.go();
+    history(w, mode('autopilot'));
+    const { resume } = w;
+    const claimed = () => ok({ errors: [{ error: 'Start no worker: somebody has claimed the issue since this news', code: 'drains_pickup_claimed' }] });
+    w.resume = claimed;
+    for (let i = 1; i < 4; i++) assert.match((await w.go(i * HOUR)).lastError, /somebody has claimed the issue/);
+    // Claimed between the two checks.
+    let checks = 0;
+    w.resume = () => (++checks === 2 ? claimed() : resume());
+    assert.match((await w.go(5 * HOUR)).lastError, /somebody has claimed the issue/);
+    assert.deepEqual([w.count('create_session'), w.count('send_message')], [1, 0]);
+  });
+});
+
+test('Desk running out of time is tried again within 15 minutes, and a refusal within the hour', async () => {
+  for (const [code, minutes] of [['drains_poll_timeout', 15], ['drains_pickup_obsolete', 60], [null, 15]]) await world(async (w) => {
+    w.resume = () => (code ? ok({ errors: [{ error: 'Not verified', code }] }) : 'not JSON');
+    for (let i = 0; i < 6; i++) await w.go(i * 2 * HOUR);
+    assert.equal(Date.parse(w.record().retryAt) - w.d.now(), minutes * 60_000);
+  });
+});
+
 test('a crash at each saved step resumes the same worker', async () => {
   for (const crash of ['create_worktree_workspace', 'create_session', 'set_session_mode', 'send_message']) {
     await world(async (w) => {
