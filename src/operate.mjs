@@ -1632,16 +1632,16 @@ function sessionEvidence(w) {
 
 // A workspace can exist before it has a session, so it is not necessarily in rows() yet. When ownership cannot be confirmed,
 // `problem` says why, and `candidate` is the one session the workspace names when nothing listed contradicts it. A candidate
-// never gets the first message.
+// gets the first message only from a caller that checks the session itself just before sending (`first` in `create`).
 async function lateWorkspace(d, request, workspaceId) {
   if (!workspaceId && !recoverableBranch(request)) return { problem: 'nothing identifies the workspace the app may have made' };
   const listed = await ask(d, { type: 'list_workspaces' }, (reply, id) => (
     reply.type === 'workspace_list' && (!reply.request_id || reply.request_id === id) ? 'ok' : 'ignore'
   ), RECOVER_WAIT_MS);
   if (!listed.ok) {
-    // The app's own records can still name the session to look at. They are not proof enough to write to it.
+    // The app's own records can still name the session to look at. By themselves they are not proof enough to write to it.
     const known = workspaceId ? await lookupSessionIds(d, workspaceId, { exactOnly: true }) : [];
-    return { candidate: known.length === 1 && !known[0].archived ? known[0].sessionId : undefined, problem: `the app did not list its workspaces (${listed.error})` };
+    return { unlisted: true, candidate: known.length === 1 && !known[0].archived ? known[0].sessionId : undefined, problem: `the app did not list its workspaces (${listed.error})` };
   }
   if (!Array.isArray(listed.frame.workspaces)) return { problem: 'the app sent an unusable list of workspaces' };
   const matches = listed.frame.workspaces.filter((w) => isRecord(w) && (workspaceId ? w.id === workspaceId
@@ -1804,13 +1804,22 @@ export async function create(d, args, first = null) {
   if (dispatched && !chat) {
     recovered = await lateWorkspace(d, request, knownWorkspace);
     workspace = recovered?.workspace;
+    // A busy app can go hours without listing its workspaces in time. Its saved record of the workspace it gave this create still
+    // names the session, and `first` checks that session again just before sending.
+    const saved = first && !workspace && recovered.unlisted && recovered.candidate;
+    if (saved && !session) {
+      if (!open && receipt.claim('open', { workspace_id: knownWorkspace, request_id: request.request_id })) return create(d, args, first);
+      session = { session_id: saved, workspace_id: knownWorkspace };
+      if (receipt.claim('session', session)) return create(d, args, first);
+    }
+    const confirmed = saved && saved === session.session_id;
     if (retry && (workspace?.isRunning || workspace?.session?.isRunning)) return retry.held();
-    if (session && (!workspace || !matchesCreate(workspace, request, true) || workspace.id !== session.workspace_id || recovered.evidence.id !== session.session_id)) {
+    if (session && !confirmed && (!workspace || !matchesCreate(workspace, request, true) || workspace.id !== session.workspace_id || recovered.evidence.id !== session.session_id)) {
       if (retry) return retry.held();
       const blocked = { ok: false, created: true, ...request.registration, ...session, error: `The app did not confirm which workspace owns session ${session.session_id}${recovered?.problem ? ` (${recovered.problem})` : ''}.${kickoff.prompt ? ' It still needs its first message, which was not sent.' : ''} Check shepherd sessions before retrying with the same --idempotency-key; do not create another session` };
       return kickoff.prompt ? finish({ ...blocked, delivery_state: 'not_sent' }) : { ...blocked, reused: true };
     }
-    if (!workspace) return unknown(recovered.problem, recovered.candidate);
+    if (!workspace && !confirmed) return unknown(recovered.problem, recovered.candidate);
   } else if (dispatched && !session) {
     return unknown('the app did not confirm the chat id');
   } else if (!session && !chat) {
@@ -1880,6 +1889,16 @@ export async function create(d, args, first = null) {
   return finish(result);
 }
 
+// The mode the session's own history last says it changed to. A busy app can set the mode minutes after Shepherd stops waiting.
+function savedMode(d, id) {
+  const log = openSessionLog(d, id);
+  if (!log) return null;
+  try {
+    const events = parseLines(readTailFrom(log.fd, fs.fstatSync(log.fd).size, TAIL_BYTES));
+    return events.findLast((event) => event.type === 'session.mode_changed' && event.agentId === undefined)?.data?.newMode ?? null;
+  } catch { return null; } finally { log.close(); }
+}
+
 async function finishCreate(d, args, session, registration, receipt, first, retry) {
   const { session_id: id } = session;
   const name = str(args.name);
@@ -1896,6 +1915,8 @@ async function finishCreate(d, args, session, registration, receipt, first, retr
     let completed = receipt?.current();
     if (completed) return { ...completed, reused: true };
     if (receipt?.read(step)?.session_id === id) continue;
+    const late = () => receipt && step === 'mode' && savedMode(d, id) === value;
+    if (late()) { receipt.claim(step, { session_id: id }); continue; }
     const checking = receipt ? { exchange: (frames, options) => guardedExchange(d, frames, options, () => {
       completed = receipt.current();
       return !completed;
@@ -1908,7 +1929,7 @@ async function finishCreate(d, args, session, registration, receipt, first, retr
     if (!receipt) continue;
     completed ??= receipt.current();
     if (completed) return { ...completed, reused: true };
-    if (!answer.ok) {
+    if (!answer.ok && !late()) {
       const reason = answer.error === confirmation ? `unexpected ${step} reply` : answer.error;
       return {
         ...result, ok: false, ...(prompt ? { delivery_state: 'not_sent' } : {}),

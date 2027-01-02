@@ -21,6 +21,8 @@ const MINUTE = 60000;
 const STUCK_LOCK_MS = 40 * MINUTE;
 const RETRY_MINUTES = 5;
 const MAX_RETRY_MINUTES = 60;
+// A start the app or Desk was only too slow for. Nobody else gets the issue meanwhile, so it's tried again sooner.
+const MAX_SLOW_MINUTES = 15;
 // The app refused to make the session, so the next try is a new create. Each one can leave an empty checkout behind.
 const MAX_REFUSED_MINUTES = 24 * 60;
 const PICKUP_ID = /^pickup-[a-f0-9]{16,128}$/;
@@ -263,11 +265,11 @@ async function advance(file, record, { runner, output, deps, app, list }) {
   const later = (note, change = {}, most = MAX_RETRY_MINUTES) => hold(note, { ...change, tries: (record.tries ?? 0) + 1, retryAt: retryAt(clock(), record.tries ?? 0, most) });
 
   const changed = interrupted ? null : await stillOffered(deps, record);
-  if (changed) return later(changed);
+  if (changed) return later(changed, {}, changed.includes('drains_poll_timeout') ? MAX_SLOW_MINUTES : MAX_RETRY_MINUTES);
   if (record.session_id && !interrupted) {
     let problem;
     try { problem = workerProblem(await list(), record.session_id); } catch (error) { problem = `the app could not list its sessions (${reasonOf(error)})`; }
-    if (problem) return later(`${problem}, so its first message was not sent`);
+    if (problem) return later(`${problem}, so its first message was not sent`, {}, MAX_SLOW_MINUTES);
   }
 
   // The app binds a create to its inputs, so a retry repeats the ones first used.
@@ -295,7 +297,7 @@ async function advance(file, record, { runner, output, deps, app, list }) {
   if (made.delivery_state === 'unknown') return hold(withoutAdvice(made.error), { ...settled, phase: 'sent' });
   // Everything below is proof that no first message went out.
   if (made.created === false) return later(withoutAdvice(made.error), { attempt: record.attempt + 1, args: undefined, check: undefined }, MAX_REFUSED_MINUTES);
-  return later(withoutAdvice(made.error), { ...session, check: undefined });
+  return later(withoutAdvice(made.error), { ...session, check: undefined }, MAX_SLOW_MINUTES);
 }
 
 const waitingText = (awaiting) => ({ permission: 'a permission prompt', input: 'an answer to its question', plan: 'approval of its plan' })[awaiting] ?? awaiting;
