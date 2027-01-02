@@ -965,39 +965,914 @@ function deliveryCase(t) {
   };
 }
 
-const journalPath = (state, key) => path.join(state, 'recovery-deliveries', `${crypto.createHash('sha256').update(key).digest('hex')}.json`);
+function candidateOptions({ opts, receipt }, maxAttempts = 1) {
+  return {
+    ...opts, listed: [], authorityMode: 'read-only-candidate', effects: [], receipt,
+    scope: { name: 'worker', armed: true, maxAttempts, card: receipt.card, leaseToken: receipt.leaseToken },
+  };
+}
+
+async function candidateCase(t) {
+  const home = mkTmp(t, 'shepherd-candidate-');
+  const state = path.join(home, 'configured-state');
+  const d = { ...testDeps(home, { state }), hostname: () => LOCAL_HOST };
+  const { file: checkpoint } = makeCompleteCheckpoint(home, SESSION_B);
+  lostMidTurn(home, SESSION_B, NOW);
+  const opts = { sessionId: SESSION_B, checkpoint, now: NOW };
+  const { receipt } = await inspectHostRelease(d, {
+    ...opts, card: CARD_1, leaseToken: LEASE_SHA_1, listProcesses: async () => [], openBy: async () => [],
+    writer: { pid: 55100, processGroup: 55100, processStartedAt: new Date(NOW - 120_000).toISOString(), host: LOCAL_HOST, exitSignal: 'SIGKILL' },
+  });
+  return { home, state, d, opts, receipt };
+}
+
+// Pause each process at the app metadata read, after the initial budget read. A second barrier
+// keeps a real reservation outstanding while the other caller runs, without sleeping.
+function recoveryCaller(t, { home, state }, opts, successor) {
+  const source = `
+    import { once } from 'node:events';
+    import { applyAbruptRecovery } from './src/index.mjs';
+    import { testDeps } from './test/fake-sidebar.mjs';
+    const { home, state, opts, successor, host } = JSON.parse(process.argv[1]);
+    async function barrier(stage) {
+      const next = once(process, 'message');
+      process.send(stage);
+      return (await next)[0];
+    }
+    let ready = false;
+    const sql = async (q) => {
+      if (!ready) { ready = true; await barrier('read'); }
+      return q.includes('FROM sessions s') ? [${JSON.stringify(MAY_WRITE)}] : [];
+    };
+    const d = { ...testDeps(home, { state }), hostname: () => host, now: Date.now, sql };
+    const createSession = async (_d, args) => {
+      if (args.kickoff.mode !== 'plan' || args.kickoff.permission_mode !== 'manual') process.exit(81);
+      const action = await barrier('create');
+      if (action === 'exit') process.exit(82);
+      return action === 'fail' ? { ok: false, error: 'creation refused' } : { ok: true, session_id: successor };
+    };
+    const deliver = async () => {
+      await barrier('send');
+      return { ok: true, deliveryState: 'accepted' };
+    };
+    const result = await applyAbruptRecovery(d, { ...opts, createSession, deliver });
+    process.send({ code: result.code, budget: result.budget, why: result.why });
+    process.disconnect();
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', source, JSON.stringify({ home, state, opts, successor, host: LOCAL_HOST })], {
+    cwd: path.join(import.meta.dirname, '..'), stdio: ['ignore', 'ignore', 'pipe', 'ipc'], timeout: 60_000,
+  });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const exited = new Promise((resolve) => child.once('close', (code) => resolve({ exit: code, stderr })));
+  const next = (command) => {
+    const message = new Promise((resolve) => child.once('message', resolve));
+    if (command) child.send(command);
+    return Promise.race([message, exited]);
+  };
+  return { ready: next(), next, exited };
+}
+
+for (const fresh of [true, false]) {
+  test(`two processes cannot create two read-only candidates on the last attempt (${fresh ? 'new' : 'existing'} store)`, async (t) => {
+    const c = await candidateCase(t);
+    const opts = candidateOptions(c);
+    if (!fresh) {
+      const { provenance, ...payload } = c.receipt;
+      const other = candidateOptions({ ...c, receipt: signTestReceipt(c.state, { ...payload, card: CARD_2 }) });
+      other.scope.name = 'other';
+      const failed = await applyAbruptRecovery(c.d, { ...other, createSession: async () => ({ ok: false }) });
+      assert.equal(failed.code, 'spawn-failed');
+    }
+    const a = recoveryCaller(t, c, opts, SESSION_C);
+    const b = recoveryCaller(t, c, opts, SESSION_D);
+    assert.deepEqual(await Promise.all([a.ready, b.ready]), ['read', 'read']);
+    const events = await Promise.all([a.next('go'), b.next('go')]);
+    assert.equal(events.filter((event) => event === 'create').length, 1, JSON.stringify(events));
+    assert.equal(readAbruptRecoveryState(c.state).scopes.worker.attempts, 1);
+    const winner = events[0] === 'create' ? a : b;
+    const loser = events.find((event) => event !== 'create');
+    if (!fresh || loser.code !== 'delivery-state-unavailable') {
+      assert.equal(loser.code, 'budget-exhausted', JSON.stringify(loser));
+      assert.deepEqual(loser.budget, { attempts: 1, maxAttempts: 1, remaining: 0 });
+    }
+    assert.equal((await winner.next('finish')).code, 'recovered');
+    assert.equal(readAbruptRecoveryState(c.state).scopes.worker.attempts, 1);
+  });
+}
+
+for (const action of ['fail', 'exit']) {
+  test(`a read-only candidate keeps its debit after ${action === 'fail' ? 'creation fails' : 'the sender exits'}`, async (t) => {
+    const c = await candidateCase(t);
+    const opts = candidateOptions(c);
+    const sender = recoveryCaller(t, c, opts, SESSION_C);
+    assert.equal(await sender.ready, 'read');
+    assert.equal(await sender.next('go'), 'create');
+    const result = await sender.next(action);
+    if (action === 'exit') assert.equal(result.exit, 82, result.stderr);
+    else assert.equal(result.code, 'spawn-failed');
+    let creates = 0;
+    const retry = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => { creates++; } });
+    assert.equal(creates, 0);
+    assert.equal(retry.code, 'budget-exhausted');
+    assert.deepEqual(retry.budget, { attempts: 1, maxAttempts: 1, remaining: 0 });
+    assert.equal(readAbruptRecoveryState(c.state).scopes.worker.attempts, 1);
+  });
+}
+
+for (const mixed of [false, true]) {
+  test(`two processes retain both debits and records when ${mixed ? 'a candidate and a writer' : 'different keys'} finish in reverse`, async (t) => {
+    const c = deliveryCase(t);
+    const otherRepo = path.join(c.home, 'other.git');
+    const other = buildDeskLeaseChain(otherRepo, { stateDir: c.state, selectedOwner: SESSION_D, nowMs: Date.now() });
+    const second = {
+      ...c.opts, scope: { ...c.opts.scope, name: 'replacement', authorityRepo: otherRepo },
+      listed: [row(SESSION_D, { mode: 'autopilot', permissionMode: 'allow-all' })],
+    };
+    const a = recoveryCaller(t, c, mixed ? candidateOptions(c, 3) : c.opts, SESSION_C);
+    const b = recoveryCaller(t, c, second, SESSION_D);
+    assert.deepEqual(await Promise.all([a.ready, b.ready]), ['read', 'read']);
+    assert.equal(await a.next('go'), mixed ? 'create' : 'send');
+    assert.equal(await b.next('go'), 'send');
+    const later = await b.next('finish');
+    assert.equal(later.code, 'recovered', JSON.stringify(later));
+    const earlier = await a.next('finish');
+    assert.equal(earlier.code, 'recovered', JSON.stringify(earlier));
+    const { worker, replacement } = readAbruptRecoveryState(c.state).scopes;
+    assert.deepEqual([worker.attempts, replacement.attempts], [1, 1]);
+    assert.deepEqual([worker.records[0].successorId, replacement.records[0].successorId], [SESSION_C, SESSION_D]);
+    assert.equal(replacement.deliveries[`${CARD_1}|${other.leaseToken}|${SESSION_D}`].outcome, 'delivered');
+    if (!mixed) assert.equal(worker.deliveries[c.key].outcome, 'delivered');
+    const replay = await applyAbruptRecovery(c.d, { ...second, deliver: async () => assert.fail('duplicate send') });
+    assert.equal(replay.code, 'already-delivered');
+    assert.deepEqual(replay.budget, { attempts: 2, maxAttempts: 3, remaining: 1 });
+  });
+}
+
+test('a replacement scope and rotated worker share the card budget without multiplying local attempts', async (t) => {
+  const c = deliveryCase(t);
+  const refuse = async () => ({ deliveryState: 'not_sent', error: 'refused' });
+  for (const [index, name] of ['worker', 'replacement', 'worker'].entries()) {
+    const r = await applyAbruptRecovery(c.d, { ...c.opts, scope: { ...c.opts.scope, name }, deliver: refuse });
+    assert.equal(r.code, 'delivery-failed', r.why);
+    assert.equal(r.budget.attempts, index + 1);
+  }
+  const { worker, replacement } = readAbruptRecoveryState(c.state).scopes;
+  assert.deepEqual([worker.attempts, replacement.attempts], [2, 1]);
+  const authorityRepo = path.join(c.home, 'rotated.git');
+  buildDeskLeaseChain(authorityRepo, { stateDir: c.state, selectedOwner: SESSION_D, nowMs: Date.now() });
+  const r = await planAbruptRecovery(c.d, {
+    ...c.opts, scope: { ...c.opts.scope, name: 'next', authorityRepo },
+    listed: [row(SESSION_D, { mode: 'autopilot', permissionMode: 'allow-all' })],
+  });
+  assert.equal(r.code, 'budget-exhausted');
+  assert.deepEqual(r.budget, { attempts: 3, maxAttempts: 3, remaining: 0 });
+});
+
+test('card moves and merges carry each attempt once, including an exhausted move, without charging unrelated work', async (t) => {
+  const c = await candidateCase(t);
+  const { provenance, ...payload } = c.receipt;
+  const send = async (card, previousCards = [], run = applyAbruptRecovery) => {
+    const receipt = signTestReceipt(c.state, { ...payload, card });
+    const opts = candidateOptions({ ...c, receipt }, 2);
+    return run(c.d, { ...opts, scope: { ...opts.scope, previousCards }, createSession: async () => ({ ok: false, error: 'refused' }) });
+  };
+  assert.equal((await send(CARD_1)).budget.attempts, 1);
+  assert.equal((await send(CARD_2)).budget.attempts, 1);
+  const moved = 'new-track/moved';
+  assert.equal((await send(moved, [CARD_1], planAbruptRecovery)).budget.attempts, 1);
+  assert.equal((await send(moved, [], planAbruptRecovery)).budget.attempts, 0);
+  assert.equal((await send(moved, [CARD_1, CARD_2])).code, 'budget-exhausted');
+  assert.equal((await send(moved)).code, 'budget-exhausted');
+  const merged = await send('new-track/merged', [moved, CARD_2]);
+  assert.deepEqual(merged.budget, { attempts: 2, maxAttempts: 2, remaining: 0 });
+  assert.equal((await send(CARD_1)).code, 'budget-exhausted');
+  assert.equal((await send('unrelated/work')).budget.attempts, 1);
+});
+
+test('a configured scope cannot drop an inline move or apply its moves to a different card', async (t) => {
+  const c = await candidateCase(t);
+  const failed = await applyAbruptRecovery(c.d, { ...candidateOptions(c), createSession: async () => ({ ok: false }) });
+  assert.equal(failed.code, 'spawn-failed');
+  const { provenance, ...payload } = c.receipt;
+  const moved = candidateOptions({ ...c, receipt: signTestReceipt(c.state, { ...payload, card: CARD_2 }) });
+  const configured = { card: CARD_2, previousCards: [] };
+  const config = { enabled: true, scopes: { worker: configured } };
+  const plan = await planAbruptRecovery(c.d, { ...moved, config, scope: { ...moved.scope, previousCards: [CARD_1] } });
+  assert.equal(plan.code, 'budget-exhausted', plan.why);
+  configured.previousCards = [CARD_1];
+  configured.card = 'another/task';
+  const conflict = await planAbruptRecovery(c.d, { ...moved, config });
+  assert.equal(conflict.code, 'unarmed', conflict.why);
+});
+
+for (const order of [['plain', 'moved'], ['moved', 'plain']]) {
+  test(`configured aliases share a former card's exhausted budget in ${order.join(' then ')} order`, async (t) => {
+    const c = await candidateCase(t);
+    let creates = 0;
+    const createSession = async () => { creates++; return { ok: false, error: 'refused' }; };
+    const first = await applyAbruptRecovery(c.d, { ...candidateOptions(c), createSession });
+    assert.equal(first.code, 'spawn-failed');
+    const { provenance, ...payload } = c.receipt;
+    const moved = candidateOptions({ ...c, receipt: signTestReceipt(c.state, { ...payload, card: CARD_2 }) });
+    const config = { enabled: true, scopes: {
+      plain: { ...moved.scope },
+      moved: { ...moved.scope, previousCards: [CARD_1] },
+      unrelated: { card: 'unrelated/work', previousCards: ['unrelated/former'] },
+    } };
+    for (const name of order) {
+      const opts = { ...moved, scope: { ...moved.scope, name }, config, createSession };
+      const plan = await planAbruptRecovery(c.d, opts);
+      const result = await applyAbruptRecovery(c.d, opts);
+      assert.equal(creates, 1, `alias ${name} must not start a second creation: ${result.why}`);
+      assert.equal(plan.code, 'budget-exhausted', plan.why);
+      assert.equal(result.code, 'budget-exhausted', result.why);
+      assert.deepEqual(result.budget, { attempts: 1, maxAttempts: 1, remaining: 0 });
+    }
+    assert.equal(creates, 1, 'neither alias may start a second creation');
+    const unrelated = candidateOptions({ ...c, receipt: signTestReceipt(c.state, { ...payload, card: 'unrelated/work' }) });
+    const result = await applyAbruptRecovery(c.d, { ...unrelated, config, createSession });
+    assert.equal(result.code, 'spawn-failed', result.why);
+    assert.equal(result.budget.attempts, 1, 'unrelated work retains its own allowance');
+  });
+}
+
+for (const order of [['middle', 'last'], ['last', 'middle']]) {
+  test(`configured transitive card moves retain the last allowance in ${order.join(' then ')} order`, async (t) => {
+    const c = await candidateCase(t);
+    let creates = 0;
+    const createSession = async () => { creates++; return { ok: false, error: 'refused' }; };
+    assert.equal((await applyAbruptRecovery(c.d, { ...candidateOptions(c), createSession })).code, 'spawn-failed');
+    const lastCard = 'new-track/final-card';
+    const config = { enabled: true, scopes: {
+      middle: { card: CARD_2, previousCards: [CARD_1] },
+      last: { card: lastCard, previousCards: [CARD_2] },
+      unrelated: { card: 'unrelated/work', previousCards: ['unrelated/former'] },
+    } };
+    const { provenance, ...payload } = c.receipt;
+    for (const name of order) {
+      const card = config.scopes[name].card;
+      const moved = candidateOptions({ ...c, receipt: signTestReceipt(c.state, { ...payload, card }) });
+      const opts = { ...moved, config, scope: { ...moved.scope, name }, createSession };
+      for (const run of [applyAbruptRecovery, planAbruptRecovery]) {
+        const result = await run(c.d, opts);
+        assert.equal(result.code, 'budget-exhausted', result.why);
+        assert.deepEqual(result.budget, { attempts: 1, maxAttempts: 1, remaining: 0 });
+      }
+    }
+    assert.equal(creates, 1);
+    const unrelated = candidateOptions({ ...c, receipt: signTestReceipt(c.state, { ...payload, card: 'unrelated/work' }) });
+    assert.equal((await applyAbruptRecovery(c.d, { ...unrelated, config, createSession })).code, 'spawn-failed');
+    assert.equal(creates, 2);
+  });
+}
+
+test('a completed candidate after a stale listing blocks the atomic reservation', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c, 3);
+  let entered;
+  let release;
+  const atMetadata = new Promise((resolve) => { entered = resolve; });
+  const paused = new Promise((resolve) => { release = resolve; });
+  let creates = 0;
+  const stale = applyAbruptRecovery({ ...c.d, sql: async () => { entered(); await paused; return []; } }, {
+    ...opts, createSession: async () => { creates++; return { ok: true, session_id: SESSION_D }; },
+  });
+  await atMetadata;
+  try {
+    assert.equal((await applyAbruptRecovery(c.d, {
+      ...opts, createSession: async () => { creates++; return { ok: true, session_id: SESSION_C }; },
+    })).code, 'recovered');
+  } finally { release(); }
+  const result = await stale;
+  assert.equal(creates, 1, result.why);
+  assert.equal(result.code, 'delivery-uncertain');
+  assert.equal(result.successor_id, SESSION_C);
+  assert.equal(result.budget.attempts, 1);
+});
+
+test('a candidate completed in another process after the sidebar read cannot be treated as archived', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c, 3);
+  let listed = false;
+  let completed = false;
+  let creates = 0;
+  const exchange = async (frames) => {
+    listed = true;
+    return frames.map((m) => m.type === 'list_workspaces'
+      ? { type: 'workspace_list', request_id: m.request_id, workspaces: [] }
+      : { type: 'general_chat_sessions_list', request_id: m.request_id, sessions: [] });
+  };
+  const historyPath = (id) => {
+    if (listed && !completed) {
+      completed = true;
+      const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+        import { applyAbruptRecovery } from './src/index.mjs';
+        import { testDeps } from './test/fake-sidebar.mjs';
+        const { home, state, opts, host, successor } = JSON.parse(process.argv[1]);
+        const d = { ...testDeps(home, { state }), hostname: () => host };
+        const result = await applyAbruptRecovery(d, { ...opts,
+          createSession: async () => ({ ok: true, session_id: successor }) });
+        console.log(JSON.stringify({ code: result.code, attempts: result.budget.attempts }));
+      `, JSON.stringify({ home: c.home, state: c.state, opts, host: LOCAL_HOST, successor: SESSION_C })],
+      { cwd: path.join(import.meta.dirname, '..'), encoding: 'utf8', timeout: 15_000 });
+      assert.equal(child.status, 0, child.stderr);
+      assert.deepEqual(JSON.parse(child.stdout), { code: 'recovered', attempts: 1 });
+      creates++;
+    }
+    return c.d.historyPath(id);
+  };
+  const result = await applyAbruptRecovery({ ...c.d, exchange, historyPath }, {
+    ...opts, listed: undefined, createSession: async () => { creates++; return { ok: true, session_id: SESSION_D }; },
+  });
+  assert.equal(completed, true);
+  assert.equal(creates, 1, result.why);
+  assert.equal(result.code, 'delivery-uncertain', result.why);
+  assert.equal(result.successor_id, SESSION_C);
+  assert.equal(result.budget.attempts, 1);
+});
+
+for (const listing of ['unavailable', 'exact alias']) {
+  test(`a recorded candidate is not duplicated with an ${listing} listing`, async (t) => {
+    const c = await candidateCase(t);
+    const opts = candidateOptions(c, 3);
+    assert.equal((await applyAbruptRecovery(c.d, {
+      ...opts, createSession: async () => ({ ok: true, session_id: SESSION_C }),
+    })).code, 'recovered');
+    const listed = listing === 'unavailable' ? null : [row('sidebar-row', { aliases: [SESSION_C] })];
+    const d = listing === 'unavailable' ? { ...c.d, exchange: async () => { throw new Error('listing unavailable'); } } : c.d;
+    for (const run of [applyAbruptRecovery, planAbruptRecovery]) {
+      let creates = 0;
+      const result = await run(d, {
+        ...opts, listed, createSession: async () => { creates++; return { ok: true, session_id: SESSION_D }; },
+      });
+      assert.equal(creates, 0, result.why);
+      assert.equal(result.code, listing === 'unavailable' ? 'delivery-uncertain' : 'already-recovered', result.why);
+      assert.equal(result.successor_id, SESSION_C);
+      assert.equal(result.budget.attempts, 1);
+    }
+  });
+}
+
+for (const interrupted of [false, true]) {
+  test(`a second candidate retains its immediate lineage ${interrupted ? 'after interruption' : 'without interruption'}`, async (t) => {
+    const c = await candidateCase(t);
+    const opts = candidateOptions(c, 3);
+    let creates = 0;
+    assert.equal((await applyAbruptRecovery(c.d, {
+      ...opts, createSession: async () => { creates++; return { ok: true, session_id: SESSION_C }; },
+    })).code, 'recovered');
+    const checkpointHome = path.join(c.home, 'second-checkpoint');
+    fs.mkdirSync(checkpointHome);
+    const { file: checkpoint } = makeCompleteCheckpoint(checkpointHome, SESSION_C);
+    lostMidTurn(c.home, SESSION_C, NOW);
+    const { receipt } = await inspectHostRelease(c.d, {
+      sessionId: SESSION_C, card: CARD_1, leaseToken: LEASE_SHA_1, now: NOW,
+      listProcesses: async () => [], openBy: async () => [],
+      writer: { pid: 55100, processGroup: 55100, processStartedAt: new Date(NOW - 120_000).toISOString(),
+        host: LOCAL_HOST, exitSignal: 'SIGKILL' },
+    });
+    const next = { ...opts, sessionId: SESSION_C, checkpoint, receipt,
+      createSession: async () => { creates++; return { ok: true, session_id: SESSION_D }; } };
+    const lineage = path.join(c.state, 'lineage.json');
+    const saved = fs.readFileSync(lineage);
+    if (interrupted) {
+      fs.unlinkSync(lineage);
+      fs.mkdirSync(lineage);
+      await assert.rejects(applyAbruptRecovery(c.d, next), /lineage|EISDIR|EPERM/);
+      fs.rmdirSync(lineage);
+      fs.writeFileSync(lineage, saved);
+    } else assert.equal((await applyAbruptRecovery(c.d, next)).code, 'recovered');
+    assert.equal(creates, 2);
+    assert.equal(fs.existsSync(c.d.historyPath(SESSION_D)), false);
+    for (const cached of [true, false]) {
+      if (!cached) {
+        fs.unlinkSync(lineage);
+        fs.unlinkSync(path.join(c.state, 'successions.json'));
+      }
+      for (const run of [applyAbruptRecovery, planAbruptRecovery]) {
+        const result = await run(c.d, { ...opts, listed: [row(SESSION_D)],
+          createSession: async () => { creates++; return { ok: true, session_id: SESSION_A }; } });
+        assert.equal(creates, 2, result.why);
+        assert.equal(result.code, 'already-recovered', result.why);
+        assert.equal(result.successor_id, SESSION_D);
+        assert.equal(result.budget.attempts, 2);
+        const bothLive = await run(c.d, { ...opts, listed: [row(SESSION_C), row(SESSION_D)],
+          createSession: async () => { creates++; return { ok: true, session_id: SESSION_A }; } });
+        assert.equal(bothLive.code, 'already-recovered', bothLive.why);
+        assert.equal(bothLive.successor_id, SESSION_D);
+        assert.equal(bothLive.budget.attempts, 2);
+        assert.equal(creates, 2);
+      }
+      assert.equal(readLineage(c.d)[SESSION_C].predecessor, SESSION_B);
+      assert.equal(readLineage(c.d)[SESSION_D].predecessor, SESSION_C);
+      assert.equal(readSuccessions(c.d)[SESSION_D].predecessor, SESSION_C);
+    }
+  });
+}
+
+test('legacy journal refusal returns known inspection identity without changing evidence or sending', async (t) => {
+  const c = deliveryCase(t);
+  const journalDir = path.join(c.state, 'recovery-deliveries');
+  fs.mkdirSync(journalDir, { recursive: true });
+  const journal = path.join(journalDir, `${crypto.createHash('sha256').update(c.key).digest('hex')}.json`);
+  const evidence = JSON.stringify({ outcome: 'uncertain', deliveryState: 'unknown', card: CARD_1 });
+  fs.writeFileSync(journal, evidence);
+  const old = { scopes: { worker: { attempts: 4, records: [], deliveries: {
+    [c.key]: { outcome: 'uncertain', deliveryState: 'unknown' },
+  } } } };
+  const oldFile = abruptRecoveryStateFile(c.state);
+  const oldBytes = JSON.stringify(old);
+  fs.writeFileSync(oldFile, oldBytes);
+  const opts = { ...c.opts, leaseToken: c.receipt.leaseToken };
+  for (const run of [planAbruptRecovery, applyAbruptRecovery]) {
+    const result = await run(c.d, { ...opts, deliver: async () => assert.fail('inspection must not send') });
+    assert.equal(result.code, 'delivery-state-unavailable', result.why);
+    assert.equal(result.card, CARD_1);
+    assert.equal(result.leaseToken, c.key.split('|')[1]);
+    assert.equal(result.selectedWorker.id, SESSION_C);
+    assert.equal(result.identitySource, 'verified-lease');
+    assert.equal(result.writeAuthorized, false);
+    assert.equal(result.budget, null);
+    assert.equal(fs.readFileSync(journal, 'utf8'), evidence);
+    assert.equal(fs.readFileSync(oldFile, 'utf8'), oldBytes);
+    assert.deepEqual(readAbruptRecoveryState(c.state), old);
+    assert.equal(fs.existsSync(path.join(c.state, 'recovery.sqlite')), false);
+  }
+  const config = path.join(c.home, 'inspection-config.json');
+  fs.writeFileSync(config, JSON.stringify({ enabled: true, scopes: { worker: {
+    ...opts.scope, session: SESSION_B, leaseToken: c.receipt.leaseToken,
+  } } }));
+  const cli = await runCliAsync(['recover', 'plan', '--scope', 'worker', '--config', config,
+    '--state', c.state, '--checkpoint', opts.checkpoint, '--copilot-home', c.home, '--json'],
+  { SHEPHERD_NO_SERVE: '1' });
+  assert.equal(cli.status, 0, cli.stderr);
+  const result = JSON.parse(cli.stdout);
+  assert.equal(result.code, 'delivery-state-unavailable', result.why);
+  assert.equal(`${result.card}|${result.leaseToken}|${result.selectedWorker.id}`, c.key);
+  assert.equal(result.identitySource, 'verified-lease');
+  assert.equal(result.writeAuthorized, false);
+  assert.deepEqual(readAbruptRecoveryState(c.state), old);
+  assert.equal(fs.readFileSync(journal, 'utf8'), evidence);
+  assert.equal(fs.readFileSync(oldFile, 'utf8'), oldBytes);
+  assert.equal(fs.existsSync(path.join(c.state, 'recovery.sqlite')), false);
+  t.diagnostic(JSON.stringify({ command: 'recover plan --json', code: result.code,
+    identitySource: result.identitySource, key: c.key, writeAuthorized: result.writeAuthorized,
+    attempts: old.scopes.worker.attempts, evidenceUnchanged: true, ledgerCreated: false }));
+});
+
+for (const interrupted of [false, true]) {
+  test(`a live recorded candidate with unreadable history is retained ${interrupted ? 'after a lineage interruption' : 'without interruption'}`, async (t) => {
+    const c = await candidateCase(t);
+    const opts = candidateOptions(c, 2);
+    let creates = 0;
+    const createSession = async () => { creates++; return { ok: true, session_id: SESSION_C }; };
+    const lineage = path.join(c.state, 'lineage.json');
+    if (interrupted) fs.mkdirSync(lineage);
+    if (interrupted) {
+      await assert.rejects(applyAbruptRecovery(c.d, { ...opts, createSession }), /lineage|EISDIR|EPERM/);
+      fs.rmdirSync(lineage);
+    } else {
+      assert.equal((await applyAbruptRecovery(c.d, { ...opts, createSession })).code, 'recovered');
+    }
+    const saved = readAbruptRecoveryState(c.state).scopes.worker;
+    assert.equal(saved.records[0].successorId, SESSION_C);
+    assert.equal(saved.records[0].outcome, 'recovered');
+    assert.equal(fs.existsSync(c.d.historyPath(SESSION_C)), false);
+    const retryOpts = { ...opts, scope: { ...opts.scope, name: 'replacement' }, listed: [row(SESSION_C)],
+      createSession: async () => { creates++; return { ok: true, session_id: SESSION_D }; } };
+    const before = fs.readFileSync(path.join(c.state, 'recovery.sqlite'));
+    const plan = await planAbruptRecovery(c.d, retryOpts);
+    assert.deepEqual(fs.readFileSync(path.join(c.state, 'recovery.sqlite')), before, 'plan does not change the ledger');
+    const retry = await applyAbruptRecovery(c.d, retryOpts);
+    assert.equal(creates, 1, `must retain C instead of creating D: ${retry.why}`);
+    assert.equal(plan.code, 'already-recovered', plan.why);
+    assert.equal(plan.successor_id, SESSION_C);
+    assert.equal(retry.code, 'already-recovered', retry.why);
+    assert.equal(retry.successor_id, SESSION_C);
+    assert.equal(retry.applied, false);
+    assert.equal(creates, 1);
+    assert.equal(retry.budget.attempts, 1);
+    assert.equal(readLineage(c.d)[SESSION_C].predecessor, SESSION_B);
+    assert.equal(readSuccessions(c.d)[SESSION_C].predecessor, SESSION_B);
+  });
+}
+
+test('a definite candidate creation failure permits only the remaining bounded retry', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c, 2);
+  let creates = 0;
+  const createSession = async () => { creates++; return { ok: false, error: 'creation refused' }; };
+  for (const attempts of [1, 2]) {
+    const result = await applyAbruptRecovery(c.d, { ...opts, createSession });
+    assert.equal(result.code, 'spawn-failed');
+    assert.equal(result.budget.attempts, attempts);
+  }
+  assert.equal((await applyAbruptRecovery(c.d, { ...opts, createSession })).code, 'budget-exhausted');
+  assert.equal(creates, 2);
+});
+
+test('competing live candidate branches remain held rather than choosing an arbitrary worker', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c, 3);
+  for (const id of [SESSION_C, SESSION_D]) {
+    const result = await applyAbruptRecovery(c.d, { ...opts,
+      createSession: async () => ({ ok: true, session_id: id }) });
+    assert.equal(result.code, 'recovered', result.why);
+  }
+  for (const run of [planAbruptRecovery, applyAbruptRecovery]) {
+    const result = await run(c.d, { ...opts, listed: [row(SESSION_C), row(SESSION_D)],
+      createSession: async () => assert.fail('competing branches must not create another worker') });
+    assert.equal(result.code, 'authority-conflict', result.why);
+    assert.equal(result.successor_id, null);
+    assert.equal(result.budget.attempts, 2);
+  }
+});
+
+test('retaining a recorded candidate refuses conflicting lineage and failed repair without another creation', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c, 2);
+  const first = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => ({ ok: true, session_id: SESSION_C }) });
+  assert.equal(first.code, 'recovered');
+  const lineage = path.join(c.state, 'lineage.json');
+  const saved = fs.readFileSync(lineage);
+  fs.writeFileSync(lineage, JSON.stringify({ sessions: { [SESSION_C]: { predecessor: SESSION_A } } }));
+  const retryOpts = { ...opts, listed: [row(SESSION_C)], createSession: async () => assert.fail('duplicate creation') };
+  const conflict = await applyAbruptRecovery(c.d, retryOpts);
+  assert.equal(conflict.code, 'delivery-state-unavailable', conflict.why);
+  assert.match(conflict.why, /different predecessor/);
+  assert.deepEqual(readLineage(c.d)[SESSION_C], { predecessor: SESSION_A });
+  fs.writeFileSync(lineage, saved);
+  const successions = path.join(c.state, 'successions.json');
+  fs.unlinkSync(successions);
+  fs.mkdirSync(successions);
+  const unavailable = await applyAbruptRecovery(c.d, retryOpts);
+  assert.equal(unavailable.code, 'delivery-state-unavailable', unavailable.why);
+  assert.equal(unavailable.successor_id, SESSION_C);
+  assert.equal(unavailable.budget.attempts, 1);
+});
+
+test('a recorded candidate that is no longer live permits only the remaining bounded retry', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c, 2);
+  const first = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => ({ ok: true, session_id: SESSION_C }) });
+  assert.equal(first.code, 'recovered');
+  const retry = await applyAbruptRecovery(c.d, { ...opts, listed: [],
+    createSession: async () => ({ ok: true, session_id: SESSION_D }) });
+  assert.equal(retry.code, 'recovered', retry.why);
+  assert.equal(retry.successor_id, SESSION_D);
+  assert.equal(retry.budget.attempts, 2);
+});
+
+test('an unresolved candidate creation holds with attempts remaining instead of creating another live worker', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c, 2);
+  const sender = recoveryCaller(t, c, opts, SESSION_C);
+  assert.equal(await sender.ready, 'read');
+  assert.equal(await sender.next('go'), 'create');
+  const exited = await sender.next('exit');
+  assert.equal(exited.exit, 82, exited.stderr);
+  const retryOpts = { ...opts, listed: [row(SESSION_C)],
+    createSession: async () => assert.fail('must not create D after an unresolved creation') };
+  for (const run of [planAbruptRecovery, applyAbruptRecovery]) {
+    const result = await run(c.d, retryOpts);
+    assert.equal(result.code, 'delivery-uncertain', result.why);
+    assert.equal(result.deliveryState, 'unknown');
+    assert.match(result.why, /check shepherd sessions/);
+    assert.deepEqual(result.budget, { attempts: 1, maxAttempts: 2, remaining: 1 });
+  }
+  assert.equal(readAbruptRecoveryState(c.state).scopes.worker.attempts, 1);
+});
+
+for (const result of [
+  { ok: false, created: 'unknown', delivery_state: 'unknown', error: 'creation reply lost' },
+  { ok: false, created: true, session_id: SESSION_C, delivery_state: 'unknown', error: 'kickoff reply lost' },
+  { ok: false, created: true, session_id: SESSION_C, delivery_state: 'not_sent', error: 'kickoff refused' },
+]) {
+  test(`an unconfirmed candidate result retains its debit and cannot create D (${result.error})`, async (t) => {
+    const c = await candidateCase(t);
+    const opts = candidateOptions(c, 2);
+    const first = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => result });
+    assert.equal(first.code, 'delivery-uncertain', first.why);
+    assert.equal(first.error, result.error);
+    assert.equal(first.successor_id, result.session_id ?? null);
+    const record = readAbruptRecoveryState(c.state).scopes.worker.records[0];
+    assert.equal(record.outcome, 'uncertain');
+    assert.equal(record.successorId, result.session_id ?? null);
+    for (const run of [planAbruptRecovery, applyAbruptRecovery]) {
+      const held = await run(c.d, { ...opts, listed: [row(SESSION_C)],
+        createSession: async () => assert.fail('must not create another candidate') });
+      assert.equal(held.code, 'delivery-uncertain', held.why);
+      assert.equal(held.successor_id, result.session_id ?? null);
+      assert.deepEqual(held.budget, { attempts: 1, maxAttempts: 2, remaining: 1 });
+    }
+    assert.equal(readAbruptRecoveryState(c.state).scopes.worker.attempts, 1);
+  });
+}
+
+test('two candidate callers cannot reserve a second creation while the first result is unresolved', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c, 2);
+  const a = recoveryCaller(t, c, opts, SESSION_C);
+  const b = recoveryCaller(t, c, { ...opts, scope: { ...opts.scope, name: 'replacement' } }, SESSION_D);
+  assert.deepEqual(await Promise.all([a.ready, b.ready]), ['read', 'read']);
+  assert.equal(await a.next('go'), 'create');
+  const held = await b.next('go');
+  assert.equal(held.code, 'delivery-uncertain', JSON.stringify(held));
+  assert.deepEqual(held.budget, { attempts: 1, maxAttempts: 2, remaining: 1 });
+  assert.equal((await a.next('finish')).code, 'recovered');
+  assert.equal(readAbruptRecoveryState(c.state).scopes.worker.attempts, 1);
+});
+
+for (const seal of ['missing', 'malformed', 'mismatched']) {
+  test(`a ${seal} authority refuses a crashed transaction without resetting committed attempts`, async (t) => {
+    const c = await candidateCase(t);
+    const opts = candidateOptions(c);
+    assert.equal((await applyAbruptRecovery(c.d, { ...opts, createSession: async () => ({ ok: false }) })).code, 'spawn-failed');
+    const file = path.join(c.state, 'recovery.sqlite');
+    const authority = path.join(c.state, 'abrupt-recovery.json', 'authority');
+    const original = fs.readFileSync(authority);
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import { DatabaseSync } from 'node:sqlite';
+      const db = new DatabaseSync(process.argv[1]);
+      db.exec("PRAGMA cache_size=1; BEGIN IMMEDIATE; UPDATE attempts SET record=json_set(record,'$.error',hex(zeroblob(65536)))");
+      process.exit(75);
+    `, file], { encoding: 'utf8', timeout: 10_000 });
+    assert.equal(child.status, 75, child.stderr);
+    if (seal === 'missing') fs.unlinkSync(authority);
+    else fs.writeFileSync(authority, seal === 'malformed' ? 'damaged-authority' : `shepherd-recovery-v1:${crypto.randomUUID()}`);
+    const ledger = fs.readFileSync(file);
+    const journal = fs.readFileSync(`${file}-journal`);
+    const plan = await planAbruptRecovery(c.d, opts);
+    assert.equal(plan.code, 'delivery-state-unavailable', plan.why);
+    assert.deepEqual(fs.readFileSync(file), ledger);
+    assert.deepEqual(fs.readFileSync(`${file}-journal`), journal);
+    const result = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => assert.fail('invalid authority must not create') });
+    assert.equal(result.code, 'delivery-state-unavailable', result.why);
+    assert.equal(result.budget, null);
+    if (seal !== 'mismatched') {
+      assert.deepEqual(fs.readFileSync(file), ledger, 'invalid seal refuses before SQLite recovery');
+      assert.deepEqual(fs.readFileSync(`${file}-journal`), journal);
+    }
+    fs.writeFileSync(authority, original);
+    const verified = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => assert.fail('committed allowance is exhausted') });
+    assert.equal(verified.code, 'budget-exhausted', verified.why);
+    assert.equal(readAbruptRecoveryState(c.state).scopes.worker.attempts, 1);
+  });
+}
+
+test('lossy card identifiers never give back a recovery attempt', async (t) => {
+  const c = await candidateCase(t);
+  for (const name of ['track/\ud800', 'track/\0task']) {
+    const opts = candidateOptions(c);
+    for (const scope of [{ ...opts.scope, card: name }, { ...opts.scope, previousCards: [name] }]) {
+      assert.equal((await planAbruptRecovery(c.d, { ...opts, scope })).code, 'invalid-card');
+    }
+  }
+});
+
+test('scope names that cannot round-trip through the ledger are refused before creation', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c);
+  const config = path.join(c.home, 'config.json');
+  let creates = 0;
+  for (const name of ['worker\0a', 'worker\0b', 'worker\ud800']) {
+    const scope = { ...opts.scope, name };
+    for (const run of [planAbruptRecovery, applyAbruptRecovery]) {
+      const result = await run(c.d, { ...opts, scope, createSession: async () => { creates++; } });
+      assert.equal(result.code, 'invalid-scope', result.why);
+    }
+    fs.writeFileSync(config, JSON.stringify({ scopes: { [name]: scope } }));
+    assert.throws(() => abruptRecoveryConfig(config), /scope name/);
+  }
+  assert.equal(creates, 0);
+  assert.deepEqual(readAbruptRecoveryState(c.state), { scopes: {} });
+});
+
+const authorityPath = (state) => path.join(abruptRecoveryStateFile(state), 'authority');
+const ledgerPath = (state) => path.join(state, 'recovery.sqlite');
+
+test('a failed parent directory sync prevents creation in a new recovery location', async (t) => {
+  const c = await candidateCase(t);
+  const parent = fs.statSync(c.home);
+  const { fsyncSync } = fs;
+  t.mock.method(fs, 'fsyncSync', (fd) => {
+    const info = fs.fstatSync(fd);
+    if (info.dev === parent.dev && info.ino === parent.ino) throw new Error('parent sync failed');
+    fsyncSync(fd);
+  });
+  let creates = 0;
+  const opts = {
+    ...candidateOptions(c), stateDir: path.join(c.home, 'new', 'state'),
+    publicKeyPem: loadRecoveryPublicKey(c.state).publicKeyPem,
+    createSession: async () => { creates++; },
+  };
+  const result = await applyAbruptRecovery(c.d, opts);
+  assert.equal(result.code, 'delivery-state-unavailable', result.why);
+  assert.match(result.why, /parent sync failed/);
+  const retry = await applyAbruptRecovery(c.d, opts);
+  assert.equal(retry.code, 'delivery-state-unavailable', retry.why);
+  assert.equal(creates, 0);
+});
+
+test('retrying a fresh writer check cannot bypass a failed sync while creating the identity', async (t) => {
+  const c = await candidateCase(t);
+  const parent = fs.statSync(c.home);
+  const { fsyncSync } = fs;
+  t.mock.method(fs, 'fsyncSync', (fd) => {
+    const info = fs.fstatSync(fd);
+    if (info.dev === parent.dev && info.ino === parent.ino) throw new Error('identity parent sync failed');
+    fsyncSync(fd);
+  });
+  let creates = 0;
+  const opts = {
+    ...candidateOptions(c), receipt: undefined, stateDir: path.join(c.home, 'new', 'state'),
+    writer: { pid: 55100, processGroup: 55100, processStartedAt: new Date(NOW - 120_000).toISOString(), host: LOCAL_HOST, exitSignal: 'SIGKILL' },
+    listProcesses: async () => [], openBy: async () => [],
+    createSession: async () => { creates++; },
+  };
+  await assert.rejects(applyAbruptRecovery(c.d, opts), /identity parent sync failed/);
+  await assert.rejects(applyAbruptRecovery(c.d, opts), /identity parent sync failed/);
+  assert.equal(creates, 0);
+});
+
+for (const [fault, sql] of [
+  ['truncated authority', "UPDATE authority SET id = id || char(0) || 'extra'"],
+  ['misfiled debit', "UPDATE attempts SET card = 'different/card'"],
+  ['false cancellation', "UPDATE attempts SET record = json_set(record, '$.outcome', 'not-attempted')"],
+]) {
+  test(`a ${fault} cannot restore a spent attempt`, async (t) => {
+    const c = await candidateCase(t);
+    let creates = 0;
+    const opts = { ...candidateOptions(c), createSession: async () => { creates++; return { ok: false }; } };
+    assert.equal((await applyAbruptRecovery(c.d, opts)).code, 'spawn-failed');
+    const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+    const db = new DatabaseSync(ledgerPath(c.state));
+    try { db.exec(sql); } finally { db.close(); }
+    const result = await applyAbruptRecovery(c.d, opts);
+    assert.equal(result.code, 'delivery-state-unavailable', result.why);
+    assert.equal(creates, 1);
+  });
+}
+
+for (const [outcome, field] of [
+  ['recovered', 'predecessorId'], ['uncertain', 'predecessorId'],
+  ['recovered', 'successorId'], ['uncertain', 'successorId'],
+]) {
+  test(`an incomplete ${outcome} candidate ${field} refuses rather than authorizing another worker`, async (t) => {
+    const c = await candidateCase(t);
+    const opts = candidateOptions(c, 3);
+    const first = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => outcome === 'recovered'
+      ? { ok: true, session_id: SESSION_C }
+      : { ok: false, created: true, session_id: SESSION_C, delivery_state: 'unknown', error: 'kickoff unconfirmed' } });
+    assert.equal(first.code, outcome === 'recovered' ? 'recovered' : 'delivery-uncertain', first.why);
+    for (const name of ['lineage', 'successions']) {
+      const file = path.join(c.state, `${name}.json`);
+      if (fs.existsSync(file)) fs.unlinkSync(file);
+    }
+    let creates = 0;
+    const retryOpts = { ...opts, listed: [row(SESSION_C)],
+      createSession: async () => { creates++; return { ok: true, session_id: SESSION_D }; } };
+    const control = await planAbruptRecovery(c.d, retryOpts);
+    assert.equal(control.code, outcome === 'recovered' ? 'already-recovered' : 'delivery-uncertain', control.why);
+    const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+    const db = new DatabaseSync(ledgerPath(c.state));
+    try { db.prepare("UPDATE attempts SET record = json_remove(record, ?)").run(`$.${field}`); }
+    finally { db.close(); }
+    const bytes = fs.readFileSync(ledgerPath(c.state));
+    for (const run of [applyAbruptRecovery, planAbruptRecovery]) {
+      const result = await run(c.d, retryOpts);
+      assert.equal(creates, 0, result.why);
+      assert.equal(result.code, 'delivery-state-unavailable', result.why);
+      assert.deepEqual(fs.readFileSync(ledgerPath(c.state)), bytes);
+    }
+    assert.throws(() => readAbruptRecoveryState(c.state), /recovery attempt/);
+  });
+}
+
+test('a changed delivery key or false cancellation cannot hide a send', async (t) => {
+  const c = deliveryCase(t);
+  let sends = 0;
+  const opts = { ...c.opts, deliver: async () => { sends++; return { deliveryState: 'unknown' }; } };
+  assert.equal((await applyAbruptRecovery(c.d, opts)).code, 'delivery-uncertain');
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  const db = new DatabaseSync(ledgerPath(c.state));
+  try {
+    db.exec("UPDATE attempts SET record = json_set(record, '$.outcome', 'not-attempted')");
+    assert.throws(() => readAbruptRecoveryState(c.state), /recovery attempt/);
+    db.exec("UPDATE attempts SET record = json_set(record, '$.outcome', 'uncertain'), deliveryKey = 'different'");
+  } finally { db.close(); }
+  const retry = await applyAbruptRecovery(c.d, opts);
+  assert.equal(retry.code, 'delivery-state-unavailable', retry.why);
+  assert.equal(sends, 1);
+});
+
+test('a plan refuses a closed WAL ledger without creating sidecar files', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c);
+  const first = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => ({ ok: false }) });
+  assert.equal(first.code, 'spawn-failed');
+  const file = ledgerPath(c.state);
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  const db = new DatabaseSync(file);
+  try { assert.equal(db.prepare('PRAGMA journal_mode=WAL').get().journal_mode, 'wal'); }
+  finally { db.close(); }
+  const before = fs.readFileSync(file);
+  const files = fs.readdirSync(c.state).sort();
+  assert.equal(files.some((name) => /-(wal|shm)$/.test(name)), false);
+  const result = await planAbruptRecovery(c.d, opts);
+  assert.equal(result.code, 'delivery-state-unavailable', result.why);
+  assert.throws(() => readAbruptRecoveryState(c.state), /journal mode|WAL/);
+  assert.deepEqual(fs.readdirSync(c.state).sort(), files);
+  assert.deepEqual(fs.readFileSync(file), before);
+});
+
+test('only apply rolls back a crashed ledger transaction, without losing the last debit', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c);
+  const first = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => ({ ok: false }) });
+  assert.equal(first.code, 'spawn-failed');
+  const file = ledgerPath(c.state);
+  const aborted = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { DatabaseSync } from 'node:sqlite';
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec("PRAGMA cache_size=1; BEGIN IMMEDIATE; UPDATE attempts SET record=json_set(record, '$.error', hex(zeroblob(65536)))");
+    process.exit(75);
+  `, file], { encoding: 'utf8' });
+  assert.equal(aborted.status, 75, aborted.stderr);
+  const journal = fs.readFileSync(`${file}-journal`);
+  const plan = await planAbruptRecovery(c.d, opts);
+  assert.equal(plan.code, 'delivery-state-unavailable', plan.why);
+  assert.deepEqual(fs.readFileSync(`${file}-journal`), journal);
+  let creates = 0;
+  const retry = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => { creates++; } });
+  assert.equal(retry.code, 'budget-exhausted', retry.why);
+  assert.equal(creates, 0);
+  assert.equal(readAbruptRecoveryState(c.state).scopes.worker.attempts, 1);
+  assert.equal(fs.existsSync(`${file}-journal`), false);
+});
 
 function exitDuringRecovery({ home, state, opts, key }, point) {
   // Interrupt the real writes in a disposable sender, never the test runner.
   const source = `
     import fs from 'node:fs';
-    import { deps, applyAbruptRecovery } from './src/index.mjs';
-    const { home, state, opts, host, journal, point } = JSON.parse(process.argv[1]);
-    const { fsyncSync, unlinkSync } = fs;
-    fs.fsyncSync = (fd) => {
-      fsyncSync(fd);
-      if (point === 'journal' && fs.fstatSync(fd).ino === fs.statSync(journal).ino) process.exit(71);
+    import { DatabaseSync } from 'node:sqlite';
+    import { applyAbruptRecovery } from './src/index.mjs';
+    import { testDeps } from './test/fake-sidebar.mjs';
+    const { home, state, opts, host, marker, key, point } = JSON.parse(process.argv[1]);
+    const { fsyncSync, openSync } = fs;
+    let authority;
+    fs.openSync = (file, ...args) => {
+      if (file === marker && point === 'before-marker') process.exit(71);
+      const fd = openSync(file, ...args);
+      if (file === marker) authority = fd;
+      return fd;
     };
-    fs.unlinkSync = (file) => {
-      if (point === 'refusal' && file === journal) process.exit(72);
-      return unlinkSync(file);
+    fs.fsyncSync = (fd) => {
+      if (fd === authority && point === 'before-sync') process.exit(71);
+      return fsyncSync(fd);
+    };
+    const exec = DatabaseSync.prototype.exec;
+    DatabaseSync.prototype.exec = function (sql) {
+      const result = exec.call(this, sql);
+      if (sql === 'COMMIT') {
+        const row = this.prepare('SELECT delivery FROM attempts WHERE deliveryKey = ?').get(key);
+        if (row && JSON.parse(row.delivery).outcome === point) process.exit(71);
+      }
+      return result;
     };
     const deliver = async () => {
-      if (point === 'journal') process.exit(73);
+      if (point !== 'failed') process.exit(73);
       return { deliveryState: 'not_sent', error: 'refused before dispatch' };
     };
-    const d = { ...deps({ copilotHome: home, state }), sql: async (q) => (q.includes('FROM sessions s') ? [${JSON.stringify(MAY_WRITE)}] : []), hostname: () => host };
+    const d = { ...testDeps(home, { state }), now: Date.now, sql: async (q) => (q.includes('FROM sessions s') ? [${JSON.stringify(MAY_WRITE)}] : []), hostname: () => host };
     await applyAbruptRecovery(d, { ...opts, deliver });
   `;
-  const input = { home, state, opts, host: LOCAL_HOST, journal: journalPath(state, key), point };
+  const input = { home, state, opts, host: LOCAL_HOST, marker: authorityPath(state), key, point };
   const sender = spawnSync(process.execPath, ['--input-type=module', '-e', source, JSON.stringify(input)], {
-    cwd: path.join(import.meta.dirname, '..'), encoding: 'utf8', timeout: 10_000,
+    cwd: path.join(import.meta.dirname, '..'), encoding: 'utf8', timeout: 60_000,
   });
-  assert.equal(sender.status, point === 'journal' ? 71 : 72, sender.error?.message ?? sender.stderr);
+  assert.equal(sender.status, 71, sender.error?.message ?? sender.stderr);
 }
 
-for (const [point, when] of [['journal', 'after journal sync before dispatch'], ['refusal', 'after refusal persistence before unlink']]) {
-  test(`recovery exit ${when} holds until the proven-unsent journal is set aside`, async (t) => {
+for (const point of ['before-marker', 'before-sync']) {
+  test(`an interrupted recovery store refuses to restart (${point})`, async (t) => {
+    const c = deliveryCase(t);
+    exitDuringRecovery(c, point);
+    const ledger = fs.readFileSync(ledgerPath(c.state));
+    assert.equal(fs.existsSync(authorityPath(c.state)), point === 'before-sync');
+    for (const run of [planAbruptRecovery, applyAbruptRecovery]) {
+      const result = await run(c.d, { ...c.opts, deliver: async () => assert.fail('unsealed store sent') });
+      assert.equal(result.code, 'delivery-state-unavailable', result.why);
+    }
+    assert.deepEqual(fs.readFileSync(ledgerPath(c.state)), ledger);
+    assert.equal(fs.existsSync(authorityPath(c.state)), point === 'before-sync');
+  });
+}
+
+for (const point of ['uncertain', 'failed']) {
+  test(`recovery exit after committing ${point} leaves the debit and the matching retry decision together`, async (t) => {
     const fixture = deliveryCase(t);
     const { home, state, opts, key, d } = fixture;
     const other = { ...opts, scope: { ...opts.scope, card: CARD_2 } };
@@ -1005,59 +1880,40 @@ for (const [point, when] of [['journal', 'after journal sync before dispatch'], 
     const held = await applyAbruptRecovery(d, { ...other, deliver: async () => ({ deliveryState: 'unknown' }) });
     assert.equal(held.code, 'delivery-uncertain');
     const [otherKey, otherEntry] = Object.entries(readAbruptRecoveryState(state).scopes.worker.deliveries)[0];
-    const otherJournal = fs.readFileSync(journalPath(state, otherKey), 'utf8');
-
     exitDuringRecovery(fixture, point);
     writeSessionsDb(home, [{ id: SESSION_C, mode: 'autopilot', permissionMode: 'allow-all' }]);
-    const journal = journalPath(state, key);
-    const rawJournal = fs.readFileSync(journal, 'utf8');
-    const intent = JSON.parse(rawJournal);
-    const before = fs.readFileSync(abruptRecoveryStateFile(state), 'utf8');
-    const worker = JSON.parse(before).scopes.worker;
-    const spent = point === 'journal' ? 1 : 2;
-    assert.equal(intent.outcome, 'uncertain');
-    assert.equal(intent.deliveryState, 'unknown');
-    assert.equal(worker.attempts, spent);
-    if (point === 'journal') assert.equal(worker.deliveries[key], undefined);
-    else {
-      assert.equal(worker.deliveries[key].outcome, 'failed');
-      assert.equal(worker.deliveries[key].deliveryState, 'not_sent');
-      assert.equal(worker.deliveries[key].sentAtMs, intent.sentAtMs);
-      assert.equal(worker.deliveries[key].messageDigest, intent.messageDigest);
-    }
+    const before = fs.readFileSync(ledgerPath(state));
+    const worker = readAbruptRecoveryState(state).scopes.worker;
+    assert.equal(worker.attempts, 2);
+    assert.equal(worker.deliveries[key].outcome, point);
+    assert.equal(worker.deliveries[key].deliveryState, point === 'failed' ? 'not_sent' : 'unknown');
 
     const plan = runCli(['recover', 'plan', '--json', '--state', state, '--copilot-home', home,
       '--input', JSON.stringify({ ...opts, localHost: LOCAL_HOST })], { SHEPHERD_NO_SERVE: '1' });
     assert.equal(plan.status, 0, plan.stderr);
     const report = JSON.parse(plan.stdout);
-    assert.equal(report.decision, 'held');
-    assert.equal(report.code, 'delivery-uncertain');
+    assert.equal(report.code, point === 'failed' ? 'admitted' : 'delivery-uncertain', report.why);
+    assert.deepEqual(report.budget, { attempts: 1, maxAttempts: 3, remaining: 2 });
     assert.equal(`${report.card}|${report.leaseToken}|${report.selectedWorker.id}`, key);
+    assert.deepEqual(fs.readFileSync(ledgerPath(state)), before);
+    assert.equal(fs.existsSync(`${ledgerPath(state)}-wal`), false);
+    assert.equal(fs.existsSync(`${ledgerPath(state)}-shm`), false);
     let sends = 0;
     const deliver = async () => { sends++; return { ok: true }; };
     const retry = await applyAbruptRecovery(d, { ...opts, deliver });
-    assert.equal(retry.code, 'delivery-uncertain');
-    assert.equal(sends, 0);
-    assert.equal(fs.readFileSync(abruptRecoveryStateFile(state), 'utf8'), before);
-    assert.equal(fs.readFileSync(journal, 'utf8'), rawJournal);
-
-    // The injected pre-dispatch exit or the matching refusal proves no send. Missing history cannot.
-    fs.renameSync(journal, path.join(home, 'proven-unsent.json'));
-    const after = await planAbruptRecovery(d, opts);
-    assert.equal(after.code, 'admitted');
-    assert.deepEqual(after.budget, { attempts: spent, maxAttempts: 3, remaining: 3 - spent });
-    assert.equal((await applyAbruptRecovery(d, { ...opts, deliver })).code, 'recovered');
+    assert.equal(retry.code, point === 'failed' ? 'recovered' : 'delivery-uncertain');
     assert.equal((await applyAbruptRecovery(d, { ...other, deliver })).code, 'delivery-uncertain');
-    assert.equal(sends, 1);
+    assert.equal(sends, point === 'failed' ? 1 : 0);
     const final = readAbruptRecoveryState(state).scopes.worker;
-    assert.equal(final.attempts, spent + 1);
+    assert.equal(final.attempts, 2 + sends);
     assert.deepEqual(final.deliveries[otherKey], otherEntry);
-    assert.equal(fs.readFileSync(journalPath(state, otherKey), 'utf8'), otherJournal);
   });
 }
 
 test('recovery sender killed after dispatch cannot replay the continuation, even through another scope', async (t) => {
-  const { home, state, d, opts } = deliveryCase(t);
+  const { home, state, d, opts, receipt } = deliveryCase(t);
+  const receiptPath = path.join(home, 'original-receipt.json');
+  fs.writeFileSync(receiptPath, JSON.stringify(receipt));
   let sender;
   const app = await startFakeApp(home, {
     reply: (m) => {
@@ -1072,7 +1928,7 @@ test('recovery sender killed after dispatch cannot replay the continuation, even
     const { home, state, opts, host } = JSON.parse(process.argv[1]);
     await applyAbruptRecovery({ ...deps({ copilotHome: home, state }), sql: async (q) => (q.includes('FROM sessions s') ? [${JSON.stringify(MAY_WRITE)}] : []), hostname: () => host }, opts);
   `;
-  sender = spawn(process.execPath, ['--input-type=module', '-e', source, JSON.stringify({ home, state, opts, host: LOCAL_HOST })], {
+  sender = spawn(process.execPath, ['--input-type=module', '-e', source, JSON.stringify({ home, state, opts: { ...opts, receipt: receiptPath }, host: LOCAL_HOST })], {
     cwd: path.join(import.meta.dirname, '..'),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -1103,6 +1959,7 @@ test('recovery sender killed after dispatch cannot replay the continuation, even
   const reconciled = await applyAbruptRecovery(d, retryOpts);
   assert.equal(reconciled.code, 'already-delivered', JSON.stringify(reconciled));
   assert.equal(reconciled.budget.attempts, 1);
+  assert.equal(readAbruptRecoveryState(state).scopes.worker.records[0].receiptPath, receiptPath);
   assert.equal(readLineage(d)[SESSION_C]?.predecessor, SESSION_B);
   assert.equal(readSuccessions(d)[SESSION_C]?.predecessor, SESSION_B);
   assert.equal(retries, 0);
@@ -1136,65 +1993,139 @@ test('concurrent recovery scopes reserve one continuation before dispatch', asyn
   assert.equal(sends, 1);
 });
 
-test('an unreadable or damaged recovery delivery journal holds without sending', async (t) => {
-  const { state, d, opts } = deliveryCase(t);
-  let sends = 0;
-  const deliver = async () => { sends++; return { deliveryState: 'unknown' }; };
-  await applyAbruptRecovery(d, { ...opts, deliver });
-  const journalDir = path.join(state, 'recovery-deliveries');
-  const journal = path.join(journalDir, fs.readdirSync(journalDir)[0]);
-  fs.writeFileSync(journal, '{"outcome":');
-  const damaged = await applyAbruptRecovery(d, { ...opts, deliver });
-  assert.equal(damaged.code, 'delivery-state-unavailable');
-  assert.equal(sends, 1);
-  fs.unlinkSync(journal);
-  fs.rmdirSync(journalDir);
-  fs.writeFileSync(journalDir, 'unrelated file');
-  const unreadable = await applyAbruptRecovery(d, { ...opts, deliver });
-  assert.equal(unreadable.code, 'delivery-state-unavailable');
-  assert.equal(sends, 1);
+test('recovery refuses old facts in the configured directory but the public reader still sees them', async (t) => {
+  const c = await candidateCase(t);
+  const state = path.join(c.home, 'other-state');
+  fs.mkdirSync(state);
+  let creates = 0;
+  const opts = { ...candidateOptions(c), stateDir: state, createSession: async () => { creates++; } };
+  const old = { scopes: { old: { attempts: 7, records: [], deliveries: { a: { outcome: 'delivered' }, b: { outcome: 'uncertain' } } } } };
+  fs.writeFileSync(abruptRecoveryStateFile(state), JSON.stringify(old));
+  for (const run of [planAbruptRecovery, applyAbruptRecovery]) {
+    assert.equal((await run(c.d, opts)).code, 'delivery-state-unavailable');
+    assert.deepEqual(readAbruptRecoveryState(state), old);
+  }
+  const journalOnly = path.join(c.home, 'journal-only');
+  fs.mkdirSync(path.join(journalOnly, 'recovery-deliveries'), { recursive: true });
+  assert.equal((await applyAbruptRecovery(c.d, { ...opts, stateDir: journalOnly })).code, 'delivery-state-unavailable');
+  assert.equal(creates, 0);
+  for (const dir of [c.state, state, journalOnly]) assert.equal(fs.existsSync(ledgerPath(dir)), false);
 });
 
-test('another recovery probe cannot reconcile an uncertain cache or journal', async (t) => {
-  for (const source of ['cache', 'journal']) {
-    await t.test(source, async (t) => {
-      const { home, state, d, opts } = deliveryCase(t);
-      let sends = 0;
-      const deliver = async () => { sends++; return { deliveryState: 'unknown' }; };
-      const first = await applyAbruptRecovery(d, { ...opts, deliver });
-      assert.equal(first.code, 'delivery-uncertain', JSON.stringify(first));
-
-      const stateFile = abruptRecoveryStateFile(state);
-      const stored = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-      const [key, entry] = Object.entries(stored.scopes.worker.deliveries)[0];
-      const crossedProbe = `shepherd-recovery:${CARD_2}:${entry.leaseToken.slice(0, 12)}:${entry.selectedWorkerId.slice(0, 8)}`;
-      assert.notEqual(crossedProbe, entry.probe);
-      const journal = journalPath(state, key);
-      if (source === 'cache') {
-        stored.scopes.legacy = stored.scopes.worker;
-        delete stored.scopes.worker;
-        stored.scopes.legacy.deliveries[key] = { ...entry, probe: crossedProbe };
-        fs.writeFileSync(stateFile, JSON.stringify(stored));
-        fs.unlinkSync(journal);
-      } else {
-        fs.writeFileSync(journal, JSON.stringify({ ...entry, probe: crossedProbe }));
-      }
-      writeHistory(home, SESSION_C, [{
-        type: 'user.message',
-        data: { content: `A different continuation: ${crossedProbe}` },
-        at: entry.sentAtMs + 1000,
-      }]);
-
-      const beforeState = fs.readFileSync(stateFile, 'utf8');
-      const beforeJournal = source === 'journal' ? fs.readFileSync(journal, 'utf8') : null;
-      const retry = await applyAbruptRecovery(d, { ...opts, deliver });
-      assert.equal(retry.code, 'delivery-state-unavailable', JSON.stringify(retry));
-      assert.equal(sends, 1, 'crossed evidence must neither confirm delivery nor authorize replay');
-      assert.equal(fs.readFileSync(stateFile, 'utf8'), beforeState);
-      if (source === 'journal') assert.equal(fs.readFileSync(journal, 'utf8'), beforeJournal);
-      else assert.equal(fs.existsSync(journal), false, 'must not repair a journal from crossed evidence');
-    });
+test('an interrupted legacy JSON replacement holds recovery before and after initialization', async (t) => {
+  for (const initialized of [false, true]) {
+    const c = await candidateCase(t);
+    let creates = 0;
+    const opts = { ...candidateOptions(c, 2), createSession: async () => { creates++; return { ok: false }; } };
+    if (initialized) assert.equal((await applyAbruptRecovery(c.d, opts)).code, 'spawn-failed');
+    const file = path.join(c.state, '.abrupt-recovery.json.12345.89abcdef.tmp');
+    const staged = JSON.stringify({ scopes: { worker: { attempts: 1, records: [{ card: CARD_1, outcome: 'recovered' }] } } });
+    fs.writeFileSync(file, staged);
+    for (const run of [planAbruptRecovery, applyAbruptRecovery]) {
+      const result = await run(c.d, opts);
+      assert.equal(result.code, 'delivery-state-unavailable', result.why);
+    }
+    assert.equal(creates, initialized ? 1 : 0);
+    assert.equal(fs.existsSync(ledgerPath(c.state)), initialized);
+    assert.equal(fs.readFileSync(file, 'utf8'), staged);
   }
+});
+
+test('a legacy writer cannot replace the ledger, but its create before accounting makes mixed versions unsupported', async (t) => {
+  const c = await candidateCase(t);
+  const opts = candidateOptions(c);
+  const current = recoveryCaller(t, c, opts, SESSION_C);
+  assert.equal(await current.ready, 'read');
+  assert.equal(await current.next('go'), 'create');
+  // Replay the old protocol in a separate process: tolerant initial read,
+  // fake creation, strict read for update, and a stale blind rename.
+  const old = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import fs from 'node:fs';
+    import { readJson } from './src/store.mjs';
+    const file = process.argv[1];
+    const snapshot = readJson(file, { scopes: {} });
+    const creates = (snapshot.scopes.worker?.attempts ?? 0) < 1 ? 1 : 0;
+    let refused = false, replaced = false;
+    try { fs.readFileSync(file, 'utf8'); } catch (error) { refused = error.code === 'EISDIR'; }
+    fs.writeFileSync(file + '.old', JSON.stringify(snapshot), { flag: 'wx' });
+    try { fs.renameSync(file + '.old', file); replaced = true; } catch (error) {
+      if (!['EISDIR', 'ENOTDIR', 'EPERM'].includes(error.code)) throw error;
+    }
+    console.log(JSON.stringify({ creates, refused, replaced }));
+  `, abruptRecoveryStateFile(c.state)], { cwd: path.join(import.meta.dirname, '..'), encoding: 'utf8' });
+  assert.equal(old.status, 0, old.stderr);
+  assert.deepEqual(JSON.parse(old.stdout), { creates: 1, refused: true, replaced: false });
+  assert.equal((await current.next('finish')).code, 'recovered');
+  assert.equal((await planAbruptRecovery(c.d, opts)).code, 'budget-exhausted');
+  assert.equal(readAbruptRecoveryState(c.state).scopes.worker.attempts, 1);
+});
+
+test('a missing card cannot use a scope as a fallback budget', async (t) => {
+  const c = await candidateCase(t);
+  const { provenance, card, ...payload } = c.receipt;
+  const opts = candidateOptions({ ...c, receipt: signTestReceipt(c.state, payload) });
+  const r = await applyAbruptRecovery(c.d, { ...opts, createSession: async () => assert.fail('created without a card') });
+  assert.equal(r.code, 'invalid-card');
+  assert.equal(fs.existsSync(ledgerPath(c.state)), false);
+});
+
+test('a stop before any candidate request spends nothing and cannot start a session', async (t) => {
+  const c = await candidateCase(t);
+  let sends = 0;
+  const exchange = async (frames, { beforeSend }) => {
+    appendHistory(c.d, SESSION_B, PERSON_STOP);
+    if (await beforeSend()) sends += frames.length;
+    return [];
+  };
+  exchange.supportsBeforeSend = true;
+  const result = await applyAbruptRecovery({ ...c.d, exchange }, candidateOptions(c));
+  assert.equal(result.code, 'explicit-stop', result.why);
+  assert.equal(result.budget.attempts, 0);
+  assert.equal(sends, 0);
+  assert.deepEqual(readAbruptRecoveryState(c.state), { scopes: {} });
+});
+
+for (const fault of ['missing marker', 'damaged marker', 'missing ledger', 'damaged ledger', 'legacy journal']) {
+  test(`recovery refuses to reopen a store with a ${fault}`, async (t) => {
+    const c = await candidateCase(t);
+    let creates = 0;
+    const opts = { ...candidateOptions(c, 2), createSession: async () => { creates++; return { ok: false }; } };
+    assert.equal((await applyAbruptRecovery(c.d, opts)).code, 'spawn-failed');
+    const file = fault.endsWith('marker') ? authorityPath(c.state) : ledgerPath(c.state);
+    if (fault.startsWith('missing')) fs.renameSync(file, `${file}.saved`);
+    else if (fault.startsWith('damaged')) fs.writeFileSync(file, 'incomplete');
+    else fs.mkdirSync(path.join(c.state, 'recovery-deliveries'));
+    for (const run of [planAbruptRecovery, applyAbruptRecovery]) {
+      assert.equal((await run(c.d, opts)).code, 'delivery-state-unavailable');
+    }
+    assert.equal(creates, 1);
+    if (fault.startsWith('missing')) assert.equal(fs.existsSync(file), false);
+    if (fault.startsWith('damaged')) assert.equal(fs.readFileSync(file, 'utf8'), 'incomplete');
+  });
+}
+
+test('another recovery probe cannot reconcile an uncertain delivery', async (t) => {
+  const { home, state, d, opts, key } = deliveryCase(t);
+  let sends = 0;
+  const deliver = async () => { sends++; return { deliveryState: 'unknown' }; };
+  const first = await applyAbruptRecovery(d, { ...opts, deliver });
+  assert.equal(first.code, 'delivery-uncertain', JSON.stringify(first));
+  const entry = readAbruptRecoveryState(state).scopes.worker.deliveries[key];
+  const crossedProbe = `shepherd-recovery:${CARD_2}:${entry.leaseToken.slice(0, 12)}:${entry.selectedWorkerId.slice(0, 8)}`;
+  assert.notEqual(crossedProbe, entry.probe);
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  const db = new DatabaseSync(ledgerPath(state));
+  try {
+    db.prepare('UPDATE attempts SET delivery = ? WHERE deliveryKey = ?').run(JSON.stringify({ ...entry, probe: crossedProbe }), key);
+  } finally { db.close(); }
+  writeHistory(home, SESSION_C, [{
+    type: 'user.message', data: { content: `A different continuation: ${crossedProbe}` }, at: entry.sentAtMs + 1000,
+  }]);
+  const before = fs.readFileSync(ledgerPath(state));
+  const retry = await applyAbruptRecovery(d, { ...opts, deliver });
+  assert.equal(retry.code, 'delivery-state-unavailable', JSON.stringify(retry));
+  assert.equal(sends, 1, 'crossed evidence must neither confirm delivery nor authorize replay');
+  assert.deepEqual(fs.readFileSync(ledgerPath(state)), before);
 });
 
 test('fake-app delivery: uncertain delivery holds without duplicate sends until observed in C history, confirmed delivery is idempotent, and definite refusal returns delivery-failed (0 create_session, 0 set_session_mode)', async (t) => {
@@ -2002,13 +2933,17 @@ test('verified local hostRelease without Desk authority refuses write-resumption
   assert.equal(promoSends, 0);
 });
 
-test('read-only recovery preserves the later attempt timestamp on reversed completions', async (t) => {
+test('read-only recovery preserves the later attempt timestamp on independent reversed completions', async (t) => {
   for (const outcome of ['success', 'failure']) {
     await t.test(`earlier ${outcome} completes last`, async (t) => {
       const home = mkTmp(t, 'shepherd-candidate-order-');
       const state = path.join(home, 'state');
       const { file: checkpoint } = makeCompleteCheckpoint(home, SESSION_B);
+      const other = path.join(home, 'other-checkpoint');
+      fs.mkdirSync(other);
+      const { file: otherCheckpoint } = makeCompleteCheckpoint(other, SESSION_A);
       writeHistory(home, SESSION_B, [{ type: 'assistant.turn_start', data: {}, at: NOW - 5000 }], NOW);
+      writeHistory(home, SESSION_A, [{ type: 'assistant.turn_start', data: {}, at: NOW - 5000 }], NOW);
       const d = { ...testDeps(home, { state, now: NOW }), hostname: () => LOCAL_HOST };
       const opts = {
         scope: { name: 'worker', armed: true, maxAttempts: 2, card: CARD_1, leaseToken: LEASE_SHA_1 },
@@ -2034,6 +2969,9 @@ test('read-only recovery preserves the later attempt timestamp on reversed compl
         await Promise.race([creating, older.then((result) => assert.fail(`earlier creation did not start: ${JSON.stringify(result)}`))]);
         const newer = await applyAbruptRecovery(d, {
           ...opts,
+          scope: { ...opts.scope, card: CARD_2 },
+          sessionId: SESSION_A,
+          checkpoint: otherCheckpoint,
           now: NOW + 1000,
           createSession: async () => ({ ok: true, session_id: SESSION_D }),
         });
@@ -2049,6 +2987,7 @@ test('read-only recovery preserves the later attempt timestamp on reversed compl
       assert.equal(current.attempts, 2);
       assert.equal(current.lastAttemptAt, new Date(NOW + 1000).toISOString());
       assert.equal(current.records.length, 2);
+      assert.deepEqual(new Set(current.records.map((record) => record.card)), new Set([CARD_1, CARD_2]));
     });
   }
 });
@@ -2655,7 +3594,7 @@ test('abruptRecoveryConfig validates armed scopes, authorityRepo, rejects malfor
   fs.writeFileSync(validFile, JSON.stringify({
     enabled: true,
     scopes: {
-      worker: { armed: true, session: SESSION_B, maxAttempts: 2, card: CARD_1, leaseToken: LEASE_SHA_1, schedule: 'worker-loop', authorityRepo: '/work/leases.git', selectedWorkerId: SESSION_C },
+      worker: { armed: true, session: SESSION_B, maxAttempts: 2, card: CARD_1, previousCards: [CARD_2], leaseToken: LEASE_SHA_1, schedule: 'worker-loop', authorityRepo: '/work/leases.git', selectedWorkerId: SESSION_C },
     },
   }));
   const cfg = abruptRecoveryConfig(validFile);
@@ -2663,6 +3602,7 @@ test('abruptRecoveryConfig validates armed scopes, authorityRepo, rejects malfor
   assert.equal(cfg.scopes.worker.armed, true);
   assert.equal(cfg.scopes.worker.maxAttempts, 2);
   assert.equal(cfg.scopes.worker.card, CARD_1);
+  assert.deepEqual(cfg.scopes.worker.previousCards, [CARD_2]);
   assert.equal(cfg.scopes.worker.leaseToken, LEASE_SHA_1);
   assert.equal(cfg.scopes.worker.authorityRepo, '/work/leases.git');
   assert.equal(cfg.scopes.worker.selectedWorkerId, SESSION_C);
@@ -2670,6 +3610,10 @@ test('abruptRecoveryConfig validates armed scopes, authorityRepo, rejects malfor
   const badCard = path.join(root, 'bad-card.json');
   fs.writeFileSync(badCard, JSON.stringify({ enabled: true, scopes: { w: { armed: true, card: 'not-a-card' } } }));
   assert.throws(() => abruptRecoveryConfig(badCard), /<track>\/<task>/);
+  for (const previousCards of [[CARD_1], [CARD_2, CARD_2], ['unknown'], CARD_2]) {
+    fs.writeFileSync(badCard, JSON.stringify({ scopes: { w: { card: CARD_1, previousCards } } }));
+    assert.throws(() => abruptRecoveryConfig(badCard), /previousCards/);
+  }
 
   const badLease = path.join(root, 'bad-lease.json');
   fs.writeFileSync(badLease, JSON.stringify({ enabled: true, scopes: { w: { armed: true, leaseToken: 'short' } } }));
@@ -3256,7 +4200,7 @@ test('recovery holds on a stop made as the continuation is about to leave, and s
     const r = await applyAbruptRecovery({ ...c.d, exchange }, c.opts);
     assert.deepEqual([r.decision, r.code, r.deliveryState], ['held', id === SESSION_B ? 'explicit-stop' : 'selected-worker-unavailable', 'not_sent'], r.why);
     assert.deepEqual(c.sent, []);
-    assert.equal(fs.existsSync(journalPath(c.state, c.key)), false, 'nothing left, so nothing is uncertain');
+    assert.equal(readAbruptRecoveryState(c.state).scopes.worker.deliveries[c.key].deliveryState, 'not_sent');
   }
 });
 
@@ -3293,6 +4237,16 @@ test('recovery holds on a stop made while a read-only candidate is being created
       assert.match(r.why, /created but not started/);
       assert.equal(c.sent.at(-1), at, 'nothing leaves after the stop');
       assert.equal(r.budget.attempts, 1);
+      appendHistory(c.d, SESSION_B, { type: 'user.message', data: { content: 'Carry on' } }, { type: 'assistant.turn_start' });
+      let duplicates = 0;
+      const retry = await applyAbruptRecovery({ ...c.d, exchange }, {
+        ...c.opts, ...ROUTES['a read-only candidate'](c), listed: [row(SESSION_D)],
+        createSession: async () => { duplicates++; return { ok: true, session_id: SESSION_C }; },
+      });
+      assert.equal(duplicates, 0, retry.why);
+      assert.equal(retry.code, 'delivery-uncertain', retry.why);
+      assert.equal(retry.successor_id, SESSION_D);
+      assert.equal(retry.budget.attempts, 1);
     }
   }
 });
@@ -3463,7 +4417,7 @@ test('a last check that outlasts the send says nothing was sent', async (t) => {
   exchange.supportsBeforeSend = true;
   const r = await applyAbruptRecovery({ ...c.d, exchange }, c.opts);
   assert.deepEqual([r.decision, r.code, r.deliveryState], ['held', 'delivery-failed', 'not_sent'], r.why);
-  assert.equal(fs.existsSync(journalPath(c.state, c.key)), false, 'nothing left, so nothing is uncertain');
+  assert.equal(readAbruptRecoveryState(c.state).scopes.worker.deliveries[c.key].deliveryState, 'not_sent');
 });
 
 test('shepherd recover refuses a writer the app\'s own database records as manual', (t) => {
@@ -3499,7 +4453,7 @@ test('recovery holds when the worker becomes read-only while it is being checked
   const late = await applyAbruptRecovery({ ...leaving.d, exchange }, leaving.opts);
   assert.deepEqual([late.decision, late.code, late.deliveryState], ['held', 'selected-worker-read-only', 'not_sent'], late.why);
   assert.deepEqual(leaving.sent, []);
-  assert.equal(fs.existsSync(journalPath(leaving.state, leaving.key)), false, 'nothing left, so nothing is uncertain');
+  assert.equal(readAbruptRecoveryState(leaving.state).scopes.worker.deliveries[leaving.key].deliveryState, 'not_sent');
 });
 
 for (const [what, record] of Object.entries({

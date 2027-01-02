@@ -23,13 +23,16 @@ import { stateDir as usualState } from './sessions.mjs';
 import { nextSessionName, predecessorMeta } from './cold-handoff.mjs';
 import { restoreHistory } from './compress.mjs';
 import { ShepherdError } from './error.mjs';
-import { allSuccessions, liveSuccessorOf } from './handoff.mjs';
+import { allSuccessions } from './handoff.mjs';
 import { foldHistory, loopState, readFrom, readTail, standingStop } from './history.mjs';
 import { plain } from './notice.mjs';
 import { create } from './operate.mjs';
+import { continuationProbe, deliveryStateKey, ensureRecoveryDirectory, finishAttempt, recoveryFacts, reserveAttempt } from './recovery-store.mjs';
 import { rowMatchesId, rows } from './rows.mjs';
-import { readJson, statePath, writeJson } from './store.mjs';
+import { statePath, writeJson } from './store.mjs';
 import { explicitStopReason, isCrashStopDetail, stoppedReason } from './wakes.mjs';
+
+export { abruptRecoveryStateFile, readAbruptRecoveryState } from './recovery-store.mjs';
 
 export const RECEIPT_SCHEMA_VERSION = 1;
 export const PROVENANCE_SCHEME = 'shepherd-ed25519-v1';
@@ -73,7 +76,6 @@ export const deskLeaseRef = (card) => `${LEASE_REF_PREFIX}${sha256Hex(String(car
 export const abruptRecoveryFile = (env = process.env, home = os.homedir()) =>
   env.SHEPHERD_RECOVERY_CONFIG || path.join(home, '.config', 'shepherd', 'recovery.json');
 
-export const abruptRecoveryStateFile = (stateDir) => path.join(stateDir, 'abrupt-recovery.json');
 export const recoveryIdentityDir = (stateDir) => path.join(stateDir, 'recovery-identity');
 export const recoveryReceiptsDir = (stateDir) => path.join(stateDir, 'recovery-receipts');
 
@@ -136,12 +138,21 @@ function matchesProcessStart(observedStartMs, recordedStartMs) {
   return Math.abs(observedStartMs - recordedStartMs) <= START_TIME_TOLERANCE_MS;
 }
 
+const validLedgerName = (name) => name.isWellFormed() && !name.includes('\0');
+
 function validateCard(raw, label = 'card') {
   if (raw === undefined || raw === null) return { ok: true, value: null };
   if (typeof raw !== 'string') return { ok: false, error: `${label} must be a non-empty "<track>/<task>" string` };
   const trimmed = raw.trim();
-  if (!CARD_RE.test(trimmed)) return { ok: false, error: `${label} must match "<track>/<task>", got "${trimmed}"` };
+  if (!validLedgerName(trimmed) || !CARD_RE.test(trimmed)) {
+    return { ok: false, error: `${label} must match "<track>/<task>", got "${trimmed}"` };
+  }
   return { ok: true, value: trimmed };
+}
+
+function validPreviousCards(cards, card) {
+  return Array.isArray(cards) && new Set(cards).size === cards.length
+    && cards.every((name) => card && isExactTrimmed(name) && name !== card && validateCard(name).ok);
 }
 
 function validateLeaseToken(raw, label = 'leaseToken') {
@@ -174,7 +185,7 @@ export function ensureRecoveryIdentity(stateDir) {
   const dir = recoveryIdentityDir(stateDir);
   const privateKeyPath = path.join(dir, 'private.pem');
   const publicKeyPath = path.join(dir, 'public.pem');
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  ensureRecoveryDirectory(dir);
   try { fs.chmodSync(dir, 0o700); } catch { /* ignore on non-POSIX */ }
 
   const hasPrivate = fs.existsSync(privateKeyPath);
@@ -272,6 +283,7 @@ export function abruptRecoveryConfig(file = abruptRecoveryFile()) {
     if (!isRecord(raw.scopes)) throw bad('scopes must be an object keyed by scope name');
     for (const [name, entry] of Object.entries(raw.scopes)) {
       if (!name.trim()) throw bad('scope name must be non-empty');
+      if (!validLedgerName(name)) throw bad('scope name must be valid Unicode without NUL characters');
       if (!isRecord(entry)) throw bad(`scopes.${name} must be an object`);
       if (entry.maxAttempts !== undefined && (!Number.isInteger(entry.maxAttempts) || entry.maxAttempts < 1)) {
         throw bad(`scopes.${name}.maxAttempts must be a whole number, 1 or more`);
@@ -279,6 +291,9 @@ export function abruptRecoveryConfig(file = abruptRecoveryFile()) {
       if (entry.session !== undefined && !str(entry.session)) throw bad(`scopes.${name}.session must be a non-empty session id`);
       const card = validateCard(entry.card, `scopes.${name}.card`);
       if (!card.ok) throw bad(card.error);
+      if (entry.previousCards !== undefined && !validPreviousCards(entry.previousCards, card.value)) {
+        throw bad(`scopes.${name}.previousCards needs a current card and distinct former <track>/<task> names`);
+      }
       const leaseToken = validateLeaseToken(entry.leaseToken, `scopes.${name}.leaseToken`);
       if (!leaseToken.ok) throw bad(leaseToken.error);
       const schedule = validateSchedule(entry.schedule, `scopes.${name}.schedule`);
@@ -300,6 +315,7 @@ export function abruptRecoveryConfig(file = abruptRecoveryFile()) {
         maxAttempts: entry.maxAttempts ?? DEFAULT_MAX_RECOVERY_ATTEMPTS,
         ...(entry.session ? { session: entry.session.trim() } : {}),
         ...(card.value ? { card: card.value } : {}),
+        ...(entry.previousCards ? { previousCards: entry.previousCards } : {}),
         ...(leaseToken.value ? { leaseToken: leaseToken.value } : {}),
         ...(schedule.value ? { schedule: schedule.value } : {}),
         ...(entry.authorityMode ? { authorityMode: entry.authorityMode } : {}),
@@ -309,36 +325,6 @@ export function abruptRecoveryConfig(file = abruptRecoveryFile()) {
     }
   }
   return { enabled: raw.enabled === true, scopes };
-}
-
-export function readAbruptRecoveryState(stateDir) {
-  if (!stateDir) return { scopes: {} };
-  const parsed = readJson(abruptRecoveryStateFile(stateDir), { scopes: {} });
-  return { scopes: isRecord(parsed?.scopes) ? parsed.scopes : {} };
-}
-
-function readRecoveryStateForWrite(stateDir) {
-  if (!stateDir) return { scopes: {} };
-  let text;
-  try { text = fs.readFileSync(abruptRecoveryStateFile(stateDir), 'utf8'); } catch (error) {
-    if (error.code === 'ENOENT') return { scopes: {} };
-    throw error;
-  }
-  const state = JSON.parse(text);
-  if (!isRecord(state?.scopes)) throw new Error('abrupt recovery state has no valid scopes');
-  return state;
-}
-
-function updateRecoveryScope(stateDir, scopeKey, update) {
-  // Refresh after awaited work; this read/rename is not a cross-process compare-and-swap.
-  const state = readRecoveryStateForWrite(stateDir);
-  const current = Object.hasOwn(state.scopes, scopeKey) ? state.scopes[scopeKey] : undefined;
-  if (current !== undefined && (!isRecord(current) || !Number.isSafeInteger(current.attempts) || current.attempts < 0)) {
-    throw new Error(`invalid recovery attempt state for scope "${scopeKey}"`);
-  }
-  state.scopes = { ...state.scopes, [scopeKey]: update(current ?? { attempts: 0, records: [], deliveries: {} }, state) };
-  if (stateDir) writeFileAtomic(abruptRecoveryStateFile(stateDir), `${JSON.stringify(state, null, 2)}\n`);
-  return state;
 }
 
 // ---------- Host OS process table inspection (macOS + Linux) ----------
@@ -2572,89 +2558,36 @@ function resolveScopeSettings(opts) {
   }
 
   const card = str(opts.card ?? inlineScope?.card ?? cfgScope?.card);
+  if (armed && cfgScope?.card && card !== cfgScope.card) {
+    armed = false;
+    disarmReason = `scope "${scopeKey}" is armed for card "${cfgScope.card}", not "${card}"`;
+  }
   const leaseToken = str(opts.leaseToken ?? inlineScope?.leaseToken ?? cfgScope?.leaseToken);
   const schedule = str(opts.schedule ?? inlineScope?.schedule ?? cfgScope?.schedule);
   const authorityMode = opts.authorityMode ?? inlineScope?.authorityMode ?? cfgScope?.authorityMode ?? 'write-resumption';
   const authorityRepo = str(opts.authorityRepo ?? inlineScope?.authorityRepo ?? cfgScope?.authorityRepo);
   const selectedWorkerId = str(opts.selectedWorkerId ?? opts.selectedWorker ?? inlineScope?.selectedWorkerId ?? cfgScope?.selectedWorkerId);
 
-  return { scopeKey, sessionId, armed, disarmed, disarmReason, maxAttempts, card, leaseToken, schedule, authorityMode, authorityRepo, selectedWorkerId };
-}
-
-const deliveryStateKey = (card, leaseToken, selectedWorkerId) => `${card}|${leaseToken}|${selectedWorkerId}`;
-const continuationProbe = (card, leaseToken, selectedWorkerId) => `shepherd-recovery:${card}:${leaseToken.slice(0, 12)}:${selectedWorkerId.slice(0, 8)}`;
-const deliveryJournal = (stateDir, key) => path.join(stateDir, 'recovery-deliveries', `${sha256Hex(key)}.json`);
-
-function continuationBudget(state, scopeKey, key, maxAttempts) {
-  let attempts = 0;
-  for (const [name, scope] of Object.entries(state.scopes)) {
-    if (name !== scopeKey && !(isRecord(scope?.deliveries) && Object.hasOwn(scope.deliveries, key))) continue;
-    if (!isRecord(scope) || !Number.isSafeInteger(scope.attempts) || scope.attempts < 0) {
-      throw new Error(`invalid recovery attempt state for scope "${name}"`);
+  const configured = cfg && isRecord(cfg.scopes)
+    ? Object.values(cfg.scopes).filter((entry) => isRecord(entry) && str(entry.card))
+    : [];
+  const declarations = [...configured, { card, previousCards: cfgScope?.previousCards },
+    { card, previousCards: inlineScope?.previousCards }];
+  const family = new Set([card]);
+  let valid = true;
+  let size;
+  do {
+    size = family.size;
+    for (const entry of declarations) {
+      const previous = entry.previousCards === undefined ? [] : entry.previousCards;
+      if (!family.has(entry.card) && !(Array.isArray(previous) && previous.some((name) => family.has(name)))) continue;
+      if (!validPreviousCards(previous, entry.card)) { valid = false; continue; }
+      family.add(entry.card);
+      for (const name of previous) family.add(name);
     }
-    // Each counter contains only that scope's debits; aliases must not receive a fresh allowance.
-    attempts += scope.attempts;
-    if (!Number.isSafeInteger(attempts)) throw new Error('continuation attempt total exceeds the supported range');
-  }
-  return { attempts, maxAttempts, remaining: Math.max(0, maxAttempts - attempts) };
-}
-
-function validContinuationEntry(entry, key, allowFailed = false) {
-  if (!isRecord(entry) || typeof entry.card !== 'string' || typeof entry.leaseToken !== 'string'
-    || typeof entry.selectedWorkerId !== 'string'
-    || deliveryStateKey(entry.card, entry.leaseToken, entry.selectedWorkerId) !== key
-    || entry.probe !== continuationProbe(entry.card, entry.leaseToken, entry.selectedWorkerId)
-    || !Number.isFinite(entry.sentAtMs)) return false;
-  return (entry.outcome === 'uncertain' && entry.deliveryState === 'unknown')
-    || (entry.outcome === 'delivered' && entry.deliveryState === 'accepted')
-    || (allowFailed && entry.outcome === 'failed' && entry.deliveryState === 'not_sent');
-}
-
-function cachedContinuations(state, key) {
-  const entries = [];
-  for (const scope of Object.values(state.scopes)) {
-    if (!isRecord(scope?.deliveries) || !Object.hasOwn(scope.deliveries, key)) continue;
-    const entry = scope.deliveries[key];
-    if (!validContinuationEntry(entry, key, true)) {
-      throw new Error('cached continuation delivery is incomplete or inconsistent with the recovery');
-    }
-    entries.push(entry);
-  }
-  return entries;
-}
-
-function readDeliveryJournal(file, key) {
-  let text;
-  try { text = fs.readFileSync(file, 'utf8'); } catch (error) {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  }
-  const entry = JSON.parse(text);
-  if (!validContinuationEntry(entry, key)) {
-    throw new Error('continuation delivery journal is incomplete or does not match the recovery');
-  }
-  return entry;
-}
-
-function reserveDelivery(file, entry, prepare) {
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  let fd;
-  try { fd = fs.openSync(file, 'wx', 0o600); } catch (error) {
-    if (error.code === 'EEXIST') return false;
-    throw error;
-  }
-  let retain = false;
-  try {
-    if (!prepare()) return false;
-    retain = true;
-    fs.writeFileSync(fd, `${JSON.stringify(entry, null, 2)}\n`);
-    fs.fsyncSync(fd);
-  } finally {
-    try { fs.closeSync(fd); } finally {
-      if (!retain) fs.unlinkSync(file);
-    }
-  }
-  return true;
+  } while (family.size !== size);
+  const previousCards = valid ? [...family].filter((name) => name !== card) : null;
+  return { scopeKey, sessionId, armed, disarmed, disarmReason, maxAttempts, card, previousCards, leaseToken, schedule, authorityMode, authorityRepo, selectedWorkerId };
 }
 
 function buildCheckpointSummary(cp) {
@@ -2679,10 +2612,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   const currentLeaseCheck = validateLeaseToken(opts.currentLeaseToken, 'currentLeaseToken');
   const scheduleCheck = validateSchedule(schedule);
 
-  const recoveryState = readAbruptRecoveryState(stateDir);
-  const prevScopeState = Object.hasOwn(recoveryState.scopes, scopeKey) && isRecord(recoveryState.scopes[scopeKey]) ? recoveryState.scopes[scopeKey] : { attempts: 0, records: [], deliveries: {} };
-  const attempts = Number.isInteger(prevScopeState.attempts) ? prevScopeState.attempts : 0;
-  const budget = { attempts, maxAttempts, remaining: Math.max(0, maxAttempts - attempts) };
+  let budget = { attempts: 0, maxAttempts, remaining: maxAttempts };
 
   const held = (code, why, extra = {}) => ({
     ok: false,
@@ -2705,6 +2635,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   });
 
   // Gate 0: Validate scoped identifiers if supplied.
+  if (!validLedgerName(scopeKey)) return held('invalid-scope', 'use a scope name with valid Unicode and no NUL characters');
   if (!cardCheck.ok) return held('invalid-card', cardCheck.error);
   if (!leaseCheck.ok) return held('invalid-lease-token', leaseCheck.error);
   if (!fromTokenCheck.ok) return held('invalid-lease-token', fromTokenCheck.error);
@@ -2722,6 +2653,25 @@ async function evaluateAndMaybeApply(d, opts, apply) {
         ? `scope "${scopeKey}" is explicitly disarmed; abrupt recovery is held`
         : `scope "${scopeKey}" is not explicitly armed for abrupt recovery`),
     );
+  }
+  if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) return held('invalid-budget', 'set maxAttempts to a positive whole number');
+  if (!scope.previousCards) return held('invalid-card', 'use distinct former <track>/<task> names in previousCards and set the current card');
+  const unavailable = (error, extra = {}) => held('delivery-state-unavailable',
+    `cannot verify recovery state: ${error.message}; keep recovery off and inspect the configured state directory before retrying`, extra);
+  if (card) {
+    try { budget = recoveryFacts(stateDir, scope, { apply }).budget; } catch (error) {
+      const identity = authorityMode === 'write-resumption' && authorityRepo ? verifyDeskAuthority(opts.authority, {
+        authorityMode, authorityRepo, sessionId: sessionId || null, card: cardCheck.value,
+        leaseToken: leaseCheck.value, fromToken: fromTokenCheck.value, currentLeaseToken: currentLeaseCheck.value,
+        selectedWorkerId, schedule: scheduleCheck.value, stateDir, publicKeyPem: opts.publicKeyPem,
+        now: nowMs, git: opts.git, ...(opts.env ? { env: opts.env } : {}),
+      }) : null;
+      return unavailable(error, {
+        budget: null, card, leaseToken: identity?.ok ? identity.leaseToken : leaseToken,
+        selectedWorker: { id: identity?.ok ? identity.selectedOwner : selectedWorkerId ?? null },
+        identitySource: identity?.ok ? 'verified-lease' : 'configured',
+      });
+    }
   }
 
   const localHostName = str(opts.localHost ?? d?.hostname?.() ?? os.hostname()) ?? 'local';
@@ -2809,6 +2759,8 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       return held(code, receipt.reason, { receipt, receiptPath, ...(diagnostics ? { diagnostics } : {}) });
     }
   }
+
+  if (!card) return held('invalid-card', 'set the recovery card to <track>/<task> before retrying');
 
   // The latest stop decides, not the one a receipt saw when it was signed. Read again from each history before every step
   // that lets something continue; a history nobody can read may hide a stop, so it holds too.
@@ -2962,29 +2914,11 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       ...(scheduleCheck.value ? { schedule: scheduleCheck.value } : {}),
     };
     const dKey = deliveryStateKey(auth.card, auth.leaseToken, selectedWorker.id);
-    const journalFile = stateDir ? deliveryJournal(stateDir, dKey) : null;
-    let prevDelivery = null;
-    let observedPriorDelivery = false;
-    let writeBudget;
+    let prior;
     try {
-      const currentState = readRecoveryStateForWrite(stateDir);
-      const entries = cachedContinuations(currentState, dKey);
-      const journalEntry = journalFile ? readDeliveryJournal(journalFile, dKey) : null;
-      if (journalEntry) entries.push(journalEntry);
-      prevDelivery = entries.find((entry) => entry.outcome === 'delivered') ?? null;
-      if (!prevDelivery) {
-        const uncertain = entries.filter((entry) => entry.outcome === 'uncertain');
-        if (uncertain.length) {
-          const history = readSessionHistoryLines(d, selectedWorker.id);
-          const observed = uncertain.find((entry) => hasObservedContinuation(d, selectedWorker.id, entry, history));
-          prevDelivery = observed ?? uncertain[0];
-          observedPriorDelivery = Boolean(observed);
-        }
-      }
-      writeBudget = continuationBudget(currentState, scopeKey, dKey, maxAttempts);
-    } catch (error) {
-      return held('delivery-state-unavailable', `cannot read continuation delivery state: ${error.message}; inspect the recovery state, journal and selected worker's history before retrying`);
-    }
+      ({ budget, prior } = recoveryFacts(stateDir, scope, { key: dKey, apply, link: !stopSince && !receiptHold }));
+    } catch (error) { return unavailable(error); }
+    const prevDelivery = prior?.entry;
 
     const writeResult = (over) => ({
       authorityMode: 'write-resumption',
@@ -3002,7 +2936,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       loss: receipt.loss,
       receiptPath,
       receipt,
-      budget: writeBudget,
+      budget,
       checkpoint: buildCheckpointSummary(cp),
       effects: effectsSummary,
       destinationOutcomes,
@@ -3029,31 +2963,13 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     }
 
     if (prevDelivery?.outcome === 'uncertain') {
-      if (observedPriorDelivery) {
+      if (hasObservedContinuation(d, selectedWorker.id, prevDelivery)) {
         if (apply && stateDir) {
           const reconciledAt = new Date(nowMs).toISOString();
           const reconciledDelivery = { ...prevDelivery, outcome: 'delivered', deliveryState: 'accepted', reconciledAt };
-          writeFileAtomic(journalFile, `${JSON.stringify(reconciledDelivery, null, 2)}\n`, 0o600);
-          const record = {
-            at: reconciledAt,
-            predecessorId: effectiveSessionId,
-            successorId: selectedWorker.id,
-            selectedWorkerId: selectedWorker.id,
-            outcome: 'reconciled-delivered',
-            deliveryState: 'accepted',
-            authorityMode: 'write-resumption',
-            writeAuthorized: true,
-            card: auth.card,
-            leaseToken: auth.leaseToken,
-            fromToken: auth.fromToken,
-          };
-          const state = updateRecoveryScope(stateDir, scopeKey, (current) => ({
-            ...current,
-            maxAttempts,
-            deliveries: { ...(isRecord(current.deliveries) ? current.deliveries : {}), [dKey]: reconciledDelivery },
-            records: [...(Array.isArray(current.records) ? current.records : []), record].slice(-25),
-          }));
-          writeBudget = continuationBudget(state, scopeKey, dKey, maxAttempts);
+          const record = { reconciledAt, outcome: 'reconciled-delivered', deliveryState: 'accepted' };
+          try { ({ budget } = finishAttempt(stateDir, scope, prior.id, record, reconciledDelivery)); }
+          catch (error) { return unavailable(error); }
           recordRecoveryLineage(d, stateDir, effectiveSessionId, selectedWorker.id);
         }
         return writeResult({
@@ -3083,7 +2999,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
 
     const exhaustedBudget = (currentBudget) => held(
       'budget-exhausted',
-      `recovery budget exhausted (${currentBudget.attempts}/${maxAttempts} attempt(s) used for scope "${scopeKey}")`,
+      `recovery budget exhausted (${currentBudget.attempts}/${maxAttempts} attempt(s) used for card "${card}")`,
       {
         budget: currentBudget,
         receipt,
@@ -3102,7 +3018,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     );
 
     // Gate 8: Persisted bounded recovery budget.
-    if (writeBudget.attempts >= maxAttempts) return exhaustedBudget(writeBudget);
+    if (!budget.remaining) return exhaustedBudget(budget);
 
     // Plan mode: strictly read-only (0 sends, 0 spawns, 0 file writes).
     if (!apply) {
@@ -3158,82 +3074,16 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       messageDigest,
       probe: deliveryProbe,
     };
-    if (!journalFile) return held('delivery-state-unavailable', 'a persistent state directory is required before delivering a recovery continuation');
-    let updatedBudget;
-    let budgetHold;
-    try {
-      // Exclusive creation covers other processes and scope aliases; a killed sender leaves an uncertain intent.
-      if (!reserveDelivery(journalFile, intent, () => {
-        // A prior refusal may have spent the budget while this caller verified its worker.
-        const dispatchState = readRecoveryStateForWrite(stateDir);
-        const freshBudget = continuationBudget(dispatchState, scopeKey, dKey, maxAttempts);
-        if (freshBudget.attempts >= maxAttempts) {
-          budgetHold = exhaustedBudget(freshBudget);
-          return false;
-        }
-        const nextAttempts = freshBudget.attempts + 1;
-        if (!Number.isSafeInteger(nextAttempts)) throw new Error('continuation attempt total exceeds the supported range');
-        updatedBudget = { attempts: nextAttempts, maxAttempts, remaining: Math.max(0, maxAttempts - nextAttempts) };
-        return true;
-      })) {
-        if (budgetHold) return budgetHold;
-        return writeResult({
-          ok: false, admitted: true, applied: false, decision: 'held', code: 'delivery-uncertain', deliveryState: 'unknown',
-          why: `another recovery caller reserved the continuation to ${selectedWorker.id.slice(0, 8)}; inspect its history before retrying`,
-        });
-      }
-    } catch (error) {
-      return held('delivery-state-unavailable', `cannot persist continuation delivery intent ${journalFile}: ${error.message}; no continuation was sent`);
-    }
-
-    let sent = { deliveryState: 'unknown' };
-    let reservedLocalAttempts = 0;
-    const persistDelivery = (outcome, extraEntry = {}, extraRecord = {}, debit = false) => {
-      let deliveryEntry;
-      const state = updateRecoveryScope(stateDir, scopeKey, (current, latestState) => {
-        const journalEntry = readDeliveryJournal(journalFile, dKey);
-        if (!journalEntry) throw new Error('continuation delivery intent is missing');
-        const confirmed = [...cachedContinuations(latestState, dKey), journalEntry].find((entry) => entry.outcome === 'delivered');
-        deliveryEntry = confirmed ?? { ...intent, outcome, deliveryState: sent.deliveryState, ...extraEntry };
-        if (!validContinuationEntry(deliveryEntry, dKey, true)) throw new Error('continuation delivery outcome is incomplete or inconsistent');
-        const charge = debit && !confirmed;
-        const nextAttempts = charge ? current.attempts + 1 : Math.max(current.attempts, reservedLocalAttempts);
-        if (!Number.isSafeInteger(nextAttempts)) throw new Error('recovery attempt count exceeds the supported range');
-        if (deliveryEntry.outcome !== 'failed') writeFileAtomic(journalFile, `${JSON.stringify(deliveryEntry, null, 2)}\n`, 0o600);
-        const record = {
-          at: deliveryEntry.reconciledAt ?? deliveryEntry.sentAt,
-          predecessorId: effectiveSessionId,
-          successorId: selectedWorker.id,
-          selectedWorkerId: selectedWorker.id,
-          outcome: deliveryEntry.outcome,
-          deliveryState: deliveryEntry.deliveryState,
-          authorityMode: 'write-resumption',
-          writeAuthorized: true,
-          receiptPath,
-          card: auth.card,
-          leaseToken: auth.leaseToken,
-          fromToken: auth.fromToken,
-          ...(confirmed ? {} : extraRecord),
-        };
-        const records = Array.isArray(current.records) ? [...current.records] : [];
-        const pending = debit ? -1 : records.findLastIndex((entry) => entry?.outcome === 'uncertain'
-          && entry.at === sentAt && entry.card === auth.card && entry.leaseToken === auth.leaseToken && entry.selectedWorkerId === selectedWorker.id);
-        if (pending >= 0) records[pending] = record;
-        else records.push(record);
-        return {
-          ...current,
-          attempts: nextAttempts,
-          maxAttempts,
-          ...(charge ? { lastAttemptAt: sentAt } : {}),
-          deliveries: { ...(isRecord(current.deliveries) ? current.deliveries : {}), [dKey]: deliveryEntry },
-          records: records.slice(-25),
-        };
-      });
-      reservedLocalAttempts = state.scopes[scopeKey].attempts;
-      updatedBudget = continuationBudget(state, scopeKey, dKey, maxAttempts);
-      if (deliveryEntry.outcome === 'failed') fs.unlinkSync(journalFile);
-      return deliveryEntry;
+    const record = {
+      at: sentAt, predecessorId: effectiveSessionId, successorId: selectedWorker.id, selectedWorkerId: selectedWorker.id,
+      outcome: 'uncertain', deliveryState: 'unknown', authorityMode, writeAuthorized: true, receiptPath,
+      card: auth.card, leaseToken: auth.leaseToken, fromToken: auth.fromToken,
     };
+    let reservation;
+    try {
+      reservation = reserveAttempt(stateDir, scope, record, dKey, intent);
+      budget = reservation.budget;
+    } catch (error) { return unavailable(error, { deliveryState: 'not_sent' }); }
     const deliveredResult = (entry, applied) => {
       recordRecoveryLineage(d, stateDir, effectiveSessionId, selectedWorker.id);
       return writeResult({
@@ -3248,14 +3098,19 @@ async function evaluateAndMaybeApply(d, opts, apply) {
           : `verified continuation to Desk-selected worker ${selectedWorker.id.slice(0, 8)} was already delivered`,
         deliveryState: 'accepted',
         ...(entry.messageId ? { messageId: entry.messageId } : {}),
-        budget: updatedBudget,
       });
     };
 
+    if (reservation.prior?.entry.outcome === 'delivered') return deliveredResult(reservation.prior.entry, false);
+    if (reservation.prior) {
+      return writeResult({
+        ok: false, admitted: true, applied: false, decision: 'held', code: 'delivery-uncertain', deliveryState: 'unknown',
+        why: `another recovery caller reserved the continuation to ${selectedWorker.id.slice(0, 8)}; inspect its history before retrying`,
+      });
+    }
+    if (!reservation.id) return exhaustedBudget(budget);
     noteAutomatic(stateDir ?? d.state, prompt);
-    const reserved = persistDelivery('uncertain', {}, {}, true);
-    if (reserved.outcome === 'delivered') return deliveredResult(reserved, false);
-    sent = await deliverContinuation(d, selectedWorker.id, prompt, deliveryMode, {
+    const sent = await deliverContinuation(d, selectedWorker.id, prompt, deliveryMode, {
       deliver: opts.deliver,
       waitMs: opts.sendWaitMs,
       lastCheck: async () => {
@@ -3270,11 +3125,14 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       },
     });
     const accepted = sent.deliveryState === 'accepted';
-    const completed = persistDelivery(
-      accepted ? 'delivered' : sent.deliveryState === 'unknown' ? 'uncertain' : 'failed',
-      accepted ? (sent.messageId ? { messageId: sent.messageId } : {}) : { error: sent.error },
-      accepted ? { hostRelease: receipt.hostRelease, loss: receipt.loss, checkpointGeneration: cp.generation } : { error: sent.error },
-    );
+    const outcome = accepted ? 'delivered' : sent.deliveryState === 'unknown' ? 'uncertain' : 'failed';
+    const result = { outcome, deliveryState: sent.deliveryState, ...(!accepted ? { error: sent.error } : {}) };
+    let completed;
+    try {
+      ({ budget, entry: completed } = finishAttempt(stateDir, scope, reservation.id,
+        { ...record, ...result, ...(accepted ? { hostRelease: receipt.hostRelease, loss: receipt.loss, checkpointGeneration: cp.generation } : {}) },
+        { ...intent, ...result, ...(sent.messageId ? { messageId: sent.messageId } : {}) }));
+    } catch (error) { return unavailable(error, { deliveryState: sent.deliveryState, successor_id: selectedWorker.id }); }
     if (completed.outcome === 'delivered') return deliveredResult(completed, accepted);
 
     if (completed.outcome === 'uncertain') {
@@ -3287,12 +3145,11 @@ async function evaluateAndMaybeApply(d, opts, apply) {
         code: 'delivery-uncertain',
         why: sent.error || `continuation delivery to ${selectedWorker.id.slice(0, 8)} is unconfirmed; holding without duplicate send`,
         deliveryState: 'unknown',
-        budget: updatedBudget,
         error: sent.error,
       });
     }
 
-    if (sent.hold) return heldFor(sent.hold, { deliveryState: 'not_sent', budget: updatedBudget, successor_id: selectedWorker.id });
+    if (sent.hold) return heldFor(sent.hold, { deliveryState: 'not_sent', successor_id: selectedWorker.id });
 
     // Definite pre-dispatch refusal (`deliveryState === 'not_sent'`).
     return writeResult({
@@ -3304,7 +3161,6 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       code: 'delivery-failed',
       why: sent.error || `continuation delivery to ${selectedWorker.id.slice(0, 8)} was refused before dispatch`,
       deliveryState: 'not_sent',
-      budget: updatedBudget,
       error: sent.error,
     });
   }
@@ -3327,24 +3183,69 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     return held(roAuth.code, roAuth.reason, { receipt, receiptPath, ...(diagnostics ? { diagnostics } : {}) });
   }
 
+  let stopBefore = stopOnWork();
+  if (stopBefore?.code === 'explicit-stop') return heldFor(stopBefore);
+  let candidates;
+  let candidateLinks;
+  let pending;
+  let pendingSuccessor;
+  // Only completions older than the listing can be classified as archived by it.
+  try {
+    ({ budget, candidates, candidateLinks, pending, pendingSuccessor } = recoveryFacts(stateDir, scope, {
+      apply, link: !stopBefore && !receiptHold, predecessorId: effectiveSessionId,
+    }));
+  } catch (error) { return unavailable(error); }
   let liveRows = opts.listed ?? null;
   if (!liveRows && apply && typeof d?.exchange === 'function') {
     try { liveRows = await rows(d); } catch { liveRows = null; }
   }
-  const stopBefore = stopOnWork();
+  stopBefore = stopOnWork();
   if (stopBefore?.code === 'explicit-stop') return heldFor(stopBefore);
   let existingSuccessorId = null;
   let existingSuccessorRow = null;
-  if (liveRows) {
-    const liveIds = liveRows.map((r) => r.id);
-    const successions = allSuccessions(d, liveIds, { write: false });
-    existingSuccessorId = liveSuccessorOf(effectiveSessionId, liveIds, successions);
-    if (existingSuccessorId) existingSuccessorRow = liveRows.find((r) => r.id === existingSuccessorId) ?? null;
+  let existingChain = [];
+  if (Array.isArray(liveRows)) {
+    const liveIds = [...new Set([...liveRows.map((r) => r.id),
+      ...candidates.filter((id) => liveRows.some((r) => rowMatchesId(r, id, { exactOnly: true })))])];
+    const successions = allSuccessions({ ...d, state: stateDir }, liveIds, { write: false });
+    for (const candidate of candidateLinks) {
+      if (successions[candidate.id]?.predecessor && successions[candidate.id].predecessor !== candidate.predecessorId) {
+        return held('authority-conflict', 'the recorded candidate names a different predecessor; keep recovery off and inspect shepherd sessions');
+      }
+      successions[candidate.id] = { ...successions[candidate.id], predecessor: candidate.predecessorId };
+    }
+    const chainTo = (id) => {
+      const chain = [];
+      const seen = new Set();
+      for (let current = id; current !== effectiveSessionId; current = successions[current]?.predecessor) {
+        if (!current || seen.has(current) || !successions[current]?.predecessor) return [];
+        seen.add(current);
+        chain.push({ id: current, predecessorId: successions[current].predecessor });
+      }
+      return chain.reverse();
+    };
+    const liveSuccessors = liveIds.filter((id) => chainTo(id).length);
+    const liveEnds = liveSuccessors.filter((id) => !liveSuccessors.some((other) =>
+      chainTo(other).some((link) => link.predecessorId === id)));
+    if (liveEnds.length > 1) {
+      return held('authority-conflict', 'multiple live candidates name this predecessor; keep recovery off and inspect shepherd sessions');
+    }
+    existingSuccessorId = liveEnds[0] ?? null;
+    if (existingSuccessorId) {
+      existingSuccessorRow = liveRows.find((r) => rowMatchesId(r, existingSuccessorId, { exactOnly: true })) ?? null;
+      existingChain = chainTo(existingSuccessorId);
+    }
   }
 
   const outstandingEvent = isRecord(opts.outstandingEvent) ? opts.outstandingEvent : cp.outstandingEvent;
 
   if (existingSuccessorId) {
+    if (apply && !stopBefore && !receiptHold) {
+      try {
+        for (const link of existingChain) recordRecoveryLineage(d, stateDir, link.predecessorId, link.id);
+      }
+      catch (error) { return unavailable(error, { successor_id: existingSuccessorId }); }
+    }
     return {
       ok: true,
       admitted: true,
@@ -3375,13 +3276,17 @@ async function evaluateAndMaybeApply(d, opts, apply) {
 
   if (stopBefore ?? receiptHold) return heldFor(stopBefore ?? receiptHold);
 
-  if (attempts >= maxAttempts) {
-    return held(
-      'budget-exhausted',
-      `recovery budget exhausted (${attempts}/${maxAttempts} attempt(s) used for scope "${scopeKey}")`,
-      { receipt, receiptPath, ...(diagnostics ? { diagnostics } : {}) },
-    );
-  }
+  const exhausted = () => held(
+    'budget-exhausted',
+    `recovery budget exhausted (${budget.attempts}/${maxAttempts} attempt(s) used for card "${card}")`,
+    { receipt, receiptPath, ...(diagnostics ? { diagnostics } : {}) },
+  );
+  if (!budget.remaining) return exhausted();
+  const pendingCreation = (successorId = null, error = null) => held('delivery-uncertain',
+    'read-only candidate creation is unconfirmed; keep recovery off and check shepherd sessions before retrying',
+    { receipt, receiptPath, deliveryState: 'unknown', successor_id: successorId, ...(error ? { error } : {}) });
+  if (pending) return pendingCreation(pendingSuccessor);
+  if (!Array.isArray(liveRows) && candidates.length) return pendingCreation(candidates.at(-1));
 
   if (!apply) {
     return {
@@ -3469,53 +3374,48 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     return await send() ? d.exchange(frames, options) : [];
   } } : d;
   if (watched !== d) watched.exchange.supportsBeforeSend = d.exchange.supportsBeforeSend;
+  const record = {
+    at: new Date(nowMs).toISOString(), predecessorId: effectiveSessionId, successorId: null, outcome: 'uncertain',
+    authorityMode, writeAuthorized: false, receiptPath, card, ...(leaseToken ? { leaseToken } : {}),
+  };
+  let reservation;
+  try {
+    reservation = reserveAttempt(stateDir, scope, record, null, null, candidates);
+    budget = reservation.budget;
+  } catch (error) { return unavailable(error, { deliveryState: 'not_sent' }); }
+  if (!reservation.id) return reservation.pending ? pendingCreation(reservation.pendingSuccessor) : exhausted();
+
   let created;
   try {
-    created = await createSession(watched, createArgs);
+    if (clear()) created = await createSession(watched, createArgs);
   } catch (error) {
-    created = { ok: false, error: error?.message || String(error) };
+    created = { ok: false, created: 'unknown', error: error?.message || String(error) };
   }
-  if (created?.held && !created.created) return held('capacity', created.error, { receipt, receiptPath, budget });
-
-  const attemptAt = new Date(nowMs).toISOString();
-  const persistCandidate = (record) => {
-    const state = updateRecoveryScope(stateDir, scopeKey, (current) => {
-      const nextAttempts = current.attempts + 1;
-      if (!Number.isSafeInteger(nextAttempts)) throw new Error('recovery attempt count exceeds the supported range');
-      return {
-        ...current,
-        attempts: nextAttempts,
-        maxAttempts,
-        lastAttemptAt: Date.parse(current.lastAttemptAt) > nowMs ? current.lastAttemptAt : attemptAt,
-        records: [...(Array.isArray(current.records) ? current.records : []), record].slice(-25),
-      };
-    });
-    const used = state.scopes[scopeKey].attempts;
-    return { attempts: used, maxAttempts, remaining: Math.max(0, maxAttempts - used) };
-  };
+  const id = created?.session_id ?? null;
+  const capacity = created?.held && !created.created;
+  const skipped = !written && !id && (stopAtSend || capacity);
+  const uncertain = created?.created === 'unknown' || created?.delivery_state === 'unknown'
+    || (!created?.ok && created?.created === true && id);
+  const outcome = skipped ? 'not-attempted' : stopAtSend ? 'uncertain'
+    : uncertain ? 'uncertain' : created?.ok && id ? 'recovered' : 'failed';
+  try {
+    ({ budget } = finishAttempt(stateDir, scope, reservation.id, {
+      ...record, outcome, successorId: id,
+      ...(outcome === 'recovered'
+        ? { hostRelease: receipt.hostRelease, loss: receipt.loss, checkpointGeneration: cp.generation }
+        : { error: stopAtSend?.why ?? created?.error ?? 'could not create read-only candidate session' }),
+    }));
+  } catch (error) { return unavailable(error, { successor_id: id }); }
 
   if (stopAtSend) {
-    const id = created?.session_id ?? null;
     const left = id ? `; read-only candidate ${id} was created but not started, so archive it with shepherd archive ${id}`
       : written ? '; the app may have made an empty session, so check shepherd sessions' : '';
-    const updatedBudget = written ? persistCandidate({
-      at: attemptAt, predecessorId: effectiveSessionId, successorId: id, outcome: 'held', error: stopAtSend.why, authorityMode: 'read-only-candidate', receiptPath,
-    }) : budget;
-    return heldFor({ ...stopAtSend, why: `${stopAtSend.why}${left}` }, { deliveryState: 'not_sent', budget: updatedBudget, successor_id: id });
+    return heldFor({ ...stopAtSend, why: `${stopAtSend.why}${left}` }, { deliveryState: 'not_sent', successor_id: id });
   }
+  if (capacity) return held('capacity', created.error, { receipt, receiptPath, budget });
+  if (outcome === 'uncertain') return pendingCreation(id, created?.error);
 
   if (!created?.ok || !created?.session_id) {
-    const updatedBudget = persistCandidate({
-      at: attemptAt,
-      predecessorId: effectiveSessionId,
-      successorId: created?.session_id ?? null,
-      outcome: 'failed',
-      error: created?.error ?? 'could not create read-only candidate session',
-      authorityMode: 'read-only-candidate',
-      receiptPath,
-      ...(cardCheck.value ? { card: cardCheck.value } : {}),
-      ...(leaseCheck.value ? { leaseToken: leaseCheck.value } : {}),
-    });
     return {
       ok: false,
       admitted: true,
@@ -3533,28 +3433,13 @@ async function evaluateAndMaybeApply(d, opts, apply) {
       loss: receipt.loss,
       receiptPath,
       receipt,
-      budget: updatedBudget,
+      budget,
       error: created?.error || 'could not create read-only candidate session',
     };
   }
 
   const successorId = created.session_id;
   recordRecoveryLineage(d, stateDir, effectiveSessionId, successorId);
-
-  const updatedBudget = persistCandidate({
-    at: attemptAt,
-    predecessorId: effectiveSessionId,
-    successorId,
-    outcome: 'recovered',
-    authorityMode: 'read-only-candidate',
-    writeAuthorized: false,
-    hostRelease: receipt.hostRelease,
-    loss: receipt.loss,
-    receiptPath,
-    checkpointGeneration: cp.generation,
-    ...(cardCheck.value ? { card: cardCheck.value } : {}),
-    ...(leaseCheck.value ? { leaseToken: leaseCheck.value } : {}),
-  });
 
   return {
     ok: true,
@@ -3574,7 +3459,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     loss: receipt.loss,
     receiptPath,
     receipt,
-    budget: updatedBudget,
+    budget,
     checkpoint: buildCheckpointSummary(cp),
     effects: effectsSummary,
     destinationOutcomes,
