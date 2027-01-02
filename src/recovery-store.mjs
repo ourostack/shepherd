@@ -209,15 +209,25 @@ function candidateFacts(db, scope, predecessorId) {
       UNION SELECT previous FROM links JOIN family ON card = name
       UNION SELECT card FROM links JOIN family ON previous = name
     )
-    SELECT record ->> 'successorId' AS id, record ->> 'outcome' AS outcome FROM attempts
-    WHERE card IN family AND record ->> 'predecessorId' = ?
+    SELECT record ->> 'successorId' AS id, record ->> 'predecessorId' AS predecessorId,
+      record ->> 'outcome' AS outcome FROM attempts
+    WHERE card IN family
       AND record ->> 'authorityMode' = 'read-only-candidate'
       AND record ->> 'outcome' IN ('recovered', 'uncertain')
-  `).all(JSON.stringify([scope.card, ...scope.previousCards]), predecessorId) : [];
-  const pendingIds = [...new Set(records.filter((row) => row.outcome === 'uncertain' && row.id).map((row) => row.id))];
+    ORDER BY rowid
+  `).all(JSON.stringify([scope.card, ...scope.previousCards])) : [];
+  const descendants = new Set([predecessorId]);
+  let size;
+  do {
+    size = descendants.size;
+    for (const row of records) if (descendants.has(row.predecessorId) && row.id) descendants.add(row.id);
+  } while (descendants.size !== size);
+  const related = records.filter((row) => descendants.has(row.predecessorId));
+  const pendingIds = [...new Set(related.filter((row) => row.outcome === 'uncertain' && row.id).map((row) => row.id))];
   return {
-    candidates: [...new Set(records.filter((row) => row.outcome === 'recovered' && row.id).map((row) => row.id))],
-    pending: records.some((row) => row.outcome === 'uncertain'),
+    candidates: [...new Set(related.filter((row) => row.outcome === 'recovered' && row.id).map((row) => row.id))],
+    candidateLinks: related.filter((row) => row.outcome === 'recovered' && row.id),
+    pending: related.some((row) => row.outcome === 'uncertain'),
     pendingSuccessor: pendingIds.length === 1 ? pendingIds[0] : null,
   };
 }
@@ -233,7 +243,7 @@ export function recoveryFacts(dir, scope, { key = null, apply, link = false, pre
   });
 }
 
-export function reserveAttempt(dir, scope, record, key = null, delivery = null) {
+export function reserveAttempt(dir, scope, record, key = null, delivery = null, retiredCandidates = []) {
   return withLedger(dir, 'reserve', (db) => {
     const existing = prior(db, key);
     const before = budget(db, scope);
@@ -241,6 +251,8 @@ export function reserveAttempt(dir, scope, record, key = null, delivery = null) 
     if (!key) {
       const candidate = candidateFacts(db, scope, record.predecessorId);
       if (candidate.pending) return { pending: true, pendingSuccessor: candidate.pendingSuccessor, budget: before };
+      const unobserved = candidate.candidates.filter((id) => !retiredCandidates.includes(id));
+      if (unobserved.length) return { pending: true, pendingSuccessor: unobserved.at(-1), budget: before };
     }
     const id = randomUUID();
     db.prepare(`
