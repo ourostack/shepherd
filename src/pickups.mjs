@@ -24,6 +24,8 @@ const MAX_RETRY_MINUTES = 60;
 // A start the app or Desk was only too slow for. Nobody else gets the issue meanwhile, so it's tried again sooner.
 const MAX_SLOW_MINUTES = 15;
 const ELSEWHERE = 'on another machine';
+// Well past the app's own limit for taking a message.
+const UNMOVED_MS = 60 * MINUTE;
 // The app refused to make the session, so the next try is a new create. Each one can leave an empty checkout behind.
 const MAX_REFUSED_MINUTES = 24 * 60;
 const PICKUP_ID = /^pickup-[a-f0-9]{16,128}$/;
@@ -253,17 +255,22 @@ async function advance(file, record, { runner, output, deps, app, list }) {
     const { receipt_state } = await observeDelivery(app, { ...record.check, marked: false }).catch(() => ({ receipt_state: 'unavailable' }));
     if (receipt_state === 'received') return save({ phase: 'delivered', deliveredAt: new Date(clock()).toISOString(), note: undefined, awaiting });
     if (awaiting !== record.awaiting) save({ awaiting });
-    return record;
+    // A session that closed without the message can still get it. `create` sends again only to that same session, and only once the
+    // session's own log and the app's queue show that the message never arrived.
+    if (receipt_state !== 'not_observed' || !record.args) return record;
   }
 
   // An earlier pass stopped while it was sending. `create` knows whether that message may have gone, so ask it before anything
   // else can hold the pickup: beforeSend still makes both checks if it was never sent.
   const interrupted = Boolean(record.check);
+  const uncertain = record.phase === 'sent' ? record : null;
   const key = record.attempt === 1 ? pickup.pickupId : `${pickup.pickupId}:${record.attempt}`;
   // Without its receipts, create would take this for new work and make a second session.
   if (interrupted && !createdSession(app, key)) return hold('the record of its create is missing', { phase: 'sent' });
-  if (!interrupted && record.retryAt && Date.parse(record.retryAt) > deps.now) return record;
+  if ((!interrupted || uncertain) && record.retryAt && Date.parse(record.retryAt) > deps.now) return record;
   const later = (note, change = {}, most = MAX_RETRY_MINUTES) => hold(note, { ...change, tries: (record.tries ?? 0) + 1, retryAt: retryAt(clock(), record.tries ?? 0, most) });
+
+  const waitOn = ({ check, note }) => save({ phase: 'sent', check, note, tries: (record.tries ?? 0) + 1, retryAt: retryAt(clock(), record.tries ?? 0, MAX_SLOW_MINUTES) });
 
   const changed = interrupted ? null : await stillOffered(deps, record);
   if (changed) return later(changed.why, {}, changed.slow ? MAX_SLOW_MINUTES : MAX_RETRY_MINUTES);
@@ -276,8 +283,13 @@ async function advance(file, record, { runner, output, deps, app, list }) {
   // The app binds a create to its inputs, so a retry repeats the ones first used.
   if (!record.args) save({ args: { project_id: pickup.repo, name: label(pickup), kickoff: { prompt: firstMessage(pickup), ...(runner.pickups.model ? { model: runner.pickups.model } : {}) } } });
   const requestId = randomUUID();
+  let sending = false, next;
   const first = {
     request_id: requestId,
+    unmovedMs: UNMOVED_MS,
+    again: Boolean(uncertain),
+    // Saved before the write, so a lost reply is looked up by this exact request.
+    sending() { sending = true; save({ check: next }); },
     async problem(id) {
       try { return workerProblem(await rowsForWakes(app, app.now()), id); } catch (error) { return `the app could not list its sessions (${reasonOf(error)})`; }
     },
@@ -287,21 +299,25 @@ async function advance(file, record, { runner, output, deps, app, list }) {
       if (moved) return moved.why;
       const problem = await first.problem(id);
       if (problem) return problem;
-      // Saved before the write, so a lost reply is looked up by this exact request and never sent again.
-      save({ check: { session_id: id, request_id: requestId, hash: promptHash(prompt), cursor: checkpoint(app, id), sent_at: new Date(app.now()).toISOString() } });
+      next = { session_id: id, request_id: requestId, hash: promptHash(prompt), cursor: checkpoint(app, id), sent_at: new Date(app.now()).toISOString() };
       return null;
     },
   };
   let made;
   try { made = await create(app, { ...record.args, idempotency_key: key }, first); }
-  catch (error) { return later(reasonOf(error), error?.code === 'missing-model' ? { args: undefined } : {}, error?.code === 'missing-model' ? MAX_RETRY_MINUTES : MAX_SLOW_MINUTES); }
+  catch (error) {
+    if (uncertain && !sending) return waitOn(uncertain);
+    return later(reasonOf(error), error?.code === 'missing-model' ? { args: undefined } : {}, error?.code === 'missing-model' ? MAX_RETRY_MINUTES : MAX_SLOW_MINUTES);
+  }
   const session = made.session_id ? { session_id: made.session_id } : {};
   const settled = { ...session, tries: undefined, retryAt: undefined };
   if (made.delivery_state === 'accepted') return save({ ...settled, phase: 'delivered', deliveredAt: new Date(clock()).toISOString(), note: undefined });
+  // Nothing was sent now, so the message to look for is still the earlier one.
+  if (uncertain && made.delivery_state === 'unknown' && !sending) return waitOn(uncertain);
   if (made.delivery_state === 'unknown') return hold(withoutAdvice(made.error), { ...settled, phase: 'sent' });
   // Everything below is proof that no first message went out.
   if (made.created === false) return later(withoutAdvice(made.error), { attempt: record.attempt + 1, args: undefined, check: undefined }, MAX_REFUSED_MINUTES);
-  return later(withoutAdvice(made.error), { ...session, check: undefined }, made.error?.includes(ELSEWHERE) ? MAX_RETRY_MINUTES : MAX_SLOW_MINUTES);
+  return later(withoutAdvice(made.error), { ...session, phase: 'acked', check: undefined }, made.error?.includes(ELSEWHERE) ? MAX_RETRY_MINUTES : MAX_SLOW_MINUTES);
 }
 
 const waitingText = (awaiting) => ({ permission: 'a permission prompt', input: 'an answer to its question', plan: 'approval of its plan' })[awaiting] ?? awaiting;
@@ -312,7 +328,7 @@ function describe(record) {
   if (phase === 'saved') return `saved here, no worker yet. ${note ?? 'Desk has not confirmed the save yet'}. Shepherd tries again on the next poll`;
   if (phase === 'acked' && record.check) return `session ${id} may have it: its first message was being sent. Shepherd checks on the next poll. Do not start another worker for it`;
   if (phase === 'acked') return `no worker has it yet. ${(note ?? 'A session is being started').replace(/\.$/, '')}. ${next ? `Shepherd tries again after ${next}` : 'Shepherd tries again on the next poll'}`;
-  if (phase === 'sent') return `session ${id} may have it, but Shepherd has no receipt. It is held for that session and will not be sent again.${waiting || ` Run shepherd messages ${id} to look`}`;
+  if (phase === 'sent') return `session ${id} may have it, but Shepherd has no receipt. It is held for that session and will not be sent again unless that session closed without it.${waiting || ` Run shepherd messages ${id} to look`}`;
   if (phase === 'delivered') return `delivered to session ${id}, not claimed yet: Desk confirms that from the issue.${waiting}`;
   return note ?? phase;
 }
