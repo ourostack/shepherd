@@ -23,7 +23,7 @@ import { stateDir as usualState } from './sessions.mjs';
 import { nextSessionName, predecessorMeta } from './cold-handoff.mjs';
 import { restoreHistory } from './compress.mjs';
 import { ShepherdError } from './error.mjs';
-import { allSuccessions, liveSuccessorOf } from './handoff.mjs';
+import { allSuccessions } from './handoff.mjs';
 import { foldHistory, loopState, readFrom, readTail, standingStop } from './history.mjs';
 import { plain } from './notice.mjs';
 import { create } from './operate.mjs';
@@ -2568,12 +2568,25 @@ function resolveScopeSettings(opts) {
   const authorityRepo = str(opts.authorityRepo ?? inlineScope?.authorityRepo ?? cfgScope?.authorityRepo);
   const selectedWorkerId = str(opts.selectedWorkerId ?? opts.selectedWorker ?? inlineScope?.selectedWorkerId ?? cfgScope?.selectedWorkerId);
 
-  const aliases = cfg && isRecord(cfg.scopes)
-    ? Object.values(cfg.scopes).filter((entry) => isRecord(entry) && entry.card === card)
+  const configured = cfg && isRecord(cfg.scopes)
+    ? Object.values(cfg.scopes).filter((entry) => isRecord(entry) && str(entry.card))
     : [];
-  const histories = [cfgScope?.previousCards, inlineScope?.previousCards, ...aliases.map((entry) => entry.previousCards)]
-    .filter((names) => names !== undefined);
-  const previousCards = histories.every((names) => validPreviousCards(names, card)) ? [...new Set(histories.flat())] : null;
+  const declarations = [...configured, { card, previousCards: cfgScope?.previousCards },
+    { card, previousCards: inlineScope?.previousCards }];
+  const family = new Set([card]);
+  let valid = true;
+  let size;
+  do {
+    size = family.size;
+    for (const entry of declarations) {
+      const previous = entry.previousCards === undefined ? [] : entry.previousCards;
+      if (!family.has(entry.card) && !(Array.isArray(previous) && previous.some((name) => family.has(name)))) continue;
+      if (!validPreviousCards(previous, entry.card)) { valid = false; continue; }
+      family.add(entry.card);
+      for (const name of previous) family.add(name);
+    }
+  } while (family.size !== size);
+  const previousCards = valid ? [...family].filter((name) => name !== card) : null;
   return { scopeKey, sessionId, armed, disarmed, disarmReason, maxAttempts, card, previousCards, leaseToken, schedule, authorityMode, authorityRepo, selectedWorkerId };
 }
 
@@ -2646,7 +2659,19 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   const unavailable = (error, extra = {}) => held('delivery-state-unavailable',
     `cannot verify recovery state: ${error.message}; keep recovery off and inspect the configured state directory before retrying`, extra);
   if (card) {
-    try { budget = recoveryFacts(stateDir, scope, { apply }).budget; } catch (error) { return unavailable(error, { budget: null }); }
+    try { budget = recoveryFacts(stateDir, scope, { apply }).budget; } catch (error) {
+      const identity = authorityMode === 'write-resumption' && authorityRepo ? verifyDeskAuthority(opts.authority, {
+        authorityMode, authorityRepo, sessionId: sessionId || null, card: cardCheck.value,
+        leaseToken: leaseCheck.value, fromToken: fromTokenCheck.value, currentLeaseToken: currentLeaseCheck.value,
+        selectedWorkerId, schedule: scheduleCheck.value, stateDir, publicKeyPem: opts.publicKeyPem,
+        now: nowMs, git: opts.git, ...(opts.env ? { env: opts.env } : {}),
+      }) : null;
+      return unavailable(error, {
+        budget: null, card, leaseToken: identity?.ok ? identity.leaseToken : leaseToken,
+        selectedWorker: { id: identity?.ok ? identity.selectedOwner : selectedWorkerId ?? null },
+        identitySource: identity?.ok ? 'verified-lease' : 'configured',
+      });
+    }
   }
 
   const localHostName = str(opts.localHost ?? d?.hostname?.() ?? os.hostname()) ?? 'local';
@@ -3165,37 +3190,55 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   const stopBefore = stopOnWork();
   if (stopBefore?.code === 'explicit-stop') return heldFor(stopBefore);
   let candidates;
+  let candidateLinks;
   let pending;
   let pendingSuccessor;
   try {
-    ({ budget, candidates, pending, pendingSuccessor } = recoveryFacts(stateDir, scope, {
+    ({ budget, candidates, candidateLinks, pending, pendingSuccessor } = recoveryFacts(stateDir, scope, {
       apply, link: !stopBefore && !receiptHold, predecessorId: effectiveSessionId,
     }));
   } catch (error) { return unavailable(error); }
   let existingSuccessorId = null;
   let existingSuccessorRow = null;
-  if (liveRows) {
-    const liveIds = liveRows.map((r) => r.id);
-    const successions = allSuccessions(d, liveIds, { write: false });
-    for (const candidate of candidates) {
-      if (!liveIds.includes(candidate)) continue;
-      if (successions[candidate]?.predecessor && successions[candidate].predecessor !== effectiveSessionId) {
+  let existingChain = [];
+  if (Array.isArray(liveRows)) {
+    const liveIds = [...new Set([...liveRows.map((r) => r.id),
+      ...candidates.filter((id) => liveRows.some((r) => rowMatchesId(r, id, { exactOnly: true })))])];
+    const successions = allSuccessions({ ...d, state: stateDir }, liveIds, { write: false });
+    for (const candidate of candidateLinks) {
+      if (successions[candidate.id]?.predecessor && successions[candidate.id].predecessor !== candidate.predecessorId) {
         return held('authority-conflict', 'the recorded candidate names a different predecessor; keep recovery off and inspect shepherd sessions');
       }
-      successions[candidate] = { ...successions[candidate], predecessor: effectiveSessionId };
+      successions[candidate.id] = { ...successions[candidate.id], predecessor: candidate.predecessorId };
     }
-    if (liveIds.filter((id) => successions[id]?.predecessor === effectiveSessionId).length > 1) {
+    const chainTo = (id) => {
+      const chain = [];
+      const seen = new Set();
+      for (let current = id; current !== effectiveSessionId; current = successions[current]?.predecessor) {
+        if (!current || seen.has(current) || !successions[current]?.predecessor) return [];
+        seen.add(current);
+        chain.push({ id: current, predecessorId: successions[current].predecessor });
+      }
+      return chain.reverse();
+    };
+    const liveSuccessors = liveIds.filter((id) => chainTo(id).length);
+    if (liveSuccessors.length > 1) {
       return held('authority-conflict', 'multiple live candidates name this predecessor; keep recovery off and inspect shepherd sessions');
     }
-    existingSuccessorId = liveSuccessorOf(effectiveSessionId, liveIds, successions);
-    if (existingSuccessorId) existingSuccessorRow = liveRows.find((r) => r.id === existingSuccessorId) ?? null;
+    existingSuccessorId = liveSuccessors[0] ?? null;
+    if (existingSuccessorId) {
+      existingSuccessorRow = liveRows.find((r) => rowMatchesId(r, existingSuccessorId, { exactOnly: true })) ?? null;
+      existingChain = chainTo(existingSuccessorId);
+    }
   }
 
   const outstandingEvent = isRecord(opts.outstandingEvent) ? opts.outstandingEvent : cp.outstandingEvent;
 
   if (existingSuccessorId) {
     if (apply && !stopBefore && !receiptHold) {
-      try { recordRecoveryLineage(d, stateDir, effectiveSessionId, existingSuccessorId); }
+      try {
+        for (const link of existingChain) recordRecoveryLineage(d, stateDir, link.predecessorId, link.id);
+      }
       catch (error) { return unavailable(error, { successor_id: existingSuccessorId }); }
     }
     return {
@@ -3238,6 +3281,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
     'read-only candidate creation is unconfirmed; keep recovery off and check shepherd sessions before retrying',
     { receipt, receiptPath, deliveryState: 'unknown', successor_id: successorId, ...(error ? { error } : {}) });
   if (pending) return pendingCreation(pendingSuccessor);
+  if (!Array.isArray(liveRows) && candidates.length) return pendingCreation(candidates.at(-1));
 
   if (!apply) {
     return {
@@ -3331,7 +3375,7 @@ async function evaluateAndMaybeApply(d, opts, apply) {
   };
   let reservation;
   try {
-    reservation = reserveAttempt(stateDir, scope, record);
+    reservation = reserveAttempt(stateDir, scope, record, null, null, candidates);
     budget = reservation.budget;
   } catch (error) { return unavailable(error, { deliveryState: 'not_sent' }); }
   if (!reservation.id) return reservation.pending ? pendingCreation(reservation.pendingSuccessor) : exhausted();
