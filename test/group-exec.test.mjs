@@ -1,5 +1,6 @@
 // A runner's process group is its own, so stopping Shepherd must stop it too: one left running under launchd would run beside the
 // one the next Shepherd starts.
+import './setup.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
