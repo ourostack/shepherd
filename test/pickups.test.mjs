@@ -310,6 +310,32 @@ test('while the app cannot list its workspaces, its saved record of this workspa
   });
 });
 
+test('a session only the saved record names is left alone unless the app says it runs here', async () => {
+  for (const location of ['remote', null]) await world(async (w) => {
+    slow(w, 'create_session');
+    await w.go();
+    w.reply = null;
+    if (location) w.workspaces.push({ id: 'w-new', repositoryId: 'p1', workspaceType: 'worktree', session: { sessionId: WORKSPACE_SESSION, executionLocation: location } });
+    const { exchange } = w.d;
+    w.d.exchange = Object.assign(async (frames, options) => (frames[0].type === 'list_workspaces' && options.waitMs === 120_000 ? [] : exchange(frames, options)), { supportsBeforeSend: true });
+    w.d.sql = sqlWorkspace();
+    assert.equal((await w.go(HOUR)).lastPickupsDelivered, 0);
+    assert.deepEqual([w.count('rename_session'), w.count('set_session_mode'), w.count('send_message')], [0, 0, 0], String(location));
+  });
+});
+
+test('a refused mode stops the message, even when the history shows that mode', async () => {
+  await world(async (w) => {
+    w.reply = (m) => {
+      if (m.type !== 'set_session_mode') return null;
+      history(w, mode('autopilot'));
+      return [{ type: 'session_mode_result', session_id: m.session_id, request_id: m.request_id, ok: false, error: 'refused' }];
+    };
+    assert.match((await w.go()).lastError, /did not confirm its mode \(refused\)/);
+    assert.equal(w.count('send_message'), 0);
+  });
+});
+
 test('a late start sends nothing once somebody else has claimed the issue', async () => {
   await world(async (w) => {
     slow(w, 'set_session_mode');
@@ -328,8 +354,8 @@ test('a late start sends nothing once somebody else has claimed the issue', asyn
 });
 
 test('Desk running out of time is tried again within 15 minutes, and a refusal within the hour', async () => {
-  for (const [code, minutes] of [['drains_poll_timeout', 15], ['drains_pickup_obsolete', 60]]) await world(async (w) => {
-    w.resume = () => ok({ errors: [{ error: 'Not verified', code }] });
+  for (const [code, minutes] of [['drains_poll_timeout', 15], ['drains_pickup_obsolete', 60], [null, 15]]) await world(async (w) => {
+    w.resume = () => (code ? ok({ errors: [{ error: 'Not verified', code }] }) : 'not JSON');
     for (let i = 0; i < 6; i++) await w.go(i * 2 * HOUR);
     assert.equal(Date.parse(w.record().retryAt) - w.d.now(), minutes * 60_000);
   });

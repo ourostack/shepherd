@@ -1805,8 +1805,10 @@ export async function create(d, args, first = null) {
     recovered = await lateWorkspace(d, request, knownWorkspace);
     workspace = recovered?.workspace;
     // A busy app can go hours without listing its workspaces in time. Its saved record of the workspace it gave this create still
-    // names the session, and `first` checks that session again just before sending.
-    const saved = first && !workspace && recovered.unlisted && recovered.candidate;
+    // names the session. `first` checks that session before anything is asked of it, and again just before sending.
+    let saved = first && !workspace && recovered.unlisted && recovered.candidate;
+    const problem = saved && await first.problem(saved);
+    if (problem) { recovered.problem = problem; saved = undefined; }
     if (saved && !session) {
       if (!open && receipt.claim('open', { workspace_id: knownWorkspace, request_id: request.request_id })) return create(d, args, first);
       session = { session_id: saved, workspace_id: knownWorkspace };
@@ -1929,7 +1931,8 @@ async function finishCreate(d, args, session, registration, receipt, first, retr
     if (!receipt) continue;
     completed ??= receipt.current();
     if (completed) return { ...completed, reused: true };
-    if (!answer.ok && !late()) {
+    // A refusal stands, whatever the history says. Only silence can hide a mode that was set.
+    if (!answer.ok && (answer.frame || !late())) {
       const reason = answer.error === confirmation ? `unexpected ${step} reply` : answer.error;
       return {
         ...result, ok: false, ...(prompt ? { delivery_state: 'not_sent' } : {}),
